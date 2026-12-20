@@ -1,0 +1,5 @@
+__cxa_throw
+_gmtime_js
+_localtime_js
+_tzset_js
+emscripten_date_now

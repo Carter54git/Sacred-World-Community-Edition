@@ -1,0 +1,18 @@
+OpenSacred: third-party sources
+===============================
+
+The sources of the parts of others that the archive OpenSacred-<version>-windows-x64.7z of the
+same release carries under a license that asks for them to be offered with the program.
+https://github.com/zarcsis/OpenSacred
+
+ffmpeg/
+  ffmpeg.exe, which the converter runs: FFmpeg under the LGPL 2.1 or later, built statically with
+  libopus and SVT-AV1. Their three source archives as downloaded; FFMPEG.md, which names their
+  versions, places and SHA-256 and the configuration; and build.sh with versions.toml, the scripts
+  that build ffmpeg.exe from them (tools/ffmpeg/ of the repository at the release's tag).
+
+crates/
+  The crates under a copyleft license (the MPL-2.0 and the like) that opensacred-game.exe and
+  opensacred-convert.exe are built with, each as crates.io serves it: a .crate file is a
+  gzip-compressed tar of the crate's source, and its SHA-256 is the checksum that Cargo.lock at the
+  release's tag names for it. THIRD-PARTY-LICENSES.html in the archive holds their licenses.

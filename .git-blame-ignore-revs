@@ -1,0 +1,8 @@
+# The commits that only move or reflow text, which `git blame` passes over to the commit that
+# wrote each line: GitHub reads this file of itself, and a checkout once
+# `git config blame.ignoreRevsFile .git-blame-ignore-revs` is set (docs/03 §3.4).
+
+# docs: one sentence per line, and a file per decision (#80)
+7766d0ac336cb36d19077fd626888c1fb988d37b
+# Tests: the large files' in-file tests moved into tests.rs (#4341) (#4348)
+4954bc32a6404e25108ef6d0509b60c570ee05fb

@@ -1,0 +1,2329 @@
+use std::collections::BTreeMap;
+
+use opensacred_data::luau::Entry;
+use opensacred_data::netscript::Body;
+
+use super::*;
+
+/// A runtime of the Luau files `sources` (name, source), each function indexed by its key.
+fn runtime(sources: &[(&str, &str)]) -> Runtime {
+    runtime_of(sources, Index::default())
+}
+
+/// The runtime of `sources`, their functions added to `index`.
+fn runtime_of(sources: &[(&str, &str)], mut index: Index) -> Runtime {
+    let mut bytecode = BTreeMap::new();
+    for &(file, source) in sources {
+        bytecode.insert(
+            file.to_owned(),
+            opensacred_scripts::compile(source).expect("the test's source compiles"),
+        );
+        for line in source.lines() {
+            if let Some(key) = line
+                .trim()
+                .strip_prefix("F[\"")
+                .and_then(|rest| rest.split_once('"'))
+                .map(|(key, _)| key)
+            {
+                index
+                    .functions
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(Entry {
+                        file: file.to_owned(),
+                        key: key.to_owned(),
+                    });
+            }
+        }
+    }
+    Runtime::new("TEST", index, move |file| bytecode.get(file).cloned())
+        .expect("the runtime starts")
+}
+
+#[test]
+fn the_rewards_are_the_calls_of_their_records() {
+    // `AddExp`, `AddGold` and `Gewinn`, the last by its English call (#1388).
+    let kinds = REWARDS.map(opensacred_data::luau::kind_of);
+    assert_eq!(kinds, [Some(17), Some(18), Some(125)]);
+}
+
+/// The records' types.
+fn kinds(records: &[Record]) -> Vec<u16> {
+    records.iter().map(|r| r.kind).collect()
+}
+
+#[test]
+fn the_start_runs_the_quests_sections_in_the_middle_of_their_transitions() {
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                 def_pos { _01 = \"POS_AUFTRAG_15004\", _0B = { 3370, 2524 } }\n\
+                 set_up_quest { _0B = 15004 }\n\
+                 set_up_quest { _0B = 7 }\n\
+                 set_up_quest { _0B = 15004 }\n\
+                 set_up_quest { _0B = 1 }\n\
+                 trigger_quest { _0B = 1 }\n\
+                 trigger_quest { _0B = 2 }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "quests.luau",
+            "local F = {}\n\
+                 F[\"QIS_OnSetUp15004\"] = function()\n\
+                 create_npc { _02 = 288, _04 = \"POS_AUFTRAG_15004\", _0E = true }\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_Trigger1\"] = function()\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnEnter1\"] = function()\n\
+                 create_npc { _02 = 679, _04 = \"novizin1\" }\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnEnter2\"] = function()\n\
+                 create_npc { _02 = 679, _04 = \"novizin2\" }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+    ]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    let records = records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    // Quest 15004's giver after its first set-up alone; quest 1, set up and triggered, its
+    // trigger through, entered with its novice; quest 2, never set up, not.
+    assert_eq!(kinds(&records), [23, 21, 1, 21, 21, 21, 20, 1, 20]);
+    let Body::Operands(novice) = &records[7].body else {
+        panic!("the novice has operands");
+    };
+    assert!(
+        novice
+            .iter()
+            .any(|o| o.tag == 0x02 && o.value == opensacred_data::netscript::Value::I32(679))
+    );
+    assert!(state.quests.in_log(1) && !state.quests.in_log(2));
+}
+
+/// The compasses' records (#1462): a position by its `DefPos` and a quest's number, waiting
+/// for a quest not yet entered; an object by its name, and a position by its numbers, for
+/// the running function's quest; `rad:N` the radius.
+#[test]
+fn the_compasses_records_point_the_quests_markers() {
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                 def_pos { _01 = \"ziel\", _0B = { 3370, 2524 } }\n\
+                 quest_compass_pos { _01 = \"ziel\", _0B = 1 }\n\
+                 set_up_quest { _0B = 1 }\n\
+                 trigger_quest { _0B = 1 }\n\
+                 set_up_quest { _0B = 120 }\n\
+                 trigger_quest { _0B = 120 }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "quests/1.luau",
+            "local F = {}\n\
+                 F[\"QIS_Trigger1\"] = function()\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnEnter1\"] = function()\n\
+                 quest_compass_obj { _01 = \"res:17095\" }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "quests/120.luau",
+            "local F = {}\n\
+                 F[\"QIS_Trigger120\"] = function()\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnEnter120\"] = function()\n\
+                 quest_compass_pos { _01 = \"rad:500\", _0B = { 30, 40 } }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+    ]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    // The position waited for quest 1, whose `OnEnter` then pointed it at its novice.
+    assert_eq!(
+        state.quests.marker(quests::Marker::Main),
+        Some(&quests::Compass {
+            target: quests::Target::Named("res:17095".into()),
+            radius: quests::COMPASS_RADIUS,
+        })
+    );
+    assert_eq!(
+        state.quests.marker(quests::Marker::Side),
+        Some(&quests::Compass {
+            target: quests::Target::Cell(30, 40),
+            radius: 500,
+        })
+    );
+    assert!(state.quests.take_fresh());
+}
+
+/// The quest book's records (#1560): `QuestBook`'s title and lines into the quest's entry by
+/// their resources' names, `SetQuestInfo`'s chapter into the running function's quest's.
+#[test]
+fn the_quest_books_records_write_the_logs_entries() {
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                 set_up_quest { _0B = 1 }\n\
+                 trigger_quest { _0B = 1 }\n\
+                 quest_book { _01 = \"Res:NQ_Log_Qend\", _0B = { 1, 1 } }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "quests/1.luau",
+            "local F = {}\n\
+                 F[\"QIS_Trigger1\"] = function()\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnEnter1\"] = function()\n\
+                 quest_book { _01 = \"Res:R10NQ01_Log_Title\", _0B = { 1, 0 } }\n\
+                 quest_book { _01 = \"res:17095\", _0B = { 1, 1 } }\n\
+                 set_quest_info { _0B = 2 }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+    ]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+    let entry = &state.quests.book()[0];
+    assert_eq!(entry.title, Some(hash("R10NQ01_Log_Title")));
+    assert_eq!(entry.lines, [hash("17095"), hash("NQ_LOG_QEND")]);
+    assert_eq!(entry.chapter, 2);
+}
+
+#[test]
+fn the_variables_hold_what_the_scripts_set_and_the_tests_read_them() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             set_var { _01 = \"SoldatCnt\", _0B = 565943 }\n\
+             set_var_bit { _01 = \"bits\", _0B = { 0, 3 } }\n\
+             unset_var_bit { _01 = \"bits\", _0B = 0 }\n\
+             inc_var { _01 = \"count\", _0B = 2 }\n\
+             inc_var { _01 = \"count\", _0B = -5 }\n\
+             rnd_var { _01 = \"pool\", _0B = { 0, 3 } }\n\
+             if test { _6D = { 0, \"SoldatCnt\" } } then def_pos { _01 = \"a\", _0B = { 1, 1 } } end\n\
+             if test { _49 = { 3, \"bits\" } } then def_pos { _01 = \"b\", _0B = { 1, 1 } } end\n\
+             if test { _49 = { 0, \"bits\" } } then def_pos { _01 = \"c\", _0B = { 1, 1 } } end\n\
+             if test { _48 = { 2, \"count\" } } then def_pos { _01 = \"d\", _0B = { 1, 1 } } end\n\
+             if test { _48 = { 0, \"missing\" } } then def_pos { _01 = \"e\", _0B = { 1, 1 } } end\n\
+             if test { _A0 = true } then def_pos { _01 = \"f\", _0B = { 1, 1 } } end\n\
+             if test { _91 = true } then def_pos { _01 = \"i\", _0B = { 1, 1 } } end\n\
+             if test { _52 = \"TYPE_NPC_GLADIATOR\" } then def_pos { _01 = \"g\", _0B = { 1, 1 } } end\n\
+             if test { _52 = \"TYPE_NPC_SERAPHIM\" } then def_pos { _01 = \"h\", _0B = { 1, 1 } } end\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    let records = records(
+        &runtime,
+        ("TYPE_NPC_GLADIATOR", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    let variables = &state.variables;
+    assert_eq!(variables.get("bits"), Some(8));
+    // A negative step that would lower it keeps the old value (`0x49C930`).
+    assert_eq!(variables.get("count"), Some(2));
+    assert!((0..=3).contains(&variables.value("pool")));
+    // `a`, `b` and `d` held, `f` a game of one player and `g` the hero's tree; `c` a bit
+    // cleared, `e` a missing variable, `h` another tree, `i` a network game.
+    let named: Vec<String> = records
+        .iter()
+        .filter(|r| r.kind == 23)
+        .filter_map(|r| match &r.body {
+            Body::Operands(ops) => ops.iter().find_map(|o| match &o.value {
+                opensacred_data::netscript::Value::Str(name) => Some(name.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, ["a", "b", "d", "f", "g"]);
+    // Every tag of these tests is known now, `0xA0` and `0x91` too.
+    assert!(runtime.unknown().is_empty(), "{:?}", runtime.unknown());
+}
+
+#[test]
+fn the_tests_read_the_difficulty_and_the_heros_quest_bits() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             set_var_bit { _01 = \"HeroQBit\", _0B = 4 }\n\
+             set_var_bit { _01 = \"heroqbit\", _0B = 102 }\n\
+             set_var_bit { _01 = \"HEROQBIT\", _0B = 103 }\n\
+             unset_var_bit { _01 = \"HeroQBit\", _0B = 103 }\n\
+             if test { _96 = true } then def_pos { _01 = \"bronze\", _0B = { 1, 1 } } end\n\
+             if test { _97 = true } then def_pos { _01 = \"silver\", _0B = { 1, 1 } } end\n\
+             if test { _9B = 4 } then def_pos { _01 = \"won\", _0B = { 1, 1 } } end\n\
+             if test { _9C = 4 } then def_pos { _01 = \"not_won\", _0B = { 1, 1 } } end\n\
+             if test { _9C = 5 } then def_pos { _01 = \"open\", _0B = { 1, 1 } } end\n\
+             if test { _9C = 6 } then def_pos { _01 = \"apart\", _0B = { 1, 1 } } end\n\
+             if test { _9B = 102 } then def_pos { _01 = \"later\", _0B = { 1, 1 } } end\n\
+             if test { _9B = 103 } then def_pos { _01 = \"cleared\", _0B = { 1, 1 } } end\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    // On silver: `_97` holds, `_96` not; the bits 4 and 102 set, whatever the name's case, the
+    // bit 103 set and cleared, and the bits 5 and 6 clear, 102 no alias of 6.
+    let mut state = quests::Scripts {
+        difficulty: 1,
+        ..quests::Scripts::default()
+    };
+    let mut rng = Rng::of(0, 0, SEED);
+    let records = records(
+        &runtime,
+        ("TYPE_NPC_GLADIATOR", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    let named: Vec<String> = records
+        .iter()
+        .filter(|r| r.kind == 23)
+        .filter_map(|r| match &r.body {
+            Body::Operands(ops) => ops.iter().find_map(|o| match &o.value {
+                opensacred_data::netscript::Value::Str(name) => Some(name.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, ["silver", "won", "open", "apart", "later"]);
+    assert!(runtime.unknown().is_empty());
+    // Silver's bits alone, in the quest bits and not in a variable.
+    let mut bits = quests::QuestBits::default();
+    bits.set(1, 4, true);
+    bits.set(1, 102, true);
+    assert_eq!(state.quest_bits, bits);
+    assert_eq!(state.variables.get(QUEST_BITS), None);
+}
+
+#[test]
+fn the_follower_test_holds_for_the_heros_followers_and_its_horse() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"follows\"] = function()\n\
+             if test { _40 = \"Res:18103\" } then\n\
+             set_hp { _01 = \"res:1\", _0B = 10 }\n\
+             else\n\
+             set_hp { _01 = \"res:2\", _0B = 20 }\n\
+             end\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let healed = |effects: Effects| -> Vec<Option<String>> {
+        effects.healths.into_iter().map(|h| h.name).collect()
+    };
+    // Nobody follows the hero: the `else`.
+    assert_eq!(healed(live.run_named("follows")), [Some("res:2".into())]);
+    // Wilbur among its followers, named in another case: the `then`.
+    live.party = HashSet::from(["res:18103".to_owned()]);
+    assert_eq!(healed(live.run_named("follows")), [Some("res:1".into())]);
+    assert!(
+        live.runtime.unknown().is_empty(),
+        "{:?}",
+        live.runtime.unknown()
+    );
+
+    // The party: the hero's followers, not another's, and its own horse.
+    let (hero, other) = (
+        Entity::from_raw_u32(1).unwrap(),
+        Entity::from_raw_u32(2).unwrap(),
+    );
+    let party = party_of(
+        hero,
+        [
+            (hero, "Res:18103"),
+            (other, "res:17437"),
+            (hero, "res:17459"),
+        ]
+        .into_iter(),
+        Some("RES:900"),
+    );
+    assert_eq!(
+        party,
+        HashSet::from(["res:18103", "res:17459", "res:900"].map(str::to_owned))
+    );
+}
+
+#[test]
+fn a_death_runs_its_function_by_its_name_once_its_group_is_dead() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"tot1201\"] = function()\n\
+             if not group_is_dead { _0B = 1201 } then\n\
+             return false\n\
+             end\n\
+             set_hp { _01 = \"res:17631\", _0B = 50 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    // Another of the group lives, somewhere: the function stops at its guard.
+    live.living = HashSet::from([npcs::SCRIPT_GROUP | 1201]);
+    assert!(live.run_named("TOT1201").healths.is_empty());
+    // The last of it dies: the function runs on, found by its name case aside.
+    live.living = HashSet::new();
+    let effects = live.run_named("TOT1201");
+    assert_eq!(
+        effects.healths,
+        [SetHealth {
+            name: Some("res:17631".into()),
+            share: 50
+        }]
+    );
+    assert!(live.run_named("no_such_function").healths.is_empty());
+}
+
+#[test]
+fn a_dialogue_gives_its_window_its_texts_buttons_and_sounds() {
+    let runtime = runtime(&[
+        (
+            "quests/22.luau",
+            "local F = {}\n\
+             F[\"Dialog:auftrag22\"] = function()\n\
+             text { _1E = \"first\" }\n\
+             text { _1E = \"replaced\" }\n\
+             text { _1E = \"added\", _7C = true }\n\
+             play_sound { _01 = \"replaced\" }\n\
+             set_button { _01 = { \"Res:1024\", \"trigger22\" } }\n\
+             set_button { _01 = { \"x\", \"nothing\" } }\n\
+             return true\n\
+             end\n\
+             F[\"Dialog:notmage\"] = function()\n\
+             if not del_dlg {} then\n\
+             return false\n\
+             end\n\
+             text { _1E = \"never\" }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "start.luau",
+            "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+    ]);
+    let mut live = live(runtime);
+    // A quest's dialogue waits for its quest.
+    assert!(
+        live.talk("auftrag22")
+            .is_some_and(|e| e.window.texts.is_empty())
+    );
+    live.state.quests.set_up(22, &mut |_| true);
+    let window = live.talk("AUFTRAG22").expect("the dialogue runs").window;
+    assert_eq!(window.texts, ["replaced", "added"]);
+    assert_eq!(window.sounds, ["replaced"]);
+    assert_eq!(window.buttons, [("Res:1024".into(), "trigger22".into())]);
+    assert!(!window.untalks);
+    // `DelDlg` takes the dialogue away and stops the function.
+    let window = live.talk("notmage").expect("the dialogue runs").window;
+    assert!(window.untalks && window.texts.is_empty());
+    assert!(live.talk("no_such").is_none());
+}
+
+#[test]
+fn a_creature_or_object_made_of_a_colour_and_variant_starts_its_sparks() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"grab\"] = function()\n\
+             create_npc { _02 = 32, _04 = \"CPOS:HERO\", _79 = { 16711680, 1 } }\n\
+             create_obj { _04 = \"CPOS:HERO\", _54 = 3, _79 = { 16777215, 4 } }\n\
+             create_obj { _04 = { 3236, 2511, 0 }, _54 = 0, _79 = { 16777215, 4 } }\n\
+             create_obj { _02 = 5171, _04 = { 3236, 2511, 0 }, _79 = { 16777215, 4 } }\n\
+             create_obj { _02 = 5171, _04 = { 3236, 2511, 0 }, _79 = { 16777215, 0 } }\n\
+             create_obj { _02 = 5171, _04 = { 3236, 2511, 0 } }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let effects = live.run_named("grab");
+    // A grave's monster in a red ring at the hero, its random items in white sparks, at the
+    // hero and at a cell; none for an object of a type (`BRUNNEN`'s potion), of the variant 0
+    // or without a colour.
+    let at = |at: Option<&str>, cell, colour, variant| Partikel {
+        at: at.map(str::to_owned),
+        cell,
+        colour,
+        variant,
+        power_up: None,
+    };
+    assert_eq!(
+        effects.particles,
+        [
+            at(Some("hero"), None, 0xFFFF_0000, 1),
+            at(Some("hero"), None, 0xFFFF_FFFF, 4),
+            at(None, Some((3236, 2511)), 0xFFFF_FFFF, 4),
+        ]
+    );
+}
+
+#[test]
+fn a_play_sound_plays_at_once_but_a_creatures_under_the_anim_mode() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"audio\"] = function()\n\
+             play_sound { _01 = \"SOUND_FX_SCSERA_AUDIO_6_3_2\" }\n\
+             play_sound { _01 = { \"SOUND_FX_THUNDER01\", \"res:18800\" } }\n\
+             set_anim_mode {}\n\
+             play_sound { _01 = { \"SOUND_FX_THUNDER01\", \"res:18801\" } }\n\
+             play_sound { _01 = { \"line\", \"\" } }\n\
+             set_play_mode {}\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let effects = live.run_named("audio");
+    // Outside the mode a creature's plays at once too; under it, a creature's waits in its
+    // queue (`npcs`), one of an empty name plays at once.
+    assert_eq!(
+        effects.window.sounds,
+        ["SOUND_FX_SCSERA_AUDIO_6_3_2", "SOUND_FX_THUNDER01", "line"]
+    );
+    assert_eq!(
+        effects
+            .records
+            .iter()
+            .filter(|record| record.kind == 104)
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn a_partikel_of_a_second_name_waits_its_turn_under_the_anim_mode() {
+    // As the add-on's ritual, whose `Partikel`s name the caster twice (#1890).
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"ritual\"] = function()\n\
+             particles { _01 = { \"res:17791\", \"res:17791\" }, _0B = { -2, -1, 16711680, 1 } }\n\
+             set_anim_mode {}\n\
+             particles { _01 = { \"res:17791\", \"res:17791\" }, _0B = { -2, -5, 16711680, 1 } }\n\
+             particles { _01 = \"res:17791\", _0B = { 10, 10, 16711680, 1 } }\n\
+             set_play_mode {}\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let effects = live.run_named("ritual");
+    // At once outside the mode and of one name; under it, the second name's waits in its
+    // queue (`npcs`), its record handed on.
+    let at_once: Vec<Option<&str>> = effects
+        .particles
+        .iter()
+        .map(|partikel| partikel.at.as_deref())
+        .collect();
+    assert_eq!(at_once, [Some("res:17791"), Some("res:17791")]);
+    assert_eq!(effects.particles[1].cell, Some((10, 10)));
+    assert_eq!(
+        effects
+            .records
+            .iter()
+            .filter(|record| record.kind == 99)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn a_function_shows_the_player_its_texts_and_begins_the_heros_own_talks() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"exit01\"] = function()\n\
+             info_player { _01 = \"res:17631\", _0B = 1 }\n\
+             info_player { _0B = 5 }\n\
+             info_player { _0B = 101 }\n\
+             game_end { _0B = 0 }\n\
+             popup { _01 = \"Dialog_Stein\" }\n\
+             npc_talk_to { _01 = { \"res:17240\", \"HERO\" }, _09 = \"auftrag2002\" }\n\
+             npc_talk_to { _01 = \"res:17267\", _09 = \"ziel2303\" }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let effects = live.run_named("exit01");
+    // The modes without a text, a movie's among them, and `GameEnd`'s extro.
+    assert_eq!(
+        effects.infos,
+        [
+            (1, "res:17631".to_owned()),
+            (5, String::new()),
+            (101, String::new()),
+            (GAME_END, String::new())
+        ]
+    );
+    // An `NPC_TalkTo` of one name begins nothing.
+    assert_eq!(
+        effects.popups,
+        [
+            Begins::Own("Dialog_Stein".into()),
+            Begins::With {
+                creature: "res:17240".into(),
+                dialogue: "auftrag2002".into()
+            }
+        ]
+    );
+}
+
+#[test]
+fn the_kills_and_the_items_collected_run_their_functions_once_counted() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"bounty\"] = function()\n\
+             set_on_kill { _02 = 691, _05 = \"ok_10252\", _0B = 2 }\n\
+             set_drop { _02 = { 38, 6005 }, _0B = 75 }\n\
+             set_on_collect { _02 = 38, _0B = 1, _41 = \"oc_10250\" }\n\
+             return true\n\
+             end\n\
+             F[\"OK_10252\"] = function()\n\
+             set_hp { _0B = 100 }\n\
+             return true\n\
+             end\n\
+             F[\"oc_10250\"] = function()\n\
+             set_hp { _0B = 50 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    live.creatures = HashSet::from([38, 691]);
+    live.run_named("bounty");
+    // The first kill counts, the second runs the function by its name case aside; each
+    // count tells its line, the last the text 17631 before the function's own.
+    let first = live.kill(691);
+    assert!(first.healths.is_empty());
+    assert_eq!(first.infos, [(3, "count:691:1:2".to_owned())]);
+    assert!(live.kill(190).infos.is_empty());
+    let last = live.kill(691);
+    assert_eq!(last.healths.len(), 1);
+    assert_eq!(last.infos.first(), Some(&(3, "res:17631".to_owned())));
+    assert!(live.kill(691).healths.is_empty());
+    // The drop of the creature 38 counts as its item is picked up; another item does not.
+    assert!(live.collect(1).is_none());
+    let collected = live.collect(6005).expect("6005 is counted");
+    assert_eq!(collected.healths.len(), 1);
+    assert_eq!(collected.infos.first(), Some(&(3, "res:17643".to_owned())));
+    assert!(live.collect(6005).is_none());
+}
+
+#[test]
+fn a_counts_line_is_the_types_name_the_count_done_the_middle_and_the_count_asked() {
+    use opensacred_data::text::message;
+    let texts = crate::lines::Texts::of(&format!(
+        "{} = Bandit
+{} = of
+",
+        message("691"),
+        message("COUNT_MIDDLE")
+    ));
+    assert_eq!(
+        count_line(&count_key(691, 1, 5), &texts).as_deref(),
+        Some("Bandit:1 of 5")
+    );
+    assert_eq!(count_line(&count_key(692, 1, 5), &texts), None);
+    assert_eq!(count_line("res:17631", &texts), None);
+}
+
+#[test]
+fn a_creature_that_its_deaths_function_heals_rises() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"tot2203\"] = function()\n\
+             set_hp { _01 = \"res:17260\", _0B = 50 }\n\
+             return true\n\
+             end\n\
+             F[\"tot2\"] = function()\n\
+             set_hp { _01 = \"res:17260\", _0B = 0 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut app = bevy::app::App::new();
+    app.world_mut().insert_non_send(live(runtime));
+    app.init_resource::<ObjStates>()
+        .init_resource::<BuildingStates>()
+        .init_resource::<Healths>()
+        .init_resource::<WorldRecords>()
+        .init_resource::<HeroHome>()
+        .init_resource::<Infos>()
+        .init_resource::<Popups>()
+        .init_resource::<Due>()
+        .add_message::<ScriptSound>()
+        .add_message::<ScriptLine>()
+        .add_message::<Partikel>()
+        .add_message::<crate::knockouts::KnockOut>()
+        .add_message::<crate::effects::ScriptBleeding>()
+        .add_message::<crate::compass::GroupAsked>()
+        .add_message::<Remark>()
+        .add_message::<crate::pickup::Given>()
+        .add_message::<crate::stashes::RandomItem>()
+        .add_message::<crate::rewards::QuestWon>()
+        .add_systems(Update, deaths);
+    let dying = |app: &mut App, function: &str| {
+        let mut functions = quests::DeathFunctions::default();
+        functions.add(function);
+        app.world_mut()
+            .spawn((
+                OnDeath(functions),
+                ScriptName("res:17260".into()),
+                Health {
+                    current: 0,
+                    most: 300,
+                    level: 10,
+                },
+                Dies::default(),
+            ))
+            .id()
+    };
+    // Its function gives it half its health: it rises, its function spent.
+    let target = dying(&mut app, "tot2203");
+    // Its function leaves it at 0: it stays dead.
+    let other = dying(&mut app, "tot2");
+    app.update();
+    let world = app.world();
+    assert!(!world.entity(target).contains::<Dies>());
+    assert_eq!(world.get::<Health>(target).map(|h| h.current), Some(150));
+    assert!(world.get::<OnDeath>(target).is_some_and(|d| d.0.is_empty()));
+    assert!(world.entity(other).contains::<Dies>());
+    assert_eq!(world.resource::<Healths>().0.len(), 2);
+}
+
+#[test]
+fn a_call_whose_turn_came_runs_its_function_into_the_world() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"sprich_15\"] = function()\n\
+             set_hp { _01 = \"res:18103\", _0B = 50 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut app = bevy::app::App::new();
+    app.world_mut().insert_non_send(live(runtime));
+    app.init_resource::<ObjStates>()
+        .init_resource::<BuildingStates>()
+        .init_resource::<Healths>()
+        .init_resource::<WorldRecords>()
+        .init_resource::<HeroHome>()
+        .init_resource::<Infos>()
+        .init_resource::<Popups>()
+        .insert_resource(Due(vec!["sprich_15".into()]))
+        .add_message::<ScriptSound>()
+        .add_message::<ScriptLine>()
+        .add_message::<Partikel>()
+        .add_message::<crate::knockouts::KnockOut>()
+        .add_message::<crate::effects::ScriptBleeding>()
+        .add_message::<crate::compass::GroupAsked>()
+        .add_message::<Remark>()
+        .add_message::<crate::pickup::Given>()
+        .add_message::<crate::stashes::RandomItem>()
+        .add_message::<crate::rewards::QuestWon>()
+        .add_systems(Update, run_due);
+    app.update();
+    let world = app.world();
+    assert!(world.resource::<Due>().0.is_empty());
+    assert_eq!(world.resource::<Healths>().0.len(), 1);
+    assert_eq!(world.resource::<WorldRecords>().0.len(), 1);
+}
+
+#[test]
+fn the_scripts_move_the_heros_home() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"OMO-1leave_rg1\"] = function()\n\
+             set_npc_state { _01 = \"res:17459\", _39 = true, _4D = { 3230, 2766, 0 } }\n\
+             set_npc_state { _01 = \"HERO\", _4D = { 3230, 2769, 0 } }\n\
+             return true\n\
+             end\n\
+             F[\"start_again\"] = function()\n\
+             start_position { _0B = { 3236, 2511, 1 } }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    // Another creature's home is not the hero's.
+    assert_eq!(
+        live.run("OMO-1leave_rg1", 0).home,
+        Some(Teleport {
+            cell: (3230, 2769),
+            layer: 0,
+            heading: None,
+        })
+    );
+    // A `StartPosition` puts the hero there and makes it its home.
+    let start = Teleport {
+        cell: (3236, 2511),
+        layer: 1,
+        heading: None,
+    };
+    let effects = live.run("start_again", 0);
+    assert_eq!(
+        (effects.teleports, effects.home),
+        (vec![start], Some(start))
+    );
+}
+
+#[test]
+fn a_set_hp_names_its_creature_or_the_hero() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"tot1202\"] = function()\n\
+             set_hp { _01 = \"Res:17163\", _0B = 0 }\n\
+             set_hp { _01 = \"HERO\", _0B = 150 }\n\
+             set_hp { _0B = 25 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let set = |name: Option<&str>, share| SetHealth {
+        name: name.map(str::to_owned),
+        share,
+    };
+    assert_eq!(
+        live.run("tot1202", 0).healths,
+        [set(Some("res:17163"), 0), set(None, 100), set(None, 25)]
+    );
+}
+
+#[test]
+fn a_call_naming_a_creature_under_the_anim_mode_waits_its_turn() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"OMO-1lines\"] = function()\n\
+             set_anim_mode {}\n\
+             npc_goto { _01 = \"res:18103\", _04 = { 10, 10, 0 } }\n\
+             call(\"sprich_15\", { _01 = \"res:18103\" })\n\
+             set_play_mode {}\n\
+             call(\"sprich_15\", { _01 = \"res:18103\" })\n\
+             return true\n\
+             end\n\
+             F[\"sprich_15\"] = function()\n\
+             set_hp { _0B = 25 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let effects = live.run("OMO-1lines", 0);
+    // Under the mode the call is handed to the world after the walk, its function not run;
+    // after it the call runs at once.
+    let kinds: Vec<u16> = effects.records.iter().map(|record| record.kind).collect();
+    assert_eq!(kinds, [88, 72, CALL_FUNCTION, 89, 52]);
+    assert_eq!(effects.healths.len(), 1);
+    let netscript::Body::Operands(ops) = &effects.records[2].body else {
+        panic!("a call's operands");
+    };
+    let names: Vec<&Value> = ops.iter().map(|op| &op.value).collect();
+    assert_eq!(
+        names,
+        [
+            &Value::Str("sprich_15".into()),
+            &Value::Str("res:18103".into())
+        ]
+    );
+}
+
+#[test]
+fn a_cinema_that_a_function_leaves_on_holds_through_the_runs_after_it() {
+    // As the add-on's `hq15_close_gate`, whose timer's function ends the mode (#1892).
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"close_gate\"] = function()\n\
+             set_cinema_mode {}\n\
+             return true\n\
+             end\n\
+             F[\"walk_on\"] = function()\n\
+             npc_goto { _01 = \"res:18103\", _04 = { 10, 10, 0 } }\n\
+             call(\"open_gate\", { _01 = \"res:18103\" })\n\
+             return true\n\
+             end\n\
+             F[\"open_gate\"] = function()\n\
+             set_play_mode {}\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    assert_eq!(live.mode(), Mode::default());
+    live.run("close_gate", 0);
+    let cinema = Mode {
+        anim: true,
+        cinema: true,
+    };
+    assert_eq!(live.mode(), cinema);
+    // A run under the mode another left on queues its walk and defers its call, its records
+    // led by the mode's own.
+    let effects = live.run("walk_on", 0);
+    let kinds: Vec<u16> = effects.records.iter().map(|record| record.kind).collect();
+    assert_eq!(kinds, [npcs::SET_ANIM_MODE, 72, CALL_FUNCTION]);
+    assert_eq!(live.mode(), cinema);
+    // `SetPlayMode` ends both, and the runs after it are no longer led by the mode.
+    live.run("open_gate", 0);
+    assert_eq!(live.mode(), Mode::default());
+    let kinds: Vec<u16> = live
+        .run("walk_on", 0)
+        .records
+        .iter()
+        .map(|record| record.kind)
+        .collect();
+    assert_eq!(kinds, [72, 89]);
+    // Each `SetCinemaMode` and each `SetPlayMode` that ends the modes posted its flag to the
+    // interface, the last whatever the modes were (#2393).
+    assert_eq!(live.flags, [true, false, false]);
+    // `SetAnimMode` turns the anim mode on alone.
+    let tags = Tags(None);
+    assert_eq!(
+        Mode::default().after("set_anim_mode", &tags),
+        Mode {
+            anim: true,
+            cinema: false
+        }
+    );
+    assert_eq!(cinema.after("set_anim_mode", &tags), cinema);
+}
+
+#[test]
+fn a_quests_transitions_run_its_sections_and_their_objects_states() {
+    let runtime = runtime(&[(
+        "quests/2411.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"QIS_Trigger2411\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"QIS_OnEnter2411\"] = function()\n\
+             set_obj_state { _01 = \"R24NQ11_Tür\", _07 = true }\n\
+             set_obj_state { _01 = \"gate\", _06 = true, _10 = true, marks = { 0x06, 0x10 } }\n\
+             set_obj_state { _01 = \"well\", _41 = \"take\", _75 = 1 }\n\
+             set_obj_state { _01 = \"Res:18301\", _3C = { 0, 0, 0 } }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    // Not set up, a trigger enters nothing.
+    assert_eq!(
+        live.transition(Transition::Trigger, 2411),
+        Effects::default()
+    );
+    assert_eq!(live.transition(Transition::SetUp, 2411), Effects::default());
+    let entered = live.transition(Transition::Trigger, 2411);
+    assert!(live.state.quests.in_log(2411));
+    let state = |name: &str, barred, open| ObjState {
+        name: name.into(),
+        barred,
+        open,
+        signal: false,
+        trigger: false,
+    };
+    // The bar and the open bit alone; a record of neither sets nothing of them; one of
+    // `0x3C` signals its FX object.
+    assert_eq!(
+        entered.states,
+        [
+            state("r24nq11_tür", Some(false), None),
+            state("gate", Some(true), Some(false)),
+            ObjState {
+                signal: true,
+                ..state("res:18301", None, None)
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_set_trigger_state_gives_its_trigger_a_whole_state() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"doors\"] = function()\n\
+             set_trigger_state { _01 = \"KanalisationTür\", _07 = true, _26 = true }\n\
+             set_trigger_state { _01 = \"Gate\", _06 = true, _27 = true }\n\
+             set_trigger_state { _01 = \"Lit\", _0F = true }\n\
+             set_trigger_state { _01 = \"Word\", _0B = 32769 }\n\
+             set_trigger_state { _04 = { 1, 2, 0 }, _0B = 2 }\n\
+             set_trigger_state { _04 = { 3, 4, 1 }, _0B = 1 }\n\
+             set_trigger_state { _04 = { 5, 6, 0 } }\n\
+             set_trigger_state { _01 = \"none\" }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let effects = live.run_named("doors");
+    let state = |name: &str, barred, open| ObjState {
+        name: name.into(),
+        barred: Some(barred),
+        open: Some(open),
+        signal: false,
+        trigger: true,
+    };
+    // Unbarred and opened (`Init57`'s sewer door), barred and closed, a lone open bit taking
+    // the bar away with the rest of the word, a whole word; a record of no state sets
+    // nothing.
+    assert_eq!(
+        effects.states,
+        [
+            state("kanalisationtür", false, true),
+            state("gate", true, false),
+            state("lit", false, true),
+            state("word", true, true),
+        ]
+    );
+    // The buildings' by their cells, whatever the layer, with their words (#2888).
+    assert_eq!(effects.buildings, [((1, 2), 2), ((3, 4), 1)]);
+    assert!(
+        live.runtime.unknown().is_empty(),
+        "{:?}",
+        live.runtime.unknown()
+    );
+}
+
+#[test]
+fn an_exit_or_a_loss_ends_its_quest_or_else_that_of_its_function() {
+    let runtime = runtime(&[
+        (
+            "quests/5.luau",
+            "local F = {}\n\
+                 F[\"QIS_Trigger5\"] = function()\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnExit5\"] = function()\n\
+                 set_hp { _0B = 5 }\n\
+                 return true\n\
+                 end\n\
+                 F[\"done5\"] = function()\n\
+                 exit_quest {}\n\
+                 set_hp { _0B = 50 }\n\
+                 return true\n\
+                 end\n\
+                 F[\"lost6\"] = function()\n\
+                 lose_quest { _0B = 6 }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "quests/7.luau",
+            "local F = {}\n\
+                 F[\"QIS_Trigger7\"] = function()\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnExit7\"] = function()\n\
+                 set_hp { _0B = 7 }\n\
+                 return true\n\
+                 end\n\
+                 F[\"unknown\"] = function()\n\
+                 exit_quest { _0B = 404 }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "quests/6.luau",
+            "local F = {}\n\
+                 F[\"QIS_Trigger6\"] = function()\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnLose6\"] = function()\n\
+                 set_hp { _0B = 6 }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+    ]);
+    let mut live = live(runtime);
+    let shares =
+        |effects: Effects| -> Vec<u32> { effects.healths.iter().map(|set| set.share).collect() };
+    for quest in [5, 6, 7] {
+        live.transition(Transition::SetUp, quest);
+        live.transition(Transition::Trigger, quest);
+    }
+    // A loss of its number, the quest's `OnLose` in the record's middle.
+    assert_eq!(shares(live.run("lost6", 0)), [6]);
+    assert_eq!(
+        live.state.quests.flags(6),
+        quests::SET_UP | quests::ENTERED | quests::FINISHED
+    );
+    // An exit of no number, and of a number the tree has not, ends the function's quest,
+    // once.
+    assert_eq!(shares(live.run("done5", 0)), [5, 50]);
+    assert_eq!(
+        live.state.quests.flags(5),
+        quests::SET_UP | quests::ENTERED | quests::FINISHED
+    );
+    assert_eq!(live.transition(Transition::Exit, 5), Effects::default());
+    assert_eq!(shares(live.run("unknown", 0)), [7]);
+    assert_eq!(shares(live.run("unknown", 0)), Vec::<u32>::new());
+}
+
+#[test]
+fn a_create_obj_of_0x61_gives_its_item_and_runs_its_function() {
+    let runtime = runtime(&[(
+            "functions/items.luau",
+            "local F = {}
+             F[\"gives\"] = function()
+             create_obj { _01 = \"res:6048\", _02 = 6048, _04 = \"CPOS:hero\", _61 = true }
+             create_obj { _01 = \"Res:6049\", _02 = 6049, _04 = \"CPOS:hero\", _41 = \"go11a2\", _61 = true }
+             return true
+             end
+             F[\"go11a2\"] = function()
+             set_hp { _0B = 11 }
+             create_obj { _01 = \"Res:6050\", _02 = 6050, _04 = \"CPOS:hero\", _41 = \"go11a2\", _62 = true }
+             return true
+             end
+             F[\"lays\"] = function()
+             create_obj { _01 = \"Res:6046\", _02 = 6046, _04 = \"CPOS:hero\", _41 = \"take1001\", _61 = true, _8E = true }
+             create_obj { _02 = 5218, _04 = { 3421, 3162, 1 }, _29 = \"chest\" }
+             return true
+             end
+             return F",
+        )]);
+    let mut live = live(runtime);
+    // The records of the kind 8, `CreateObj`.
+    let objects = |effects: &Effects| {
+        effects
+            .records
+            .iter()
+            .filter(|record| record.kind == 8)
+            .count()
+    };
+    // Both given with no object, the second's function run in its record's middle, whose
+    // own `CreateObj` of that function gives its item and lays its object (#1256).
+    let effects = live.run_named("gives");
+    assert_eq!(effects.given, [6048, 6049, 6050]);
+    let shares: Vec<u32> = effects.healths.iter().map(|set| set.share).collect();
+    assert_eq!(shares, [11]);
+    assert_eq!(objects(&effects), 1);
+    // A quest's item to lie in the world, and a chest, give nothing and go to `npcs`.
+    let effects = live.run_named("lays");
+    assert!(effects.given.is_empty());
+    assert_eq!(objects(&effects), 2);
+    // The items given are in the hero's list by their names' keys (#1257).
+    assert!(live.state.items.holds("RES:6049"));
+    assert!(!live.state.items.holds("res:6046"));
+}
+
+/// The hidden stashes (#1518): `MachVersteck` lays the count of its variable from its pool,
+/// a search takes one away, and the stash's `CreateObj` of `0x54` and no type makes a random
+/// item rather than an object.
+#[test]
+fn the_stashes_take_their_places_from_the_pools_and_make_random_items() {
+    let runtime = runtime(&[(
+            "functions/stashes.luau",
+            "local F = {}
+             F[\"lay\"] = function()
+             set_var { _01 = \"MaxVerstecke_r1\", _0B = 2 }
+             add_pool_pos { _01 = \"Versteck_1\", _0B = { 10, 20 } }
+             add_pool_pos { _01 = \"Versteck_1\", _0B = { 11, 21 } }
+             add_pool_pos { _01 = \"Versteck_1\", _0B = { 12, 22 } }
+             make_hiding_place { _01 = { \"res:VERSTECKMOUSEOVER\", \"Versteck_1\", \"VERSTECK\", \"MaxVerstecke_r1\" } }
+             return true
+             end
+             F[\"VERSTECK\"] = function()
+             create_obj { _04 = \"CPOS:HERO\", _54 = 3, _79 = { 16777215, 4 } }
+             return true
+             end
+             return F",
+        )]);
+    let mut live = live(runtime);
+    live.run_named("lay");
+    let stashes = live.stashes().to_vec();
+    assert_eq!(stashes.len(), 2);
+    assert!(
+        stashes
+            .iter()
+            .all(|stash| stash.function == "VERSTECK" && stash.text == "VERSTECKMOUSEOVER")
+    );
+    let cell = stashes[0].cell;
+    assert!(live.search_stash(cell).is_some());
+    assert_eq!(live.stashes().len(), 1);
+    let effects = live.run_named("VERSTECK");
+    assert_eq!(effects.random_items, 1);
+    assert!(effects.records.iter().all(|record| record.kind != 8));
+}
+
+/// The scripts' mouse events (#1584): the well of one use, the gravestone's endless, both
+/// without a blink, the cursed gold's with the sparks.
+#[test]
+fn the_mouse_events_lay_the_well_and_the_gravestones() {
+    let runtime = runtime(&[(
+            "functions/events.luau",
+            "local F = {}
+             F[\"lay\"] = function()
+             mouse_event { _04 = { 3252, 2524, 0 }, _0C = { -53, -47, 0 }, _0D = { 52, 50, 0 }, _10 = true, _1E = \"BRUNNENMOUSEOVER\", _41 = \"BRUNNEN\", _66 = true }
+             mouse_event { _04 = { 3217, 2593, 0 }, _10 = true, _1E = \"GRABSTEINMOUSEOVER\", _41 = \"setvar_009\" }
+             mouse_event { _04 = { 392, 1111, 0 }, _1E = \"CURSED_GOLD\", _41 = \"F_GoldUW\", _66 = true }
+             return true
+             end
+             return F",
+        )]);
+    let mut live = live(runtime);
+    live.run_named("lay");
+    let events: Vec<_> = live
+        .stashes()
+        .iter()
+        .map(|event| (event.function.as_str(), event.uses, event.look))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("BRUNNEN", 1, quests::Look::Hidden),
+            ("setvar_009", quests::ENDLESS, quests::Look::Hidden),
+            ("F_GoldUW", 1, quests::Look::Sparks)
+        ]
+    );
+    assert_eq!(live.stashes()[0].text, "BRUNNENMOUSEOVER");
+    assert!(live.search_stash((3252, 2524)).is_some());
+    assert!(live.search_stash((3252, 2524)).is_none());
+    assert!(live.search_stash((3217, 2593)).is_some());
+    assert!(live.search_stash((3217, 2593)).is_some());
+}
+
+#[test]
+fn a_mouse_event_lies_at_its_named_place() {
+    let runtime = runtime(&[(
+            "functions/events.luau",
+            "local F = {}
+             F[\"lay\"] = function()
+             def_pos { _01 = \"posElementLuft1\", _0B = { 857, 1755, 0, 2 } }
+             mouse_event { _04 = \"posElementLuft1\", _1D = 18301, _41 = \"NimmtElementLuft\", _66 = true }
+             mouse_event { _04 = \"nowhere\", _41 = \"never\" }
+             return true
+             end
+             return F",
+        )]);
+    let mut live = live(runtime);
+    live.run_named("lay");
+    // Quest 61's air element, at its place's cell and its fourth number's floor (#2455); a
+    // name of no place lays nothing.
+    let events: Vec<_> = live
+        .stashes()
+        .iter()
+        .map(|event| (event.function.as_str(), event.cell, event.floor))
+        .collect();
+    assert_eq!(events, [("NimmtElementLuft", (857, 1755), 2)]);
+}
+
+#[test]
+fn the_test_0x3a_finds_an_item_in_the_heros_list() {
+    let runtime = runtime(&[(
+        "functions/items.luau",
+        "local F = {}
+             F[\"ask\"] = function()
+             if test { _3A = { \"HERO\", \"res:17640\" } } then
+             set_hp { _0B = 1 }
+             elseif test { _3A = { \"res:17000\", \"res:17640\" } } then
+             set_hp { _0B = 2 }
+             else
+             set_hp { _0B = 3 }
+             end
+             return true
+             end
+             F[\"give\"] = function()
+             create_obj { _01 = \"Res:17640\", _02 = 1741, _04 = \"CPOS:hero\", _61 = true }
+             return true
+             end
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let share = |effects: Effects| effects.healths.first().map(|set| set.share);
+    // Not held, then held by the hero alone.
+    assert_eq!(share(live.run_named("ask")), Some(3));
+    live.run_named("give");
+    assert_eq!(share(live.run_named("ask")), Some(1));
+}
+
+#[test]
+fn a_side_quest_entered_in_a_talk_and_a_rejection_give_the_hero_its_remarks() {
+    let runtime = runtime(&[
+        (
+            "functions/giver.luau",
+            "local F = {}
+                 F[\"Dialog:giver\"] = function()
+                 trigger_quest { _0B = 1001 }
+                 trigger_quest { _0B = 2 }
+                 reject_quest { _0B = 0 }
+                 return true
+                 end
+                 F[\"btn_take\"] = function()
+                 trigger_quest { _0B = 1002 }
+                 return true
+                 end
+                 F[\"btn_other\"] = function()
+                 trigger_quest { _0B = 1003 }
+                 return true
+                 end
+                 return F",
+        ),
+        (
+            "quests/1003.luau",
+            "local F = {}
+                 F[\"QIS_Trigger1003\"] = function()
+                 return true
+                 end
+                 return F",
+        ),
+        (
+            "quests/1001.luau",
+            "local F = {}
+                 F[\"QIS_Trigger1001\"] = function()
+                 return true
+                 end
+                 return F",
+        ),
+        (
+            "quests/1002.luau",
+            "local F = {}
+                 F[\"QIS_Trigger1002\"] = function()
+                 return true
+                 end
+                 return F",
+        ),
+        (
+            "quests/2.luau",
+            "local F = {}
+                 F[\"QIS_Trigger2\"] = function()
+                 return true
+                 end
+                 return F",
+        ),
+    ]);
+    let mut live = live(runtime);
+    for quest in [1001, 1002, 1003, 2] {
+        live.transition(Transition::SetUp, quest);
+    }
+    // The side quest speaks, the main quest not; a second talk enters nothing again.
+    let talk = live.talk("giver").expect("the dialogue runs");
+    assert_eq!(talk.remarks, [Remark::TakesQuest, Remark::RejectsQuest]);
+    let again = live.talk("giver").expect("the dialogue runs");
+    assert_eq!(again.remarks, [Remark::RejectsQuest]);
+    // A button's function runs in the talk too; a function outside a talk speaks of nothing.
+    assert_eq!(live.answer("btn_take").remarks, [Remark::TakesQuest]);
+    assert!(live.state.quests.in_log(1002));
+    assert!(live.run_named("btn_other").remarks.is_empty());
+    assert!(live.state.quests.in_log(1003));
+}
+
+#[test]
+fn a_free_region_pacifies_its_areas_entry_and_gives_the_hero_its_remark() {
+    let runtime = runtime(&[(
+        "functions/befriedet_rg.luau",
+        "local F = {}
+             F[\"befriedet_rg2\"] = function()
+             free_region { _0B = 2 }
+             free_region { _0B = 300 }
+             return true
+             end
+             return F",
+    )]);
+    let mut live = live(runtime);
+    assert!(!live.pacified(2));
+    assert_eq!(
+        live.run_named("befriedet_rg2").remarks,
+        [Remark::Pacified { forced: true }; 2]
+    );
+    // The number held to 255.
+    assert!(live.pacified(2) && live.pacified(255) && !live.pacified(3));
+}
+
+#[test]
+fn an_autosave_gives_its_number_where_not_zero() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"Saving\"] = function()\n\
+             auto_save { _1D = 30000 }\n\
+             auto_save { _1D = 0 }\n\
+             auto_save { _16 = 30001 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    let effects = live.run("Saving", 0);
+    assert_eq!(effects.autosaves, [30000, 30001]);
+    // No record of the world.
+    assert!(effects.records.is_empty(), "{:?}", effects.records);
+}
+
+#[test]
+fn game_active_asks_the_game_to_stand_or_to_run_by_its_last() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"Dialog:Hilfetext\"] = function()\n\
+             game_active { _0B = 0 }\n\
+             return true\n\
+             end\n\
+             F[\"TT_OK\"] = function()\n\
+             game_active { _0B = 0 }\n\
+             game_active { _0B = 1 }\n\
+             return true\n\
+             end\n\
+             F[\"Plain\"] = function()\n\
+             game_active {}\n\
+             return true\n\
+             end\n\
+             F[\"None\"] = function()\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    // 0 stands the game, any other value or none lets it run, the last one counting (#2425).
+    assert_eq!(live.run("Dialog:Hilfetext", 0).active, Some(false));
+    assert_eq!(live.run("TT_OK", 0).active, Some(true));
+    assert_eq!(live.run("Plain", 0).active, Some(true));
+    assert_eq!(live.run("None", 0).active, None);
+}
+
+#[test]
+fn the_scripts_music_and_a_side_quests_fanfare_go_to_the_music_in_order() {
+    let runtime = runtime(&[(
+        "quests/150.luau",
+        "local F = {}\n\
+             F[\"QIS_Trigger150\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"scene150\"] = function()\n\
+             set_script_sound_controle { _0B = 1 }\n\
+             play_music { _01 = \"ATMO_DUNGEON\", _0B = 1 }\n\
+             play_jingle { _01 = \"MeetValor\" }\n\
+             set_script_sound_controle { _0B = 65536 }\n\
+             exit_quest {}\n\
+             exit_quest {}\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    live.transition(Transition::SetUp, 150);
+    live.transition(Transition::Trigger, 150);
+    // The fanfare sounds at each exit of the side quest, finished or not (`0x46CC4D`); the
+    // control's number by its low 16 bits.
+    let effects = live.run("scene150", 0);
+    assert_eq!(
+        effects.sounds,
+        [
+            ScriptSound::Control(true),
+            ScriptSound::Music("ATMO_DUNGEON".to_owned()),
+            ScriptSound::Jingle("MeetValor".to_owned()),
+            ScriptSound::Control(false),
+            ScriptSound::Fanfare,
+            ScriptSound::Fanfare,
+        ]
+    );
+    // It is won once, by the exit that finishes it, which may give a rune (#1386).
+    assert_eq!(effects.won, [150]);
+}
+
+#[test]
+fn the_hero_on_a_base_trigger_runs_its_functions_and_is_teleported() {
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                 def_pos { _01 = \"tpreinz2.3\", _0B = { 4083, 83 } }\n\
+                 set_base_trigger { _01 = \"tprein2.3\", _0C = { 3046, 2892, 0 }, _0D = { 3047, 2893, 0 } }\n\
+                 set_base_trigger { _01 = \"Wolfattack\", _0C = { 3205, 2902, 0 }, _0D = { 3205, 2916, 0 } }\n\
+                 set_base_trigger { _01 = \"gone\", _0C = \"tpreinz2.3\" }\n\
+                 def_pos { _01 = \"dun2_x\", _0B = { 4824, 387 } }\n\
+                 def_pos { _01 = \"dun2_y\", _0B = { 4825, 387 } }\n\
+                 set_base_trigger { _01 = \"teleportTrigger12\", _0C = { \"dun2_x\", \"dun2_y\" } }\n\
+                 del_base_trigger { _01 = \"GONE\" }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "triggers.luau",
+            "local F = {}\n\
+                 F[\"OMO-1tprein2.3\"] = function()\n\
+                 teleport { _03 = 45, _04 = \"tpreinz2.3\" }\n\
+                 return true\n\
+                 end\n\
+                 F[\"OMO-1teleportTrigger12\"] = function()\n\
+                 teleport { _04 = { 3180, 2673, 0 } }\n\
+                 return true\n\
+                 end\n\
+                 F[\"OMO-1gone\"] = function()\n\
+                 teleport { _04 = { 1, 1, 0 } }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "quests/201.luau",
+            "local F = {}\n\
+                 F[\"OMO201Wolfattack\"] = function()\n\
+                 set_var { _01 = \"wolves\", _0B = 1 }\n\
+                 teleport { _01 = \"res:18008\", _04 = { 3205, 2910, 0 } }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+    ]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    let started = Started {
+        assets: PathBuf::new(),
+        tree: "TEST".into(),
+        index: runtime.index().clone(),
+        state,
+        done: runtime.done(),
+        rng,
+        creatures: HashSet::new(),
+        begins: Vec::new(),
+        infos: Vec::new(),
+        mode: Mode::default(),
+        resumed: false,
+    };
+    let mut live = Live::new(runtime, started);
+    // The cave's entrance puts the hero at its target, on the ground.
+    assert_eq!(
+        live.step_on((3047, 2893), 1).teleports,
+        [Teleport {
+            cell: (4083, 83),
+            layer: 0,
+            // The record's heading, to which the hero is turned as it lands (#1372).
+            heading: Some(45),
+        }]
+    );
+    // Quest 201's function waits for its quest; another creature's teleport is not the hero's.
+    assert!(live.step_on((3205, 2910), 0).teleports.is_empty());
+    assert_eq!(live.state.variables.get("wolves"), None);
+    live.state.quests.set_up(201, &mut |_| true);
+    assert!(live.step_on((3205, 2910), 0).teleports.is_empty());
+    assert_eq!(live.state.variables.get("wolves"), Some(1));
+    // A trigger taken out runs nothing, and a cell of none neither.
+    assert!(live.step_on((4083, 83), 0).teleports.is_empty());
+    assert!(live.step_on((3048, 2893), 0).teleports.is_empty());
+    // The triggers of functions are keyed, whether their quests are set up or not, to refuse a
+    // first step after a placement (docs/re/movement.md, "The first step after a placement").
+    assert!(live.keyed((3047, 2893), 1));
+    assert!(live.keyed((3205, 2910), 0));
+    assert!(!live.keyed((4083, 83), 0));
+    assert!(!live.keyed((3048, 2893), 0));
+    // Two places under one corner's tag, its box from one to the other (#2588).
+    for cell in [(4824, 387), (4825, 387)] {
+        assert_eq!(
+            live.step_on(cell, 0).teleports,
+            [Teleport {
+                cell: (3180, 2673),
+                layer: 0,
+                heading: None,
+            }],
+            "{cell:?}"
+        );
+    }
+    assert!(live.step_on((4826, 387), 0).teleports.is_empty());
+}
+
+/// The scripts of a tree whose regions 1 and 21 have an `Enter` and an `Exit`, the region 21's
+/// `Enter` written twice, taken on by the play as a new game's, or a loaded save's.
+fn regions_live(resumed: bool) -> Live {
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "regions.luau",
+            "local F = {}\n\
+                 F[\"Region1Enter\"] = function()\n\
+                 inc_var { _01 = \"entered1\", _0B = 1 }\n\
+                 return true\n\
+                 end\n\
+                 F[\"Region1Exit\"] = function()\n\
+                 inc_var { _01 = \"left1\", _0B = 1 }\n\
+                 return true\n\
+                 end\n\
+                 F[\"Region21Enter\"] = function()\n\
+                 set_var { _01 = \"order\", _0B = 1 }\n\
+                 create_npc { _02 = 690, _04 = { 3554, 2001, 0 } }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "regions2.luau",
+            "local F = {}\n\
+                 F[\"Region21Enter\"] = function()\n\
+                 set_var { _01 = \"order\", _0B = 2 }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+    ]);
+    let started = Started {
+        assets: PathBuf::new(),
+        tree: "TEST".into(),
+        index: runtime.index().clone(),
+        state: quests::Scripts::default(),
+        done: runtime.done(),
+        rng: Rng::of(0, 0, SEED),
+        creatures: HashSet::new(),
+        begins: Vec::new(),
+        infos: Vec::new(),
+        mode: Mode::default(),
+        resumed,
+    };
+    Live::new(runtime, started)
+}
+
+#[test]
+fn the_regions_enter_and_exit_run_as_the_heros_sector_changes() {
+    let mut live = regions_live(false);
+    // The new game's first sight enters the hero's region; a step within it runs nothing.
+    live.walk((50, 39), 1);
+    assert_eq!(live.state.variables.get("entered1"), Some(1));
+    live.walk((51, 39), 1);
+    live.walk((51, 39), 1);
+    assert_eq!(live.state.variables.get("entered1"), Some(1));
+    // The teleport to the camp enters the region 21, its last `Enter` and then its first, and
+    // leaves the region 1; what the `Enter` makes reaches the world.
+    let effects = live.walk((55, 31), 21);
+    // `CreateNPC` is the record type 1.
+    assert!(kinds(&effects.records).contains(&1));
+    assert_eq!(live.state.variables.get("order"), Some(1));
+    assert_eq!(live.state.variables.get("left1"), Some(1));
+    // Back in the region 1 by a step that leaves first: its `Enter` runs again.
+    live.walk((50, 39), 1);
+    assert_eq!(live.state.variables.get("entered1"), Some(2));
+    assert!(live.state.entered.entered(1) && !live.state.entered.entered(21));
+}
+
+#[test]
+fn a_loaded_saves_first_sight_runs_no_regions_enter() {
+    let mut live = regions_live(true);
+    assert!(live.walk((50, 39), 1).records.is_empty());
+    assert_eq!(live.state.variables.get("entered1"), None);
+    // The next walk enters as ever.
+    live.walk((55, 31), 21);
+    assert_eq!(live.state.variables.get("order"), Some(1));
+}
+
+#[test]
+fn a_base_triggers_popup_and_notice_reach_the_play() {
+    // The tutorial's chest trigger: its function gives the hero its tip's talk (#2421).
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                 set_base_trigger { _01 = \"TT_Kiste\", _0C = { 10, 10, 0 }, _0D = { 11, 10, 0 } }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "triggers.luau",
+            "local F = {}\n\
+                 F[\"OMO-1TT_Kiste\"] = function()\n\
+                 popup { _01 = \"Hilfetext\" }\n\
+                 info_player { _0B = 1, _01 = \"res:1\" }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+    ]);
+    let mut live = live(runtime);
+    live.at = Some((9, 10));
+    let mut app = App::new();
+    app.add_plugins(bevy::MinimalPlugins)
+        .insert_resource(Heights::default())
+        .init_resource::<ObjStates>()
+        .init_resource::<BuildingStates>()
+        .init_resource::<Healths>()
+        .init_resource::<WorldRecords>()
+        .init_resource::<HeroHome>()
+        .init_resource::<Infos>()
+        .init_resource::<Popups>()
+        .add_message::<ScriptSound>()
+        .add_message::<ScriptLine>()
+        .add_message::<Remark>()
+        .add_message::<crate::pickup::Given>()
+        .add_message::<crate::stashes::RandomItem>()
+        .add_message::<Partikel>()
+        .add_message::<crate::knockouts::KnockOut>()
+        .add_message::<crate::effects::ScriptBleeding>()
+        .add_message::<crate::compass::GroupAsked>()
+        .add_message::<crate::rewards::QuestWon>()
+        .add_systems(Update, step_on);
+    app.world_mut().insert_non_send(live);
+    let at = crate::paths::centre((10, 10));
+    app.world_mut().spawn((
+        crate::hero::Body::standing(),
+        Transform::from_xyz(at.x, 0.0, at.y),
+    ));
+    app.update();
+    assert_eq!(
+        app.world().resource::<Popups>().0,
+        [Begins::Own("Hilfetext".into())]
+    );
+    assert_eq!(app.world().resource::<Infos>().0, [(1, "res:1".into())]);
+}
+
+#[test]
+fn a_loaded_start_takes_the_saves_scripts_and_none_of_its_windows() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             set_var { _01 = \"started\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    let mut started = Started {
+        assets: PathBuf::new(),
+        tree: "TEST".into(),
+        index: runtime.index().clone(),
+        state,
+        done: runtime.done(),
+        rng,
+        creatures: HashSet::new(),
+        // The new game's first window and a text, as the start leaves them.
+        begins: vec![Begins::Own("Pre_Tutorial".into())],
+        infos: vec![(1, "a tip".into())],
+        mode: Mode::default(),
+        resumed: false,
+    };
+    // The save's: a variable and a quest of its play, a function done, its `rand()` on.
+    let mut played = quests::Scripts::default();
+    played.variables.set("played", 3);
+    played.quests.set_up(1202, &mut |_| true);
+    played.timers.set(7, "zeit1202", 4320);
+    let saved = Saved {
+        state: played,
+        done: vec![("start.luau".into(), "Region3Init".into())],
+        rng: Rng::of(1, 2, 3),
+        mode: Mode {
+            anim: true,
+            cinema: false,
+        },
+    };
+    started.resume(saved.clone());
+    assert!(started.begins.is_empty());
+    // The modes that a run left on come back with it (#2890).
+    assert!(started.mode.anim && !started.mode.cinema);
+    assert!(started.infos.is_empty());
+    // The play takes it on whole, and a save of it keeps it as it was.
+    let live = Live::new(runtime, started);
+    assert_eq!(live.variable("started"), 0);
+    assert_eq!(live.variable("played"), 3);
+    assert_eq!(live.saved(), saved);
+}
+
+#[test]
+fn a_place_that_a_function_not_run_defines_is_known_from_the_start() {
+    // docs/re/netscript.md, "The tree's load and its tables": `Region20Init` defines the arena's
+    // place, and quest 2002's function sends the hero there before it runs.
+    let index = Index {
+        places: BTreeMap::from([("pos_arena2002_1".into(), vec![3205, 2910, 0, 1])]),
+        ..Index::default()
+    };
+    let runtime = runtime_of(
+        &[(
+            "functions.luau",
+            "local F = {}\n\
+                 F[\"Region20Init\"] = function()\n\
+                 def_pos { _01 = \"pos_arena2002_1\", _0B = { 3205, 2910, 0, 1 } }\n\
+                 return true\n\
+                 end\n\
+                 F[\"monster2_2002\"] = function()\n\
+                 teleport { _04 = \"pos_arena2002_1\" }\n\
+                 return true\n\
+                 end\n\
+                 F[\"QIS_OnEnter2600\"] = function()\n\
+                 def_pos { _01 = { \"LOC_RG1_DUNGEONZIEL1\", \"pos_arena2002_1\" } }\n\
+                 teleport { _04 = \"loc_rg1_dungeonziel1\" }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        )],
+        index,
+    );
+    let state = new_state(0, runtime.index());
+    let started = Started {
+        assets: PathBuf::new(),
+        tree: "TEST".into(),
+        index: runtime.index().clone(),
+        state,
+        done: runtime.done(),
+        rng: Rng::of(0, 0, SEED),
+        creatures: HashSet::new(),
+        begins: Vec::new(),
+        infos: Vec::new(),
+        mode: Mode::default(),
+        resumed: false,
+    };
+    let mut live = Live::new(runtime, started);
+    assert_eq!(
+        live.run_named("monster2_2002").teleports,
+        [Teleport {
+            cell: (3205, 2910),
+            layer: 1,
+            heading: None,
+        }]
+    );
+    // A place of a second name takes its cell and radius, not its level (`0x478780`).
+    assert_eq!(
+        live.run_named("QIS_OnEnter2600").teleports,
+        [Teleport {
+            cell: (3205, 2910),
+            layer: 0,
+            heading: None,
+        }]
+    );
+}
+
+#[test]
+fn a_saves_places_lie_over_those_that_the_trees_load_knows() {
+    // docs/re/netscript.md, "The tree's load and its tables": the load fills its places as a
+    // save loads too, and a save of an older game named none of them.
+    let index = Index {
+        places: BTreeMap::from([("moved".into(), vec![1, 2]), ("unrun".into(), vec![3, 4])]),
+        ..Index::default()
+    };
+    let runtime = runtime_of(&[], index);
+    let mut started = Started {
+        assets: PathBuf::new(),
+        tree: "TEST".into(),
+        index: runtime.index().clone(),
+        state: quests::Scripts::default(),
+        done: runtime.done(),
+        rng: Rng::of(0, 0, SEED),
+        creatures: HashSet::new(),
+        begins: Vec::new(),
+        infos: Vec::new(),
+        mode: Mode::default(),
+        resumed: false,
+    };
+    let mut played = quests::Scripts::default();
+    played.positions.define("moved", &[5, 6]);
+    started.resume(Saved {
+        state: played,
+        done: Vec::new(),
+        rng: Rng::of(1, 2, 3),
+        mode: Mode::default(),
+    });
+    assert_eq!(started.state.positions.get("moved"), Some(&[5, 6][..]));
+    assert_eq!(started.state.positions.get("unrun"), Some(&[3, 4][..]));
+    let loaded = started.loaded_places();
+    assert_eq!(loaded.get("moved"), Some(&[1, 2][..]));
+}
+
+/// The scripts of `runtime` as they go on after its start script ran.
+fn live(runtime: Runtime) -> Live {
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    let started = Started {
+        assets: PathBuf::new(),
+        tree: "TEST".into(),
+        index: runtime.index().clone(),
+        state,
+        done: runtime.done(),
+        rng,
+        creatures: HashSet::new(),
+        begins: Vec::new(),
+        infos: Vec::new(),
+        mode: Mode::default(),
+        resumed: false,
+    };
+    Live::new(runtime, started)
+}
+
+#[test]
+fn the_timers_run_their_functions_as_the_clocks_minutes_pass() {
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                 set_up_quest { _0B = 1202 }\n\
+                 set_timer { _01 = \"zeit1202\", _0B = 1202, _38 = 4320 }\n\
+                 set_timer { _01 = \"tick\", _0B = 1, _38 = 1 }\n\
+                 set_timer { _01 = \"gone\", _0B = 2, _38 = 1 }\n\
+                 del_timer { _0B = 2 }\n\
+                 set_timer { _01 = \"no time\", _0B = { 1401, 4320 } }\n\
+                 return true\n\
+                 end\n\
+                 F[\"tick\"] = function()\n\
+                 inc_var { _01 = \"ticks\", _0B = 1 }\n\
+                 set_timer { _01 = \"tick\", _0B = 1, _38 = 1 }\n\
+                 return true\n\
+                 end\n\
+                 F[\"gone\"] = function()\n\
+                 set_var { _01 = \"gone\", _0B = 1 }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+        (
+            "quests/1202.luau",
+            "local F = {}\n\
+                 F[\"zeit1202\"] = function()\n\
+                 set_var { _01 = \"late\", _0B = 1 }\n\
+                 teleport { _04 = { 3236, 2511, 1 } }\n\
+                 return true\n\
+                 end\n\
+                 return F",
+        ),
+    ]);
+    let mut live = live(runtime);
+    assert_eq!(live.state.timers.list().len(), 2);
+    // The first sight of the clock counts nothing.
+    assert!(live.clock(23 * 60 + 58).teleports.is_empty());
+    // 23:59: the timer of one minute runs its function, which sets it again, and then every
+    // timer of its id is taken out, the one set again with them (`0x4171B0`).
+    live.clock(23 * 60 + 59);
+    assert_eq!(live.state.variables.get("ticks"), Some(1));
+    assert_eq!(live.state.timers.list().len(), 1);
+    // 00:00 ends a day and runs nothing; 00:01 neither, nothing being due.
+    live.state.timers.set(1, "tick", 1);
+    live.clock(0);
+    assert_eq!(live.state.variables.get("ticks"), Some(1));
+    live.clock(1);
+    assert_eq!(live.state.variables.get("ticks"), Some(2));
+    assert_eq!(live.state.timers.minutes(), 3);
+    assert_eq!(live.state.variables.get("gone"), None);
+    // Three days on, quest 1202's timer runs its function, which teleports the hero: 4,320
+    // minutes after the start, at 23:58 again, the hour by hour of the clock between.
+    let mut now = 1;
+    while live.state.timers.minutes() + 60 < 4_320 {
+        now = (now + 60) % DAY;
+        assert!(live.clock(now).teleports.is_empty());
+    }
+    let left = u16::try_from(4_320 - 1 - live.state.timers.minutes()).expect("an hour");
+    assert!(live.clock((now + left) % DAY).teleports.is_empty());
+    assert_eq!(
+        live.clock((now + left + 1) % DAY).teleports,
+        [Teleport {
+            cell: (3236, 2511),
+            layer: 1,
+            heading: None,
+        }]
+    );
+    assert_eq!(live.state.variables.get("late"), Some(1));
+    assert!(live.state.timers.list().is_empty());
+}
+
+#[test]
+fn a_timer_of_a_finished_quest_runs_nothing() {
+    let runtime = runtime(&[(
+        "quests/7.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"late7\"] = function()\n\
+             set_var { _01 = \"late\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    live.state.quests.set_up(7, &mut |_| true);
+    live.state.quests.trigger(7, &mut |_| true);
+    live.state.timers.set(7, "late7", 1);
+    live.state.quests.exit(7, &mut |_| true);
+    live.clock(600);
+    live.clock(601);
+    assert_eq!(live.state.variables.get("late"), None);
+    assert!(live.state.timers.list().is_empty());
+}
+
+#[test]
+fn the_scripts_drops_take_their_creature_by_its_category() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}
+             F[\"StartCode\"] = function()
+             set_drop { _02 = { 38, 6005 }, _0B = 75 }
+             set_drop { _02 = { 38, 4931 }, _0B = 65 }
+             set_drop { _02 = { 1355, 99 }, _0B = 75 }
+             set_drop { _02 = { 38, 4931 }, _0B = 0 }
+             return true
+             end
+             return F",
+    )]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    // Quest 15067's antidote names its item first (docs/re/netscript.md).
+    let creatures = HashSet::from([38, 99]);
+    records(
+        &runtime,
+        ("TEST", &creatures),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    assert_eq!(state.drops.of(38).collect::<Vec<_>>(), [(6005, 75)]);
+    assert_eq!(state.drops.of(99).collect::<Vec<_>>(), [(1355, 75)]);
+}
+
+#[test]
+fn a_region_change_keeps_its_areas_pairs_for_the_create_npcs_after_it() {
+    // `WillbursTot45`: soldiers made, `GoodToBad` called, a record of area 5 that adds to
+    // its list, and soldiers made again.
+    let runtime = runtime(&[(
+            "quests/45.luau",
+            "local F = {}
+             F[\"StartCode\"] = function()
+             create_npc { _02 = { 297, 1729 }, _04 = \"Scharmuetzel\", _0E = true, marks = { 0x0E } }
+             call(\"GoodToBad\")
+             region_change { _02 = { 281, 274 }, _69 = \"5\" }
+             create_npc { _02 = { 297, 1729 }, _04 = \"Scharmuetzel\", _0E = true, marks = { 0x0E } }
+             create_npc { _02 = { 281, 1210 }, _04 = \"Scharmuetzel\", _0E = true, marks = { 0x0E } }
+             return true
+             end
+             F[\"GoodToBad\"] = function()
+             region_change { _02 = { 297, 296 }, _08 = true, _12 = true, _69 = \"4\", marks = { 0x08, 0x12 } }
+             region_change { _02 = { 279, 276, 297, 296 }, _08 = true, _12 = true, _69 = \"5\", marks = { 0x08, 0x12 } }
+             region_change { _02 = { 1211, 1209 }, _69 = \"5\" }
+             return true
+             end
+             return F",
+        )]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    let made = records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    // `GoodToBad`'s second record of area 5 replaced its first; the one after the call added.
+    let lists = &state.area_types;
+    assert_eq!(lists.turn(5, 279), None);
+    assert_eq!(lists.turn(5, 1211).map(|turn| turn.to), Some(1209));
+    assert_eq!(
+        lists.turn(5, 281).map(|turn| (turn.to, turn.flags)),
+        Some((274, 0))
+    );
+    assert_eq!(
+        lists.turn(4, 297).map(|turn| (turn.to, turn.flags)),
+        Some((296, 1))
+    );
+    // Each `CreateNPC` carries the pairs of its type as the lists stood when it ran.
+    let turns = |record: &Record| match &record.body {
+        netscript::Body::Operands(ops) => ops
+            .iter()
+            .filter(|op| op.tag == npcs::AREA_TURN)
+            .map(|op| op.value.clone())
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let created: Vec<&Record> = made.iter().filter(|r| r.kind == 1).collect();
+    assert_eq!(created.len(), 3);
+    assert!(turns(created[0]).is_empty());
+    assert_eq!(turns(created[1]), [Value::I32x3([4, 296, 1])]);
+    assert_eq!(turns(created[2]), [Value::I32x3([5, 274, 0])]);
+}
+
+#[test]
+fn a_loop_of_the_start_runs_through_its_names_built_as_it_runs() {
+    // `grabsteindialogvars` of the start scripts: 194 variables, each named by the loop's.
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             set_var { _01 = \"grvarNr\", _0B = 0 }\n\
+             call(\"grabsteindialogvars\", {})\n\
+             return true\n\
+             end\n\
+             F[\"grabsteindialogvars\"] = function()\n\
+             if test { _6E = { 194, \"grvarNr\" } } then\n\
+             set_var { _01 = \"grabstein_dialog_+Var(grvarNr)\", _0B = 7 }\n\
+             inc_var { _01 = \"grvarNr\", _0B = 1 }\n\
+             return \"again\"\n\
+             else\n\
+             return true\n\
+             end\n\
+             end\n\
+             return F",
+    )]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        START,
+        0,
+        &mut state,
+        &mut rng,
+    );
+    assert_eq!(state.variables.get("grvarNr"), Some(194));
+    assert_eq!(state.variables.get("grabstein_dialog_0"), Some(7));
+    assert_eq!(state.variables.get("grabstein_dialog_193"), Some(7));
+    assert_eq!(state.variables.get("grabstein_dialog_194"), None);
+}
+
+#[test]
+fn a_records_texts_and_names_built_as_it_runs_are_expanded() {
+    // A gravestone's dialogue's text and its `grab_ok`'s popup (#2468).
+    let mut variables = quests::Variables::default();
+    variables.set("GNr", 11);
+    let text = |value: &str| Operand::Text(value.to_owned());
+    let tags = std::collections::BTreeMap::from([
+        ("_1E".to_owned(), text("GRAB_+Var(GNr)")),
+        (
+            "_01".to_owned(),
+            Operand::List(vec![text("res:B_OEFFNEN"), text("grab_+VAR(GNr)")]),
+        ),
+        ("_48".to_owned(), text("grabstein_dialog_+Var(GNr)")),
+    ]);
+    let expanded = expanded_tags(&tags, &variables).expect("expanded");
+    assert_eq!(expanded["_1E"], text("GRAB_11"));
+    assert_eq!(
+        expanded["_01"],
+        Operand::List(vec![text("res:B_OEFFNEN"), text("grab_11")])
+    );
+    // A tag of its own reader keeps its string, which that reader expands itself.
+    assert_eq!(expanded["_48"], text("grabstein_dialog_+Var(GNr)"));
+    let plain = std::collections::BTreeMap::from([("_1E".to_owned(), text("GRAB_OFFEN"))]);
+    assert!(expanded_tags(&plain, &variables).is_none());
+}
+
+#[test]
+fn scripts_of_other_calls_than_the_games_are_refused() {
+    let assets = std::env::temp_dir().join(format!("opensacred-game-calls-{}", std::process::id()));
+    let dir = assets.join("netscript");
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |calls: &BTreeMap<u16, String>| {
+        let text = ron::ser::to_string(calls).unwrap();
+        std::fs::write(dir.join(CALLS), text).unwrap();
+    };
+    let missing = check_calls(&assets).unwrap_err();
+    assert!(format!("{missing:#}").contains("#1399"), "{missing:#}");
+    write(&calls());
+    check_calls(&assets).unwrap();
+    // The scripts of a converter before #1393, which called the type 125 by its keyword.
+    let mut older = calls();
+    older.insert(125, "gewinn".to_owned());
+    write(&older);
+    let refused = format!("{:#}", check_calls(&assets).unwrap_err());
+    assert!(
+        refused.contains("1 of them (type 125: prize here, gewinn there)"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("opensacred-convert netscript"),
+        "{refused}"
+    );
+    std::fs::remove_dir_all(&assets).unwrap();
+}
+
+/// A host that answers every record and variable as done and 0.
+struct Quiet;
+
+impl opensacred_scripts::Host for Quiet {
+    fn record(&mut self, _: &str, _: &[Operand], _: &[bool]) -> Handled {
+        Handled::Done
+    }
+
+    fn var(&mut self, _: &str) -> i32 {
+        0
+    }
+}
+
+/// A file that the index names as shared loads from the tree that holds it, the others from
+/// the tree's own directory (#2648).
+#[test]
+fn a_shared_file_loads_from_the_tree_that_holds_it() {
+    let assets =
+        std::env::temp_dir().join(format!("opensacred-game-shared-{}", std::process::id()));
+    let dir = assets.join("netscript");
+    let source = |key: &str| {
+        format!("local F = {{}}\nF[\"{key}\"] = function()\nreturn true\nend\nreturn F")
+    };
+    for (tree, file, key) in [
+        ("type_npc_a", "quests/1", "Quest"),
+        ("type_npc_b", "start", "StartCode"),
+    ] {
+        let path = dir.join(tree).join(format!("{file}.{BYTECODE}"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, opensacred_scripts::compile(&source(key)).unwrap()).unwrap();
+    }
+    std::fs::write(dir.join(CALLS), ron::ser::to_string(&calls()).unwrap()).unwrap();
+    let mut index = Index::default();
+    for (file, key) in [("quests/1.luau", "Quest"), ("start.luau", "StartCode")] {
+        index
+            .functions
+            .entry(key.to_owned())
+            .or_default()
+            .push(Entry {
+                file: file.to_owned(),
+                key: key.to_owned(),
+            });
+    }
+    index
+        .shared
+        .insert("quests/1.luau".to_owned(), "type_npc_a".to_owned());
+    let live = super::runtime(&assets, "type_npc_b", index).unwrap();
+    for function in ["StartCode", "Quest"] {
+        assert!(live.call(function, &mut Quiet).unwrap().ran(), "{function}");
+    }
+    assert_eq!(live.files(), 2);
+    std::fs::remove_dir_all(&assets).unwrap();
+}

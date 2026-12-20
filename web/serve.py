@@ -1,0 +1,50 @@
+"""Loopback byte-range server for the unmodified OpenSacred asset ZIPs."""
+from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit,unquote
+import json,re,sys
+
+WEB=Path(__file__).parent.resolve()
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,directory=str(WEB),**kwargs)
+    def do_GET(self):
+        path=unquote(urlsplit(self.path).path).lstrip('/')
+        if path=='assets/archives.json':
+            data=json.dumps({k:v.stat().st_size for k,v in self.server.archives.items()}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if not path.startswith('assets/'):
+            return super().do_GET()
+        file=self.server.archives.get(path)
+        if file is None:return self.send_error(404)
+        match=re.fullmatch(r'bytes=(\d+)-(\d+)',self.headers.get('Range',''))
+        if not match:return self.send_error(416)
+        start,end=map(int,match.groups())
+        total=file.stat().st_size
+        if not 0<=start<=end<total:return self.send_error(416)
+        self.send_response(206)
+        self.send_header('Content-Type','application/octet-stream')
+        self.send_header('Accept-Ranges','bytes')
+        self.send_header('Content-Length',str(end-start+1))
+        self.send_header('Content-Range',f'bytes {start}-{end}/{total}')
+        self.end_headers()
+        with file.open('rb') as f:
+            f.seek(start)
+            left=end-start+1
+            while left:
+                chunk=f.read(min(left,1024*1024))
+                if not chunk:break
+                self.wfile.write(chunk)
+                left-=len(chunk)
+
+def make(root,port):
+    server=ThreadingHTTPServer(('127.0.0.1',port),Handler)
+    server.archives={'assets/'+f.relative_to(root).as_posix():f for d in [root,root/'overlays'] for f in d.glob('*.zip') if f.is_file()}
+    return server
+if __name__=='__main__':
+    make(Path(sys.argv[1]).resolve(),8765).serve_forever()

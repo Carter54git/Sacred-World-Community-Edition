@@ -1,0 +1,1843 @@
+//! The hero on horseback (#2299; docs/re/horses.md, "Mounting", "Getting off and being thrown
+//! off", "The control and the gait"): a click on a horse sends the hero to the point by it that
+//! it mounts from (`0x59A3E0`), where it plays its mount and sits on the horse's `horse_bone`;
+//! riding, the hero goes at its horse's speeds, the horse under it playing its walk or run, by no
+//! stair, teleport or entrance (`hero::run`); Shift with a click on its horse, or its horse gone,
+//! gets it off at the point by the horse. A horse mounted is the hero's own (#2301): the
+//! portraits' column shows its button and its health's bar, whose click mounts it within 250
+//! and calls it from farther.
+//!
+//! A horse's slot 0 holds its bridle ([`Bridle`], #2316): a bridle of the backpack used with the
+//! right button goes onto the hero's own horse, the one there before back into its cell
+//! (`0x6C0D96`); the button's right click takes it back into the backpack where it fits
+//! (`0x6D6EDB`); the ridden horse's counts among its rider's items (`0x552660`,
+//! `equipment::refit`); and a horse let go as the hero takes another throws it down ([`own`],
+//! #2910). A stable's horse holds its gear in its slot 1
+//! (`EquipNPC`, `0x54ACC0`), which neither reads.
+//!
+//! Beside them: the horse's description ([`description`], `0x55C9F0`, #2301, #2401), which the
+//! mount's bar shows (`bar_tips`), and from the saddle the slot of an art that may not be made on
+//! horseback (`tooltip`); the rider's most health raised by the horse under it ([`Saddle`],
+//! #2302); the rider thrown off by a knock-down ([`throw_off`], #2311) and its horse felled in
+//! its place by a lethal blow ([`fell`]); the Seraphim's bolts' effects ended on a rider
+//! ([`unbolt`], #3134); a loaded save's rider seated again ([`seat_again`], #3743); the line of a
+//! hero that may not ride and the call's whistles (#1180); and the command `ride` ([`ride`]).
+
+use std::time::Duration;
+
+use bevy::prelude::*;
+use opensacred_rules::horses;
+
+use crate::ai::Mind;
+use crate::attack::{self, Aim};
+use crate::controls::{Action, Keys};
+use crate::crowd::InTheWay;
+use crate::fight::Health;
+use crate::frame::Step;
+use crate::game::AppState;
+use crate::hero::{self, Body, Clips, GameSpeed, Hero};
+use crate::npcs::{Dies, Npcs, Steered, Walk};
+
+/// A horse, a creature of `Creature.pak` class 4, of its class 1 to 9 (`+0x400`).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Horse {
+    pub class: u8,
+}
+
+/// The item of a horse's slot 0, its bridle (`TYPE_HORSEBIT_*`, the category 29).
+#[derive(Component, Clone, Debug, PartialEq)]
+pub struct Bridle(pub opensacred_rules::drops::Dropped);
+
+/// The category of the bridles.
+pub const BRIDLES: u8 = 29;
+
+/// The bridle of the hero's own horse, as a save keeps it.
+pub fn bridle_of(world: &World) -> Option<opensacred_rules::drops::Dropped> {
+    let horse = world.get_resource::<Owned>()?.0?;
+    Some(world.get::<Bridle>(horse)?.0.clone())
+}
+
+/// Puts a loaded save's bridle back on the hero's own horse, made again just before.
+pub fn bridle_again(world: &mut World, bridle: Option<opensacred_rules::drops::Dropped>) {
+    let (Some(dropped), Some(horse)) = (bridle, world.get_resource::<Owned>().and_then(|o| o.0))
+    else {
+        return;
+    };
+    if let Ok(mut entity) = world.get_entity_mut(horse) {
+        entity.insert(Bridle(dropped));
+    }
+}
+
+/// A bridle of the backpack used with the right button, its key in the grid, for the hero's own
+/// horse (the items' page, `0x6C0D96`).
+#[derive(Message, Clone, Copy, Debug)]
+pub struct PutBridle(pub u32);
+
+/// The hero's own horse, the owners linked both ways at the mount's end (`+0x570`, `0x555300`):
+/// the portraits' column shows its button and the mount's bar while the hero owns it, ridden or
+/// not (`0x6D7A5C`); its death under the hero loses it (`0x5375C0`), one left alone keeps the
+/// link. No sector keeps it: it stays in the world wherever it is left, as the original's
+/// object does (#2301).
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owned(pub Option<Entity>);
+
+/// What a horse's description tells (`0x55C9F0`, #2301): the horse's class and level, its row
+/// of the horse data, the prices' floats and the balance's `HorseOverrideTime`, and the local
+/// hero's level, riding skill (22) and resistances as the fight takes them (`+0x66` times
+/// `+0xD6`), and, while the horse holds the effect 24, the trample's seconds left and what is
+/// left of its damage in all (the effect's `+0x18` and `+0x4`).
+pub(crate) struct Described<'a> {
+    pub horse: (u8, u32),
+    pub data: (&'a horses::Row, &'a horses::Prices, f32),
+    pub hero: (u32, u32, [f32; 4]),
+    pub running: Option<(f32, f32)>,
+}
+
+/// The resistances' images of a description's line, the physical, fire, magic and poison
+/// (`\g` of `0xD1` to `0xD4`, white).
+const RESISTANCE_IMAGES: [u32; 4] = [0xD1, 0xD2, 0xD3, 0xD4];
+
+/// The horse's description (`0x55C9F0`, the format `0x95692C`): its class's name (the text
+/// `9069 + class`), its price ([`horses::Prices::price`]), its level, its pace (the horse data's
+/// `w0`, the stats' `+0x40`), the trample's seconds, damage and regeneration of the hero on it
+/// ([`horses::trample`]), the health bonus ([`horses::health_bonus`]), the hero's resistances by
+/// their images, and the riding skill it needs, each number truncated. While the horse tramples
+/// (it holds the effect 24), the other format (`0x956A24`) tells after the trample's seconds
+/// those left, rounded, and after its damage what is left of it, in brackets (#2401).
+pub(crate) fn description(
+    texts: Option<&crate::lines::Texts>,
+    described: &Described,
+) -> Vec<crate::tooltip::Line> {
+    use crate::tooltip::{Line, Piece, WHITE};
+    let text = |name: &str| {
+        texts
+            .and_then(|texts| texts.named(name))
+            .unwrap_or(name)
+            .to_owned()
+    };
+    let Described {
+        horse: (class, level),
+        data: (row, prices, time),
+        hero: (hero_level, skill, resistances),
+        running,
+    } = *described;
+    let trample = horses::trample(row, (level, hero_level, skill), time);
+    let bonus = horses::health_bonus(row, level, hero_level);
+    let class_name = text(&(CLASS_NAMES + u32::from(class)).to_string());
+    // The seconds left rounded (`_ftol` of `+0x18` plus 0.5), the damage left whole (`+0x4`).
+    let (seconds_left, damage_left) = running.map_or((String::new(), String::new()), |(s, d)| {
+        (
+            format!(" ({}s)", truncated(s + 0.5)),
+            format!(" ({})", truncated(d)),
+        )
+    });
+    let mut lines: Vec<Line> = [
+        format!("{}: {class_name}", text(CLASS_LABEL)),
+        format!("{}: {}", text(PRICE_LABEL), prices.price(class, level)),
+        format!("{}: {level}", text(LEVEL_LABEL)),
+        format!("{}: {}", text(PACE_LABEL), row.pace),
+        format!(
+            "{}: {}s{seconds_left}",
+            text("UI_TT_OVERRIDETIME"),
+            truncated(trample.seconds)
+        ),
+        format!(
+            "{}: {}{damage_left}",
+            text("UI_TT_OVERRIDEDAMAGE"),
+            truncated(trample.damage)
+        ),
+        format!(
+            "{}: {}s",
+            text("UI_TT_OVERRIDEREGENERATION"),
+            truncated(trample.regeneration)
+        ),
+        format!("{}: {bonus}%", text("UI_TT_OVERRIDEHPBONUS")),
+    ]
+    .into_iter()
+    .map(|line| Line::of(line, WHITE))
+    .collect();
+    let mut resisted = vec![Piece::Text(
+        format!("{}: ", text("UI_TT_RESISTANCES")),
+        WHITE,
+    )];
+    for (k, (&image, &value)) in RESISTANCE_IMAGES.iter().zip(&resistances).enumerate() {
+        resisted.push(Piece::Image(image, WHITE));
+        let gap = if k + 1 < RESISTANCE_IMAGES.len() {
+            " "
+        } else {
+            ""
+        };
+        resisted.push(Piece::Text(format!("{}{gap}", truncated(value)), WHITE));
+    }
+    lines.push(Line(resisted));
+    lines.push(Line::of(
+        format!("{}: {}", text(RIDING_LABEL), row.riding),
+        WHITE,
+    ));
+    lines
+}
+
+/// What the horse's description reads ([`description`]): the horses, the horse data, the
+/// balance's prices and trample's time, and the hero's level, riding skill, resistances, seat
+/// and what it holds.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct HorseSheet<'w, 's> {
+    npcs: Option<Res<'w, Npcs>>,
+    data: Option<Res<'w, crate::game::Data>>,
+    arts: Option<Res<'w, crate::arts::HeroArts>>,
+    experience: Res<'w, crate::fight::Experience>,
+    horses: Query<
+        'w,
+        's,
+        (
+            &'static Horse,
+            &'static crate::ai::Mind,
+            Option<&'static crate::trample::Trampling>,
+        ),
+    >,
+    heroes: Query<'w, 's, SheetHero, With<Body>>,
+}
+
+/// What the description reads of the hero: its seat, what it holds and its fight values.
+type SheetHero = (
+    Option<&'static Seat>,
+    Option<&'static crate::fight::Holding>,
+    Option<&'static crate::fight::Combat>,
+);
+
+impl HorseSheet<'_, '_> {
+    /// The horse that the hero rides, and whether it holds a bow or a crossbow ([`riding_with`]).
+    pub(crate) fn ridden(&self) -> Option<(Entity, bool)> {
+        let (seat, holding, _) = self.heroes.iter().next()?;
+        let bow = riding_with(seat, holding)?;
+        Some((seat?.ridden()?, bow))
+    }
+
+    /// The description of the horse `horse` for the hero, of the texts `texts` (`0x55C9F0`): its
+    /// class and level, the horse data's row and the balance's prices and trample's time, the
+    /// hero's level, riding skill and resistances as the fight takes them (their own values
+    /// times their factors).
+    pub(crate) fn lines(
+        &self,
+        horse: Entity,
+        texts: Option<&crate::lines::Texts>,
+    ) -> Option<Vec<crate::tooltip::Line>> {
+        let (kind, mind, trampling) = self.horses.get(horse).ok()?;
+        let row = self.npcs.as_deref()?.horse_row(kind.class);
+        let balance = self
+            .data
+            .as_deref()
+            .and_then(|data| data.0.tables.balance().ok());
+        let prices = horses::Prices::of(balance);
+        let time = crate::trample::override_time(self.data.as_deref());
+        let skill = self
+            .arts
+            .as_deref()
+            .and_then(|arts| {
+                arts.skills
+                    .iter()
+                    .find(|&&(skill, _)| skill == RIDING_SKILL)
+            })
+            .map_or(0, |&(_, level)| level);
+        let resistances = self
+            .heroes
+            .iter()
+            .next()
+            .and_then(|(.., combat)| combat)
+            .map_or([0.0; 4], |combat| combat.0.resistance);
+        Some(description(
+            texts,
+            &Described {
+                horse: (kind.class, mind.level),
+                data: (&row, &prices, time),
+                hero: (self.experience.0.level, skill, resistances),
+                running: trampling.map(|trampling| (trampling.left, trampling.value)),
+            },
+        ))
+    }
+}
+
+/// The riding skill.
+const RIDING_SKILL: u8 = 22;
+
+/// Who owns a horse, as the cursor tells it (`0x55C630`, the creature of the id `+0x570`): no one,
+/// the hero, a horse trader (`+0x200` bit `0x4000000`) or another NPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    None,
+    Hero,
+    Trader,
+    Another,
+}
+
+/// What the cursor asks of a horse (#2936): its owner, its stable's trader where it has one
+/// (`stables::Stabled`), and whether the hero may ride it (`0x4267D0`).
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct HorseOwners<'w, 's> {
+    horses: Query<'w, 's, (&'static Horse, Option<&'static crate::stables::Stabled>)>,
+    names: Query<
+        'w,
+        's,
+        (
+            &'static crate::npcs::ScriptName,
+            Option<&'static crate::npcs::Trades>,
+        ),
+    >,
+    owned: Res<'w, Owned>,
+    hero: Option<Res<'w, Hero>>,
+    arts: Option<Res<'w, crate::arts::HeroArts>>,
+    npcs: Option<Res<'w, Npcs>>,
+}
+
+impl HorseOwners<'_, '_> {
+    /// The owner of the horse `horse` and whether the hero may ride it; none for no horse.
+    pub(crate) fn of(&self, horse: Entity) -> Option<(Owner, bool)> {
+        let (kind, stabled) = self.horses.get(horse).ok()?;
+        let owner = if self.owned.0 == Some(horse) {
+            Owner::Hero
+        } else if let Some(stabled) = stabled {
+            let trader = self
+                .names
+                .iter()
+                .find(|(name, _)| name.0.eq_ignore_ascii_case(&stabled.trader))
+                .and_then(|(_, trades)| trades)
+                .is_some_and(|trades| trades.0 & opensacred_rules::quests::TRADER != 0);
+            if trader {
+                Owner::Trader
+            } else {
+                Owner::Another
+            }
+        } else {
+            Owner::None
+        };
+        let hero = self.hero.as_deref()?;
+        let (kind_of_hero, riding) = rider(hero, self.arts.as_deref());
+        let row = self.npcs.as_deref()?.horse_row(kind.class);
+        Some((owner, horses::rides(kind_of_hero, riding, &row)))
+    }
+}
+
+/// The description's texts: the class's label and the class names from `9069 + 1`, the price's,
+/// the level's, the pace's and the riding's labels (`0x236D`, `0x236B`, `0x42E`, `0x44A`,
+/// `0x24CD`).
+const CLASS_NAMES: u32 = 9069;
+const CLASS_LABEL: &str = "9069";
+const PRICE_LABEL: &str = "9067";
+const LEVEL_LABEL: &str = "1070";
+const PACE_LABEL: &str = "1098";
+const RIDING_LABEL: &str = "9421";
+
+/// `x` truncated toward 0 as the original's `_ftol`, at least 0.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a value of a description, whole and within a u32"
+)]
+fn truncated(x: f32) -> u32 {
+    x.max(0.0) as u32
+}
+
+/// The mark of the hero's own horse ([`Owned`]), by which a save keeps it apart from its
+/// sector's creatures, as a follower (`npcs::mount_of`).
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnHorse;
+
+/// Makes `horse` the hero's own (the owners linked both ways, `0x555300`): no sector keeps it
+/// any longer, and it goes with the game alone. A horse owned before is no longer, and throws
+/// down its bridle, its slot 0's, wherever it wears one (`0x55C640`, `0x4E9900(0)`;
+/// docs/decisions/horses.md, "The old horse's bridle thrown by its own slot").
+pub fn own(world: &mut World, horse: Entity) {
+    let before = world.get_resource::<Owned>().and_then(|owned| owned.0);
+    if let Some(before) = before.filter(|&before| before != horse)
+        && let Ok(mut entity) = world.get_entity_mut(before)
+    {
+        entity.remove::<OwnHorse>();
+        let thrown = entity.take::<Bridle>();
+        let place = entity
+            .get::<GlobalTransform>()
+            .map(GlobalTransform::translation);
+        let floor = entity
+            .get::<crate::crowd::InTheWay>()
+            .and_then(|way| way.level);
+        if let (Some(Bridle(bridle)), Some(at)) = (thrown, place) {
+            info!(
+                "riding: {before}, let go, throws down its bridle {}",
+                bridle.item
+            );
+            if let Err(error) =
+                world.run_system_cached_with(crate::drops::throw_down, (bridle, (at, floor)))
+            {
+                warn!("riding: the bridle is not thrown down: {error}");
+            }
+        }
+    }
+    world.insert_resource(Owned(Some(horse)));
+    if let Some(mut streamer) = world.get_resource_mut::<crate::sectors::Streamer>() {
+        streamer.disown(horse);
+    }
+    if let Ok(mut entity) = world.get_entity_mut(horse) {
+        entity.insert((OwnHorse, DespawnOnExit(AppState::InGame)));
+    }
+}
+
+/// The horse under the riding hero, by which its most health rises while it rides (`0x5658F0`
+/// at `0x565D05`, #2302): its row of the horse data and its level.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saddle {
+    pub row: horses::Row,
+    pub level: u32,
+}
+
+impl Saddle {
+    /// The most health `most` of a hero of the level `rider` raised by the horse under it, if
+    /// any ([`horses::raised_health`]).
+    pub fn raise(saddle: Option<&Self>, most: u32, rider: u32) -> u32 {
+        saddle.map_or(most, |saddle| {
+            horses::raised_health(&saddle.row, saddle.level, rider, most)
+        })
+    }
+}
+
+/// Ends the Seraphim's bolts' effects, the BFG's 16 and the railgun's 17, on a hero that rides,
+/// as the stats' update ends them on a creature of `+0x14` bit 2 (`0x562DA1`; docs/re/arts.md,
+/// "The effects", #3134): her bolts are no rider's, nor are 1018 and 1019 made on horseback.
+fn unbolt(mut riders: Query<(&Seat, &mut crate::effects::Effects)>) {
+    use opensacred_rules::arts::{BFG, RAILGUN};
+    for (seat, mut effects) in &mut riders {
+        if seat.ridden().is_some() && (effects.holds(BFG) || effects.holds(RAILGUN)) {
+            debug!("riding: the rider's bolts end");
+            effects.remove(BFG);
+            effects.remove(RAILGUN);
+        }
+    }
+}
+
+/// The hero's seat on a horse, from its walk to the horse to its getting off.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub enum Seat {
+    /// Walking to the point by its horse that it mounts from, and its heading there.
+    Approaching {
+        horse: Entity,
+        point: Vec3,
+        heading: Vec3,
+    },
+    /// Playing its mount at the point, for `left` seconds still.
+    Mounting { horse: Entity, left: f32 },
+    /// On its horse, at its speeds (`0x4F75F0`), its model shifted by `offset` onto the horse's
+    /// bone, in its own units.
+    Riding {
+        horse: Entity,
+        speeds: [f32; 2],
+        offset: Vec3,
+    },
+    /// Playing its dismount at the point by the horse, for `left` seconds still.
+    Dismounting { left: f32 },
+}
+
+/// The hero's seat as a save keeps it (#3763): its walk to a horse or its mount, the horse by
+/// its name, or its dismount; the ride itself the save's world keeps (#3743).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum SavedSeat {
+    Approaching {
+        #[serde(with = "crate::names::required")]
+        horse: Entity,
+        point: Vec3,
+        heading: Vec3,
+    },
+    Mounting {
+        #[serde(with = "crate::names::required")]
+        horse: Entity,
+        left: f32,
+    },
+    Dismounting {
+        left: f32,
+    },
+}
+
+impl bevy::ecs::entity::MapEntities for SavedSeat {
+    fn map_entities<E: bevy::ecs::entity::EntityMapper>(&mut self, mapper: &mut E) {
+        match self {
+            Self::Approaching { horse, .. } | Self::Mounting { horse, .. } => {
+                *horse = mapper.get_mapped(*horse);
+            }
+            Self::Dismounting { .. } => {}
+        }
+    }
+}
+
+impl crate::doings::Saves for Seat {
+    type Saved = SavedSeat;
+
+    fn saved(&self, _: &crate::doings::Moment) -> Option<SavedSeat> {
+        match *self {
+            Self::Approaching {
+                horse,
+                point,
+                heading,
+            } => Some(SavedSeat::Approaching {
+                horse,
+                point,
+                heading,
+            }),
+            Self::Mounting { horse, left } => Some(SavedSeat::Mounting { horse, left }),
+            Self::Dismounting { left } => Some(SavedSeat::Dismounting { left }),
+            Self::Riding { .. } => None,
+        }
+    }
+
+    fn again(saved: SavedSeat, _: &crate::doings::Moment) -> Option<Self> {
+        let found = |horse| crate::names::found(Some(horse));
+        Some(match saved {
+            SavedSeat::Approaching {
+                horse,
+                point,
+                heading,
+            } => Self::Approaching {
+                horse: found(horse)?,
+                point,
+                heading,
+            },
+            SavedSeat::Mounting { horse, left } => Self::Mounting {
+                horse: found(horse)?,
+                left,
+            },
+            SavedSeat::Dismounting { left } => Self::Dismounting { left },
+        })
+    }
+}
+
+impl Seat {
+    /// Whether its clip plays, the hero going nowhere: mounting or getting off.
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Mounting { .. } | Self::Dismounting { .. })
+    }
+
+    /// Its speeds riding, walking and running.
+    pub fn speeds(&self) -> Option<[f32; 2]> {
+        match self {
+            Self::Riding { speeds, .. } => Some(*speeds),
+            _ => None,
+        }
+    }
+
+    /// The horse it rides.
+    pub fn ridden(&self) -> Option<Entity> {
+        match self {
+            Self::Riding { horse, .. } => Some(*horse),
+            _ => None,
+        }
+    }
+}
+
+/// The facing of a rider of the creature type `rider`, and of the mount of the type `mount` it
+/// sits on, as `turn` turns the pair to `direction` (docs/re/horses.md, "The mount's turns"): the
+/// line turned by the turn's angle, a positive one clockwise on the screen
+/// (`opensacred_rules::horses::mount_angle`); none for a line of no length, which leaves the pair
+/// facing as it faced (docs/decisions/arts.md, "Self-made arts keep the maker's facing").
+pub(crate) fn mount_facing(
+    direction: Vec3,
+    turn: opensacred_rules::horses::MountTurn,
+    (rider, mount): (u32, u32),
+) -> Option<Quat> {
+    let direction = direction.with_y(0.0);
+    if direction.length_squared() < f32::EPSILON {
+        return None;
+    }
+    let angle = opensacred_rules::horses::mount_angle(turn, rider, mount);
+    Some(Quat::from_rotation_y(-angle) * crate::hero::facing(direction))
+}
+
+/// A horse that the hero rides, its place in the way kept aside: it stands under the hero, and a
+/// hit that reaches it strikes its rider once (docs/decisions/fight.md, "A ridden horse's hit
+/// strikes its rider once").
+#[derive(Component, Clone, Debug)]
+pub struct Ridden {
+    pub rider: Entity,
+    way: Option<InTheWay>,
+}
+
+impl Ridden {
+    /// A horse ridden by `rider`, its place in the way `way` kept aside.
+    pub(crate) fn by(rider: Entity, way: Option<InTheWay>) -> Self {
+        Self { rider, way }
+    }
+
+    /// Its place in the way, kept aside while it is ridden.
+    pub(crate) fn way(&self) -> Option<&InTheWay> {
+        self.way.as_ref()
+    }
+}
+
+pub struct RidingPlugin;
+
+impl Plugin for RidingPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Owned>()
+            .add_message::<PutBridle>()
+            .add_systems(OnEnter(AppState::InGame), |mut commands: Commands| {
+                commands.insert_resource(Owned::default());
+            })
+            .add_systems(
+                Update,
+                (press_horse, unbridle)
+                    .before(hero::steer)
+                    .in_set(crate::frame::Unpaused),
+            )
+            .add_systems(Update, bridle.run_if(in_state(AppState::InGame)))
+            .add_systems(
+                Update,
+                pick.before(hero::steer)
+                    .before(crate::talk::pick)
+                    .after(attack::aim)
+                    .in_set(crate::frame::Unpaused),
+            )
+            .add_systems(
+                Update,
+                (
+                    approach,
+                    mount,
+                    dismount,
+                    // A rider's death takes its clip as a rider's before it is thrown off.
+                    carry.after(hero::fall),
+                    saddle,
+                    unbolt,
+                )
+                    .chain()
+                    .after(hero::run)
+                    .in_set(Step::HeroMove),
+            )
+            .add_systems(
+                PostUpdate,
+                seat.after(bevy::app::AnimationSystems)
+                    .before(TransformSystems::Propagate),
+            );
+    }
+}
+
+/// The hero's values made again as it mounts a horse and as it leaves it, by whatever way
+/// (`0x5796A0`, docs/re/horses.md): its most health raised by the horse under it
+/// ([`Saddle`]), or no longer, its health kept and held at the most (**seen** in the original:
+/// the Seraphim of the level 30 at 403 of 992 mounted a horse of the level 1 and kept her
+/// health below the most of 1,005; at 401 of 1,005 she got off and kept it below 992).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system's queries carry their filters"
+)]
+fn saddle(
+    mut commands: Commands,
+    (experience, rules, npcs): (
+        Res<crate::fight::Experience>,
+        Res<crate::fight::Rules>,
+        Option<Res<Npcs>>,
+    ),
+    mut heroes: Query<
+        (
+            Entity,
+            Option<&Seat>,
+            Option<&Saddle>,
+            &crate::fight::Base,
+            Option<&crate::fight::Holding>,
+            &mut crate::fight::Health,
+        ),
+        With<Body>,
+    >,
+    horses: Query<(&Horse, &crate::ai::Mind)>,
+) {
+    for (hero, seat, saddle, base, holding, mut health) in &mut heroes {
+        let under = seat
+            .and_then(Seat::ridden)
+            .and_then(|horse| horses.get(horse).ok())
+            .map(|(horse, mind)| Saddle {
+                row: npcs
+                    .as_deref()
+                    .map(|npcs| npcs.horse_row(horse.class))
+                    .unwrap_or_default(),
+                level: mind.level,
+            });
+        if under.as_ref() == saddle {
+            continue;
+        }
+        match under {
+            Some(under) => commands.entity(hero).insert(under),
+            None => commands.entity(hero).remove::<Saddle>(),
+        };
+        let level = experience.level;
+        let holds = holding.map(|holding| holding.0.clone()).unwrap_or_default();
+        let skills = opensacred_rules::fight::hero_skills(base, level, &holds);
+        let most = Saddle::raise(
+            under.as_ref(),
+            opensacred_rules::fight::hero_health_held(base, level, &holds, &skills, &rules),
+            level,
+        );
+        debug!(
+            "riding: the hero's most health {} becomes {most}",
+            health.most
+        );
+        health.most = most;
+        health.current = health.current.min(most);
+    }
+}
+
+/// Whether the hero rides, and holds a ranged weapon where it does (a bow, a crossbow or a gun:
+/// `fight::RANGED_KINDS`, `0x54A2A0`), for the arts' test of horseback (`0x54FC20`, `0x52FEEB`);
+/// none on foot.
+pub fn riding_with(seat: Option<&Seat>, holding: Option<&crate::fight::Holding>) -> Option<bool> {
+    seat.and_then(Seat::ridden)
+        .map(|_| holding.is_some_and(|holding| holding.0.ranged))
+}
+
+/// The rider's type and skill 22, by which it may ride a horse (`0x4267D0`).
+fn rider(hero: &Hero, arts: Option<&crate::arts::HeroArts>) -> (u32, u32) {
+    let riding = arts
+        .and_then(|arts| arts.skills.iter().find(|&&(skill, _)| skill == 22))
+        .map_or(0, |&(_, level)| level);
+    (hero.creature, riding)
+}
+
+/// The line of the hero of the type `hero` that may not ride a horse (`0x67C246`, by the table
+/// `0x684C34`): its class's `SOUND_FX_NOTMYHORSE01_*`, the Vampiress's in both her forms.
+fn refused(hero: u32) -> Option<&'static str> {
+    Some(match hero {
+        1 => "SOUND_FX_NOTMYHORSE01_SERA",
+        2 => "SOUND_FX_NOTMYHORSE01_GLAD",
+        3 => "SOUND_FX_NOTMYHORSE01_MAGE",
+        4 => "SOUND_FX_NOTMYHORSE01_DELF",
+        5 => "SOUND_FX_NOTMYHORSE01_HELF",
+        6 | 7 => "SOUND_FX_NOTMYHORSE01_VAMP",
+        8 => "SOUND_FX_NOTMYHORSE01_DWARF",
+        9 => "SOUND_FX_NOTMYHORSE01_DEMON",
+        _ => return None,
+    })
+}
+
+/// The hero `me` of the type `hero` refused a horse: its class's line ([`refused`], the sound
+/// event (9, `0x26`), `0x67C246`) at it, at its sample's rate.
+fn refusal(sfx: Option<&crate::sfx::Sfx>, hero: u32, me: Entity) -> Option<crate::sfx::Play> {
+    let (id, _) = sfx?.named(refused(hero)?)?;
+    Some(crate::sfx::Play {
+        sound: crate::sfx::Of::Id(id),
+        at: Some(me),
+        rate: (0.5, crate::sfx::Roll::None),
+    })
+}
+
+/// The call's whistles, one at random (the sound event (9, `0x25`), `0x67C1B0`: `rand() % 3`).
+const WHISTLES: u32 = 7012;
+const WHISTLE_COUNT: u32 = 3;
+
+/// A click on a horse (`0x6172C0`, the creature event 7): on foot, the hero goes to mount it where
+/// it may ride it (`0x53A170`'s sub-state 0); riding, Shift with a click on its own horse gets it
+/// off (the event `0x101`). A horse of another rider, dead or lying beyond 1,879 takes no click.
+/// A [`crate::hero::Deaf`] hero loses the press, its last order kept.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
+fn pick(
+    mut commands: Commands,
+    (buttons, keys): (Res<ButtonInput<MouseButton>>, Keys),
+    (pointer, under): (
+        Res<crate::hud::Pointer>,
+        Res<crate::under_cursor::UnderCursor>,
+    ),
+    mut aim: ResMut<Aim>,
+    (hero, npcs, arts): (
+        Res<Hero>,
+        Option<Res<Npcs>>,
+        Option<Res<crate::arts::HeroArts>>,
+    ),
+    horses: Query<
+        (Entity, &GlobalTransform, &Horse, &Health, Option<&Ridden>),
+        (Without<Dies>, Without<crate::stables::Stabled>),
+    >,
+    bones: (Query<&Children>, Query<(&Name, &GlobalTransform)>),
+    mut heroes: Query<
+        (Entity, &Transform, &mut Body, Option<&Seat>),
+        (Without<Dies>, Without<crate::hero::Deaf>),
+    >,
+    (sfx, mut sounds): (
+        Option<Res<crate::sfx::Sfx>>,
+        MessageWriter<crate::sfx::Play>,
+    ),
+) {
+    if !buttons.just_pressed(MouseButton::Left) || aim.0 {
+        return;
+    }
+    let (Some(_), Some(npcs)) = (pointer.0, npcs) else {
+        return;
+    };
+    let Some((horse, at, class, ridden)) = under.0.and_then(|entity| {
+        let (_, at, horse, health, ridden) = horses.get(entity).ok()?;
+        (health.current > 0).then(|| {
+            (
+                entity,
+                at.translation(),
+                horse.class,
+                ridden.map(|r| r.rider),
+            )
+        })
+    }) else {
+        return;
+    };
+    for (me, transform, mut body, seat) in &mut heroes {
+        match seat {
+            // Riding: Shift and a click on its own horse gets it off.
+            Some(Seat::Riding { horse: own, .. }) if *own == horse => {
+                aim.0 = true;
+                if keys.pressed(Action::Walk) {
+                    debug!("riding: the hero gets off {horse}");
+                    commands.queue(move |world: &mut World| get_off(world, me, (true, true)));
+                }
+            }
+            Some(seat) if seat.busy() || seat.ridden().is_some() => {}
+            _ => {
+                if ridden.is_some_and(|rider| rider != me)
+                    || (at - transform.translation).xz().length() > horses::MOUNTS_FROM
+                {
+                    continue;
+                }
+                aim.0 = true;
+                let (kind, riding) = rider(&hero, arts.as_deref());
+                if !horses::rides(kind, riding, &npcs.horse_row(class)) {
+                    debug!("riding: the hero may not ride {horse}");
+                    if let Some(play) = refusal(sfx.as_deref(), kind, me) {
+                        sounds.write(play);
+                    }
+                    continue;
+                }
+                let Ok((_, horse_at, ..)) = horses.get(horse) else {
+                    continue;
+                };
+                let (point, heading) = place_by(&hero, horse, horse_at, &bones, false);
+                debug!("riding: the hero goes to mount {horse}");
+                body.send_onto(point, None);
+                commands.entity(me).insert(Seat::Approaching {
+                    horse,
+                    point,
+                    heading,
+                });
+            }
+        }
+    }
+}
+
+/// The point by the horse `horse` at `at` that the hero mounts from, or gets `off` at, and the
+/// heading it turns to there (`0x59A3E0`): its start bone's for the riders of
+/// [`horses::by_start_bone`], else by the hero's model (`opensacred_rules::horses::place_by`), the heading the
+/// horse's facing turned by 90°.
+fn place_by(
+    hero: &Hero,
+    horse: Entity,
+    at: &GlobalTransform,
+    (children, names): &(Query<&Children>, Query<(&Name, &GlobalTransform)>),
+    off: bool,
+) -> (Vec3, Vec3) {
+    let facing = (at.rotation() * Vec3::X).with_y(0.0).normalize_or(Vec3::X);
+    let centre = at.translation();
+    let (offsets, bone) = if horses::by_start_bone(hero.creature) {
+        let bone = children
+            .iter_descendants(horse)
+            .find_map(|e| {
+                names
+                    .get(e)
+                    .ok()
+                    .filter(|(n, _)| n.as_str() == horses::START_BONE)
+            })
+            .map(|(_, t)| t.translation());
+        ([0.0, 0.0], bone)
+    } else {
+        (
+            horses::place_by(hero.creature, &model_name(hero), off),
+            None,
+        )
+    };
+    let ([x, z], [hx, hz]) = horses::point_by([centre.x, centre.z], [facing.x, facing.z], offsets);
+    let point = match bone {
+        // Getting off, the bone's place along the horse's other axis, the horse's own along x.
+        Some(bone) if off => Vec3::new(centre.x, centre.y, bone.z),
+        Some(bone) => Vec3::new(bone.x, centre.y, bone.z),
+        None => Vec3::new(x, centre.y, z),
+    };
+    (point, Vec3::new(hx, 0.0, hz))
+}
+
+/// Mounts a hero that has come to its point (within 25, `0x53A170`'s sub-state 4): it stands on
+/// the point, turns to its heading and plays its mount at the rate 1.0. The point goes with the
+/// horse, the hero sent after it where the horse moved; a hero sent elsewhere meanwhile, stopped
+/// short of the point, or whose horse went or was taken, goes on foot.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
+fn approach(
+    mut commands: Commands,
+    (clips, hero, speed, settings): (
+        Option<Res<Clips>>,
+        Res<Hero>,
+        Res<GameSpeed>,
+        Option<Res<crate::settings::Settings>>,
+    ),
+    horses: Query<&GlobalTransform, (With<Horse>, Without<Dies>, Without<Ridden>)>,
+    bones: (Query<&Children>, Query<(&Name, &GlobalTransform)>),
+    mut heroes: Query<(Entity, &mut Transform, &mut Body, &mut Seat)>,
+    mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+    clip_assets: Res<Assets<AnimationClip>>,
+) {
+    for (me, mut transform, mut body, mut seat) in &mut heroes {
+        let Seat::Approaching { horse, point, .. } = *seat else {
+            continue;
+        };
+        let Ok(at) = horses.get(horse) else {
+            commands.entity(me).remove::<Seat>();
+            continue;
+        };
+        if body.ordered() {
+            continue;
+        }
+        let (now, heading) = place_by(&hero, horse, at, &bones, false);
+        let elsewhere = body
+            .target()
+            .is_some_and(|target| (target - point).xz().length() > FOLLOWS_BY);
+        let stopped = body.target().is_none() && body.moving().is_none();
+        let near = (transform.translation - now).xz().length() <= horses::MOUNTS_WITHIN;
+        if elsewhere || (stopped && !near && (now - point).xz().length() <= FOLLOWS_BY) {
+            commands.entity(me).remove::<Seat>();
+            continue;
+        }
+        if !near {
+            // The horse moved: the hero goes after its new point.
+            if (now - point).xz().length() > FOLLOWS_BY {
+                body.send_onto(now, None);
+                *seat = Seat::Approaching {
+                    horse,
+                    point: now,
+                    heading,
+                };
+            }
+            continue;
+        }
+        body.stop();
+        transform.translation.x = now.x;
+        transform.translation.z = now.z;
+        transform.rotation = hero::facing(heading);
+        // No clip without the options' atmospheric animation: the mount ends at once
+        // (`PICKUPANIM`, docs/re/horses.md).
+        let mount = clips
+            .as_ref()
+            .filter(|_| crate::pickup::animated(settings.as_deref()))
+            .and_then(|clips| clips.riding[0].clone());
+        let left = mount.as_ref().map_or(0.0, |(_, clip)| {
+            clip_assets.get(clip).map_or(0.0, AnimationClip::duration) / speed.0.max(f32::EPSILON)
+        });
+        if let (Some((node, _)), Some(clips)) = (mount, clips.as_ref())
+            && let Some((mut player, mut transitions)) =
+                clips.player.and_then(|p| players.get_mut(p).ok())
+        {
+            transitions
+                .play(&mut player, node, Duration::ZERO)
+                .set_speed(speed.0);
+        }
+        debug!("riding: the hero mounts {horse} for {left:.2} s");
+        *seat = Seat::Mounting { horse, left };
+        // The horse stands for its rider from the clip's start (both take `+0x200` bit `0x10`):
+        // its walk ends and it leaves the way.
+        commands.queue(move |world: &mut World| hold(world, horse, me));
+    }
+}
+
+/// How far a horse's point may move before the hero walking to it is sent after it anew.
+const FOLLOWS_BY: f32 = 10.0;
+
+/// Seats a hero whose mount has played on its horse (`0x5559E0`): the hero takes the horse's place
+/// and heading, the horse, held out of the way since the clip's start ([`hold`]), becomes the
+/// hero's own ([`own`]), and the hero goes at the horse's speeds, its `Creature.pak` walk and run
+/// times its class's pace (the horse data's first word) times the game's speed (`0x4F75F0`),
+/// playing its ride (`0x5467A0`).
+fn mount(
+    mut commands: Commands,
+    time: Res<Time>,
+    (npcs, speed, clips): (Option<Res<Npcs>>, Res<GameSpeed>, Option<Res<Clips>>),
+    mut heroes: Query<(Entity, &mut Transform, &mut Seat), Without<Horse>>,
+    horses: Query<(&Transform, &Horse, &Mind), Without<Dies>>,
+    mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+) {
+    let Some(npcs) = npcs else {
+        return;
+    };
+    for (me, mut transform, mut seat) in &mut heroes {
+        let Seat::Mounting { horse, left } = *seat else {
+            continue;
+        };
+        let left = left - time.delta_secs();
+        if left > 0.0 {
+            *seat = Seat::Mounting { horse, left };
+            continue;
+        }
+        let Ok((at, class, mind)) = horses.get(horse) else {
+            commands.entity(me).remove::<Seat>();
+            continue;
+        };
+        let pace = npcs.horse_row(class.class).pace_factor();
+        let speeds = npcs
+            .speeds_of(mind.creature)
+            .map(|s| f32::from(s) * pace * speed.0);
+        transform.translation = at.translation;
+        transform.rotation = at.rotation;
+        *seat = Seat::Riding {
+            horse,
+            speeds,
+            offset: Vec3::ZERO,
+        };
+        // The owners linked both ways (`0x555300`): the hero's own horse, which no sector keeps.
+        commands.entity(horse).insert(Steered(None));
+        commands.queue(move |world: &mut World| own(world, horse));
+        if let Some(clips) = clips.as_ref()
+            && let Some((node, _)) = &clips.riding[1]
+            && let Some((mut player, mut transitions)) =
+                clips.player.and_then(|p| players.get_mut(p).ok())
+        {
+            transitions
+                .play(&mut player, *node, Duration::ZERO)
+                .repeat()
+                .set_speed(speed.0);
+        }
+        info!("riding: the hero rides {horse}, at {speeds:?}");
+    }
+}
+
+/// A hero that gets off: its dismount plays at the point by the horse, then it stands there.
+fn dismount(mut commands: Commands, time: Res<Time>, mut heroes: Query<(Entity, &mut Seat)>) {
+    for (me, mut seat) in &mut heroes {
+        let Seat::Dismounting { left } = *seat else {
+            continue;
+        };
+        let left = left - time.delta_secs();
+        if left > 0.0 {
+            *seat = Seat::Dismounting { left };
+        } else {
+            commands.entity(me).remove::<Seat>();
+        }
+    }
+}
+
+/// Carries each ridden horse under its rider, its walk or run playing as the rider moves
+/// (`0x5941A0` copies the horse's place into its rider; here the rider's into its horse); a
+/// rider whose horse is dead or gone, or who dies, is thrown off at once (`0x53ECA0`, `0x5375C0`),
+/// one who dies playing its death on horseback (`hero::fall`).
+/// A rider that a script's `Teleport` puts somewhere (`hero::Body::landing`) gets off at once and
+/// lands there on foot, its horse left where it stood (docs/decisions/netscript.md, "Mounted hero
+/// dismounted by a teleport", #2798).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their filters"
+)]
+fn carry(
+    mut commands: Commands,
+    mut owned: ResMut<Owned>,
+    heroes: Query<(Entity, &Transform, &Body, &Seat, Has<Dies>), Without<Horse>>,
+    mut horses: Query<(&mut Transform, &mut Steered, Has<Dies>), With<Horse>>,
+) {
+    for (me, transform, body, seat, dying) in &heroes {
+        let Some(horse) = seat.ridden() else {
+            continue;
+        };
+        if body.landing() {
+            info!("riding: the hero is put elsewhere and leaves {horse} where it stands");
+            commands.queue(move |world: &mut World| leave(world, me));
+            continue;
+        }
+        match horses.get_mut(horse) {
+            Ok((mut at, mut steered, false)) if !dying => {
+                at.translation = transform.translation;
+                at.rotation = transform.rotation;
+                let gait = body.moving().map(|gait| gait == hero::Gait::Run);
+                if steered.0 != gait {
+                    steered.0 = gait;
+                }
+            }
+            found => {
+                // A ridden horse dead or gone is lost, its owner's link with it (`0x5375C0`); the
+                // hero's own death keeps it (`0x552050`).
+                if !matches!(found, Ok((_, _, false))) && owned.0 == Some(horse) {
+                    owned.0 = None;
+                    commands.entity(horse).try_remove::<OwnHorse>();
+                    info!("riding: the hero loses {horse}");
+                }
+                debug!("riding: the hero is thrown off {horse}");
+                commands.queue(move |world: &mut World| get_off(world, me, (false, true)));
+            }
+        }
+    }
+}
+
+/// Fells the horse `horse` in its rider's place, as a lethal blow on the rider fells it
+/// (`0x56F8DB`, the horse's action set to the dying one, 6): it dies with no killer, giving
+/// nobody experience, dropping nothing and counted in no kills, its region's nor the scripts'
+/// (#2829), its dying clip rolled as it starts to die (`crate::npcs::die`), and its death throws
+/// its rider off ([`carry`]; docs/decisions/fight.md, "A ridden horse's hit strikes its rider
+/// once").
+pub(crate) fn fell(world: &mut World, horse: Entity) {
+    let Ok(mut entity) = world.get_entity_mut(horse) else {
+        return;
+    };
+    if entity.contains::<Dies>() {
+        return;
+    }
+    if let Some(mut health) = entity.get_mut::<Health>() {
+        health.current = 0;
+    }
+    entity.insert(Dies::unkilled());
+    info!("riding: a lethal blow on its rider fells {horse}");
+}
+
+/// Where the hero's call brings its horse, as [`press_horse`] takes it.
+#[derive(Debug, PartialEq)]
+enum Called {
+    /// It walks from where it stands to this point.
+    Walks(Vec3),
+    /// It is put at this point, and walks from there to the second where one is given.
+    Put(Vec3, Option<Vec3>),
+}
+
+/// Where the call (`0x530D68`) brings the horse at `horse` to the hero standing on the ground by
+/// `hero`, of the camera's zoom `zoom`: within 1,200 with a way to him (`0x4F7710`) it walks to
+/// his place and `about`; else it is put near him at [`crate::followers::near_master`]'s point
+/// and walks from there to his place, or with none put on his place (`0x4EBF20` at `0x530EB1`;
+/// docs/re/horses.md, "The horse's button, the call and the horse left alone").
+fn called(
+    horse: (Vec3, crate::terrain::Level),
+    hero: &Transform,
+    about: Vec3,
+    zoom: f32,
+    heights: &crate::terrain::Heights,
+) -> Called {
+    let here = hero.translation;
+    let (horse, level) = horse;
+    if (horse - here).xz().length() <= horses::CALLED_WALKS_WITHIN
+        && crate::ai::way_to(horse, level, crate::followers::spot(here), heights)
+    {
+        return Called::Walks(here + about);
+    }
+    let heading = crate::followers::heading(hero);
+    match crate::followers::near_master(here, heading, (0, 0), zoom, heights) {
+        Some((at, _)) => Called::Put(at, Some(here)),
+        None => Called::Put(here, None),
+    }
+}
+
+/// A left click on the horse's button of the portraits' column (`0x6D6C70`): within 250 of the
+/// hero's own horse the ride order (the creature event 7), as a click on the horse gives it,
+/// which gets a rider off; farther the call (the event `0x116`, `0x530D68`): a living horse,
+/// the hero on foot on the ground, comes to him ([`called`]), and the hero goes to mount it,
+/// with one of its whistles (#1180).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
+fn press_horse(
+    mut commands: Commands,
+    buttons: Res<ButtonInput<MouseButton>>,
+    (pointer, ui_scale, windows): (Res<crate::hud::Pointer>, Res<UiScale>, Query<&Window>),
+    (owned, mut dice): (Res<Owned>, ResMut<crate::drops::Dice>),
+    (heroes, mut horses): (
+        Query<(Entity, &Transform, &Body, Option<&Seat>), (Without<Horse>, Without<Dies>)>,
+        Query<
+            (
+                &mut Transform,
+                &Mind,
+                &mut InTheWay,
+                &mut crate::buildings::Layered,
+            ),
+            (With<Horse>, Without<Dies>),
+        >,
+    ),
+    (heights, cameras): (
+        Res<crate::terrain::Heights>,
+        Query<&Projection, crate::iso::Eye>,
+    ),
+    mut sounds: MessageWriter<crate::sfx::Play>,
+) {
+    if !buttons.just_pressed(MouseButton::Left) {
+        return;
+    }
+    let Some(horse) = owned.0 else {
+        return;
+    };
+    let (corner, size) = (crate::bar::HORSE_BUTTON.1, crate::bar::HORSE_BUTTON_SIZE);
+    if !crate::bar::column_point(&pointer, &ui_scale, &windows)
+        .is_some_and(|at| Rect::from_corners(corner, corner + size).contains(at))
+    {
+        return;
+    }
+    let Ok((me, hero, body, seat)) = heroes.single() else {
+        return;
+    };
+    let here = hero.translation;
+    // Not followed (#5556): no horse is put or called where the master's sector is one of
+    // `0x63D260`'s places (the dungeons).
+    if let Ok((mut at, mind, mut way, mut layered)) = horses.get_mut(horse) {
+        let far = (at.translation - here).xz().length();
+        if far > horses::BUTTON_MOUNTS_WITHIN && seat.is_none() && body.level().is_none() {
+            let mut about = || {
+                let roll = dice.0.below(horses::CALLED_ABOUT + 1);
+                f32::from(u16::try_from(roll).unwrap_or(0))
+            };
+            let about = Vec3::new(about(), 0.0, about());
+            let zoom = crate::followers::view_zoom(&cameras);
+            match called((at.translation, way.level), hero, about, zoom, &heights) {
+                Called::Walks(to) => {
+                    commands
+                        .entity(horse)
+                        .insert(Walk::to(to, way.level, mind.speed));
+                }
+                // Put at once, as `sdk_ENGINE_TP` moves it before the hero goes to mount it.
+                Called::Put(put, then) => {
+                    crate::npcs::put_now(&heights, (&mut at, &mut way, &mut layered), put, None);
+                    let mut entity = commands.entity(horse);
+                    entity.remove::<Walk>().insert(crate::npcs::JustPlaced);
+                    if let Some(to) = then {
+                        entity.insert(
+                            Walk::to(to, None, mind.speed).within(horses::PUT_WALKS_WITHIN),
+                        );
+                    }
+                }
+            }
+            info!("riding: the hero calls {horse} from {far:.0}");
+            // Its whistle (the sound event (9, `0x25`)).
+            sounds.write(crate::sfx::Play {
+                sound: crate::sfx::Of::Id(WHISTLES + dice.0.below(WHISTLE_COUNT)),
+                at: Some(me),
+                rate: (0.5, crate::sfx::Roll::None),
+            });
+        }
+    }
+    commands.queue(move |world: &mut World| match ride(world, Some(horse)) {
+        Ok(line) | Err(line) => debug!("riding: the horse's button: {line}"),
+    });
+}
+
+/// Puts each bridle used from the backpack on the hero's own horse (`0x6C0D96`): the bridle out
+/// of the grid (`0x5DA630`), the one in the horse's slot 0 before into the cell it left, else at
+/// its first fit, and nothing moving where it finds no room; nothing without an own horse. The
+/// hero's leave to use it the equipment's click asks first (`0x54ABE0`).
+fn bridle(
+    mut commands: Commands,
+    mut used: MessageReader<PutBridle>,
+    owned: Res<Owned>,
+    mut pack: ResMut<crate::pickup::Pack>,
+    tables: Option<Res<crate::drops::Tables>>,
+    horses: Query<Option<&Bridle>, (With<Horse>, Without<Dies>)>,
+) {
+    let Some(tables) = tables else {
+        used.clear();
+        return;
+    };
+    for &PutBridle(key) in used.read() {
+        let Some(horse) = owned.0 else {
+            continue;
+        };
+        let Ok(before) = horses.get(horse) else {
+            continue;
+        };
+        let Some((placed, dropped)) = pack.take_out(key) else {
+            continue;
+        };
+        if let Some(Bridle(old)) = before {
+            let size = tables.size(old.item);
+            if !pack.put(old.clone(), placed.at, size) && !pack.take(old.clone(), size) {
+                pack.put(dropped, placed.at, placed.size);
+                continue;
+            }
+        }
+        info!("riding: {} on {horse}'s slot 0", dropped.item);
+        commands.entity(horse).insert(Bridle(dropped));
+    }
+}
+
+/// A right click on the horse's button of the portraits' column (`0x6D6EDB`): the item of the
+/// hero's own horse's slot 0 into the backpack at its first fit (`0x5DABA0`), out of the slot
+/// (`0x556A30`); nothing where the slot is empty or the backpack has no room.
+fn unbridle(
+    mut commands: Commands,
+    buttons: Res<ButtonInput<MouseButton>>,
+    (pointer, ui_scale, windows): (Res<crate::hud::Pointer>, Res<UiScale>, Query<&Window>),
+    owned: Res<Owned>,
+    (mut pack, tables): (
+        ResMut<crate::pickup::Pack>,
+        Option<Res<crate::drops::Tables>>,
+    ),
+    horses: Query<&Bridle, With<Horse>>,
+) {
+    if !buttons.just_pressed(MouseButton::Right) {
+        return;
+    }
+    let (Some(horse), Some(tables)) = (owned.0, tables) else {
+        return;
+    };
+    let (corner, size) = (crate::bar::HORSE_BUTTON.1, crate::bar::HORSE_BUTTON_SIZE);
+    if !crate::bar::column_point(&pointer, &ui_scale, &windows)
+        .is_some_and(|at| Rect::from_corners(corner, corner + size).contains(at))
+    {
+        return;
+    }
+    let Ok(Bridle(dropped)) = horses.get(horse) else {
+        return;
+    };
+    if pack.take(dropped.clone(), tables.size(dropped.item)) {
+        info!(
+            "riding: {} off {horse}'s slot 0 into the backpack",
+            dropped.item
+        );
+        commands.entity(horse).remove::<Bridle>();
+    }
+}
+
+/// Throws the hero `me` off its horse at once, without its dismount's clip, as a knock-down
+/// throws a rider off (`0x56E462`, #2311).
+pub(crate) fn throw_off(world: &mut World, me: Entity) {
+    get_off(world, me, (false, true));
+}
+
+/// Gets the hero `me` off its horse at once where it stands, without its dismount's clip, as a
+/// script's `Teleport` puts it elsewhere on foot (#2798).
+fn leave(world: &mut World, me: Entity) {
+    get_off(world, me, (false, false));
+}
+
+/// Gets the hero `me` off its horse (the sub-state 5, `0x551E40`, which the horse's death takes
+/// too, `0x53ECA0`): its model off the horse's bone, the horse back in the way, standing; the
+/// hero stands at the point by the horse where `by_horse`, else where it is, and plays its
+/// dismount where `clip`; a horse gone leaves it where it is.
+fn get_off(world: &mut World, me: Entity, (clip, by_horse): (bool, bool)) {
+    let Some(Seat::Riding { horse, .. }) = world.get::<Seat>(me).copied() else {
+        return;
+    };
+    if let Ok(mut horse_entity) = world.get_entity_mut(horse) {
+        let way = horse_entity.get::<Ridden>().and_then(|ridden| ridden.way);
+        horse_entity.remove::<(Ridden, Steered)>();
+        if let Some(way) = way {
+            horse_entity.insert(way);
+        }
+    }
+    let speed = world.get_resource::<GameSpeed>().map_or(1.0, |s| s.0);
+    let placed = by_horse.then(|| place(world, horse, true)).flatten();
+    // Nor without the options' atmospheric animation (`PICKUPANIM`).
+    let clip = clip && crate::pickup::animated(world.get_resource::<crate::settings::Settings>());
+    let dismount = clip
+        .then(|| {
+            world
+                .get_resource::<Clips>()
+                .and_then(|clips| clips.riding[2].clone())
+        })
+        .flatten();
+    let left = dismount.as_ref().map_or(0.0, |(_, handle)| {
+        world
+            .get_resource::<Assets<AnimationClip>>()
+            .and_then(|assets| assets.get(handle))
+            .map_or(0.0, AnimationClip::duration)
+            / speed.max(f32::EPSILON)
+    });
+    if let Some((point, heading)) = placed
+        && let Some(mut transform) = world.get_mut::<Transform>(me)
+    {
+        transform.translation.x = point.x;
+        transform.translation.z = point.z;
+        transform.rotation = hero::facing(heading);
+    }
+    if by_horse && let Some(mut body) = world.get_mut::<Body>(me) {
+        body.stop();
+    }
+    let player = world.get_resource::<Clips>().and_then(|clips| clips.player);
+    if let (Some((node, _)), Some(player)) = (dismount, player)
+        && let Ok(mut entity) = world.get_entity_mut(player)
+        && let Some(mut transitions) = entity.take::<AnimationTransitions>()
+    {
+        if let Some(mut animation) = entity.get_mut::<AnimationPlayer>() {
+            transitions
+                .play(&mut animation, node, Duration::ZERO)
+                .set_speed(speed);
+        }
+        entity.insert(transitions);
+    }
+    if left > 0.0 {
+        world.entity_mut(me).insert(Seat::Dismounting { left });
+    } else {
+        world.entity_mut(me).remove::<Seat>();
+    }
+    info!("riding: the hero gets off {horse}");
+}
+
+/// The point by the horse `horse` that the hero mounts from, or gets `off` at, and the heading it
+/// turns to there, as [`place_by`] finds them, of the world.
+fn place(world: &World, horse: Entity, off: bool) -> Option<(Vec3, Vec3)> {
+    let hero = world.get_resource::<Hero>()?;
+    let at = world.get::<GlobalTransform>(horse)?;
+    let facing = (at.rotation() * Vec3::X).with_y(0.0).normalize_or(Vec3::X);
+    let centre = at.translation();
+    let point = if horses::by_start_bone(hero.creature) {
+        let bone = bone_of(world, horse, horses::START_BONE).unwrap_or(centre);
+        if off {
+            Vec3::new(centre.x, centre.y, bone.z)
+        } else {
+            Vec3::new(bone.x, centre.y, bone.z)
+        }
+    } else {
+        let ([x, z], _) = horses::point_by(
+            [centre.x, centre.z],
+            [facing.x, facing.z],
+            horses::place_by(hero.creature, &model_name(hero), off),
+        );
+        Vec3::new(x, centre.y, z)
+    };
+    Some((point, Vec3::new(-facing.z, 0.0, facing.x)))
+}
+
+/// The command `ride`: riding, the hero gets off; else it goes to mount the horse `id`, or the
+/// nearest within 1,879, as a click on it sends it, where it may ride it; a line of what it does.
+pub fn ride(world: &mut World, id: Option<Entity>) -> Result<String, String> {
+    let mut heroes = world.query_filtered::<(Entity, &Transform, Option<&Seat>), With<Body>>();
+    let (me, at, seat) = heroes
+        .iter(world)
+        .next()
+        .map(|(me, at, seat)| (me, at.translation, seat.copied()))
+        .ok_or("the hero is not in the world yet")?;
+    if let Some(Seat::Riding { horse, .. }) = seat {
+        get_off(world, me, (true, true));
+        return Ok(format!("the hero gets off {horse}"));
+    }
+    let mut horses = world
+        .query_filtered::<(Entity, &Transform, &Horse, &Health), (Without<Dies>, Without<Ridden>)>(
+        );
+    let (horse, class) = horses
+        .iter(world)
+        .filter(|(entity, .., health)| health.current > 0 && id.is_none_or(|id| id == *entity))
+        .map(|(entity, t, horse, _)| (entity, horse.class, (t.translation - at).xz().length()))
+        .filter(|&(.., distance)| distance <= horses::MOUNTS_FROM)
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(entity, class, _)| (entity, class))
+        .ok_or("no horse within 1,879")?;
+    let hero = world.get_resource::<Hero>().ok_or("no hero")?;
+    let (kind, riding) = rider(hero, world.get_resource::<crate::arts::HeroArts>());
+    let row = world
+        .get_resource::<Npcs>()
+        .map(|npcs| npcs.horse_row(class))
+        .unwrap_or_default();
+    if !horses::rides(kind, riding, &row) {
+        let play = refusal(world.get_resource::<crate::sfx::Sfx>(), kind, me);
+        if let Some(play) = play {
+            world.write_message(play);
+        }
+        return Err(format!(
+            "the hero may not ride {horse}: it needs riding {}",
+            row.riding
+        ));
+    }
+    let (point, heading) = place(world, horse, false).ok_or("the horse has no place yet")?;
+    if let Some(mut body) = world.get_mut::<Body>(me) {
+        body.send_onto(point, None);
+    }
+    world.entity_mut(me).insert(Seat::Approaching {
+        horse,
+        point,
+        heading,
+    });
+    Ok(format!("the hero goes to mount {horse} of class {class}"))
+}
+
+/// Whether the hero rides its own horse, which a save keeps (#3743).
+pub fn rides_own(world: &mut World) -> bool {
+    let own = world.get_resource::<Owned>().and_then(|owned| owned.0);
+    let mut seats = world.query_filtered::<&Seat, With<Body>>();
+    let ridden = seats.iter(world).next().and_then(Seat::ridden);
+    own.is_some() && ridden == own
+}
+
+/// Seats the hero `me` on its own horse `horse` again at once, as a loaded save that rode puts it
+/// back on its horse (#3743; docs/re/saves.md, "What a load puts back"): the horse brought under
+/// the hero and held for it, its mount over, which [`mount`] ends at the next frame.
+pub fn seat_again(world: &mut World, me: Entity, horse: Entity) {
+    let Some(at) = world.get::<Transform>(me).copied() else {
+        return;
+    };
+    if let Some(mut transform) = world.get_mut::<Transform>(horse) {
+        transform.translation = at.translation;
+        transform.rotation = at.rotation;
+    }
+    hold(world, horse, me);
+    if let Ok(mut entity) = world.get_entity_mut(me) {
+        entity.insert(Seat::Mounting { horse, left: 0.0 });
+    }
+    info!("riding: the hero rides {horse} again");
+}
+
+/// Holds the horse `horse` for its rider `me`: its walk ended, its place in the way kept aside.
+fn hold(world: &mut World, horse: Entity, me: Entity) {
+    let Ok(mut entity) = world.get_entity_mut(horse) else {
+        return;
+    };
+    let way = entity.take::<InTheWay>();
+    entity.remove::<Walk>().insert(Ridden { rider: me, way });
+}
+
+/// The global place of the bone `wanted` among the descendants of `root`.
+fn bone_of(world: &World, root: Entity, wanted: &str) -> Option<Vec3> {
+    let mut queue = vec![root];
+    while let Some(entity) = queue.pop() {
+        if world
+            .get::<Name>(entity)
+            .is_some_and(|name| name.as_str() == wanted)
+        {
+            return world
+                .get::<GlobalTransform>(entity)
+                .map(GlobalTransform::translation);
+        }
+        if let Some(children) = world.get::<Children>(entity) {
+            queue.extend(children.iter());
+        }
+    }
+    None
+}
+
+/// The hero's model's name as the original's file: `0661-seraphim.glb` is `seraphim.grn`.
+fn model_name(hero: &Hero) -> String {
+    grn_name(&hero.model)
+}
+
+/// The original's file name of the converted model `model`, its `.grn` (`opensacred_rules::horses::place_by`).
+pub(crate) fn grn_name(model: &str) -> String {
+    let file = model.rsplit('/').next().unwrap_or(model);
+    let name = file.split_once('-').map_or(file, |(_, name)| name);
+    name.replace(".glb", ".grn")
+}
+
+/// Seats the rider on its horse's bone (`0x555300(18)`: Granny's `AttachSequence` of its `Bip01`
+/// to the horse's `horse_bone`): its model's root (`__Root`), which its clips set at every frame,
+/// shifted after them by where its `Bip01` stood from the horse's bone, the shift kept and
+/// bettered from frame to frame.
+fn seat(
+    mut heroes: Query<(Entity, &mut Seat)>,
+    children: Query<&Children>,
+    parents: Query<&ChildOf>,
+    names: Query<&Name>,
+    globals: Query<&GlobalTransform>,
+    mut transforms: Query<&mut Transform>,
+) {
+    for (me, mut seat) in &mut heroes {
+        let Seat::Riding { horse, offset, .. } = &mut *seat else {
+            continue;
+        };
+        let named = |root: Entity, wanted: &str| {
+            children
+                .iter_descendants(root)
+                .find(|&e| names.get(e).is_ok_and(|name| name.as_str() == wanted))
+        };
+        let Some(root) = named(me, MODEL_ROOT) else {
+            continue;
+        };
+        let space = parents
+            .get(root)
+            .ok()
+            .and_then(|parent| globals.get(parent.parent()).ok())
+            .map(|parent| parent.affine().inverse());
+        if let (Some(saddle), Some(pelvis), Some(space)) = (
+            named(*horse, horses::HORSE_BONE).and_then(|e| globals.get(e).ok()),
+            named(me, horses::RIDER_BONE).and_then(|e| globals.get(e).ok()),
+            space,
+        ) {
+            *offset += space.transform_vector3(saddle.translation() - pelvis.translation());
+        }
+        if let Ok(mut transform) = transforms.get_mut(root) {
+            transform.translation += *offset;
+        }
+    }
+}
+
+/// The root node of the models' scenes, which their clips move (`__Root`).
+const MODEL_ROOT: &str = "__Root";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sector (0, 0) walkable whole.
+    fn open() -> crate::terrain::Heights {
+        use opensacred_data::world::{Cell, SIDE, Sector};
+        let cell = Cell {
+            tile: 0,
+            overlays: Vec::new(),
+            heights: [0; 4],
+            light: [255; 4],
+            heights2: [0; 4],
+            offsets: [0; 2],
+            flags: 0,
+            ground: 0x40,
+        };
+        let mut heights = crate::terrain::Heights::default();
+        heights.add(&Sector {
+            x: 0,
+            y: 0,
+            id: 0,
+            liquids: [0; 2],
+            cells: vec![cell; SIDE * SIDE],
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        });
+        heights
+    }
+
+    #[test]
+    fn a_horse_called_from_afar_is_put_behind_the_hero_and_walks_to_him() {
+        // docs/re/horses.md, "The horse's button, the call and the horse left alone"; docs/re/ai.md,
+        // "Put near the master": within 1,200 with a way it walks to his place and its roll,
+        // farther it is put at the ring's first point that serves and walks to his place, and
+        // with none it is put on his place.
+        let heights = open();
+        let middle =
+            f32::from(u16::try_from(opensacred_data::world::SIDE / 2).unwrap()) * crate::iso::CELL;
+        let hero = Transform::from_translation(Vec3::new(middle, 0.0, middle));
+        let here = hero.translation;
+        let about = Vec3::new(20.0, 0.0, 30.0);
+        let near = here + Vec3::new(900.0, 0.0, 0.0);
+        assert_eq!(
+            called((near, None), &hero, about, 1.0, &heights),
+            Called::Walks(here + about)
+        );
+        // From 1,500 off, at the zoom 2: 512 behind the hero, who heads along x.
+        let far = here + Vec3::new(1_500.0, 0.0, 0.0);
+        let Called::Put(put, then) = called((far, None), &hero, about, 2.0, &heights) else {
+            panic!("put");
+        };
+        assert!((put - (here - Vec3::X * 512.0)).length() < 1e-2, "{put}");
+        assert_eq!(then, Some(here));
+        // Where no point near him may be stood on, on his place, walking nowhere.
+        assert_eq!(
+            called(
+                (far, None),
+                &hero,
+                about,
+                1.0,
+                &crate::terrain::Heights::default()
+            ),
+            Called::Put(here, None)
+        );
+    }
+
+    #[test]
+    fn a_strike_turns_the_horse_off_its_target_to_the_riders_hand() {
+        use opensacred_rules::horses::MountTurn;
+        let yaw = |facing: Quat| facing.to_euler(EulerRot::YXZ).0;
+        // A target down the screen to its right, at +x: the Dark Elf's horse heads 45°
+        // anticlockwise of it on the screen, the Vampiress's 45° clockwise, a shot's 85°
+        // clockwise, a cast's straight (seen, #4045).
+        let at = Vec3::X;
+        let facing = |turn, rider| mount_facing(at, turn, (rider, 551)).map(yaw);
+        let near = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-5);
+        assert!(near(facing(MountTurn::Strike, 4), 0.79));
+        assert!(near(facing(MountTurn::Strike, 6), -0.79));
+        assert!(near(facing(MountTurn::Shot, 5), -1.479));
+        assert!(near(facing(MountTurn::Straight, 3), 0.0));
+        // A line of no length leaves the pair as it faced.
+        assert!(mount_facing(Vec3::ZERO, MountTurn::Strike, (4, 551)).is_none());
+    }
+
+    #[test]
+    fn a_rider_loses_the_seraphims_bolts_and_one_on_foot_keeps_them() {
+        use opensacred_rules::arts::{BFG, RAILGUN};
+        use opensacred_rules::fight::Effect;
+        let mut app = App::new();
+        app.add_systems(Update, unbolt);
+        let bolts = || {
+            let mut effects = crate::effects::Effects::default();
+            effects.add(Effect::new(BFG, 1.0), 60.0);
+            effects.add(Effect::new(RAILGUN, 1.0), 60.0);
+            effects.add(Effect::new(1, 0.5), 60.0);
+            effects
+        };
+        let horse = app.world_mut().spawn_empty().id();
+        let rider = app
+            .world_mut()
+            .spawn((
+                Seat::Riding {
+                    horse,
+                    speeds: [70.0, 140.0],
+                    offset: Vec3::ZERO,
+                },
+                bolts(),
+            ))
+            .id();
+        let mounting = app
+            .world_mut()
+            .spawn((Seat::Mounting { horse, left: 0.5 }, bolts()))
+            .id();
+        app.update();
+        let effects = app.world().get::<crate::effects::Effects>(rider).unwrap();
+        assert!(!effects.holds(BFG) && !effects.holds(RAILGUN) && effects.holds(1));
+        let effects = app
+            .world()
+            .get::<crate::effects::Effects>(mounting)
+            .unwrap();
+        assert!(effects.holds(BFG) && effects.holds(RAILGUN));
+    }
+    use crate::tooltip::{Line, Piece};
+
+    /// The texts of a line, its images left out.
+    fn text(line: &Line) -> String {
+        line.0
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Text(text, _) => Some(text.as_str()),
+                Piece::Image(..) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_horse_let_go_throws_its_bridle_down_whatever_the_hero_wears() {
+        use opensacred_rules::drops::{Dropped, Kind};
+        let item = |item| Dropped {
+            kind: Kind::Armour,
+            item,
+            level: 1,
+            key: 16,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let let_go = |helmet: bool| {
+            let mut world = World::new();
+            let mut pack = crate::pickup::Pack::default();
+            if helmet {
+                pack.worn[0] = Some((1, item(2088)));
+            }
+            world.insert_resource(pack);
+            let old = world
+                .spawn((GlobalTransform::default(), OwnHorse, Bridle(item(3197))))
+                .id();
+            world.insert_resource(Owned(Some(old)));
+            let new = world.spawn(Transform::default()).id();
+            own(&mut world, new);
+            assert!(world.get::<OwnHorse>(old).is_none());
+            assert!(world.get::<OwnHorse>(new).is_some());
+            world.get::<Bridle>(old).is_some()
+        };
+        // Helmeted or bareheaded, the bridle goes off the horse let go (docs/decisions/horses.md,
+        // "The old horse's bridle thrown by its own slot").
+        assert!(!let_go(true));
+        assert!(!let_go(false));
+    }
+
+    #[test]
+    fn a_horse_felled_under_its_rider_dies_with_no_killer() {
+        let mut world = World::new();
+        let horse = world
+            .spawn(Health {
+                current: 40,
+                most: 300,
+                level: 5,
+            })
+            .id();
+        fell(&mut world, horse);
+        let dies = world.get::<Dies>(horse).unwrap();
+        // No kill to count, its region's nor the scripts' (#2829), and no drops.
+        assert!(!dies.killed && dies.by_creature && !dies.by_follower);
+        assert_eq!(world.get::<Health>(horse).unwrap().current, 0);
+    }
+
+    #[test]
+    fn a_rider_put_elsewhere_by_a_teleport_gets_off_there_and_leaves_its_horse() {
+        let mut world = World::new();
+        world.init_resource::<Owned>();
+        let stable = Vec3::new(100.0, 0.0, 100.0);
+        let horse = world
+            .spawn((
+                Transform::from_translation(stable),
+                Horse { class: 1 },
+                Steered::default(),
+            ))
+            .id();
+        let me = world
+            .spawn((
+                Transform::from_translation(stable),
+                Body::standing(),
+                Seat::Riding {
+                    horse,
+                    speeds: [200.0, 400.0],
+                    offset: Vec3::ZERO,
+                },
+            ))
+            .id();
+        world.entity_mut(horse).insert(Ridden::by(me, None));
+        // Riding about, the horse goes under it.
+        world
+            .entity_mut(me)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = Vec3::new(120.0, 0.0, 100.0);
+        world.run_system_cached(carry).unwrap();
+        world.flush();
+        assert_eq!(
+            world.get::<Transform>(horse).unwrap().translation,
+            Vec3::new(120.0, 0.0, 100.0)
+        );
+        // A script's `Teleport` puts it far away: it gets off there, the horse left behind.
+        let far = Vec3::new(5_000.0, 0.0, 3_000.0);
+        let mut hero = world.entity_mut(me);
+        let mut transform = *hero.get::<Transform>().unwrap();
+        hero.get_mut::<Body>()
+            .unwrap()
+            .put(&mut transform, far, hero::Arrival::On(Some(0)));
+        hero.insert(transform);
+        world.run_system_cached(carry).unwrap();
+        world.flush();
+        assert!(world.get::<Seat>(me).is_none());
+        assert_eq!(
+            world.get::<Transform>(me).unwrap().translation.xz(),
+            far.xz()
+        );
+        assert_eq!(
+            world.get::<Transform>(horse).unwrap().translation,
+            Vec3::new(120.0, 0.0, 100.0)
+        );
+        assert!(world.get::<Ridden>(horse).is_none());
+        assert!(world.get::<Body>(me).unwrap().landing());
+    }
+
+    #[test]
+    fn a_trampling_horses_description_tells_the_seconds_and_the_damage_left() {
+        let row = horses::Row {
+            pace: 140,
+            most: 10,
+            damage: 20,
+            bonus: [0, 0],
+            regeneration: 30,
+            riding: 0,
+        };
+        let prices = horses::Prices::default();
+        let described = |running| Described {
+            horse: (1, 1),
+            data: (&row, &prices, crate::trample::OVERRIDE_TIME),
+            hero: (1, 0, [0.0; 4]),
+            running,
+        };
+        // Standing, the one format (`0x95692C`).
+        let still = description(None, &described(None));
+        assert!(!text(&still[4]).contains('('));
+        assert!(!text(&still[5]).contains('('));
+        // Trampling, the other (`0x956A24`): the seconds left rounded, the damage left whole.
+        let running = description(None, &described(Some((3.6, 7.0))));
+        assert!(
+            text(&running[4]).ends_with("s (4s)"),
+            "{}",
+            text(&running[4])
+        );
+        assert!(text(&running[5]).ends_with(" (7)"), "{}", text(&running[5]));
+        let ending = description(None, &described(Some((0.4, 0.0))));
+        assert!(text(&ending[4]).ends_with("s (0s)"), "{}", text(&ending[4]));
+    }
+}

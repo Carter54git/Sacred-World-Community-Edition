@@ -1,0 +1,750 @@
+//! The NPCs' tables read from the assets and the scripts ([`Npcs::read`]), and what they answer: an
+//! item's model and hand, a creature type's flags and speeds, the levels of a place's records
+//! ([`Npcs::level`], [`Npcs::script_level`]), and what the hero holds ([`Npcs::hero_gear`],
+//! [`Npcs::hero_holds`]).
+
+use super::*;
+
+impl Npcs {
+    /// Whether the item `item` put in a left hand goes into an empty right hand where its model
+    /// lacks the left hand's socket ([`moves_right`]).
+    pub(crate) fn moves_right(&self, item: u32) -> bool {
+        self.gear
+            .get(&item)
+            .is_some_and(|gear| moves_right(gear.kind))
+    }
+
+    /// How a holder of the creature type `creature` (none for a hero) holds the item `item` in
+    /// its right hand ([`right_bone`]).
+    pub(super) fn right_bone(&self, item: u32, creature: Option<u32>) -> Option<RightBone> {
+        let gear = self.gear.get(&item);
+        right_bone(
+            item,
+            gear.map(|gear| gear.category),
+            gear.is_some_and(|gear| gear.ogre),
+            creature,
+        )
+    }
+
+    /// The model of the item `item`'s type.
+    pub(crate) fn model_of(&self, item: u32) -> Option<&str> {
+        self.gear.get(&item)?.model.as_deref()
+    }
+
+    /// Whether the model of `npc` has a clip of the slot `slot`.
+    pub(crate) fn has_slot(&self, npc: &Npc, slot: u16) -> bool {
+        self.slots
+            .get(&npc.model)
+            .is_some_and(|slots| slots.slot(slot).is_some())
+    }
+
+    /// The `Creature.pak` flags of the type `creature` (`+6`, `0x43AD80`), 0 for a type without
+    /// a model: the ghosts' `0x20` (`opensacred_rules::undead::GHOST_FLAG`).
+    pub(crate) fn table_flags(&self, creature: u32) -> u8 {
+        self.types.get(&creature).map_or(0, |kind| kind.flags)
+    }
+
+    /// Whether the type `creature` is a big one, its `Creature.pak` flags' bit `0x02`
+    /// (`0x426CB0`), which a kick knocks back less often (`opensacred_rules::arts::knockback_chance`).
+    pub(crate) fn big(&self, creature: u32) -> bool {
+        self.table_flags(creature) & BIG != 0
+    }
+
+    /// The `Creature.pak` walk and run speeds of the type `creature` (`+0x26`, `+0x28`).
+    pub(crate) fn speeds_of(&self, creature: u32) -> [u16; 2] {
+        self.makers
+            .speeds
+            .get(&creature)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The horse data's row of the class `class` (#2299).
+    pub(crate) fn horse_row(&self, class: u8) -> opensacred_rules::horses::Row {
+        opensacred_rules::horses::Row::of(&self.horses, class)
+    }
+
+    /// The level that a script's `CreateObj` makes an item at the place `at` at for the hero of
+    /// level `hero`, by the levels of the sector there (`opensacred_rules::fight::Rules::
+    /// script_level`, #1125).
+    pub(crate) fn script_level(&self, hero: u32, at: Vec3) -> u32 {
+        self.fight
+            .script_level(hero, self.values.get(&sector_of(at)))
+    }
+
+    /// The level that a quest's reward makes its item at for the hero of level `hero` standing at
+    /// `at`, by the levels of the sector there (`opensacred_rules::fight::Rules::reward_level`,
+    /// #2872).
+    pub(crate) fn reward_level(
+        &self,
+        hero: u32,
+        at: Vec3,
+        dice: &mut impl opensacred_rules::spawning::Dice,
+    ) -> u32 {
+        self.fight
+            .reward_level(hero, self.values.get(&sector_of(at)), dice)
+    }
+
+    /// The levels of the sector at the place `at`, none for a sector without them, and the fight's
+    /// rules that raise them by the difficulty, by which a container there holds its items' levels
+    /// (`opensacred_rules::fight::Rules::contained_level`, #2858).
+    pub(crate) fn levels_at(&self, at: Vec3) -> (Option<&spawning::SpawnValues>, &fight::Rules) {
+        (self.values.get(&sector_of(at)), &self.fight)
+    }
+
+    /// The level that a container's gold is made for, for the hero of level `hero` standing at
+    /// `at` (`opensacred_rules::fight::Rules::gold_level`, #2858).
+    pub(crate) fn gold_level(&self, hero: u32, at: Vec3) -> u32 {
+        self.fight.gold_level(hero, self.values.get(&sector_of(at)))
+    }
+
+    /// The level of a horse that a trader's stock makes again at the place `at` for the hero of
+    /// level `hero`, of the roll `roll` (`opensacred_rules::fight::Rules::restock_level`,
+    /// #2320).
+    pub(crate) fn restock_level(&self, hero: u32, at: Vec3, roll: u32) -> u32 {
+        self.fight
+            .restock_level(hero, self.values.get(&sector_of(at)), roll)
+    }
+
+    /// The level of the sector `sector`, by which the hero's remark at an area's border weighs
+    /// it (`0x622D70`): the mean of its `SpawnValues`' lowest and highest, 0 without them.
+    pub fn level(&self, sector: (u32, u32)) -> u32 {
+        self.values
+            .get(&sector)
+            .map_or(0, |values| (values.lowest + values.highest) / 2)
+    }
+
+    /// Reads the records of the scripts that ran, `tree` (`scripts::run`), the places that the
+    /// tree's load knows, `loaded` (`scripts::Started::loaded_places`), under those that the
+    /// records define, and the tables, and what of them the hero's template's items `worn` are
+    /// ([`Self::hero_holds`]), for the game of the seed `game`.
+    pub fn read(
+        shared: &sectors::Shared,
+        (tree, loaded): (&Tree, &quests::Positions),
+        worn: &[u32],
+        (difficulty, game): (opensacred_rules::drops::Difficulty, crate::seed::Game),
+    ) -> Result<Self> {
+        let assets = &shared.assets;
+        let tables = &shared.tables;
+        let items: HashMap<u32, &Item> = tables.items()?.iter().map(|i| (i.slot, i)).collect();
+        let mut creatures: Vec<Creature> = tables.creatures()?.to_vec();
+        // The waters' crab, which no record describes, made as the original makes a type without
+        // one (#664; docs/re/spawning.md, "A type without a record").
+        for id in std::iter::once(spawning::CRAB).chain(spawning::FISH) {
+            if !creatures.iter().any(|c| c.id == id) {
+                creatures.push(opensacred_rules::fight::recordless(id));
+            }
+        }
+        let shadowless: HashSet<u32> = creatures
+            .iter()
+            .filter(|c| c.flags & NO_SHADOW != 0)
+            .map(|c| c.id)
+            .collect();
+        let record_flags: HashMap<u32, u8> = creatures.iter().map(|c| (c.id, c.flags)).collect();
+        // Each creature's walk and run speeds (`+0x26`, `+0x28`, the models' units a second).
+        let speeds: HashMap<u32, [u16; 2]> = creatures.iter().map(|c| (c.id, c.speed)).collect();
+        let classes: HashMap<u32, u8> = creatures.iter().map(|c| (c.id, c.class)).collect();
+        let bases: HashMap<u32, fight::Base> = creatures
+            .iter()
+            .map(|c| (c.id, fight::Base::of(c)))
+            .collect();
+        // The balance, from which the fills' factors and the health's (none where it is lacking).
+        let balance = tables.balance().ok();
+        // The templates of the items' values (`wpmod.bin`), none where they cannot be read.
+        let modifiers: Vec<opensacred_data::tables::WeaponModifier> = files::read_to_string(
+            assets
+                .join("tables")
+                .join(opensacred_data::tables::WEAPON_MODIFIERS),
+        )
+        .ok()
+        .and_then(|text| ron::from_str(&text).ok())
+        .unwrap_or_default();
+        let weapons = tables.weapons()?;
+        // A weapon's kind, by its type, which is its item's slot (docs/02 §6.2).
+        let kinds: HashMap<u32, u8> = weapons.iter().map(|w| (w.id, w.bytes_1c[2])).collect();
+        let models = model_files(assets)?;
+        let textures = texture_files(assets)?;
+        let switches: Vec<Vec<[u32; 2]>> = files::read_to_string(
+            assets
+                .join("tables")
+                .join(opensacred_data::tables::ARMOUR_SWITCHES),
+        )
+        .ok()
+        .and_then(|text| ron::from_str(&text).ok())
+        .unwrap_or_default();
+        let makers = Makers {
+            assets: assets.clone(),
+            switches,
+            items: items
+                .iter()
+                .map(|(&slot, &item)| (slot, item.clone()))
+                .collect(),
+            kinds: kinds.clone(),
+            parents: weapons.iter().map(|w| (w.id, w.parent)).collect(),
+            models: models.clone(),
+            textures: textures.clone(),
+            speeds: speeds.clone(),
+            classes: classes.clone(),
+            bases: bases.clone(),
+            record_flags: record_flags.clone(),
+            shadowless: shadowless.clone(),
+        };
+        let records = start_records(tree);
+        // The dialogues' table as the tree's load fills it, before any record runs (#5478).
+        let (dialogues, mut icons) = dialogue_table(&records);
+        // The records of the sectors' and the regions' functions, which the start does not run,
+        // and those of the sectors' `Enter` functions, whose creatures step otherwise.
+        let in_sectors: HashSet<*const Record> = tree
+            .functions
+            .iter()
+            .filter(|f| of_sectors(&f.name))
+            .flat_map(|f| &f.records)
+            .map(std::ptr::from_ref)
+            .collect();
+        let enter: HashSet<*const Record> = tree
+            .functions
+            .iter()
+            .filter(|f| f.name.ends_with("Enter") && sector_function(&f.name).is_some())
+            .flat_map(|f| &f.records)
+            .map(std::ptr::from_ref)
+            .collect();
+        // The records of the regions' `Init`s, by their regions.
+        let regions: HashMap<*const Record, u16> = tree
+            .functions
+            .iter()
+            .filter_map(|f| Some((region_init(&f.name)?, f)))
+            .flat_map(|(region, f)| {
+                f.records
+                    .iter()
+                    .map(move |r| (std::ptr::from_ref(r), region))
+            })
+            .collect();
+        let mut places: Places = loaded
+            .places()
+            .map(|(name, place)| (name.to_owned(), place))
+            .collect();
+        places.extend(positions(records.iter().copied()));
+        let targets = goto_targets(&records);
+        // The NPCs' models' clips by their slots, each model read once.
+        let mut model_slots: HashMap<String, motions::Slots> = HashMap::new();
+        let mut placements = Vec::new();
+        // The placement that each record made, by the record.
+        let mut made: HashMap<*const Record, usize> = HashMap::new();
+        for record in records
+            .iter()
+            .filter(|r| r.kind == CREATE_NPC || r.kind == CREATE_OBJ)
+        {
+            let Body::Operands(ops) = &record.body else {
+                continue;
+            };
+            let origin = Origin {
+                enter: enter.contains(&std::ptr::from_ref(*record)),
+                started: !in_sectors.contains(&std::ptr::from_ref(*record)),
+                region: regions.get(&std::ptr::from_ref(*record)).copied(),
+            };
+            if let Some(placement) =
+                makers.placement(record, ops, origin, (&places, &targets), &mut model_slots)?
+            {
+                placements.push(placement);
+                made.insert(std::ptr::from_ref(*record), placements.len() - 1);
+            }
+        }
+        let equips = set_states(&records, &made, &mut placements, &dialogues);
+        makers.equip(equips, &mut placements, &mut model_slots)?;
+        // The start's objects outside the 3 × 3 about its `StartPosition`, the sectors that no
+        // `Enter` has marked yet (`+0x30` bit `0x800`): its effects of the types off the
+        // persistent list there end at once (#3049). Its chests, barrels and the like there, which
+        // its `CreateObj`s keep in the interpreter's list `+0x364` for their sectors' `Enter` to
+        // make each time (`0x486AA7`, #2292), are placed as any other, the emptied ones by their
+        // placements (#1380; docs/re/fight.md, "The containers that an `Enter` makes again").
+        if let Some(((x, y), _)) = start_position(tree) {
+            let side = u32::try_from(SIDE).unwrap_or(64);
+            let start = (x / side, y / side);
+            for placement in placements.iter_mut().filter(|p| p.object && p.started) {
+                let kind = placement.creature.0;
+                let effect = items.get(&kind).is_some_and(|item| category(item) == FX);
+                placement.ended = opensacred_rules::particles::ends_at_start(
+                    start,
+                    placement.cell,
+                    effect.then_some(kind),
+                );
+                if placement.ended {
+                    bevy::log::debug!(
+                        "npcs: the start's effect {kind} at {:?} ends at once, its sector not \
+                         marked",
+                        placement.cell
+                    );
+                }
+            }
+        }
+        // What each creature type that has a model is made of, and what each type that the
+        // sectors' fills make is placed as ([`template`]).
+        let types: HashMap<u32, Kind> = creatures
+            .iter()
+            .filter_map(|creature| {
+                let item = items.get(&creature.id)?;
+                let model = models.get(&item.name.to_ascii_uppercase())?;
+                Some((
+                    creature.id,
+                    Kind {
+                        model: model.clone(),
+                        texture: match item.words_08[0] {
+                            0 => None,
+                            number => textures.get(&number).cloned(),
+                        },
+                        size: arrows::size(item.words_14[0]),
+                        speed: speeds
+                            .get(&creature.id)
+                            .copied()
+                            .unwrap_or_default()
+                            .map(f32::from),
+                        class: creature.class,
+                        base: bases.get(&creature.id).copied().unwrap_or_default(),
+                        flags: creature.flags,
+                        casts: !shadowless.contains(&creature.id),
+                        woman: item.name.contains(WOMAN),
+                    },
+                ))
+            })
+            .collect();
+        let Sectors { values, fills } = sectors(tree);
+        let mut templates: HashMap<u32, Placement> = HashMap::new();
+        // The fills' types, and the waters' crabs and fish (`spawning::swimmers`).
+        let swimmers = std::iter::once(spawning::CRAB).chain(spawning::FISH);
+        for creature in fills
+            .values()
+            .flatten()
+            .flat_map(spawning::types)
+            .chain(swimmers)
+        {
+            if templates.contains_key(&creature) {
+                continue;
+            }
+            let Some(kind) = types.get(&creature) else {
+                continue;
+            };
+            if !model_slots.contains_key(&kind.model) {
+                let slots = motions::Slots::read(&assets.join(&kind.model))?;
+                model_slots.insert(kind.model.clone(), slots);
+            }
+            templates.insert(
+                creature,
+                template(creature, kind, &model_slots[&kind.model]),
+            );
+        }
+        // The scripts' pools, which `wea.bin`'s lists replace (#2651).
+        let groups: Option<Vec<Vec<u32>>> = files::read_to_string(
+            assets
+                .join("tables")
+                .join(opensacred_data::tables::WEAPON_GROUPS),
+        )
+        .ok()
+        .and_then(|text| ron::from_str(&text).ok());
+        let pools = with_groups(pools(&records), groups.as_deref());
+        // The pools' items, the weapons that an archer takes to melee and back (#396), the
+        // hero's (#486), and every type of a `Weapon.pak` record: the bows and the weapons of
+        // kind 1 that a crossbow its holder cannot shoot becomes (#1217), and whatever weapon,
+        // shield or piece the hero picks up and puts into its hands or on (#1416).
+        let mut gear = gear_table(
+            &items,
+            weapons,
+            &kinds,
+            (&models, &textures),
+            pools
+                .values()
+                .flatten()
+                .chain(&opensacred_rules::minds::SWITCHED)
+                .chain(worn)
+                .chain(weapons.iter().map(|w| &w.id)),
+        );
+        for name in tables.type_names()? {
+            if name.name.contains(OGRE)
+                && let Some(gear) = gear.get_mut(&name.kind)
+            {
+                gear.ogre = true;
+            }
+        }
+        let side = u32::try_from(SIDE)?;
+        let mut by_sector: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (index, placement) in placements.iter().enumerate().filter(|(_, p)| !p.ended) {
+            let (x, y) = placement.cell;
+            by_sector
+                .entry((x / side, y / side))
+                .or_default()
+                .push(index);
+        }
+        let states = trigger_states(&records);
+        let locked: HashSet<String> = states
+            .iter()
+            .filter(|(_, (_, locked))| *locked)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let opened: HashSet<String> = states
+            .iter()
+            .filter(|(_, (open, _))| *open)
+            .map(|(name, _)| name.clone())
+            .collect();
+        // The objects' names and their triggers, the last object of a name's (`0x485C10`
+        // destroys the older object of a name made again).
+        let named: HashMap<String, String> = records
+            .iter()
+            .filter(|r| r.kind == CREATE_OBJ)
+            .filter_map(|r| match &r.body {
+                Body::Operands(ops) => {
+                    let trigger = ops.iter().find_map(|o| match (o.tag, &o.value) {
+                        (TRIGGER, Value::Str(name)) => Some(name.to_ascii_lowercase()),
+                        _ => None,
+                    })?;
+                    Some((name_of(ops)?, trigger))
+                }
+                _ => None,
+            })
+            .collect();
+        reicon(&dialogues, &mut icons, set_icons(records.iter().copied()));
+        let mut closed: HashMap<(u32, u32), Vec<(String, Spot)>> = HashMap::new();
+        let mut triggers: HashMap<String, Vec<Spot>> = HashMap::new();
+        for (name, (x, y, floor)) in trigger_cells(&records) {
+            triggers
+                .entry(name.clone())
+                .or_default()
+                .push((x, y, floor));
+            if let (Ok(cx), Ok(cy)) = (u32::try_from(x), u32::try_from(y)) {
+                closed
+                    .entry((cx / side, cy / side))
+                    .or_default()
+                    .push((name, (x, y, floor)));
+            }
+        }
+        Ok(Self {
+            placements,
+            by_sector,
+            closed,
+            triggers,
+            opened,
+            marked: HashSet::new(),
+            locked,
+            named,
+            makers,
+            horses: balance
+                .iter()
+                .flat_map(|balance| balance.tail_4.iter().map(|row| (row.key, row.words)))
+                .collect(),
+            places,
+            pending: Vec::new(),
+            played: HashSet::new(),
+            near: HashMap::new(),
+            records: Vec::new(),
+            taken: HashSet::new(),
+            removed: HashSet::new(),
+            emptied: HashSet::new(),
+            laid: HashMap::new(),
+            dialogues,
+            icons,
+            region_talks: region_talks(&records),
+            values,
+            fills,
+            templates,
+            types,
+            classes,
+            factors: factors(balance),
+            respawns: respawns(balance),
+            fight: fight::Rules::at(balance, difficulty),
+            items: fight::Templates::new(&modifiers, weapons).with_balance(balance),
+            rules: rules(tree),
+            pools,
+            gear,
+            slots: model_slots,
+            hits: hit_fractions(tables),
+            points: hit_points(tables),
+            instruments: INSTRUMENTS
+                .iter()
+                .map(|&(slot, _)| {
+                    let item = items.get(&slot)?;
+                    let model = models.get(&item.name.to_ascii_uppercase())?.clone();
+                    let texture = match item.words_08[0] {
+                        0 => None,
+                        number => textures.get(&number).cloned(),
+                    };
+                    Some((model, texture))
+                })
+                .collect(),
+            arrows: ARROWS
+                .into_iter()
+                .filter_map(|kind| {
+                    let item = items.get(&kind)?;
+                    let model = models.get(&item.name.to_ascii_uppercase())?.clone();
+                    let texture = match item.words_08[0] {
+                        0 => None,
+                        number => textures.get(&number).cloned(),
+                    };
+                    Some((kind, (model, texture, arrows::size(item.words_14[0]))))
+                })
+                .collect(),
+            spawned: HashSet::new(),
+            last_enter: None,
+            kept: Kept::default(),
+            queues: HashMap::new(),
+            left: HashMap::new(),
+            entered: HashMap::new(),
+            waters: Vec::new(),
+            drawn: HashSet::new(),
+            riding: 0,
+            game,
+        })
+    }
+
+    /// What the hero holds and wears of `worn`, its template's items, as its values take them
+    /// (`0x5796A0`): a weapon and a shield by the hands its items go in, as an NPC's ([`hands`],
+    /// `0x546F80`, `0x54A660`), and the values of every item's record, held or worn
+    /// (`fight::ItemValues::of_record`; #486), but those whose values do not count
+    /// ([`Gear::counts`], #490).
+    pub fn hero_holds(&self, worn: &[Worn]) -> fight::Holds {
+        self.hero_holds_valued(worn, &[])
+    }
+
+    /// Whether an item of the type `item` in a hand lays an art's streak (`weapon_streaks`): a
+    /// weapon or a cannon whose values count, not a cosmetic item (`0x426550`,
+    /// `opensacred_rules::particles::streaks_on`).
+    pub(crate) fn streaked(&self, item: u32) -> bool {
+        self.gear.get(&item).is_some_and(|gear| {
+            gear.counts && opensacred_rules::particles::streaks_on(gear.category)
+        })
+    }
+
+    /// How a creature holds an item of the type `item` (`opensacred_rules::equipment::grip`): a
+    /// weapon by its kind and its record's parent, else its own type; a shield in the left hand
+    /// alone; none for another item.
+    pub(crate) fn grip(&self, item: u32) -> Option<equipment::Grip> {
+        let gear = self.gear.get(&item)?;
+        let root = if gear.parent == 0 { item } else { gear.parent };
+        match gear.category {
+            WEAPON => Some(equipment::grip(gear.kind.unwrap_or(0), root)),
+            SHIELD => Some(equipment::Grip::default()),
+            _ => None,
+        }
+    }
+
+    /// Whether a hireling of `arms` takes an item of the type `item` from the cursor through its
+    /// portrait (`0x6D6B90`): a shield, or a weapon whose kind's first attack's slot its model
+    /// has (`0x956F80`: 79 + 5 · kind for the kinds 0 to 12, 241 for 13, 139 for 14;
+    /// `0x4117B0`).
+    pub(crate) fn takes_through_portrait(&self, arms: &Arms, item: u32) -> bool {
+        let Some(gear) = self.gear.get(&item) else {
+            return false;
+        };
+        match gear.category {
+            SHIELD => true,
+            WEAPON => {
+                let slot = match gear.kind.unwrap_or(0) {
+                    kind @ 0..=12 => 79 + 5 * u16::from(kind),
+                    13 => 241,
+                    14 => 139,
+                    _ => return false,
+                };
+                self.slots
+                    .get(&arms.model)
+                    .is_some_and(|slots| slots.slot(slot).is_some())
+            }
+            _ => false,
+        }
+    }
+
+    /// As [`Self::hero_holds`], the item at each place of `worn` that `valued` gives values of
+    /// taking those in place of its record's: an item that the item maker made, put into a weapon
+    /// set (#1349).
+    pub fn hero_holds_valued(
+        &self,
+        worn: &[Worn],
+        valued: &[Option<fight::ItemValues>],
+    ) -> fight::Holds {
+        let holding = self.hero_holding(worn);
+        let class = class_of(&holding);
+        let values = |index: usize, worn: &Worn| fight::ItemValues {
+            class: self.gear.get(&worn.item).map_or(0, |gear| gear.category),
+            scale: self.items.scale(worn.item),
+            ..valued
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| fight::ItemValues::of_record(&worn.words))
+        };
+        let in_hands: Vec<(InHand, Option<fight::ItemValues>)> = holding
+            .iter()
+            .map(|&held| {
+                let found = worn
+                    .iter()
+                    .enumerate()
+                    .find(|(_, worn)| worn.item == held.item);
+                (held, found.map(|(index, worn)| values(index, worn)))
+            })
+            .collect();
+        fight::Holds {
+            weapon: class != 0 || holding.iter().any(|held| held.hand == Hand::Right),
+            shield: holding
+                .iter()
+                .any(|held| held.hand == Hand::Left && held.category == SHIELD),
+            ranged: ranged_of(&holding),
+            gun: holds_kind(&holding, &GUNS),
+            items: worn
+                .iter()
+                .enumerate()
+                .filter(|(_, worn)| self.gear.get(&worn.item).is_none_or(|gear| gear.counts))
+                .map(|(index, worn)| values(index, worn))
+                .collect(),
+            hands: hands_of(&in_hands),
+            wielded: wielded_of(&in_hands),
+            sets: Default::default(),
+            // On foot as it starts; `equipment::refit` seats it.
+            mounted: false,
+            class,
+            two: two_weapons_of(&holding, class),
+            // Worked out of their values; `equipment::refit` gives the worn items' (#3080).
+            levels: Vec::new(),
+            // The right button's, which `effects::refit_hero` sets.
+            art: None,
+        }
+    }
+
+    /// The items of `worn` that go in the hero's hands: those of a weapon set's halves, each in its
+    /// half's hand, the half 0 the left and the half 1 the right (`0x6E1690`, #3964), so that a
+    /// great axe or a hammer of the kind 3 goes in the left as a bow does; else its template's, as
+    /// an NPC's go ([`hands`]).
+    pub(super) fn hero_holding(&self, worn: &[Worn]) -> Vec<InHand> {
+        let halves = in_halves(worn, &self.gear);
+        if !halves.is_empty() {
+            return halves;
+        }
+        InHand::of(worn.iter().filter_map(|worn| {
+            let gear = self.gear.get(&worn.item)?;
+            Some((worn.item, gear.category, gear.kind))
+        }))
+    }
+
+    /// The types of the items of `worn`, the hero's template's, in its left hand and its right:
+    /// the halves 0 and 1 of its first weapon set, as the templates keep them (docs/02 §9, #1347).
+    pub fn hero_hands(&self, worn: &[Worn]) -> [Option<u32>; 2] {
+        let holding = self.hero_holding(worn);
+        let in_hand = |hand| {
+            holding
+                .iter()
+                .find(|held| held.hand == hand)
+                .map(|held| held.item)
+        };
+        [in_hand(Hand::Left), in_hand(Hand::Right)]
+    }
+
+    /// The items of `worn`, the hero's template's, but those in its hands: what it wears while
+    /// its hands' items are put away (the Seraphim's 1018, `arsenal`).
+    pub fn hero_put_away(&self, worn: &[Worn]) -> Vec<Worn> {
+        let in_hands: Vec<u32> = self
+            .hero_holding(worn)
+            .iter()
+            .map(|held| held.item)
+            .collect();
+        worn.iter()
+            .filter(|worn| !in_hands.contains(&worn.item))
+            .cloned()
+            .collect()
+    }
+
+    /// What the hero holds of `worn`, its template's items, for its weapons' sounds
+    /// ([`Self::armed`]).
+    pub fn hero_armed(&self, worn: &[Worn]) -> crate::sfx::Armed {
+        self.armed(&self.hero_holding(worn))
+    }
+
+    /// The item of `worn`, its template's items, that the hero's hurled blades strike with
+    /// (`0x5038F0`): the one in its right hand, else the one in its left, and its size.
+    pub fn hero_blade(&self, worn: &[Worn]) -> Option<crate::making::Blade> {
+        let holding = self.hero_holding(worn);
+        let held = holding
+            .iter()
+            .find(|held| held.hand == Hand::Right)
+            .or_else(|| holding.iter().find(|held| held.hand == Hand::Left))?;
+        Some(crate::making::Blade {
+            right: held.hand == Hand::Right,
+            size: self.gear.get(&held.item)?.size,
+        })
+    }
+
+    /// What the items `holding` give for a striker's weapons' sounds: the class of what it holds
+    /// and the sound profile of the weapon in its right hand, else of the one in its left that is
+    /// no shield, none for bare hands.
+    pub(super) fn armed(&self, holding: &[InHand]) -> crate::sfx::Armed {
+        let weapon = holding
+            .iter()
+            .find(|held| held.hand == Hand::Right)
+            .or_else(|| {
+                holding
+                    .iter()
+                    .find(|held| held.hand == Hand::Left && held.category != SHIELD)
+            })
+            .map(|held| {
+                (
+                    held.item,
+                    self.gear.get(&held.item).map_or(0, |gear| gear.sound),
+                )
+            });
+        crate::sfx::Armed {
+            class: class_of(holding),
+            weapon: weapon.map(|(_, sound)| sound),
+            kind: weapon.map(|(kind, _)| kind),
+            // A gun in the right hand, which the shot's maker asks (`0x4DCB80`, #1963).
+            gun: holding.iter().any(|held| {
+                held.hand == Hand::Right
+                    && held.category == WEAPON
+                    && held.kind.is_some_and(|kind| GUNS.contains(&kind))
+            }),
+        }
+    }
+
+    /// The class of what the hero holds of `worn`, its template's items ([`class_of`]), by which
+    /// it picks its clips, and the models of those in its hands (#488) and of those it wears on
+    /// its skeleton (#1131).
+    pub fn hero_gear(&self, worn: &[Worn]) -> (u8, Vec<Held>) {
+        let holding = self.hero_holding(worn);
+        let mut held: Vec<Held> = holding
+            .iter()
+            .filter_map(|held| {
+                let gear = self.gear.get(&held.item)?;
+                Some(Held {
+                    item: held.item,
+                    model: gear.model.clone()?,
+                    texture: gear.texture.clone(),
+                    hand: held.hand,
+                    mount: Mount::held(held.category),
+                    slot: None,
+                })
+            })
+            .collect();
+        held.extend(worn_gear(&self.gear, worn, &holding));
+        (class_of(&holding), held)
+    }
+
+    /// The model, the texture and the size of the item of type `item` in a hand, if it has a
+    /// model (a thrown dagger's, #2575).
+    pub fn held_model(&self, item: u32) -> Option<(&str, Option<&str>, f32)> {
+        let gear = self.gear.get(&item)?;
+        Some((gear.model.as_deref()?, gear.texture.as_deref(), gear.size))
+    }
+
+    /// The model and texture of the arrows of type `kind`, relative to the asset directory, and
+    /// their size, where their model was converted.
+    pub fn arrow(&self, kind: u32) -> Option<(&str, Option<&str>, f32)> {
+        self.arrows
+            .get(&kind)
+            .map(|(model, texture, size)| (model.as_str(), texture.as_deref(), *size))
+    }
+
+    /// The NPCs and the objects to place, and the cells of the closed triggers.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let objects = self.placements.iter().filter(|p| p.object).count();
+        let closed = self
+            .closed
+            .values()
+            .flatten()
+            .filter(|(name, _)| !self.opened.contains(name))
+            .count();
+        (self.placements.len() - objects, objects, closed)
+    }
+}

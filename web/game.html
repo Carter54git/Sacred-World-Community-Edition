@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Sacred · World Community Edition</title>
+<style>html,body,canvas{margin:0;width:100%;height:100%;display:block;background:black;overflow:hidden}aside{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:16px;color:#ffe5ba;background:linear-gradient(#06101688,#061016dd),url(ancaria.png) 82% center/cover;font:20px Georgia;text-align:center;padding:20px}a{color:#f6d3a0}progress{accent-color:#c99251}</style>
+<canvas id="opensacred"></canvas>
+<aside><div>Подготовка Анкарии…</div><progress></progress><a href="./">К лаунчеру</a></aside>
+<script type="importmap">{"imports":{"env":"./env.js","wasi_snapshot_preview1":"./env.js"}}</script>
+<script type="module">
+const splash=document.querySelector('aside')
+const prefs=JSON.parse(localStorage.getItem('sacred-options')||'{}')
+if(prefs.fullscreen)addEventListener('pointerdown',()=>document.documentElement.requestFullscreen().catch(console.warn),{once:true})
+addEventListener('keydown',e=>{
+ if(e.altKey&&e.code==='KeyL'){
+  e.preventDefault()
+  if(confirm('Вернуться к лаунчеру? Несохранённый прогресс пропадёт.'))location.href='./'
+ }
+},true)
+try{
+ if(!navigator.gpu)throw Error('Нужен браузер с поддержкой WebGPU.')
+ const [{mount},{mountProfile},{default:init}]=await Promise.all([import('./sparse.js'),import('./vault.js'),import('./staged/opensacred_game.js?v=0.1.0')])
+ const [module_or_path]=await Promise.all([fetch('./staged/opensacred_game_bg.wasm?v=0.1.0'),mount({localCache:!new URLSearchParams(location.search).has('lowmem')})])
+ if(!module_or_path.ok)throw Error('Не найден модуль WASM. Установите сборку из Releases.')
+ await mountProfile()
+ await init({module_or_path})
+ splash.remove()
+}catch(err){
+ if(err?.name==='ExitStatus'||String(err).includes("Using exceptions for control flow"))splash.remove()
+ else {splash.querySelector('div').textContent=err.message;splash.querySelector('progress').remove();console.error(err)}
+}
+</script></html>

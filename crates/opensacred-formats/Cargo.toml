@@ -1,0 +1,21 @@
+[package]
+name = "opensacred-formats"
+description = "Readers for the original Sacred Gold 2.28 data formats"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+opensacred-data.workspace = true
+crc32fast.workspace = true
+miniz_oxide.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+opensacred-locate.workspace = true
+png.workspace = true
+
+[lints]
+workspace = true

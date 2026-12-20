@@ -1,0 +1,26 @@
+[package]
+name = "opensacred-rules"
+description = "The game's rules with no engine: what the original decides, as docs/re reads it"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+opensacred-data.workspace = true
+# The state that the saves keep: the scripts' (`quests`), the hero's, the items' and the others'.
+serde.workspace = true
+
+[dev-dependencies]
+opensacred-locate.workspace = true
+# The vectors of opensacred-oracle and the balance, which tests/oracle.rs reads; the scripts'
+# state's round trip; the properties of the fight's formulas, the ways and the backpack's grid
+# (#1428, #1429, #1430).
+opensacred-formats.workspace = true
+postcard.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

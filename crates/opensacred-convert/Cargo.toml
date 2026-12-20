@@ -1,0 +1,40 @@
+[package]
+name = "opensacred-convert"
+description = "Offline converter: GOG Sacred Gold 2.28 installation -> open formats in assets/"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# The version from Git, shared by the two binaries (build.rs)
+build = "../../build.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+fs4.workspace = true
+intel_tex_2.workspace = true
+miniz_oxide.workspace = true
+mlua.workspace = true
+opensacred-data.workspace = true
+opensacred-formats.workspace = true
+opensacred-locate.workspace = true
+png.workspace = true
+postcard.workspace = true
+rayon.workspace = true
+ron.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symphonia.workspace = true
+symphonia-adapter-libopus.workspace = true
+
+
+[dev-dependencies]
+bcdec_rs.workspace = true
+fluent-syntax.workspace = true
+ktx2.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

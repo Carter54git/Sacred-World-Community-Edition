@@ -1,0 +1,1067 @@
+//! `opensacred-game`: the game on Bevy (PLAN.md §6.2), reading only the converted assets of
+//! `assets/`. This file keeps the command line, the window, the resources read from the assets
+//! and one line a module's plugin: each module registers its own systems, resources and observers
+//! in a plugin of its own, and the steps of `frame::Step` order the systems across modules.
+
+// The packaged Windows build opens no console window (#1495).
+#![cfg_attr(all(windows, feature = "packaged"), windows_subsystem = "windows")]
+
+mod ai;
+mod ambience;
+mod arrow_elements;
+mod arrow_sights;
+mod arrows;
+mod arsenal;
+mod art_burn;
+mod art_slots;
+mod art_sounds;
+mod arts;
+mod atmosphere;
+mod attack;
+mod backbreaker;
+mod backpack;
+mod banishing_runes;
+mod bar;
+mod bar_tips;
+mod battle_fogs;
+mod beacons;
+mod beams;
+mod belt;
+mod benchmark;
+mod bite_sights;
+mod blacksmith;
+mod blast;
+mod blended;
+mod blood_fountains;
+mod blow_sights;
+mod bodies;
+mod body_parts;
+mod bolt_hands;
+mod bolt_looks;
+mod bolt_trails;
+mod bolts;
+mod bonus_list;
+mod breath;
+mod bubble_prisons;
+mod bubble_traps;
+mod buildings;
+mod burning_bones;
+mod burns;
+mod busy_dialog;
+mod butterflies;
+mod carried;
+mod cast_sights;
+mod chain_bolts;
+mod change_sparks;
+mod changeling_rings;
+mod choice;
+mod choirs;
+mod cinema;
+mod combos;
+mod combos_page;
+mod command;
+mod compass;
+mod console;
+mod containers;
+mod control_glow;
+mod controls;
+mod creature_arts;
+mod creature_casts;
+mod credits;
+mod crowd;
+mod cursors;
+mod daemon;
+mod dark_helices;
+mod dark_sights;
+mod dark_wards;
+mod daynight;
+mod debug;
+mod demon_deaths;
+mod demon_fires;
+mod demon_forms;
+mod demon_illusions;
+mod doings;
+mod doom_signs;
+mod doors;
+mod dragon_fires;
+mod drawn;
+mod drops;
+mod dryad_ghosts;
+mod dwarf_armours;
+mod dwarf_berserks;
+mod dwarf_burrows;
+mod dwarf_fires;
+mod dwarf_greeds;
+mod dwarf_magics;
+mod effects;
+mod element_stones;
+mod elf_sights;
+mod equipment;
+mod esc_menu;
+mod events;
+mod explored;
+mod explosions;
+mod exports;
+mod fade_points;
+mod fades;
+mod fight;
+mod files;
+mod fire_skins;
+mod first_start;
+mod fixed_step;
+mod fliers;
+mod flight;
+mod floops;
+mod flying_skulls;
+mod foe_panel;
+mod follow_foe;
+mod followers;
+mod footprints;
+mod forge;
+mod forge_elements;
+mod forms;
+mod frame;
+mod fx;
+mod fx_lights;
+mod fx_loops;
+mod game;
+mod glad_rings;
+mod glad_sights;
+mod glance;
+mod glitter;
+mod goblin_impacts;
+mod grenade_impacts;
+mod group_looks;
+mod groups;
+mod gun_fires;
+mod guns;
+mod hard_rays;
+mod healings;
+mod health_rings;
+mod held;
+mod hell_disks;
+mod hell_forces;
+mod hell_gates;
+mod hell_screams;
+mod help;
+mod help_boxes;
+mod hero;
+mod hero_defence;
+mod hero_held;
+mod hit_clips;
+mod hit_sparks;
+mod holding_sights;
+mod holy_lights;
+mod homing_fires;
+mod hover;
+mod hud;
+mod hums;
+mod hurled;
+mod ice_splinters;
+mod icebergs;
+mod icons;
+mod info_lines;
+mod inventory;
+mod iso;
+mod item_glows;
+mod item_pictures;
+mod journal;
+mod kerning;
+mod killer_plants;
+mod knock_down;
+mod knockouts;
+mod labels;
+mod laser_fences;
+mod laser_impacts;
+mod lava_bursts;
+mod lens_creatures;
+mod level_sparks;
+mod light_blades;
+mod light_strikes;
+mod lightning_strikes;
+mod lines;
+mod liquids;
+mod lost_souls;
+mod low_health;
+mod magic_lights;
+mod making;
+mod marks;
+mod master;
+mod menu;
+mod menu_sound;
+mod mercenaries;
+mod merchant;
+mod meteors;
+mod mines;
+mod minimap;
+mod mkv;
+mod model_effects;
+mod models;
+mod motions;
+mod movies;
+mod music;
+mod names;
+mod npc_time;
+mod npcs;
+mod options;
+mod opus;
+mod overlay;
+mod overview;
+mod own_texts;
+mod parallel;
+mod paths;
+mod pause;
+mod pick;
+mod pickup;
+mod pictures;
+mod pill_fields;
+mod place_names;
+mod plant_cages;
+mod plant_healings;
+mod points;
+mod poison_rings;
+mod pong;
+mod power_auras;
+mod prisons;
+mod puffs;
+mod purchase;
+mod purgatories;
+mod quest_book;
+mod rank_symbols;
+mod reanimations;
+#[cfg(test)]
+mod reference;
+mod regions;
+mod remarks;
+#[cfg(not(target_arch = "wasm32"))]
+mod remote;
+mod rewards;
+mod riding;
+mod ripples;
+mod runes;
+mod save_picture;
+mod saves;
+mod saves_window;
+#[cfg(test)]
+mod scene_tests;
+mod screenshot;
+mod script_attacks;
+mod script_particles;
+mod scripts;
+mod sectors;
+mod seed;
+mod sent_input;
+mod sera_sights;
+mod set_icon;
+mod sets;
+mod settings;
+mod sfx;
+mod shaddar_slaves;
+mod shaders;
+mod shadow_dots;
+mod shadows;
+mod sheet_pool;
+mod shields;
+mod shipped_heroes;
+mod skies;
+mod skins;
+mod soul_sparks;
+mod soulcatchers;
+mod souls;
+mod sound;
+mod sound_tap;
+mod sparkles;
+mod speed_sights;
+mod spells;
+mod spells_page;
+mod spider_leaps;
+mod spikes;
+mod spits;
+mod splits;
+mod srgb;
+mod stables;
+mod stargates;
+mod stashes;
+mod statics;
+mod statistics;
+mod steps;
+mod stones;
+mod summon_looks;
+mod summonings;
+mod tables;
+mod talk;
+mod teleports;
+mod tentacles;
+mod terrain;
+mod terror_sprinters;
+mod tooltip;
+mod torches;
+mod town_stash;
+mod trade_frame;
+mod trample;
+mod trap_balls;
+mod trap_landings;
+mod twisters;
+mod ui_layers;
+mod ui_tree;
+mod undead;
+mod under_cursor;
+mod underworld_glyphs;
+mod untinted_depth;
+mod vamp_casts;
+mod vamp_sights;
+mod veil;
+mod vertices;
+mod voices;
+mod volumes;
+mod war_cries;
+mod war_cry_signs;
+mod waterfalls;
+mod weapon_effects;
+mod weapon_streaks;
+mod weather;
+mod world_map;
+mod zhadums;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use anyhow::Result;
+use bevy::log::{DEFAULT_FILTER, LogPlugin};
+use bevy::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::window::MonitorSelection;
+use bevy::window::{PresentMode, WindowResolution};
+use clap::Parser;
+// The fills' rolls live in the rules' crate (#359); `crate::spawning` names them still.
+use opensacred_rules::spawning;
+
+#[derive(Parser)]
+#[command(
+    version = env!("OPENSACRED_VERSION"),
+    about = "OpenSacred: the game on the converted assets"
+)]
+struct Cli {
+    /// Directory of the converted assets (opensacred-convert all): assets, or in the packaged
+    /// build assets in the user's data directory (%LOCALAPPDATA%\OpenSacred on Windows)
+    #[arg(long)]
+    assets: Option<PathBuf>,
+    /// The settings file, instead of settings.toml in the user's configuration directory
+    /// (%APPDATA%\OpenSacred on Windows)
+    #[arg(long, value_name = "FILE")]
+    settings: Option<PathBuf>,
+    /// The log file, instead of logs\opensacred.log in the user's state directory
+    /// (%LOCALAPPDATA%\OpenSacred on Windows); the two before it are kept with a number before the
+    /// extension (opensacred.1.log, opensacred.2.log)
+    #[arg(long, value_name = "FILE")]
+    log_file: Option<PathBuf>,
+    /// A window for this run, whatever the settings say (F11 switches)
+    #[arg(long, conflicts_with = "borderless")]
+    windowed: bool,
+    /// Borderless full screen for this run, whatever the settings say (F11 switches)
+    #[arg(long)]
+    borderless: bool,
+    /// The window's width in physical pixels for this run; the settings' by default
+    #[arg(long)]
+    width: Option<u32>,
+    /// The window's height in physical pixels for this run; the settings' by default
+    #[arg(long)]
+    height: Option<u32>,
+    #[command(flatten)]
+    game: game::NewGame,
+    /// Save one frame to this PNG, or raw PPM where it ends in .ppm, once the scene is ready, then
+    /// exit
+    #[arg(long)]
+    screenshot: Option<PathBuf>,
+    /// Frames to render between the scene being ready and the screenshot or the recording
+    #[arg(long, default_value_t = 30)]
+    frames: u32,
+    /// Save that many frames to DIR/frame-NNNN.png once the scene is ready, then exit; into one
+    /// FILE.mkv instead, losslessly in FFV1 with each frame's times, when the path ends in .mkv
+    /// (FFmpeg encodes it)
+    #[arg(long, value_name = "DIR|FILE.mkv")]
+    record: Option<PathBuf>,
+    /// Frames to save with --record
+    #[arg(long, default_value_t = 90)]
+    record_frames: u32,
+    /// Render without vsync for this many seconds, print the frame rate and exit
+    #[arg(long, value_name = "SECONDS")]
+    benchmark: Option<f32>,
+    /// Run these commands, between semicolons, from the start (`help` lists them), for example
+    /// "new-game --class mage; wait ready; screenshot a.png; quit"
+    #[arg(long, value_name = "COMMANDS")]
+    exec: Option<String>,
+    /// Run the commands of this file from the start, a line each, after those of --exec
+    #[arg(long, value_name = "FILE")]
+    script: Option<PathBuf>,
+    /// Listen for remote control on this port of 127.0.0.1 (Bevy's Remote Protocol): given none,
+    /// 15702, or under a Claude Code session a port of the session's own that its
+    /// tools/game/remote.py finds; the window then opens without taking the focus
+    #[arg(long, value_name = "PORT", num_args = 0..=1)]
+    remote: Option<Option<u16>>,
+    /// Keep the window hidden, a window as with --windowed, for a run driven from afar: it is on no
+    /// screen, taskbar or Alt-Tab, draws on and takes its screenshots, and takes the size --width
+    /// and --height ask, larger than the monitor too
+    #[arg(long, conflicts_with = "borderless")]
+    hidden: bool,
+    /// No sound for this run, whatever the settings say: the effects, the speech, the music, the
+    /// ambient loops and the movies all silent from the start, for a game driven in the
+    /// background (a recording's sound track silent too)
+    #[arg(long)]
+    mute: bool,
+    /// The seed of the run's rolls, which the log tells of every run, to play one again; the
+    /// clock's by default, as the original seeds its rolls with the time
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Advance the game's time by MS milliseconds every frame, whatever the wall clock, and stand it
+    /// while what loads is not in, so that one script with one --seed renders the same frames at
+    /// any window size, the sectors about the hero coming in at once whatever the window shows;
+    /// the script, the screenshots and the recordings run on the frames that advance it
+    #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u16).range(1..=250))]
+    fixed_step: Option<u16>,
+}
+
+/// Threads of Bevy's compute pool, which runs the systems in parallel. Bevy gives it every
+/// logical core that its I/O and async pools leave, 24 of 32 on a development machine; with the
+/// main and render threads, the audio's and the rest of the system's there were more threads
+/// ready to run than cores, and a thread that lost its core waited for the scheduler's next tick
+/// (15.6 ms on Windows): a few frames a run took 30-130 ms, every thread of the process stalled
+/// with them and the sound crackled (#2). With four, none does, and the frames come faster.
+const COMPUTE_THREADS: usize = 4;
+
+/// Bevy's task pools, the compute pool limited to [`COMPUTE_THREADS`].
+fn task_pools() -> TaskPoolOptions {
+    let mut options = TaskPoolOptions::default();
+    options.compute.max_threads = COMPUTE_THREADS;
+    options
+}
+
+/// The assets' directory when `--assets` names none: `assets` in the working directory, or in the
+/// packaged build `assets` in the user's data directory, where the converter writes them for the
+/// player (#1495).
+fn default_assets() -> PathBuf {
+    let packaged = cfg!(feature = "packaged")
+        .then(opensacred_data::converted::assets_dir)
+        .flatten();
+    packaged.unwrap_or_else(|| PathBuf::from("assets"))
+}
+
+fn run(cli: Cli) -> Result<AppExit> {
+    let given = cli.assets.clone().unwrap_or_else(default_assets);
+    #[cfg(target_arch = "wasm32")]
+    let assets = given;
+    #[cfg(not(target_arch = "wasm32"))]
+    let assets = std::path::absolute(&given)
+        .map_err(|e| anyhow::anyhow!("resolving {}: {e}", given.display()))?;
+    // The assets' layers: the loose files, then the archives (#699).
+    files::init(&assets).map_err(|e| anyhow::anyhow!("opening {}: {e}", assets.display()))?;
+    let world = terrain::read_world(&assets)?;
+    let dungeons = daynight::Dungeons::of(&world);
+    // A converted texture of `texture.pak`, relative to the asset directory.
+    let texture = |name: &str| {
+        hud::find_texture(&assets, name).and_then(|path| {
+            path.strip_prefix(&assets)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        })
+    };
+    // The lamps' glow, `PARTICLE_GLOW01`, and the statics' shadows, `SHADOW_TREE00`.
+    let glow = texture("particle_glow01").unwrap_or_default();
+    let shadows = texture("shadow_tree00");
+    let shared = Arc::new(sectors::Shared {
+        world,
+        sprites: statics::read_sprites(&assets)?,
+        tables: tables::Tables::new(&assets),
+        assets: assets.clone(),
+        shadows: shadows.clone(),
+    });
+    let sound_index = sound::Index::read(&assets)?;
+    // The game's texts from the start, which the menus' windows take as a game's do: the saves'
+    // window and its questions (#2345); a game's loading reads them again.
+    let texts = lines::Texts::read(&assets);
+    let (settings_file, mut settings) = settings::SettingsFile::read(cli.settings);
+    // The keys, `controls.toml` beside the settings (#1553).
+    let (controls, control_warnings) = controls::Controls::read(settings_file.path());
+    // A screenshot, a recording and a benchmark run in a window of the given size, so that their
+    // frames do not depend on the monitor.
+    let fixed = cli.screenshot.is_some() || cli.record.is_some() || cli.benchmark.is_some();
+    // A run driven by a script, from afar or for a frame plays no movie by itself (#1946).
+    let driven = fixed || cli.remote.is_some() || cli.exec.is_some() || cli.script.is_some();
+    let movies = movies::Automatic(settings.movies.show && !driven);
+    if cli.windowed || cli.hidden || fixed {
+        settings.display.mode = settings::Mode::Windowed;
+    }
+    if cli.borderless {
+        settings.display.mode = settings::Mode::Borderless;
+    }
+    settings.display.width = cli.width.unwrap_or(settings.display.width);
+    settings.display.height = cli.height.unwrap_or(settings.display.height);
+    let log_file = cli
+        .log_file
+        .or_else(|| settings::state_dir().map(|dir| dir.join("logs").join("opensacred.log")));
+    // The run's seed, before the plugins make their generators (#1644).
+    seed::init(cli.seed);
+    let mut app = App::new();
+    // Before Bevy's plugins, whose `LogPlugin` takes the log's layer from it.
+    app.insert_resource(journal::Journal::new(log_file));
+    // Before the volumes' plugin, whose tracks then start silent (#3412).
+    if cli.mute {
+        app.insert_resource(volumes::Mute);
+    }
+    // The asset server reads the assets' layers (#699); before `AssetPlugin`.
+    let root = assets.clone();
+    app.register_asset_source(
+        bevy::asset::io::AssetSourceId::Default,
+        bevy::asset::io::AssetSourceBuilder::new(move || Box::new(files::AssetFiles::new(&root))),
+    );
+    let minimaps = minimap::Minimaps::read(&assets, &shared.world);
+    app.add_plugins(
+        DefaultPlugins
+            .set(LogPlugin {
+                // gilrs warns at every start about a device it has no mapping for, such as a
+                // keyboard's game-controller collection; the game reads no gamepad yet (#440).
+                // `RUST_LOG=gilrs::gamepad=warn` shows it again.
+                filter: format!("{DEFAULT_FILTER},gilrs::gamepad=error"),
+                custom_layer: journal::layer,
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "OpenSacred".into(),
+                    // The size in physical pixels, whatever the desktop's scaling.
+                    resolution: WindowResolution::new(
+                        settings.display.width,
+                        settings.display.height,
+                    )
+                    .with_scale_factor_override(1.0),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    mode: settings.display.window_mode(MonitorSelection::Primary),
+                    #[cfg(target_arch = "wasm32")]
+                    canvas: Some("#opensacred".into()),
+                    #[cfg(target_arch = "wasm32")]
+                    fit_canvas_to_parent: true,
+                    present_mode: if cli.benchmark.is_some() {
+                        PresentMode::AutoNoVsync
+                    } else {
+                        PresentMode::AutoVsync
+                    },
+                    // Driven from afar, it leaves the focus to whoever works on the desktop.
+                    focused: cli.remote.is_none(),
+                    // Hidden, it renders all the same, on a locked desktop too; the game hangs when a
+                    // hidden window is shown again (Bevy 0.20, #556), so it stays hidden.
+                    visible: !cli.hidden,
+                    ..default()
+                }),
+                ..default()
+            })
+            .set(AssetPlugin {
+                file_path: assets.to_string_lossy().into_owned(),
+                ..default()
+            })
+            .set(TaskPoolPlugin {
+                task_pool_options: task_pools(),
+            }),
+    )
+    // Each module's plugin registers its own systems, resources and observers; one line a
+    // module, in alphabetical order.
+    // Bevy takes 15 plugins at a time.
+    .add_plugins((
+        ai::AiPlugin,
+        ambience::AmbiencePlugin,
+        arrow_elements::ArrowElementsPlugin,
+        arrow_sights::ArrowSightsPlugin,
+        arrows::ArrowsPlugin,
+        arsenal::ArsenalPlugin,
+        art_burn::ArtBurnPlugin,
+        art_slots::ArtSlotsPlugin,
+        art_sounds::ArtSoundsPlugin,
+        arts::ArtsPlugin,
+    ))
+    .add_plugins((
+        atmosphere::AtmospherePlugin,
+        attack::AttackPlugin,
+        backbreaker::BackbreakerPlugin,
+        backpack::BackpackPlugin,
+        banishing_runes::BanishingRunesPlugin,
+        bar::BarPlugin,
+        bar_tips::BarTipsPlugin,
+        battle_fogs::BattleFogsPlugin,
+        beacons::BeaconsPlugin,
+        beams::BeamsPlugin,
+        belt::BeltPlugin,
+        benchmark::BenchmarkPlugin,
+        bevy_kira_audio::AudioPlugin,
+        bite_sights::BiteSightsPlugin,
+    ))
+    .add_plugins((
+        blacksmith::BlacksmithPlugin,
+        blast::BlastPlugin,
+        blended::BlendedPlugin,
+        blood_fountains::BloodFountainsPlugin,
+        blow_sights::BlowSightsPlugin,
+        bodies::BodiesPlugin,
+        body_parts::BodyPartsPlugin,
+        bolt_hands::BoltHandsPlugin,
+        bolt_looks::BoltLooksPlugin,
+        bolt_trails::BoltTrailsPlugin,
+        bolts::BoltsPlugin,
+        breath::BreathPlugin,
+        bubble_prisons::BubblePrisonsPlugin,
+        bubble_traps::BubbleTrapsPlugin,
+        buildings::BuildingsPlugin,
+    ))
+    .add_plugins((
+        burning_bones::BurningBonesPlugin,
+        burns::BurnsPlugin,
+        busy_dialog::BusyDialogPlugin,
+        butterflies::ButterfliesPlugin,
+        carried::CarriedPlugin,
+        cast_sights::CastSightsPlugin,
+        chain_bolts::ChainBoltsPlugin,
+        change_sparks::ChangeSparksPlugin,
+        changeling_rings::ChangelingRingsPlugin,
+    ))
+    .add_plugins((
+        choice::ChoicePlugin,
+        choirs::ChoirsPlugin,
+        cinema::CinemaPlugin,
+        combos::CombosPlugin,
+        combos_page::CombosPagePlugin,
+        command::CommandPlugin,
+        compass::CompassPlugin,
+        console::ConsolePlugin,
+        containers::ContainersPlugin,
+        control_glow::ControlGlowPlugin,
+        controls::ControlsPlugin,
+        creature_arts::CreatureArtsPlugin,
+        creature_casts::CreatureCastsPlugin,
+        credits::CreditsPlugin,
+        crowd::CrowdPlugin,
+    ))
+    .add_plugins((
+        cursors::CursorsPlugin,
+        daemon::DaemonPlugin,
+        dark_helices::DarkHelicesPlugin,
+        dark_sights::DarkSightsPlugin,
+        dark_wards::DarkWardsPlugin,
+        daynight::DayNightPlugin,
+        demon_deaths::DemonDeathsPlugin,
+        demon_fires::DemonFiresPlugin,
+        demon_forms::DemonFormsPlugin,
+        demon_illusions::DemonIllusionsPlugin,
+        doom_signs::DoomSignsPlugin,
+        doors::DoorsPlugin,
+    ))
+    .add_plugins((dragon_fires::DragonFiresPlugin, drawn::DrawnPlugin))
+    .add_plugins((
+        drops::DropsPlugin,
+        dryad_ghosts::DryadGhostsPlugin,
+        dwarf_armours::DwarfArmoursPlugin,
+        dwarf_berserks::DwarfBerserksPlugin,
+        dwarf_burrows::DwarfBurrowsPlugin,
+        dwarf_fires::DwarfFiresPlugin,
+        dwarf_greeds::DwarfGreedsPlugin,
+        dwarf_magics::DwarfMagicsPlugin,
+        effects::EffectsPlugin,
+        element_stones::ElementStonesPlugin,
+        elf_sights::ElfSightsPlugin,
+        equipment::EquipmentPlugin,
+        esc_menu::EscMenuPlugin,
+        events::EventsPlugin,
+        explored::ExploredPlugin,
+    ))
+    .add_plugins(explosions::ExplosionsPlugin)
+    .add_plugins(exports::ExportsPlugin)
+    .add_plugins(fade_points::FadePointsPlugin)
+    .add_plugins((
+        fades::FadesPlugin,
+        fight::FightPlugin,
+        fire_skins::FireSkinsPlugin,
+        fixed_step::FixedStepPlugin,
+        fliers::FliersPlugin,
+        flight::FlightPlugin,
+        floops::FloopsPlugin,
+        flying_skulls::FlyingSkullsPlugin,
+        foe_panel::FoePanelPlugin,
+        follow_foe::FollowFoePlugin,
+        followers::FollowersPlugin,
+        footprints::FootprintsPlugin,
+        forge::ForgePlugin,
+        forge_elements::ForgeElementsPlugin,
+        forms::FormsPlugin,
+    ))
+    .add_plugins((
+        frame::FramePlugin,
+        fx::FxPlugin,
+        fx_lights::FxLightsPlugin,
+        fx_loops::FxLoopsPlugin,
+        game::GamePlugin,
+        glad_rings::GladRingsPlugin,
+        glad_sights::GladSightsPlugin,
+        glance::GlancePlugin,
+        glitter::GlitterPlugin,
+        goblin_impacts::GoblinImpactsPlugin,
+        grenade_impacts::GrenadeImpactsPlugin,
+    ))
+    .add_plugins((
+        group_looks::GroupLooksPlugin,
+        groups::GroupsPlugin,
+        gun_fires::GunFiresPlugin,
+        guns::GunsPlugin,
+        hard_rays::HardRaysPlugin,
+        health_rings::HealthRingsPlugin,
+        hell_gates::HellGatesPlugin,
+    ))
+    .add_plugins(holding_sights::HoldingSightsPlugin)
+    .add_plugins((
+        healings::HealingsPlugin,
+        hell_disks::HellDisksPlugin,
+        hell_forces::HellForcesPlugin,
+        hell_screams::HellScreamsPlugin,
+        held::HeldPlugin,
+        help::HelpPlugin,
+        help_boxes::HelpBoxesPlugin,
+        hero::HeroPlugin,
+        hero_defence::HeroDefencePlugin,
+        hero_held::HeroHeldPlugin,
+    ))
+    .add_plugins((
+        hit_clips::HitClipsPlugin,
+        hit_sparks::HitSparksPlugin,
+        holy_lights::HolyLightsPlugin,
+        homing_fires::HomingFiresPlugin,
+        hover::HoverPlugin,
+        hums::HumsPlugin,
+        hud::HudPlugin,
+        hurled::HurledPlugin,
+    ))
+    .add_plugins((
+        ice_splinters::IceSplintersPlugin,
+        icebergs::IcebergsPlugin,
+        icons::IconsPlugin,
+        info_lines::InfoLinesPlugin,
+        inventory::InventoryPlugin,
+        item_glows::ItemGlowsPlugin,
+        item_pictures::ItemPicturesPlugin,
+        journal::JournalPlugin,
+        kerning::KerningPlugin,
+        killer_plants::KillerPlantsPlugin,
+        knock_down::KnockDownPlugin,
+    ))
+    .add_plugins(knockouts::KnockoutsPlugin)
+    .add_plugins((
+        labels::LabelsPlugin,
+        laser_fences::LaserFencesPlugin,
+        laser_impacts::LaserImpactsPlugin,
+        lava_bursts::LavaBurstsPlugin,
+        level_sparks::LevelSparksPlugin,
+        light_blades::LightBladesPlugin,
+    ))
+    .add_plugins((
+        light_strikes::LightStrikesPlugin,
+        lightning_strikes::LightningStrikesPlugin,
+        lines::LinesPlugin,
+        liquids::LiquidsPlugin,
+        lost_souls::LostSoulsPlugin,
+        low_health::LowHealthPlugin,
+        magic_lights::MagicLightsPlugin,
+        making::MakingPlugin,
+        marks::MarksPlugin,
+    ))
+    .add_plugins((
+        master::MasterPlugin,
+        menu::MenuPlugin,
+        menu_sound::MenuSoundPlugin,
+        mercenaries::MercenariesPlugin,
+        merchant::MerchantPlugin,
+        meteors::MeteorsPlugin,
+        mines::MinesPlugin,
+    ))
+    .add_plugins((
+        minimap::MinimapPlugin,
+        model_effects::ModelEffectsPlugin,
+        models::ModelsPlugin,
+        motions::MotionsPlugin,
+        movies::MoviesPlugin,
+        music::MusicPlugin,
+        names::NamesPlugin,
+        npc_time::NpcTimePlugin,
+        npcs::NpcsPlugin,
+        options::OptionsPlugin,
+        opus::OpusPlugin,
+    ))
+    .add_plugins((
+        overlay::OverlayPlugin,
+        overview::OverviewPlugin,
+        pause::PausePlugin,
+        pickup::PickupPlugin,
+        pictures::PicturesPlugin,
+        pill_fields::PillFieldsPlugin,
+        plant_cages::PlantCagesPlugin,
+        plant_healings::PlantHealingsPlugin,
+    ))
+    .add_plugins((
+        points::PointsPlugin,
+        poison_rings::PoisonRingsPlugin,
+        pong::PongPlugin,
+        power_auras::PowerAurasPlugin,
+        prisons::PrisonsPlugin,
+        puffs::PuffsPlugin,
+        purchase::PurchasePlugin,
+        purgatories::PurgatoriesPlugin,
+        quest_book::QuestBookPlugin,
+        reanimations::ReanimationsPlugin,
+        regions::RegionsPlugin,
+    ))
+    .add_plugins((
+        rank_symbols::RankSymbolsPlugin,
+        remarks::RemarksPlugin,
+        rewards::RewardsPlugin,
+        riding::RidingPlugin,
+    ))
+    .add_plugins((
+        ripples::RipplesPlugin,
+        runes::RunesPlugin,
+        save_picture::SavePicturePlugin,
+        saves::SavesPlugin,
+        saves_window::SavesWindowPlugin,
+        screenshot::ScreenshotPlugin,
+        script_attacks::ScriptAttacksPlugin,
+        script_particles::ScriptParticlesPlugin,
+        scripts::ScriptsPlugin,
+        sectors::SectorsPlugin,
+        seed::SeedPlugin,
+        sent_input::SentInputPlugin,
+        sera_sights::SeraSightsPlugin,
+        set_icon::SetIconPlugin,
+        sets::SetsPlugin,
+    ))
+    .add_plugins(settings::SettingsPlugin)
+    .add_plugins((
+        sfx::SfxPlugin,
+        shaddar_slaves::ShaddarSlavesPlugin,
+        shaders::ShaderLibrary,
+        shadow_dots::ShadowDotsPlugin,
+        shadows::ShadowsPlugin,
+        shields::ShieldsPlugin,
+        skies::SkiesPlugin,
+        skins::SkinsPlugin,
+        soul_sparks::SoulSparksPlugin,
+        soulcatchers::SoulcatchersPlugin,
+        souls::SoulsPlugin,
+        sound::SoundPlugin,
+        sparkles::SparklesPlugin,
+        speed_sights::SpeedSightsPlugin,
+    ))
+    .add_plugins((spikes::SpikesPlugin, spits::SpitsPlugin))
+    .add_plugins((
+        spells::SpellsPlugin,
+        spells_page::SpellsPagePlugin,
+        spider_leaps::SpiderLeapsPlugin,
+        srgb::SrgbPlugin,
+        stables::StablesPlugin,
+    ))
+    .add_plugins((
+        stargates::StargatesPlugin,
+        stashes::StashesPlugin,
+        statics::StaticsPlugin,
+        statistics::StatisticsPlugin,
+        steps::StepsPlugin,
+        stones::StonesPlugin,
+        summon_looks::SummonLooksPlugin,
+        summonings::SummoningsPlugin,
+        talk::TalkPlugin,
+        teleports::TeleportsPlugin,
+        tentacles::TentaclesPlugin,
+        terrain::GroundPlugin,
+        terror_sprinters::TerrorSprintersPlugin,
+    ))
+    .add_plugins((
+        tooltip::TooltipPlugin,
+        torches::TorchesPlugin,
+        town_stash::TownStashPlugin,
+        trade_frame::TradeFramePlugin,
+        trample::TramplePlugin,
+        trap_balls::TrapBallsPlugin,
+        trap_landings::TrapLandingsPlugin,
+        twisters::TwistersPlugin,
+        ui_layers::UiLayersPlugin,
+    ))
+    .add_plugins((
+        undead::UndeadPlugin,
+        under_cursor::UnderCursorPlugin,
+        underworld_glyphs::UnderworldGlyphsPlugin,
+        untinted_depth::UntintedDepthPlugin,
+        vamp_casts::VampCastsPlugin,
+        vamp_sights::VampSightsPlugin,
+    ))
+    .add_plugins(veil::VeilPlugin)
+    .add_plugins((
+        voices::VoicesPlugin,
+        volumes::VolumesPlugin,
+        war_cries::WarCriesPlugin,
+        war_cry_signs::WarCrySignsPlugin,
+        waterfalls::WaterfallsPlugin,
+        weapon_effects::WeaponEffectsPlugin,
+        weapon_streaks::WeaponStreaksPlugin,
+        weather::WeatherPlugin,
+        world_map::WorldMapPlugin,
+        zhadums::ZhadumsPlugin,
+    ))
+    .insert_resource(console::Console::new(console::history_file(&settings_file)))
+    .insert_resource(settings)
+    .insert_resource(settings_file)
+    .insert_resource(controls)
+    .insert_resource(controls::Warnings(control_warnings))
+    .insert_resource(daynight::LightTypes::read(&shared.tables)?)
+    .insert_resource(waterfalls::Types::read(&shared.tables)?)
+    .insert_resource(dungeons)
+    .insert_resource(hero::GameSpeed::read(&shared.tables)?)
+    .insert_resource(statics::TreeFade::read(&shared.tables)?)
+    .insert_resource(game::Data(shared))
+    .insert_resource(daynight::GlowTexture(glow))
+    .insert_resource(ClearColor(Color::BLACK))
+    .insert_resource(liquids::Liquids::read(&assets)?)
+    .insert_resource(voices::Voices::read(&assets)?)
+    .insert_resource(talk::Portraits::read(&assets)?)
+    .insert_resource(bar::UiImages::read(&assets)?)
+    .insert_resource(minimaps)
+    .insert_resource(weather::Rolls::read(&assets)?)
+    .insert_resource(icons::Files::find(&assets))
+    .insert_resource(sfx::Sfx::new(&sound_index.0))
+    .insert_resource(sound_index)
+    .insert_resource(hud::Hud {
+        cursors: hud::cursor_files(&assets),
+    })
+    .insert_resource(menu::Images::find(&assets))
+    .insert_resource(menu::Words::read(&texts))
+    .insert_resource(texts)
+    .insert_resource(choice::Images::find(&assets))
+    .insert_resource(saves_window::Images::find(&assets))
+    .insert_resource(options::Images::find(&assets))
+    .insert_resource(game::LoadingScreen::find(&assets))
+    .add_systems(
+        Update,
+        (iso::zoom, iso::zoom_keys)
+            .in_set(frame::Step::Zoom)
+            .in_set(frame::Unpaused)
+            .in_set(frame::Control),
+    );
+    if let Some(shadows) = shadows {
+        app.insert_resource(statics::ShadowAtlas(shadows));
+    }
+    // A game that the command line names starts at once, as if chosen in the menu; one whose run
+    // has nothing else to do (a screenshot, a benchmark) ends the process when it does not load.
+    let named = cli.game.named() || fixed;
+    // Its first windows closed as `new-game` closes them, unless left open (#1343).
+    if named && !cli.game.leave_open {
+        app.insert_resource(talk::CloseFirst);
+    }
+    app.insert_resource(game::Shows::of(&cli.game));
+    app.insert_resource(game::Launch(cli.game.clone()));
+    app.insert_resource(game::Request(cli.game));
+    app.insert_resource(movies);
+    if named {
+        app.insert_state(game::AppState::Loading);
+    } else {
+        // The start's logos before the main menu (#1946).
+        app.insert_resource(movies::Logos);
+    }
+    if fixed {
+        app.insert_resource(game::QuitOnFailure);
+    }
+    if let Some(seconds) = cli.benchmark {
+        app.insert_resource(benchmark::Benchmark::new(seconds, true));
+    }
+    if let Some(dir) = cli.record {
+        let made = screenshot::recording_dir(&dir);
+        std::fs::create_dir_all(made)
+            .map_err(|e| anyhow::anyhow!("creating {}: {e}", made.display()))?;
+        app.insert_resource(screenshot::Recording::new(
+            dir,
+            cli.frames,
+            cli.record_frames,
+            true,
+        ));
+    }
+    if let Some(path) = cli.screenshot {
+        app.insert_resource(screenshot::Request::new(path, cli.frames));
+    }
+    let mut script = command::Script::default();
+    if let Some(exec) = &cli.exec {
+        script.push(command::exec_lines(exec));
+    }
+    if let Some(path) = &cli.script {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        script.push(command::script_lines(&text));
+    }
+    app.insert_resource(script);
+    if let Some(ms) = cli.fixed_step {
+        app.insert_resource(fixed_step::Fixed(std::time::Duration::from_millis(
+            u64::from(ms),
+        )));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(port) = cli.remote {
+        app.add_plugins(remote::RemoteControlPlugin::new(port)?);
+    }
+    Ok(app.run())
+}
+
+fn main() -> ExitCode {
+    #[cfg(target_arch = "wasm32")]
+    let parsed = Cli::try_parse_from(["opensacred-game", "--assets", "assets"]);
+    #[cfg(not(target_arch = "wasm32"))]
+    let parsed = Cli::try_parse();
+    let cli = match parsed {
+        Ok(cli) => cli,
+        Err(e) => {
+            // Its usage, its help or its version too, which a packaged build may have no console
+            // to show.
+            write_failure(&e.render().to_string());
+            e.exit()
+        }
+    };
+    // The packaged game's assets made first, or made again after an update (#1498).
+    if cfg!(feature = "packaged")
+        && cli.assets.is_none()
+        && let Some(assets) = opensacred_data::converted::assets_dir()
+    {
+        let need = first_start::need(&assets, env!("OPENSACRED_VERSION"));
+        if need != first_start::Need::Nothing {
+            let log_file = cli.log_file.clone().or_else(|| {
+                settings::state_dir().map(|dir| dir.join("logs").join("opensacred.log"))
+            });
+            return first_start::run((need, assets), cli.hidden, log_file, cli.screenshot.clone());
+        }
+    }
+    let ended = run(cli);
+    // A recording still running finished with the frames it has (#2667).
+    mkv::finish_running();
+    match ended {
+        Ok(AppExit::Success) => ExitCode::SUCCESS,
+        Ok(AppExit::Error(code)) => ExitCode::from(code.get()),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            write_failure(&format!("error: {e:#}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The packaged build, which may have no console (Windows' never has one, and a Linux one
+/// started from a desktop's launcher shows none), writes the error it ends with into
+/// `logs/opensacred-error.log` in the user's state directory, beside the log (#1495, #3876).
+fn write_failure(text: &str) {
+    if !cfg!(feature = "packaged") {
+        return;
+    }
+    let Some(dir) = settings::state_dir().map(|dir| dir.join("logs")) else {
+        return;
+    };
+    // Nothing more can be told of a failure to write it.
+    let _ = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join("opensacred-error.log"), text));
+}

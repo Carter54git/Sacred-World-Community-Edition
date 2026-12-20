@@ -1,0 +1,63 @@
+[package]
+name = "opensacred-game"
+description = "The game on Bevy: renders the converted assets of assets/"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+# The version from Git, shared by the two binaries (build.rs)
+build = "../../build.rs"
+
+[features]
+# The build that the releases ship (#1495): no console window, and the assets by default in the
+# user's data directory (%LOCALAPPDATA%\OpenSacred\assets).
+packaged = []
+
+[dependencies]
+web-time = "1.1.0"
+anyhow.workspace = true
+# The BC7 pictures of the lens's sectors decoded to be faded (`minimap`, #3609).
+bcdec_rs.workspace = true
+bevy.workspace = true
+bevy_kira_audio.workspace = true
+clap.workspace = true
+# The game's own texts, Fluent files of the crate (`own_texts`, #1986).
+fluent-syntax.workspace = true
+jiff.workspace = true
+kira.workspace = true
+opensacred-data.workspace = true
+opensacred-rules.workspace = true
+# The scripts in Luau (#726): Luau built from mlua's vendored sources, so the game needs a C++
+# compiler too.
+opensacred-scripts.workspace = true
+png.workspace = true
+postcard.workspace = true
+rav1d.workspace = true
+rayon.workspace = true
+ron.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+swash.workspace = true
+symphonia.workspace = true
+symphonia-adapter-libopus.workspace = true
+toml_edit.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { workspace = true, features = ["xdg-portal"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd.workspace = true
+# The user's short date's pattern, which the saves' window writes its dates in (#1990).
+winreg.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { workspace = true, features = ["web", "webgpu"] }
+
+[dev-dependencies]
+opensacred-locate.workspace = true
+serde-reflection.workspace = true
+
+[lints]
+workspace = true
