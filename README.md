@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="web/ancaria.png" width="100%" alt="A knight looks across the valley at the castle of Ancaria">
+<img src="docs/launcher.png" width="100%" alt="Лаунчер Sacred World Community Edition">
 
 # Sacred · World Community Edition
 
@@ -48,4 +48,4 @@
 
 Основа проекта — [OpenSacred, ревизия 856f284](https://github.com/zarcsis/OpenSacred/tree/856f284794c53ffef8b047256d68376edc3ba76f) Oleksii Moskalenko и участников проекта. Сохранены [оригинальная документация](UPSTREAM.md), [MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE) и [уведомления о зависимостях](THIRD-PARTY-NOTICES.md). Изменения порта распространяются на тех же условиях, сторонние компоненты сохраняют свои лицензии, включая [rav1d](web/rav1d/COPYING).
 
-Неофициальный проект сообщества. Права на Sacred, товарные знаки и игровые материалы принадлежат их владельцам. Иллюстрация лаунчера создана для проекта с помощью генеративной модели.
+Неофициальный проект сообщества. Права на Sacred, товарные знаки и игровые материалы принадлежат их владельцам. Иллюстрация вампирессы на скриншоте лаунчера © Anna Ignatieva, magnetica.ru, 2004.

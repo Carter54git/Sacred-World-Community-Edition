@@ -1,4 +1,4 @@
-![Ancaria](web/ancaria.png)
+![Sacred World Community Edition launcher](docs/launcher.png)
 
 # Sacred · World Community Edition
 
@@ -16,3 +16,5 @@ An unofficial community port of [OpenSacred](https://github.com/zarcsis/OpenSacr
 F9 saves and F8 loads. Save before using Alt+L to return to the launcher. Сохранения manages OpenSacred .sav files. В герои copies a character into a free slot. Персонажи manages .ron files. Настройки controls volume, fullscreen and prefetch. Back up your files before clearing browser storage. Keep the same browser profile, hostname and port.
 
 This is an alpha with known stalls in busy areas. See the [upstream project](UPSTREAM.md), [licenses](LICENSE-MIT), [Apache terms](LICENSE-APACHE) and [third-party notices](THIRD-PARTY-NOTICES.md). Sacred and its assets belong to their respective owners.
+
+Vampiress artwork in the launcher screenshot © Anna Ignatieva, magnetica.ru, 2004.
