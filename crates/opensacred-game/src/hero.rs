@@ -373,6 +373,10 @@ pub struct Body {
     /// How many times it was put somewhere rather than walked there ([`Self::teleport`]), which
     /// tells a step from a placement.
     placed: u32,
+    /// How many times the engine's teleport put it (`sdk_ENGINE_TP`, `0x54D9D0`): a command's, a
+    /// script's `Teleport` or its rise ([`Self::put`]), each of which carries its followers
+    /// (`followers::keep`).
+    engine_puts: u32,
 }
 
 /// A hero that flies, for a test (the command `fly`, #526): it goes straight where it is sent,
@@ -415,6 +419,7 @@ impl Body {
             halted: false,
             just_placed: false,
             placed: 0,
+            engine_puts: 0,
         }
     }
 
@@ -463,6 +468,17 @@ impl Body {
     /// How many times it was put somewhere rather than walked there ([`Self::teleport`]).
     pub fn placed(&self) -> u32 {
         self.placed
+    }
+
+    /// How many times the engine's teleport put it, which carries its followers.
+    pub fn engine_puts(&self) -> u32 {
+        self.engine_puts
+    }
+
+    /// Lands it at once where a command put it, for a test.
+    #[cfg(test)]
+    pub(crate) fn landed(&mut self) {
+        self.landing = None;
     }
 
     /// Where it goes, if anywhere.
@@ -573,9 +589,8 @@ impl Body {
     /// about it are in ([`land`]), and its next step is tested, as after the engine's teleport
     /// (`sdk_ENGINE_TP`, `0x54D9D0`).
     pub fn put(&mut self, transform: &mut Transform, position: Vec3, arrival: Arrival) {
-        // Not followed (#5555): the hero's teleport puts each listed follower near him, at its own
-        // size (`+0x2B8` bit 2), its home the new place, else on his place.
         self.teleport(transform, position);
+        self.engine_puts = self.engine_puts.wrapping_add(1);
         self.landing = Some((paths::cell_of(position.x, position.z), arrival));
         self.just_placed = true;
     }
@@ -1147,6 +1162,7 @@ pub fn spawn(
             halted: false,
             just_placed: false,
             placed: 0,
+            engine_puts: 0,
         },
         models::Ordered::default(),
         shadows::Casts,
@@ -2197,6 +2213,7 @@ pub fn fall(
                     body.teleport(&mut transform, hero.position);
                     // The rise is the engine's teleport (`0x5413ED`), its next step tested.
                     body.just_placed = true;
+                    body.engine_puts = body.engine_puts.wrapping_add(1);
                 }
             },
         }

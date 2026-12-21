@@ -89,6 +89,12 @@ impl Attack {
         self.ends
     }
 
+    /// Whether it is the shot of a combat art ([`Self::shot`]), at whose end a running combo gives
+    /// its next step (`crate::making::Called`, `0x4FDAC8`).
+    pub(crate) fn art_shot(&self) -> bool {
+        self.special.is_some()
+    }
+
     /// Its target `from` handed to `to` (`spells`' changeling).
     pub(crate) fn hand_target(&mut self, from: Entity, to: Entity) {
         if self.target == Some(from) {
@@ -123,6 +129,27 @@ impl Attack {
             special: Some(special),
             ..Self::ordered(target)
         }
+    }
+
+    /// The hero's shot of the combat art `special` at `point`, of no creature, at once, as
+    /// [`Self::shot`]: an art whose launch test Ctrl skipped on the ground (`0x4FD462`).
+    pub fn shot_at(point: Vec3, special: crate::arrows::Special) -> Self {
+        Self {
+            target: None,
+            point,
+            ..Self::shot(Entity::PLACEHOLDER, special)
+        }
+    }
+}
+
+/// Ends the hero's attack `attack` with its strike: a combat art's shot with the combos' runner's
+/// call ([`crate::making::Called`]), its order's sub-state 1 calling it at the shot's sub-state 2
+/// (`0x4FDAC8`).
+fn ended(commands: &mut Commands, hero: Entity, attack: &Attack) {
+    let mut ends = commands.entity(hero);
+    ends.remove::<Attack>();
+    if attack.art_shot() {
+        ends.insert(crate::making::Called);
     }
 }
 
@@ -797,10 +824,12 @@ fn engage(
                             only: Some(only),
                         });
                     }
-                } else if let (Some(entity), Some(at)) = (attack.target, target)
+                } else if !ranged
+                    && let (Some(entity), Some(at)) = (attack.target, target)
                     && minds::hit_lands((at - here).with_y(0.0).length(), reach, true, false)
                 {
-                    // The swing at a hit within reach (`0x4EA6FD`, #712).
+                    // The swing at a hit within reach (`0x4EA6FD`, #712); a gun's shot counts
+                    // its hits alone, its strike struck as its clip began, near or far.
                     blows.write(crate::sfx::Blow::Swing {
                         striker: hero,
                         air: None,
@@ -949,7 +978,7 @@ fn engage(
                 striking.over = true;
                 debug!("attack: the hero's shot ends at {done:.3} of its clip");
                 if minds::attack_ends(attack.at_once, attack.ends, foe, attack.asked) {
-                    commands.entity(hero).remove::<Attack>();
+                    ended(&mut commands, hero, &attack);
                 } else {
                     attack.phase = Phase::Ordered;
                 }
@@ -964,7 +993,7 @@ fn engage(
                     foe,
                     attack.held || attack.asked,
                 ) {
-                    commands.entity(hero).remove::<Attack>();
+                    ended(&mut commands, hero, &attack);
                     continue;
                 }
                 if !attack.asked {

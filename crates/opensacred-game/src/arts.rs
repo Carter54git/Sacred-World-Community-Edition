@@ -44,8 +44,20 @@ impl HeroArts {
     /// crossbow or a gun) where `bow`, by its own record's flags (a spell's, else a weapon art's;
     /// `0x52FEEB`, [`opensacred_rules::arts::on_horseback`]); an art of no record may.
     pub fn on_horseback(&self, art: u16, bow: bool) -> bool {
-        let flags = self
-            .tables
+        opensacred_rules::arts::on_horseback(self.flags(art), bow)
+    }
+
+    /// Whether the launch test refuses the art `art` to the hero holding what is of the class
+    /// `class` (`0x546F80(0)`), by its own record's flags: one made with a two-handed weapon
+    /// only (`0x51D840`, [`opensacred_rules::arts::refused_one_handed`]).
+    pub fn refused_one_handed(&self, art: u16, class: u8) -> bool {
+        opensacred_rules::arts::refused_one_handed(self.flags(art), class)
+    }
+
+    /// The flags of the art `art`'s own record, a spell's (`+0x90`), else a weapon art's
+    /// (`+0x74`); 0 for an art of no record.
+    fn flags(&self, art: u16) -> u8 {
+        self.tables
             .spells
             .iter()
             .find(|spell| spell.id == art)
@@ -57,8 +69,7 @@ impl HeroArts {
                     .find(|weapon| weapon.id == art)
                     .map(|weapon| weapon.flags)
             })
-            .unwrap_or(0);
-        opensacred_rules::arts::on_horseback(flags, bow)
+            .unwrap_or(0)
     }
 
     /// The arts of a new game of the hero of creature type `kind` and skills `skills`, of its
@@ -126,6 +137,8 @@ impl HeroArts {
 
     /// Every art ready at once.
     pub fn ready(&mut self) {
+        // Not followed (#5739): while a combo runs or its mark holds, the original's −1000 s
+        // fill every combo by the cocktails' rule and leave the arts as they were (`0x562470`).
         for entry in &mut self.arts.entries {
             entry.remaining = 0.0;
         }

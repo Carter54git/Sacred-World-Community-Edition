@@ -1020,7 +1020,10 @@ fn begin(
     screen: Res<LoadingScreen>,
     assets: Res<AssetServer>,
     mut games: Local<u64>,
+    mut interface_font: Local<Option<Handle<Font>>>,
 ) {
+    // Keep a strong handle between the loading screen and transient combat labels (#5783).
+    interface_font.get_or_insert_with(|| assets.load(FONT));
     let (shared, sound) = (Arc::clone(&data.0), Arc::clone(&index.0));
     // The hero of the heroes' folder of the slot `NewGame::chosen`, whose character the game's
     // hero takes as it stands (`saves::Chosen`, #2552, #4193).

@@ -470,6 +470,22 @@ pub(crate) fn refuse_art(commands: &mut Commands, hero: Entity) {
         .insert(Refused);
 }
 
+/// The hero's order that ended with the combos' runner's call, at which a running combo gives
+/// its next step (`combos`; docs/re/arts.md, "A step's ends"): at once for the multi-shot and a
+/// special arrow with no bow or crossbow in hand (`0x50C773`, `0x50C7AF`), at the end of the shot
+/// it handed over for a shot (`attack`, `0x4FDAC8`); a combo's next step takes it away.
+#[derive(Component)]
+pub(crate) struct Called;
+
+/// Ends the order that `hero` was given as [`end_art`] does, with the combos' runner's call
+/// ([`Called`]).
+pub(crate) fn call_runner(commands: &mut Commands, hero: Entity) {
+    commands
+        .entity(hero)
+        .remove::<(Making, Playing, OnTheWay)>()
+        .insert(Called);
+}
+
 /// Ends the art that `hero` makes as [`end_art`] does, taken by a walk or an attack ([`Cut`]).
 pub(crate) fn cut_art(commands: &mut Commands, hero: Entity) {
     commands

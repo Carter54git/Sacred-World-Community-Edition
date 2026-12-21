@@ -1984,6 +1984,9 @@ fn put_character(
     if let Some(mut pack) = world.get_resource_mut::<Pack>() {
         pack.restore(hero.pack.clone());
     }
+    // The sets as saved: a musket beside a shield, which a save made before the muskets were held
+    // in both hands holds, stays until the player changes the set (the maintainer's choice, #5801;
+    // docs/decisions/items.md, "Muskets held in both hands").
     world.insert_resource(hero.sets.clone());
     world.insert_resource(hero.tally);
     // An import's game keeps no kills by type and no levels' records: the original's new game
@@ -2662,6 +2665,43 @@ pub(crate) mod tests {
             }),
             just_placed: true,
         }
+    }
+
+    #[test]
+    fn a_load_keeps_a_musket_beside_a_shield_in_a_set() {
+        // A save made before the muskets were held in both hands: the shield 3096 in the left half
+        // and the musket 1853, of the kind 14, in the right, both kept (#5801).
+        use opensacred_rules::drops::{Dropped, Kind};
+        let item = |kind, item, key| Dropped {
+            kind,
+            item,
+            level: 1,
+            key,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let mut sets = WeaponSets::default();
+        sets.halves[0] = [
+            Some(item(Kind::Armour, 3096, 1)),
+            Some(item(Kind::Weapon, 1853, 2)),
+        ];
+        let saved = Character {
+            sets,
+            ..character()
+        };
+        let mut world = bevy::prelude::World::new();
+        let entity = world.spawn_empty().id();
+        put_character(&mut world, entity, &saved, Some(99));
+        let loaded = world.resource::<WeaponSets>();
+        let held = loaded.halves[loaded.selected]
+            .each_ref()
+            .map(|half| half.as_ref().map(|dropped| dropped.item));
+        assert_eq!(held, [Some(3096), Some(1853)]);
     }
 
     #[test]

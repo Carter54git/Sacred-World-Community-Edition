@@ -935,7 +935,8 @@ impl Rules {
 /// hostile near and without (`RegInFight`, `RegEnemyNear`, `RegNoEnemy`); the distances and the
 /// share of the range's factor of an attack (`FernAWMin`, `FernAWMax`, `FernAWProz`); the
 /// bands of the factor of a creature's strike at the hero by its level (`WaffenAll`,
-/// `AllOverLv`); the factor of each arrow of a multi-shot, to the power of their number
+/// `AllOverLv`); the guns' ranges and fall-offs (`HandGunRange`, `HandGunFalloff`, `RifleRange`,
+/// `RifleFalloff`, [`Rules::gun_falloff`]); the factor of each arrow of a multi-shot, to the power of their number
 /// (`Multipfeil`, `0x56D173`); the divisor of the attribute `a0`'s part of the Gladiator's
 /// 1016's effect (`BalanceGeschick`, [`Rules::glance_factor`]); and the span of the items'
 /// values that their levels spread over (`SpawnWeaponMin`, `SpawnWeaponMax`, [`item_level`]).
@@ -1014,6 +1015,10 @@ pub struct Rules {
     /// The chance in 1,000 at a tick that a creature stands off from a player's hero held by a
     /// knock-back (`SleepIdleSetIdleChance`, `0xAD577C`; [`Rules::stands_off`]).
     stands_off: u32,
+    /// The pistols' range and fall-off (`HandGunRange`, `HandGunFalloff`, `0xAD5798`,
+    /// `0xAD579C`) and the muskets' (`RifleRange`, `RifleFalloff`, `0xAD57A0`, `0xAD57A4`), in
+    /// that order ([`Rules::gun_falloff`]).
+    guns: [(f32, f32); 2],
 }
 
 impl Default for Rules {
@@ -1060,6 +1065,7 @@ impl Default for Rules {
             exchange: [100, 500, 2_000],
             riding: [67.0, 30.0, 100.0],
             stands_off: 20,
+            guns: [(300.0, 2.0), (450.0, 1.5)],
             hardened: Hardened::No,
             of: Difficulty::Bronze,
         }
@@ -1508,6 +1514,19 @@ impl Rules {
                 .i32("SleepIdleSetIdleChance")
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(default.stands_off),
+            guns: {
+                let [(pistols, pistols_falloff), (muskets, muskets_falloff)] = default.guns;
+                [
+                    (
+                        b.f32("HandGunRange").unwrap_or(pistols),
+                        b.f32("HandGunFalloff").unwrap_or(pistols_falloff),
+                    ),
+                    (
+                        b.f32("RifleRange").unwrap_or(muskets),
+                        b.f32("RifleFalloff").unwrap_or(muskets_falloff),
+                    ),
+                ]
+            },
             hardened,
             of: difficulty,
         }
@@ -1518,6 +1537,25 @@ impl Rules {
     /// GOG 2.28's balance; `0x4E066C`–`0x4E069B`, docs/re/ai.md, "A held creature", #4147).
     pub fn stands_off(&self) -> u32 {
         self.stands_off
+    }
+
+    /// The guns' fall-off of a strike at `distance` world units from its target, by the items'
+    /// values `hands` of its attacker's left hand and its right ([`Holds::hands`];
+    /// `0x56D219`–`0x56D47A`): the right hand's factor, then the left's, each
+    /// `r/(max(d − r, 0)·f + r)` on the distance rounded to the nearest whole, `r` and `f` its
+    /// family's range and fall-off, for a weapon of [`PISTOLS_FAMILY`] or [`MUSKETS_FAMILY`], 1
+    /// for any other hand ([`Blow::falloff`]).
+    pub fn gun_falloff(&self, hands: &[Option<ItemValues>; 2], distance: f32) -> [f64; 2] {
+        let distance = f64::from(distance.round());
+        [hands[1], hands[0]].map(|held| {
+            let (range, falloff) = match held.map(|values| values.family) {
+                Some(PISTOLS_FAMILY) => self.guns[0],
+                Some(MUSKETS_FAMILY) => self.guns[1],
+                _ => return 1.0,
+            };
+            let range = f64::from(range);
+            range / ((distance - range).max(0.0) * f64::from(falloff) + range)
+        })
     }
 
     /// The combat master's exchange's price of `runes` runes (`0xAD4B2C`'s word by the count): 0
@@ -2038,6 +2076,24 @@ pub struct Holds {
 /// The class of what a creature holds with a weapon in each hand, the left no shield
 /// (`0x546F80`).
 pub const TWO_WEAPONS_CLASS: u8 = 8;
+
+/// Whether the guns' fall-off ([`Rules::gun_falloff`]) weighs a strike of an attacker making
+/// the art `art`, or, making none, a `shot` of its attack (the action 5; `0x56D219`): an art
+/// that [`crate::arts::generic`] takes for a `Rundum`, a `Hardhit` or an `Attacke` (1000 to
+/// 1002), the Dwarf's among them.
+pub fn falls_off(art: Option<u16>, shot: bool) -> bool {
+    art.map_or(shot, |art| {
+        (1000..=1002).contains(&crate::arts::generic(art))
+    })
+}
+
+/// The pistols' family (`Weapon.pak +0x85`), whose shots fall off beyond `HandGunRange`
+/// ([`Rules::gun_falloff`]).
+pub const PISTOLS_FAMILY: u8 = 30;
+
+/// The muskets' family (`Weapon.pak +0x85`), whose shots fall off beyond `RifleRange`
+/// ([`Rules::gun_falloff`]).
+pub const MUSKETS_FAMILY: u8 = 31;
 
 /// The class of what a creature holds that the skill 13 takes whatever its right hand's family
 /// (`0x546F80`; `0x566F19`).
@@ -5147,6 +5203,11 @@ pub struct Blow {
     /// The attacker's call of death's value (`crate::spells::DOOMED`), which multiplies the sum
     /// held at 1 where it is above 1 (`0x56D1D4`–`0x56D215`); 1 where it holds none.
     pub doom: f32,
+    /// The guns' fall-off of its attacker's right hand and its left ([`Rules::gun_falloff`]),
+    /// which multiply the sum after the doom in that order, each product stored as a float
+    /// (`0x56D219`–`0x56D47A`): a shot's, or a `Rundum`'s, a `Hardhit`'s or an `Attacke`'s; 1
+    /// for any other strike.
+    pub falloff: [f64; 2],
     /// The most that the strike takes off a player's health: a creature's strike at the hero
     /// ([`Rules::player_cap`]), none else.
     pub cap: Option<f64>,
@@ -5184,6 +5245,7 @@ impl Default for Blow {
             rolled: 1.0,
             weapons: 1.0,
             doom: 1.0,
+            falloff: [1.0; 2],
             cap: None,
             balance: [1.0; 2],
             kinds: [1.0; KINDS],
@@ -5794,6 +5856,7 @@ pub fn poison_tick(gathered: u32, value: f32, dt: f32) -> (u32, Option<u32>) {
 /// times the factor of the attacker's level, the blow's `weapons` ([`weapons_factor`], at
 /// `0x56D05C`), the product on the x87 unit stored as a float, times the strike's factor, its
 /// `share` ([`scaled`]), at least 1; times the blow's `doom` where that is above 1 (`0x56D1D4`);
+/// times its guns' `falloff`, each product stored as a float (`0x56D219`);
 /// the stun's roll where the blow has one ([`stuns`],
 /// `0x56D685`); paid from the defender's gold where its effect 866 holds ([`gold_for_health`]);
 /// held at the blow's `cap` where that is below it (`0x56DA8E`); rounded to the nearest whole, a
@@ -5804,6 +5867,9 @@ fn taken(sum: f32, blow: Blow, rng: &mut impl Dice) -> (u32, u32, bool) {
     let sum = stored(blow.weapons * f64::from(sum));
     let held = scaled(sum, blow.share).max(1.0);
     let mut damage = stored(f64::from(held) * f64::from(blow.doom.max(1.0)));
+    for falloff in blow.falloff {
+        damage = stored(f64::from(damage) * falloff);
+    }
     let stunned = blow
         .stun
         .is_some_and(|(value, params)| stuns(value, params, rng.below(STUN_FACES)));

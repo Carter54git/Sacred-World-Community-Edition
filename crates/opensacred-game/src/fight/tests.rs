@@ -743,6 +743,78 @@ fn after_a_hit_with(effect: u32, value: i16, poison: bool) -> (u32, u32) {
     (current(hero), 1_000 - current(target))
 }
 
+/// What a creature `distance` off lost to a hit of 100 fixed damage of an attacker of a weapon of
+/// the family `family` in its right hand, making the art `art`, a shot where `ranged`.
+fn lost_to_a_gun(family: u8, distance: f32, art: Option<u16>, ranged: bool) -> u32 {
+    let mut app = resolving();
+    let world = app.world_mut();
+    let holding = Holding(Holds {
+        weapon: true,
+        gun: true,
+        hands: [
+            None,
+            Some(ItemValues {
+                family,
+                ..ItemValues::default()
+            }),
+        ],
+        ..Holds::default()
+    });
+    let target = world
+        .spawn((
+            fighter(10.0, 10.0, 0.0),
+            Health {
+                current: 1_000,
+                most: 1_000,
+                level: 1,
+            },
+            GlobalTransform::from_translation(Vec3::new(distance * 0.6, 3.0, distance * 0.8)),
+        ))
+        .id();
+    let mut attacker = world.spawn((
+        fighter(200.0, 10.0, 0.0),
+        holding,
+        GlobalTransform::default(),
+    ));
+    if let Some(art) = art {
+        attacker.insert(crate::making::Making {
+            art,
+            target,
+            point: None,
+            level: None,
+        });
+    }
+    let attacker = attacker.id();
+    world.write_message(Hit {
+        ranged,
+        kind: if art.is_some() {
+            Kind::Art
+        } else {
+            Kind::Plain
+        },
+        ..hit_of(attacker, target, Some([100.0, 0.0, 0.0, 0.0]))
+    });
+    app.update();
+    1_000 - app.world().get::<Health>(target).unwrap().current
+}
+
+#[test]
+fn a_guns_shot_falls_off_beyond_its_range() {
+    use opensacred_rules::fight::{MUSKETS_FAMILY, PISTOLS_FAMILY};
+    // docs/re/fight.md, "A strike's resolution": the musket whole within 450, 450/787.5 of
+    // its sum at 675; the pistol 300/1,050 there, on the distance along the ground.
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 143.0, None, true), 100);
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, None, true), 57);
+    assert_eq!(lost_to_a_gun(PISTOLS_FAMILY, 675.0, None, true), 29);
+    // The Dwarf's `Attacke` and `Rundum` with it fall off too, a kick does not.
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, Some(1080), false), 57);
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, Some(1078), false), 57);
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, Some(1093), false), 100);
+    // A strike of no shot, or with a weapon of another family, strikes whole.
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, None, false), 100);
+    assert_eq!(lost_to_a_gun(0, 675.0, None, true), 100);
+}
+
 /// What a creature lost to the hero's sure hit of 100 fixed damage, two hours into the game,
 /// a hurled item's where `hurled`.
 fn lost_two_hours_in(hurled: bool) -> u32 {

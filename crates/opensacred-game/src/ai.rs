@@ -113,6 +113,8 @@ pub struct Mind {
     visiting: Option<Entity>,
     /// The door it goes through, which it closes behind it (`+0x124`).
     door: Option<Entity>,
+    // One rejected entrance, local to this walker and this visit (#5652).
+    refused_door: Option<Entity>,
     /// The door in its way that it goes to open (the AI's state 1, `0x53A170`).
     opening: Option<Entity>,
     /// The door it goes into a house by, from its outer point, where the door stands, and the
@@ -218,6 +220,7 @@ impl crate::doings::Saves for Mind {
             partner: found(saved.partner),
             visiting: found(saved.visiting),
             door: found(saved.door),
+            refused_door: None,
             opening: found(saved.opening),
             entering: saved
                 .entering
@@ -247,6 +250,7 @@ impl Mind {
             partner: None,
             visiting: None,
             door: None,
+            refused_door: None,
             opening: None,
             entering: None,
             foe: None,

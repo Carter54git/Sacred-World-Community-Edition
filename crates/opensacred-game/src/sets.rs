@@ -379,7 +379,11 @@ const PUT: u32 = 2;
 /// hold; none for any other.
 fn piece(tables: &Tables, key: u32, item: u32) -> Option<rule::Piece> {
     match tables.category(item) {
-        WEAPON => Some(rule::Piece::weapon(key, tables.weapon_kind(item), item)),
+        WEAPON => Some(rule::Piece::weapon(
+            key,
+            tables.weapon_kind(item),
+            tables.grip_type(item),
+        )),
         SHIELD => Some(rule::Piece::shield(key)),
         _ => None,
     }

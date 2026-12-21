@@ -605,6 +605,10 @@ type StrikerData = (
         Option<&'static crate::npcs::Arms>,
         Option<&'static crate::riding::Seat>,
     ),
+    (
+        Option<&'static crate::making::Making>,
+        Option<&'static crate::creature_arts::Makes>,
+    ),
 );
 
 /// What the resolution reads and writes of a hit's target.
@@ -777,6 +781,8 @@ struct Striker<'a> {
     level: u32,
     /// Whether it lives as its hit comes: not dying, its health above 0.
     alive: bool,
+    /// The art it makes: the hero's order's, a creature's of its fight's specials.
+    art: Option<u16>,
 }
 
 /// A hit's target as the resolution reads it, but its health, which the resolution takes down.
@@ -883,7 +889,14 @@ pub(crate) fn resolve(
     for hit in hits.read() {
         let (attacker_health, guards) = before_hit(hit, &targets, &guarding);
         let (
-            Ok((combat, hero, mind, from, (ranked, follower, holding, arms, saddle))),
+            Ok((
+                combat,
+                hero,
+                mind,
+                from,
+                (ranked, follower, holding, arms, saddle),
+                (making, makes),
+            )),
             Ok((
                 mut health,
                 defender,
@@ -927,6 +940,9 @@ pub(crate) fn resolve(
                 saddle,
                 level: mind.map_or(experience.level, |mind| mind.level),
                 alive: attacker_health.is_some_and(|(current, _)| current > 0),
+                art: making
+                    .map(|making| making.art)
+                    .or(makes.map(crate::creature_arts::Makes::art)),
             },
             struck: StruckOne {
                 combat: defender,
@@ -1408,8 +1424,9 @@ fn records(
 /// between the two ([`range_factor`], `0x56B449`), on its attack and on a dragon's or a flyer's
 /// damage share (`opensacred_rules::fight::share_at_range`); the survival's bonus, the weapons'
 /// factor of a creature's strike at the hero but a boss's or a champion's ([`weapons_factor`],
-/// `0x56A890`), the hero's sets', the struck hero's gold for its health and the stun's roll of
-/// the hero's weapon.
+/// `0x56A890`), the guns' fall-off of a shot or an art's strike with a gun
+/// (`opensacred_rules::fight::falls_off`), the hero's sets', the struck hero's gold for its
+/// health and the stun's roll of the hero's weapon.
 fn weigh(
     strike: &Strike,
     (striking, defending): (
@@ -1548,6 +1565,23 @@ fn weigh(
     // The Daemon's call of death multiplies the sum held at 1 (`Blow::doom`).
     if let Some(doom) = around.timed(hit.attacker, opensacred_rules::spells::DOOMED) {
         blow.doom = doom;
+    }
+    // The guns' fall-off of a shot, or of a `Rundum`, a `Hardhit` or an `Attacke`, by the
+    // weapons in the attacker's hands (`Blow::falloff`).
+    if opensacred_rules::fight::falls_off(striker.art, hit.ranged)
+        && let Some(hands) = striker
+            .holding
+            .map(|holding| holding.0.hands)
+            .or_else(|| striker.arms.map(crate::npcs::Arms::hands))
+    {
+        let distance = (striker.from - struck.at).xz().length();
+        blow.falloff = rules.gun_falloff(&hands, distance);
+        if blow.falloff != [1.0; 2] {
+            debug!(
+                "fight: {} at {distance:.0} of {}, its sum times {:?} by its guns",
+                hit.attacker, hit.target, blow.falloff
+            );
+        }
     }
     // The second big demon strikes with half its words (`0x56C386`).
     blow.words =
@@ -2552,7 +2586,7 @@ fn death(
                 .map_or(0.0, |holding| holding.0.sets.experience()),
         ),
         Bonus::Master => (
-            heros_follower.and_then(|(_, _, _, _, (_, _, holding, ..))| holding),
+            heros_follower.and_then(|(_, _, _, _, (_, _, holding, ..), _)| holding),
             heros_follower.map_or([0.0; 6], |(combat, ..)| combat.0.attributes),
             0.0,
         ),

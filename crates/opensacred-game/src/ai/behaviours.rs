@@ -195,6 +195,7 @@ pub(super) fn behave(
         Vec::new()
     };
     let barred = |door: Entity| barred.contains(&door);
+    let door_states = &doors;
     let doors: Vec<(Entity, Vec3, Option<DoorPoints>)> = if nearest.looked {
         doors
             .iter()
@@ -302,7 +303,14 @@ pub(super) fn behave(
         }
         // Through its door, in or out, it closes it behind it (the sub-states 2 and 3).
         if let Some(door) = mind.door.take() {
-            swings.push((door, false));
+            if door_states.get(door).is_ok_and(|(_, object, state)| {
+                !state.open && (object.at - here).xz().length() <= OPENS_WITHIN
+            }) {
+                mind.refused_door = Some(door);
+            } else {
+                mind.refused_door = None;
+                swings.push((door, false));
+            }
         }
         // At its door's outer point it opens the door and walks through to its inner point onto
         // the building's floor (the sub-states 9 and 7); one that stopped farther than
@@ -434,7 +442,15 @@ pub(super) fn behave(
         }
         let crowded = crowd.crowded(paths::cell_of(here.x, here.z), way.level, entity);
         let folk = mind.is_townsperson();
-        if mind.active && !mind.is_guard() && (here - hero).xz().length() > mind.range(zoom) {
+        // A townsperson of a dialogue keeps still before every test of its branch: it goes not
+        // dormant by its distance, nor into a house at dusk (`0x4F0A6A`–`0x4F0A81`; docs/re/ai.md,
+        // "Range, dialogue and the far ones").
+        let keeps_still = folk && mind.dialogue;
+        if mind.active
+            && !mind.is_guard()
+            && !keeps_still
+            && (here - hero).xz().length() > mind.range(zoom)
+        {
             mind.active = false;
             // At dusk and by night one on the ground goes dormant in a house: by the nearest door
             // within [`DOOR_WITHIN`] of it, put there at once (`0x4F0ADC`, `0x4EEFCB`).
@@ -485,11 +501,20 @@ pub(super) fn behave(
             // The nearest door (`0x4EE300`), which the day's way leaves by and the roll's stop
             // measures from, and the one the evening's way and the going in take, within
             // [`DOOR_WITHIN`] (`0x4F1068`, `0x4F39BF`).
-            // Not followed (#5652): these two leave out the door of `+0x124`, one within 350 of
-            // which their event `0x21` left closed.
-            let nearest_door = nearest_door(here, &doors, barred);
+            // Only the entrance search skips a failed door. An opened door is usable again.
+            let refused = mind.refused_door.take().filter(|&id| {
+                door_states.get(id).is_ok_and(|(_, object, state)| {
+                    !state.open && (object.at - here).xz().length() <= OPENS_WITHIN
+                })
+            });
+            let entrance = nearest_door(here, &doors, |id| Some(id) == refused || barred(id));
+            let nearest_door = if refused.is_some() {
+                nearest_door(here, &doors, barred)
+            } else {
+                entrance
+            };
             let door_within =
-                nearest_door.filter(|&(_, at, _)| (at - here).xz().length() <= DOOR_WITHIN);
+                entrance.filter(|&(_, at, _)| (at - here).xz().length() <= DOOR_WITHIN);
             let door = door_within.map(|(_, at, _)| at);
             // Going through it, it opens its door (`0x4FC8D0`).
             let through =

@@ -377,7 +377,8 @@ pub enum Begins {
 pub struct HeroHome(pub Option<Teleport>);
 
 /// The records of the world that the scripts ran during the play, in order, which `npcs` places
-/// (`CreateNPC`, `CreateObj` and the `DefPos`s and `SetNPCState`s with them, #1014).
+/// (`CreateNPC`, `CreateObj` and the `DefPos`s and `SetNPCState`s with them, #1014); the
+/// rewards' go to `rewards::Owed` instead ([`hand_records`]).
 #[derive(Resource, Default)]
 pub struct WorldRecords(pub Vec<Record>);
 
@@ -3036,7 +3037,11 @@ fn hand_world(world: &mut World, effects: Effects) -> Option<String> {
     world.resource_mut::<ObjStates>().0.extend(states);
     world.resource_mut::<BuildingStates>().0.extend(buildings);
     world.resource_mut::<Healths>().0.extend(healths);
+    let (rewards, records) = hand_records(records);
     world.resource_mut::<WorldRecords>().0.extend(records);
+    if let Some(mut owed) = world.get_resource_mut::<crate::rewards::Owed>() {
+        owed.0.extend(rewards);
+    }
     if let Some(spot) = home {
         world.resource_mut::<HeroHome>().0 = Some(spot);
     }
@@ -3098,14 +3103,22 @@ pub fn answer(world: &mut World, function: &str) {
     hand_world(world, effects);
 }
 
+/// The records that a run of the scripts handed on, parted: the rewards' (`rewards::owed`), and
+/// the world's.
+fn hand_records(records: Vec<Record>) -> (Vec<Record>, Vec<Record>) {
+    records.into_iter().partition(crate::rewards::owed)
+}
+
 /// The queues that hand what the scripts did to the world on to the modules that carry it out:
-/// the objects' states, the healths, the records of the world and the hero's home.
+/// the objects' states, the healths, the records of the world and the rewards', and the hero's
+/// home.
 #[derive(SystemParam)]
 struct Queues<'w> {
     states: ResMut<'w, ObjStates>,
     buildings: ResMut<'w, BuildingStates>,
     healths: ResMut<'w, Healths>,
     world: ResMut<'w, WorldRecords>,
+    owed: Option<ResMut<'w, crate::rewards::Owed>>,
     home: ResMut<'w, HeroHome>,
     infos: ResMut<'w, Infos>,
     popups: ResMut<'w, Popups>,
@@ -3129,7 +3142,11 @@ impl Queues<'_> {
         self.states.0.extend(effects.states);
         self.buildings.0.extend(effects.buildings);
         self.healths.0.extend(effects.healths);
-        self.world.0.extend(effects.records);
+        let (rewards, records) = hand_records(effects.records);
+        self.world.0.extend(records);
+        if let Some(owed) = self.owed.as_deref_mut() {
+            owed.0.extend(rewards);
+        }
         if let Some(spot) = effects.home {
             self.home.0 = Some(spot);
         }

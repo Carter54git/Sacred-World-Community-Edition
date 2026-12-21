@@ -352,6 +352,43 @@ fn a_strike_hits_once_at_the_first_tick_past_its_fraction_within_1_5_times_its_b
 }
 
 #[test]
+fn a_guns_shot_within_the_reach_strikes_no_melee_hit_at_its_fraction() {
+    // docs/re/fight.md, "A gun's shot": the shot strikes once, as its clip begins, near and far
+    // (#5806); its clip's fraction takes no swing's hit, whatever the distance.
+    let (mut app, hero, _, player) = ordered_at(reach());
+    app.world_mut()
+        .entity_mut(hero)
+        .insert(crate::fight::Holding(opensacred_rules::fight::Holds {
+            weapon: true,
+            ranged: true,
+            gun: true,
+            ..Default::default()
+        }));
+    for _ in 0..3 {
+        frame::<crate::voices::Speak>(&mut app, true);
+    }
+    assert!(app.world().get::<Striking>(hero).is_some());
+    frame::<crate::sfx::Blow>(&mut app, false);
+    seek(&mut app, player, 0.6);
+    let world = app.world_mut();
+    world.resource_mut::<WorldTick>().seconds = Some(0.1);
+    app.update();
+    let world = app.world_mut();
+    let hits: Vec<fight::Hit> = world
+        .resource_mut::<Messages<fight::Hit>>()
+        .drain()
+        .collect();
+    let blows: Vec<crate::sfx::Blow> = world
+        .resource_mut::<Messages<crate::sfx::Blow>>()
+        .drain()
+        .collect();
+    assert!(hits.is_empty(), "{hits:?}");
+    assert!(blows.is_empty(), "{blows:?}");
+    // Its strikes counted on, by which a held shot goes on at its clip's end.
+    assert_eq!(app.world().get::<Striking>(hero).map(|s| s.struck), Some(1));
+}
+
+#[test]
 fn a_held_button_chains_the_next_strike_as_the_clip_has_its_turn_left_with_no_line() {
     // docs/re/fight.md, "The hero's attack": held, the next strike starts as the current one's
     // hits are struck and its clip has the turn to the next left, at any frame; the strikes it
@@ -602,4 +639,37 @@ fn with_both_bolts_effects_her_shot_plays_the_staffs_clip_and_looses_the_railgun
         .unwrap()
         .seek_to(0.35);
     assert!(frame::<crate::bolts::Fire>(&mut app, true).is_empty());
+}
+
+#[test]
+fn a_combat_arts_shot_ends_with_the_combos_runners_call_and_an_attack_without() {
+    // docs/re/arts.md, "A step's ends" (#5622): the order's sub-state 1 calls the runner at the
+    // shot's end (`0x4FDAC8`).
+    let mut world = World::new();
+    let special = crate::arrows::Special {
+        art: 1061,
+        level: 1,
+        factor: 1.0,
+        seconds: None,
+        count: 3,
+    };
+    let [shooter, striker] =
+        std::array::from_fn(|_| world.spawn(Attack::ordered(Entity::PLACEHOLDER)).id());
+    world
+        .run_system_once(move |mut commands: Commands| {
+            ended(
+                &mut commands,
+                shooter,
+                &Attack::shot(Entity::PLACEHOLDER, special),
+            );
+            ended(
+                &mut commands,
+                striker,
+                &Attack::ordered(Entity::PLACEHOLDER),
+            );
+        })
+        .unwrap();
+    let called = |hero| world.get::<crate::making::Called>(hero).is_some();
+    assert!(called(shooter) && !called(striker));
+    assert!(world.get::<Attack>(shooter).is_none() && world.get::<Attack>(striker).is_none());
 }

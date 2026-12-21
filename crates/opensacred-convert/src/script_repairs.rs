@@ -18,6 +18,8 @@
 //!   "Companions' location lines named right"), heard whole before the hero's ([`companion_waits`],
 //!   #2688), and the hero's line that the desert bridge's announcement calls with Vilya, an
 //!   [`Edit`] ("Desert bridge's hero's line with Vilya").
+//! - The underworld's statues of the power-up 1 (#5824, docs/decisions/netscript.md,
+//!   "Underworld's statues of power-up 1 open their own dialogue"): an [`Edit`].
 
 use opensacred_data::netscript::{Body, Function, Operand, Record, Tree, Value};
 
@@ -62,6 +64,9 @@ const PLAY_MUSIC: u16 = 127;
 /// `0x5F` seconds of the real clock, hundredths where negative (docs/re/netscript.md, "The other
 /// kinds, the waits and the cinema").
 const WAIT: u16 = 90;
+/// `Popup`, which gives the hero the dialogue that its first string (`0x01`) names
+/// (docs/re/netscript.md, "Other records").
+const POPUP: u16 = 95;
 
 /// The old potions and the new ones that the original's object maker makes of them, of the same
 /// kind and size (`0x43FC40`, which `sdk_OBJ_CREATE_NPOS` at `0x5FB530` calls on the type of
@@ -647,7 +652,7 @@ pub struct Addition {
 }
 
 /// The repairs of functions that `netscript` makes.
-pub const EDITS: [Edit; 30] = [
+pub const EDITS: [Edit; 31] = [
     Edit {
         what: "quest 10260's item named (#957)",
         function: "fillchest_chestQJ_03",
@@ -797,6 +802,11 @@ pub const EDITS: [Edit; 30] = [
         what: "the Mage's test's field gone at the troll's release (#3867)",
         function: "OMO1prüfung_beginnen",
         edit: test_field_gone,
+    },
+    Edit {
+        what: "the underworld's statues of the power-up 1 (#5824)",
+        function: "PowerupUW1",
+        edit: |records| underworld_statue(records),
     },
 ];
 
@@ -1195,6 +1205,23 @@ fn glubba_dies(records: &mut Vec<Record>) -> Result<(), String> {
 fn glubba_lost(records: &mut [Record]) -> Result<(), String> {
     let i = the_line(records, "Res:NQ_Log_Qend")?;
     rename_in(&mut records[i..=i], "Res:NQ_Log_Qend", "Res:NQ_Log_QFAIL");
+    Ok(())
+}
+
+/// The underworld's statues of the power-up 1 (`PowerupUW1`) set the underworld's
+/// `statue_powerupUW` but open the surface's dialogue `Powerup_Statue`, whose button reads the
+/// surface's `statue_powerup`, so that they gave the last surface statue's power-up, or none.
+/// Their `Popup` names the underworld's `Powerup_StatueUW`, as those of `PowerupUW2` to
+/// `PowerupUW5` do (docs/decisions/netscript.md, "Underworld's statues of power-up 1 open their own dialogue").
+fn underworld_statue(records: &mut [Record]) -> Result<(), String> {
+    let i = the(records, "Popup of Powerup_Statue", POPUP, |r| {
+        has(r, 0x01, &text("Powerup_Statue"))
+    })?;
+    if let Body::Operands(ops) = &mut records[i].body {
+        for o in ops.iter_mut().filter(|o| o.tag == 0x01) {
+            o.value = text("Powerup_StatueUW");
+        }
+    }
     Ok(())
 }
 
@@ -2252,6 +2279,20 @@ mod tests {
             ]
         );
         assert!(air_last(&mut records).is_err());
+    }
+
+    #[test]
+    fn the_underworlds_statues_of_the_power_up_1_open_their_own_dialogue() {
+        let popup = |name| new(POPUP, vec![op(0x01, text(name))]);
+        let set = new(
+            67,
+            vec![op(0x01, text("statue_powerupUW")), op(0x0B, Value::I32(1))],
+        );
+        let mut records = vec![set.clone(), popup("Powerup_Statue")];
+        underworld_statue(&mut records).unwrap();
+        assert_eq!(records, [set, popup("Powerup_StatueUW")]);
+        // Repaired, it finds no surface dialogue to rename.
+        assert!(underworld_statue(&mut records).is_err());
     }
 
     #[test]

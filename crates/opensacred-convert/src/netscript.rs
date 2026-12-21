@@ -688,6 +688,7 @@ mod tests {
                     1
                 ),
                 ("the desert bridge's hero's line with Vilya (#2684)", 20),
+                ("the underworld's statues of the power-up 1 (#5824)", 11),
             ])
         );
         assert_eq!(summary.warnings, Vec::<String>::new());
