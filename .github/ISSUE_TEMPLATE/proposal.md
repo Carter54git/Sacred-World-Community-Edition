@@ -1,13 +1,13 @@
 ---
-name: Идея или помощь / Feature proposal
-about: Multiplayer, rendering, QA, localization
+name: Feature proposal
+about: Multiplayer, rendering, QA or localization
 title: "[Proposal] "
 ---
 
-**Какую проблему игрока решаем?**
+**What problem does this solve for players?**
 
-**Какой первый результат можно проверить?**
+**What is the smallest change we can test?**
 
-**Как воспроизвести и проверить?**
+**How can we verify it?**
 
-**Чем хотите помочь?**
+**How would you like to help?**

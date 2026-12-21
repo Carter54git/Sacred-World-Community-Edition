@@ -1,26 +1,25 @@
 # Sacred · Open Internet
 
-Экспериментальный кооператив для браузерной версии OpenSacred. Это новый протокол для двух–четырёх игроков. Оригинальный Sacred.exe и GameServer.exe к нему не подключаются.
+[Русский](README.ru.md)
 
-## Тест на двух компьютерах
+Experimental browser co-op for 2–4 players in the Ancaria campaign on Bronze or Silver. The protocol is incompatible with the original Sacred.exe and GameServer.exe.
 
-1. Подготовьте файлы Sacred Gold для каждого браузера по инструкции проекта. Запускайте клиент с одного и того же адреса при каждом входе. Для теста на одной машине нужны разные профили Chrome. Две вкладки одного профиля делят сохранения и блокируют одновременную запись.
-2. Откройте сетевую игру из лаунчера или «Сетевая игра» → «Открытый Интернет» из меню движка. Укажите имя и класс или выберите экспортированного героя.
-3. Ведущий выбирает название, сложность, число мест и при желании пароль. Гость вводит тот же пароль перед нажатием на название игры. После подтверждения готовности гостей ведущий нажимает «Начать игру».
-4. Герои могут появиться в одной точке. Сделайте несколько шагов. Кнопка «К ведущему» переносит гостя к ведущему. Используйте её на улице, в здании гость может оказаться этажом ниже. Для проверки используйте «Сохранить» на каждом компьютере и дождитесь сообщения с временем записи. «Выйти» на сетевой панели сохраняет прогресс перед выходом. Закрытие вкладки и обычное игровое меню этого не гарантируют.
-5. Для продолжения ведущий выбирает в списке героя с пометкой «Мир» и нажимает «Продолжить мир». Гости выбирают своих сетевых героев. Смена браузера, профиля, домена или порта меняет хранилище. Не очищайте данные сайта.
+## Test a session
 
-## Источники и соответствие
+1. Follow the [setup guide](../README.md) on both computers. On one computer use separate Chrome profiles. Two tabs share storage and only one can write.
+2. Open multiplayer in the launcher or select Multiplayer → Open Internet in the game. Choose a name and class or an exported character.
+3. The host chooses a room name, difficulty, capacity and optional password. Guests enter the password before clicking the room name. When all guests are ready, the host starts the game.
+4. Move apart if heroes overlap. Teleport to the host outdoors. Indoors you may arrive on a different floor. Save on each computer and wait for the timestamp. Leave through the co-op panel to save on exit.
+5. To resume, the host selects the hero marked **World** and continues that world. Guests select their own network heroes. Keep the same browser profile, host and port.
 
-* [Sacred Gold, Multiplayer](https://sacred-tribute.com/archive/SACRED/SACRED1/Documents/Manuals/English/Gold/gold_manual.pdf#page=10) и русское Manual.pdf из дистрибутива, листы PDF 5–7. В кампании до четырёх героев, старт у командного поста в Белльвью. Свободная игра и PvP рассчитаны на группы до 16 человек. Есть открытые локальные герои и отдельные серверные герои закрытой сети. В лобби доступны чат, участники, список игр и число занятых мест.
-* Readme.html установленной игры уточняет, что сохранять мир может ведущий. Gameserver.cfg хранит адрес и порт исторического сервиса. Эти файлы не описывают формат пакетов.
-* [План OpenSacred](../docs/07-roadmap.md), [меню](../docs/re/menus.md), [сценарии](../docs/re/netscript.md), [сохранения](../docs/re/saves.md). Распознавание сетевых каталогов есть в crates/opensacred-convert/src/netscript.rs. Конвертер build.rs исключает их из стандартного data.zip. Для оригинального старта Анкарии нужен bin/NetScriptCamp. Само название NetScript не означает сетевую синхронизацию.
-* Текущая проверка использует обычный сценарий Анкарии по классу ведущего, бронзу и серебро. Участники видят модели друг друга, координаты и здоровье. Для заранее размещённых NPC передаются попадания по идентификатору и близости координат. Локальные симуляции могут разойтись. Нет общего авторитетного состояния квестов, AI, случайных существ, добычи, торговли и опыта. Гость импортирует персонажа в свой сценарий. При продолжении только ведущий загружает мир. Отдельные режимы Underworld, PvP, свободная игра, LAN и закрытая сеть отсутствуют.
+## What is shared
 
-## Хранение и транспорт
+The [Sacred Gold manual](https://sacred-tribute.com/archive/SACRED/SACRED1/Documents/Manuals/English/Gold/gold_manual.pdf#page=10) describes the original modes. This build shares hero models, positions, health and hits on preplaced NPCs matched by ID and proximity. Only the host restores the world. Guests import their heroes into local simulations. Quests, AI, spawns, loot, trades and experience can diverge. Underworld co-op, PvP, free play, LAN and closed servers are unavailable.
 
-Вкладка держит эксклюзивную блокировку профиля. В IndexedDB sacred-world / files записываются profile/party/NET<id>.ron и у ведущего profile/saves/NET<id>.sav. Одна транзакция на контрольную точку, автозапись каждые 90 секунд игрового сеанса. Номер 08 используется в памяти для импорта и не заменяет экспортные слоты 00–07. Сервер не получает файлы сохранений.
+## Storage and transport
 
-Сервер Node.js 20+ с пакетом ws. Выполните npm ci и node server.cjs в этом каталоге. По умолчанию слушает 127.0.0.1:3047/sacred-v1. Выставляйте через HTTPS reverse proxy с WebSocket Upgrade. PORT и ORIGINS (через пробел) задают порт и разрешённые источники. Адрес тестового сервера задаётся в web/party.js. Для интеграционной проверки установите Python websockets и запустите python test.py с URL WebSocket отдельным аргументом.
+IndexedDB stores each checkpoint in one transaction in sacred-world/files. Heroes use profile/party/NET{id}.ron. The host also writes profile/saves/NET{id}.sav. Autosave runs every 90 seconds during play. Temporary import slot 08 leaves slots 00–07 intact. The server receives no saves.
 
-JSON-сообщения create, join, ready, start, leave, chat управляют комнатой. Клиент отправляет pos примерно 13 раз в секунду и hit при попадании. Сервер назначает id, проверяет членство, пароль, готовность и лимиты, пересылает события только участникам. Комнаты существуют в памяти до отключения ведущего. Повторный вход требует новой комнаты. Участники доверяют друг другу. Для публичного соревновательного режима потребуются серверная симуляция и проверка героев.
+Run npm ci and node server.cjs here with Node.js 20+. Proxy 127.0.0.1:3047/sacred-v1 through HTTPS with WebSocket upgrades. Configure PORT and space-separated ORIGINS. Set the test endpoint in web/party.js. Install Python websockets and run python test.py with the WebSocket URL as its argument.
+
+JSON messages include create, join, ready, start, leave and chat. Clients send pos about 13 times per second and hit on impact. The relay assigns IDs, checks membership, passwords, readiness and limits, and forwards events within the room. Rooms disappear when the host disconnects. Players must trust each other.

@@ -1,51 +1,28 @@
-<div align="center">
-
-<img src="docs/launcher.png" width="100%" alt="Лаунчер Sacred World Community Edition">
+![Sacred World Community Edition launcher](docs/launcher.png)
 
 # Sacred · World Community Edition
 
-**Вернёмся в Анкарию вместе**
+[Windows alpha](https://github.com/Carter54git/Sacred-World-Community-Edition/releases/latest) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/Carter54git/Sacred-World-Community-Edition/issues/new/choose) · [Community](https://t.me/doszonemp/47267) · [Русский](README.ru.md)
 
-[Скачать сборку для Windows](https://github.com/Carter54git/Sacred-World-Community-Edition/releases/latest) · [English](README.en.md) · [Как помочь](CONTRIBUTING.md) · [Сообщить об ошибке](https://github.com/Carter54git/Sacred-World-Community-Edition/issues/new/choose)
+An unofficial community port of [OpenSacred](https://github.com/zarcsis/OpenSacred) running locally in Chrome with WebAssembly and WebGPU. Single-player campaign, browser saves, eight character slots and basic settings are available. [Experimental co-op](party/README.md) supports 2–4 players. The host saves the world and each player saves their character locally. Quests, enemies and loot can diverge between clients. We welcome help with co-op design, performance, testing and localization.
 
-</div>
+## Play
 
-Независимый браузерный порт [OpenSacred](https://github.com/zarcsis/OpenSacred). Игра работает локально в Chrome через WebAssembly и WebGPU. Для запуска нужна собственная установленная **Sacred Gold 2.28**. В сборке нет игровых ресурсов.
+1. Extract the Windows x64 release ZIP. Bring your own Sacred Gold 2.28 installation. No game assets are included.
+2. Install Python 3.11+ on PATH and FFmpeg with libopus and libsvtav1. You can also put ffmpeg.exe beside the converter. Allow at least 11 GiB for conversion.
+3. Run Prepare.cmd and select the directory containing Sacred.exe. Alternatively place compatible converted ZIPs directly in conversion/assets.
+4. Run Start.cmd and leave the local server open. Open http://127.0.0.1:8765/ in Chrome with hardware acceleration enabled. Choose **EN** in the launcher and click **Play**. In-game text depends on your installation.
 
-В альфе можно начать одиночную кампанию, сохранить игру и перенести героя в новую кампанию. В [тестовом кооперативе](party/README.md) для 2–4 игроков работают лобби и сохранение персонажей. Мир сохраняется у ведущего. Квесты, противники и добыча у игроков могут расходиться.
+## Saves and characters
 
-## Первый запуск
+Press **F9** to save and **F8** to load. Save before returning to the launcher with **Alt+L**.
 
-1. Скачайте ZIP со страницы [Releases](https://github.com/Carter54git/Sacred-World-Community-Edition/releases/latest) и распакуйте в отдельную папку с правом записи. В архиве исходников GitHub нет готового движка.
-2. Понадобятся Windows x64, Chrome с включённым графическим ускорением, Python 3.11+ в PATH и FFmpeg с libopus и libsvtav1. Можно положить ffmpeg.exe рядом с opensacred-convert.exe. Оставьте минимум 11 ГиБ свободного места под конвертацию.
-3. Запустите **Prepare.cmd** и укажите папку с Sacred.exe. Конвертер читает установленную игру и создаёт архивы в `conversion/assets`. После успешной подготовки папку `conversion/masters` можно убрать. Для русской версии при обрезанном тексте закройте игру и выполните `python -m pip install fonttools`, затем `python web/ui-ru.py conversion`. Если у вас уже есть совместимые ZIP-файлы OpenSacred, положите их в эту папку и пропустите конвертацию.
-4. Откройте **Start.cmd**. Оставьте окно сервера открытым. Если браузер по умолчанию не поддерживает WebGPU, откройте [лаунчер](http://127.0.0.1:8765/) в Chrome. Нажмите **Играть** и после загрузки щёлкните по игре для включения звука.
+- **Saved Games** manages campaign saves (.sav). Copy a hero to a free character slot to start another campaign with that hero.
+- **Characters** manages exported heroes (.ron). There are eight slots.
+- **Settings** controls volume, fullscreen and background loading.
 
-При обновлении распакуйте новую сборку отдельно и перенесите папку conversion. Сначала скачайте резервные копии из лаунчера.
+Use the same browser profile, hostname and port each time. Export backups before clearing site data.
 
-## Сохранения и герои
+This is an alpha with known stalls in busy areas. See the [upstream project](UPSTREAM.md), [licenses](LICENSE-MIT), [Apache terms](LICENSE-APACHE) and [third-party notices](THIRD-PARTY-NOTICES.md). Sacred and its assets belong to their respective owners.
 
-| Действие | Где искать |
-| --- | --- |
-| Быстро сохранить или загрузить | F9 и F8 в игре |
-| Вернуться к лаунчеру | Сохранитесь, затем нажмите Alt + L |
-| Скачать или импортировать кампанию | Сохранения → файл .sav OpenSacred |
-| Перенести героя из кампании | Сохранения → В герои → начать новую игру с этим героем |
-| Импортировать или скачать героя | Персонажи → один из восьми слотов .ron |
-| Изменить громкость, полноэкранный режим или кэш | Настройки → Сохранить |
-
-Хранилище IndexedDB привязано к профилю браузера и адресу 127.0.0.1:8765. Очистка данных сайта и выход из приватного режима могут удалить прогресс. Используйте файлы этого порта из доверенного источника. Совместимость с оригинальными файлами .pax не заявлена.
-
-## Что делать дальше
-
-- **Плавность.** Уменьшить длинные кадры на границах секторов. Для отчёта пригодится маршрут по карте с указанием героя и разрешения.
-- **Надёжность.** Проверить квесты, звук и восстановление инвентаря после загрузки на разных классах.
-- **Кооператив.** Начать с двух игроков на одной карте. Согласовать модель сервера, синхронизацию перемещений и правила владения героями до работы над боями и предметами.
-
-Приглашаем разработчиков Rust и Bevy, специалистов по сетевому коду, художников и игроков. [Выберите задачу или предложите свою](CONTRIBUTING.md).
-
-## Происхождение и лицензии
-
-Основа проекта — [OpenSacred, ревизия 856f284](https://github.com/zarcsis/OpenSacred/tree/856f284794c53ffef8b047256d68376edc3ba76f) Oleksii Moskalenko и участников проекта. Сохранены [оригинальная документация](UPSTREAM.md), [MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE) и [уведомления о зависимостях](THIRD-PARTY-NOTICES.md). Изменения порта распространяются на тех же условиях, сторонние компоненты сохраняют свои лицензии, включая [rav1d](web/rav1d/COPYING).
-
-Неофициальный проект сообщества. Права на Sacred, товарные знаки и игровые материалы принадлежат их владельцам. Иллюстрация вампирессы на скриншоте лаунчера © Anna Ignatieva, magnetica.ru, 2004.
+Vampiress artwork in the launcher screenshot © Anna Ignatieva, magnetica.ru, 2004.

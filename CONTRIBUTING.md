@@ -1,15 +1,17 @@
-# Участие в разработке
+# Contributing
 
-Заведите [обсуждение задачи](https://github.com/Carter54git/Sacred-World-Community-Edition/issues/new/choose) на русском или английском. Предложите небольшой проверяемый результат. Для первого вклада подойдут проверка загрузки героя другого класса, перевод лаунчера или сравнение времени кадров в двух сборках.
+[Русский](CONTRIBUTING.ru.md)
 
-## Структура
+[Open an issue](https://github.com/Carter54git/Sacred-World-Community-Edition/issues/new/choose) in English or Russian. Describe one result someone else can verify. Good first contributions include testing a save with another hero class, improving a launcher translation or comparing frame times on the same route across two builds.
 
-- web/index.html и launcher.js — лаунчер.
-- web/vault.js — IndexedDB и мост между хранилищем и WebAssembly.
-- web/game.html, sparse.js и prefetch.js — запуск, чтение и предварительная загрузка архивов.
-- crates/opensacred-game — движок, сохранения и игровые системы.
-- crates/opensacred-data/src/archive — браузерный ввод и вывод.
-- crates/opensacred-convert — конвертер собственной установки игры.
+## Project layout
+
+- web/index.html and web/launcher.js implement the launcher.
+- web/vault.js connects IndexedDB to WebAssembly.
+- web/game.html, web/sparse.js and web/prefetch.js start the game and load archives.
+- crates/opensacred-game contains gameplay systems and saves.
+- crates/opensacred-data/src/archive handles browser file access.
+- crates/opensacred-convert converts a local Sacred installation.
 
 ## Local build on Windows
 

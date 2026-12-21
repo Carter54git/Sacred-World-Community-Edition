@@ -1,17 +1,17 @@
 ---
-name: Ошибка / Bug report
-about: Как воспроизвести проблему в браузере
+name: Bug report
+about: Describe a reproducible browser issue
 title: "[Bug] "
 ---
 
-**Версия сборки, Windows, браузер, видеокарта**
+**Build, operating system, browser and GPU**
 
-**Издание и язык Sacred Gold**
+**Sacred Gold edition and language**
 
-**Герой, локация, шаги для повторения**
+**Hero, location and steps to reproduce**
 
-**Ожидаемый и фактический результат**
+**Expected and actual result**
 
-**Частота повторения, сообщения консоли без персональных данных**
+**Frequency and relevant console messages**
 
-Не прикладывайте файлы игры или личные сохранения.
+Remove personal information. Please leave out game files and personal saves.
