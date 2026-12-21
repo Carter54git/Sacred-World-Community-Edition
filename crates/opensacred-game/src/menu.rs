@@ -1,4 +1,4 @@
-//! The main menu, its submenus and the choice of the hero (docs/10 §4). The main
+//! The main menu, its submenus and the choice of the hero (docs/10 В§4). The main
 //! menu is the original's (docs/re/menus.md, #1118): its picture of 12 tiles over its moving water
 //! (`ripples`, #1127), the column of its items in Carolingia, gold, lit under the cursor with a
 //! glow and fading in as a menu replaces another, and the Multiplayer and Extras submenus, whose
@@ -115,6 +115,7 @@ impl Item {
 
     /// Whether it does anything yet: multiplayer waits for M9.
     fn works(self) -> bool {
+        if cfg!(target_arch="wasm32") && matches!(self, Self::OpenInternet) {return true;}
         !matches!(
             self,
             Self::LocalNetwork | Self::ClosedInternet | Self::OpenInternet
@@ -564,11 +565,16 @@ fn act(
         Item::Back => screen.set(Screen::Main),
         Item::Credits => screen.set(Screen::Credits),
         Item::Quit => {
+            #[cfg(target_arch = "wasm32")]
+            opensacred_data::archive::web::return_to_launcher();
             exit.write(AppExit::Success);
+        }
+        Item::OpenInternet => {
+            #[cfg(target_arch="wasm32")]
+            opensacred_data::archive::web::party("open");
         }
         Item::LocalNetwork
         | Item::ClosedInternet
-        | Item::OpenInternet
         | Item::Intro
         | Item::Extro
         | Item::UnderworldIntro
@@ -588,7 +594,7 @@ enum Quits {
 }
 
 /// The number of the question that the main menu asks before it quits, 1 to 8, of a roll of
-/// `rand()` (`0x71248D`): `⌊roll/32767 · 7 + 1⌋`, the 8 for the largest roll alone.
+/// `rand()` (`0x71248D`): `вЊЉroll/32767 В· 7 + 1вЊ‹`, the 8 for the largest roll alone.
 fn quit_question(roll: u32) -> u32 {
     #[expect(
         clippy::cast_possible_truncation,
@@ -651,6 +657,8 @@ fn ask_to_quit(
                     commands.entity(question).despawn();
                 }
                 if answer == Quits::Yes {
+                    #[cfg(target_arch = "wasm32")]
+                    opensacred_data::archive::web::return_to_launcher();
                     exit.write(AppExit::Success);
                 }
             },

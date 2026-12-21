@@ -12,6 +12,9 @@ try:
             sys.exit(0)
 except OSError:
     pass
+if (base/'conversion/assets/ui.zip').is_file():
+    from skin import install
+    install(base/'conversion')
 server=make(base/'conversion/assets',8765)
 if not server.archives:sys.exit('No OpenSacred archives found')
 print(url,flush=True)

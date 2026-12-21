@@ -22,5 +22,7 @@ masters = out.parent/'masters'
 subprocess.run([exe,'all','--game-dir',game,'--assets-src',masters,'--out',out],cwd=root,check=True)
 if not all((out/(n+'.zip')).is_file() for n in ('world','data','ui','sound','music','models','textures')):
     sys.exit('Conversion incomplete. Check the converter output.')
+from skin import install
+install(out.parent)
 print('Temporary masters can now be backed up or removed:', masters)
 print('Ready. Run Start.cmd.')

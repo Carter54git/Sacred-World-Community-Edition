@@ -850,8 +850,13 @@ pub(super) fn behave(
             mind.active = false;
         }
     }
+    // When two walkers meet, let the one entering finish before closing.
+    let entering: std::collections::HashSet<_> = swings.iter()
+        .filter_map(|&(door, open)| open.then_some(door)).collect();
     for (door, open) in swings {
-        commands.entity(door).insert(Swing::to(open));
+        if open || !entering.contains(&door) {
+            commands.entity(door).insert(Swing::to(open));
+        }
     }
     // Its torch taken or put away as it rearms (`npcs::Rearms`), unless it rearms already.
     for (entity, torch) in torches {

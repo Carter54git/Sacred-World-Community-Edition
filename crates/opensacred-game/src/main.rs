@@ -187,6 +187,8 @@ mod magic_lights;
 mod making;
 mod marks;
 mod master;
+#[cfg(target_arch = "wasm32")]
+mod coop;
 mod menu;
 mod menu_sound;
 mod mercenaries;
@@ -1007,6 +1009,8 @@ fn run(cli: Cli) -> Result<AppExit> {
     if let Some(port) = cli.remote {
         app.add_plugins(remote::RemoteControlPlugin::new(port)?);
     }
+    #[cfg(target_arch = "wasm32")]
+    coop::install(&mut app);
     Ok(app.run())
 }
 

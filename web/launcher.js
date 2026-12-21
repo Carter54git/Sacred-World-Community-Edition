@@ -1,13 +1,42 @@
+const english=localStorage.getItem('sacred-language')==='en'
+const tr=(ru,en)=>english?en:ru
 const $=s=>document.querySelector(s)
+document.documentElement.lang=english?'en':'ru'
+if(english){
+ for(const root of [document,$('#options').content]){
+  for(const el of root.querySelectorAll('[data-en]'))el.firstChild.data=el.dataset.en
+ }
+ $('#close').setAttribute('aria-label','Close')
+}
+for(const button of document.querySelectorAll('.language button')){
+ button.setAttribute('aria-pressed',String(button.lang===document.documentElement.lang))
+ button.onclick=()=>{
+  if(button.lang===document.documentElement.lang)return
+  localStorage.setItem('sacred-language',button.lang)
+  location.reload()
+ }
+}
 const modal=$('dialog'),body=$('#content')
 const defaults={cache:'',volume:100,fullscreen:false}
 const prefs=()=>({...defaults,...JSON.parse(localStorage.getItem('sacred-options')||'{}')})
-const vault=import('./vault.js')
+const portrait=new Image()
+portrait.onload=()=>document.body.classList.add('portrait')
+portrait.src='skin/vampire.jpg'
+const vault=import('./vault.js?v=party1')
 const prefix=hero=>hero?'profile/heroes/':'profile/saves/'
 const key=(hero,i)=>prefix(hero)+(hero?'hero':'GAME')+String(i).padStart(2,'0')+(hero?'.ron':'.sav')
 const report=e=>alert(e.message||String(e))
 let urls=[],epoch=0
 function open(title){
+ modal.className=title===tr('Персонажи',"Characters")?'roster':title===tr('Настройки',"Settings")?'options':'library'
+ if(modal.className==='roster'&&!$('.cave').childElementCount){
+  for(let n=1;n<=12;n++){
+   const tile=new Image()
+   tile.alt=''
+   tile.src='skin/gui_char_'+String(n).padStart(2,'0')+'.png'
+   $('.cave').append(tile)
+  }
+ }
  epoch++
  urls.forEach(URL.revokeObjectURL);urls=[]
  body.replaceChildren()
@@ -31,15 +60,15 @@ async function refresh(){
 async function library(hero){
  const {describe,edit}=await vault
  const all=await refresh()
- open(hero?'Персонажи':'Сохранения')
+ open(hero?tr('Персонажи',"Characters"):tr('Сохранения',"Saved Games"))
  const cur=epoch
  const files=all.filter(x=>x.path.startsWith(prefix(hero))).sort((a,b)=>hero?a.path.localeCompare(b.path):b.time-a.time)
- add(body,'p',hero?'Сохраните героя из кампании кнопкой «В герои». Затем выберите его в новой игре. Доступно восемь слотов.':'Для загрузки откройте меню игры. F9 создаёт быстрое сохранение, F8 его загружает. Скачайте резервную копию перед очисткой данных браузера.')
+ add(body,'p',hero?tr('Сохраните героя из кампании кнопкой «В герои». Затем выберите его в новой игре. Доступно восемь слотов.',"Use “Copy to characters” on a saved game, then choose the hero in a new campaign. Eight slots are available."):tr('Для загрузки откройте меню игры. F9 создаёт быстрое сохранение, F8 его загружает. Скачайте резервную копию перед очисткой данных браузера.',"Load a save from the game menu. F9 saves and F8 loads a quicksave. Download backups before clearing browser data."))
  async function importData(bytes,isHero,slot){
   await describe(bytes,isHero)
   let i=slot??(isHero?0:1)
   if(slot==null)while(all.some(x=>x.path===key(isHero,i)))i++
-  if(isHero&&i>=8)throw Error('Все слоты заняты. Скачайте копию героя и освободите слот.')
+  if(isHero&&i>=8)throw Error(tr('Все слоты заняты. Скачайте копию героя и освободите слот.',"All slots are full. Download a backup and free a slot."))
   await edit(key(isHero,i),bytes)
   await library(isHero)
  }
@@ -50,20 +79,20 @@ async function library(hero){
    try{
     const f=input.files[0]
     if(!f)return
-    if(f.size>(hero?8:64)*1048576||!f.name.toLowerCase().endsWith(input.accept))throw Error('Выберите файл OpenSacred '+input.accept+' допустимого размера.')
+    if(f.size>(hero?8:64)*1048576||!f.name.toLowerCase().endsWith(input.accept))throw Error(tr('Выберите файл OpenSacred ',"Choose an OpenSacred ")+input.accept+tr(' допустимого размера.'," file within the size limit."))
     await importData(new Uint8Array(await f.arrayBuffer()),hero,slot)
    }catch(e){report(e)}
   }
   input.click()
  }
- if(!hero)add(body,'button','Импортировать .sav',()=>picker())
- if(!files.length&&!hero)add(body,'p','Здесь появятся ваши сохранения после первой записи в игре.')
+ if(!hero)add(body,'button',tr('Импортировать .sav',"Import .sav"),()=>picker())
+ if(!files.length&&!hero)add(body,'p',tr('Здесь появятся ваши сохранения после первой записи в игре.',"Your saved games will appear here after you save in the game."))
  for(const [i,row] of (hero?Array.from({length:8},(_,n)=>files.find(x=>x.path===key(true,n))):files).entries()){
   if(cur!==epoch)return
   const item=add(body,'article','')
   if(!row){
-   add(item,'div','Слот '+(i+1)+' · Свободен')
-   add(item,'button','Загрузить .ron',()=>picker(i))
+   add(item,'div',tr('Слот ',"Slot ")+(i+1)+tr(' · Свободен'," · Empty"))
+   add(item,'button',tr('Загрузить .ron',"Import .ron"),()=>picker(i))
    continue
   }
   const {data,path,time}=row
@@ -77,16 +106,16 @@ async function library(hero){
   const name=path.split('/').pop()
   const block=add(item,'div','')
   add(block,'strong',(hero?(i+1)+' · ':'')+(info?.name||name))
-  add(block,'small',[info?.hero,info?.type,info?.level&&'Ур. '+info.level].filter(Boolean).join(' · '))
-  add(block,'small',new Date(time).toLocaleString('ru-RU')+' · '+Math.ceil(data.length/1024)+' КБ')
-  if(info?.character)add(item,'button','В герои',async()=>importData(await info.character(),true))
-  add(item,'button','Скачать',()=>{
+  add(block,'small',[info?.hero,info?.type,info?.level&&tr('Ур. ',"Lv. ")+info.level].filter(Boolean).join(' · '))
+  add(block,'small',new Date(time).toLocaleString(english?'en-US':'ru-RU')+' · '+Math.ceil(data.length/1024)+tr(' КБ'," KB"))
+  if(info?.character)add(item,'button',tr('В герои',"Copy to characters"),async()=>importData(await info.character(),true))
+  add(item,'button',tr('Скачать',"Download"),()=>{
    const a=document.createElement('a')
    a.download=name;a.href=URL.createObjectURL(new Blob([data]));a.click()
    setTimeout(()=>URL.revokeObjectURL(a.href),30000)
   })
-  add(item,'button','Удалить',async()=>{
-   if(confirm('Удалить «'+(info?.name||name)+'» из браузера?')){
+  add(item,'button',tr('Удалить',"Delete"),async()=>{
+   if(confirm(tr('Удалить «',"Delete “")+(info?.name||name)+tr('» из браузера?',"” from this browser?"))){
     await edit(path,null,time);await library(hero)
    }
   }).className='danger'
@@ -95,7 +124,7 @@ async function library(hero){
 $('#saves').onclick=()=>library(false).catch(report)
 $('#heroes').onclick=()=>library(true).catch(report)
 $('#settings').onclick=()=>{
- open('Настройки')
+ open(tr('Настройки',"Settings"))
  body.append($('#options').content.cloneNode(true))
  const vol=$('#volume'),cache=$('#cache'),full=$('#fullscreen')
  vol.oninput=()=>$('output').value=vol.value+'%'
@@ -107,6 +136,10 @@ $('#settings').onclick=()=>{
   modal.close()
  }
 }
+document.querySelector('#online').onclick=()=>{
+ const cache=prefs().cache
+ location.href='game.html?online'+(cache?'&'+cache:'')
+}
 $('#play').onclick=()=>{
  const cache=prefs().cache
  location.href='game.html'+(cache?'?'+cache:'')
@@ -115,6 +148,16 @@ addEventListener('pageshow',()=>refresh().catch(report))
 try{
  const files=await (await fetch('assets/archives.json')).json()
  const ready=['data','world','models','ui','textures','sound','music'].every(n=>files['assets/'+n+'.zip'])
- $('#status').textContent=!ready?'Подготовьте файлы игры по инструкции README':navigator.gpu?'Игра готова к запуску':'Нужен браузер с WebGPU'
- $('#play').disabled=!ready||!navigator.gpu
-}catch{$('#status').textContent='Запустите локальный сервер OpenSacred'}
+ $('#status').textContent=!ready?tr('Подготовьте файлы игры по инструкции README',"Prepare your game files as described in the README"):navigator.gpu?'':tr('Нужен браузер с WebGPU',"A browser with WebGPU is required")
+ $('#online').disabled=$('#play').disabled=!ready||!navigator.gpu
+}catch{$('#status').textContent=tr('Запустите локальный сервер OpenSacred',"Start the local OpenSacred server")}
+
+// Button strip from the three original pieces used by the character screen.
+const sheet=new Image()
+sheet.onload=()=>{
+ const strip=document.createElement('canvas')
+ strip.width=132;strip.height=36
+ strip.getContext('2d').drawImage(sheet,1,39,132,36,0,0,132,36)
+ document.documentElement.style.setProperty('--button','url('+strip.toDataURL()+')')
+}
+sheet.src='skin/gui_main_12.png'

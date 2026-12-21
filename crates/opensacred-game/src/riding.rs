@@ -376,6 +376,8 @@ pub fn own(world: &mut World, horse: Entity) {
         streamer.disown(horse);
     }
     if let Ok(mut entity) = world.get_entity_mut(horse) {
+        // Respawning a saved mount may also restore the trader from its placement.
+        entity.remove::<crate::stables::Stabled>();
         entity.insert((OwnHorse, DespawnOnExit(AppState::InGame)));
     }
 }

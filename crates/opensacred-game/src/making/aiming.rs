@@ -166,15 +166,19 @@ pub(crate) fn aim(
         // walk takes it (`0x617BF6` to `0x617C1D`; `pick`), else where the cursor's line meets
         // the hero's height (docs/re/arts.md, "The right button").
         let along = (at.translation().y - ray.origin.y) / ray.direction.y;
-        let ground = heights
+        let landing = heights
             .as_deref()
             .zip(buildings.as_deref())
             .and_then(|(heights, buildings)| {
                 crate::pick::pick(ray, heights, buildings, (at.translation().y, body.level()))
             })
-            .map_or(ray.origin + ray.direction.as_vec3() * along, |picked| {
-                picked.point
-            });
+            ;
+        let ground = landing.as_ref().map_or(ray.origin + ray.direction.as_vec3() * along, |picked| picked.point);
+        let ctrl = keys.pressed(crate::controls::Action::StrikeAtOnce);
+        let ground_jump = ctrl && arts::style(art) == Some(Style::Jump) && picked.is_none();
+        if ground_jump && landing.is_none() {
+            continue;
+        }
         // Whether a creature alive is under the cursor, which an art of the launch type 2 that
         // is no friend's refuses.
         let over_creature =
@@ -183,6 +187,7 @@ pub(crate) fn aim(
         // point; none where the launch test makes him his own target, so that he keeps his
         // facing (`0x51D840`; docs/decisions/arts.md, "Self-made arts keep the maker's facing").
         let (target, place, point) = match (launch, on_hero, picked) {
+            _ if ground_jump => (hero, ground, Some(ground)),
             (Some(3), ..) => (hero, ground, Some(ground)),
             (Some(4), ..) => match dead {
                 Some((corpse, place)) => (corpse, place, Some(ground)),
@@ -247,7 +252,7 @@ pub(crate) fn aim(
             // pick of himself dropped (`0x51D840`, `0x61762A`; seen for the traps, the guns and
             // the spells, #4046).
             (Some(0), _, None) => (hero, ground, Some(ground)),
-            // Not followed (#5441): Ctrl held makes a leap, a special arrow or a class's bow art
+            // Not followed (#5441): Ctrl held makes a special arrow or a class's bow art
             // with a bow in hand at the ground's point, its launch test skipped (`0x4FD462`).
             _ => continue,
         };
@@ -266,7 +271,7 @@ pub(crate) fn aim(
         // nothing played, nothing told (`arts::click`).
         let ready = arts.arts.get(art).is_none() || arts.arts.ready(art);
         let refusal = 'refusal: {
-            if !ready {
+            if !ready || ground_jump {
                 break 'refusal None;
             }
             // The launch test's levels (`opensacred_rules::arts::launch_refused`, #3857): the
@@ -339,7 +344,6 @@ pub(crate) fn aim(
             }
             None
         };
-        let ctrl = keys.pressed(crate::controls::Action::StrikeAtOnce);
         match arts::click(ready, ctrl, || refusal.is_none()) {
             arts::Click::Nothing => {
                 info!("making: {art} is not ready: under Ctrl the hero does nothing");

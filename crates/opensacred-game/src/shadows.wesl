@@ -344,6 +344,15 @@ fn fragment(in: Flattened) -> Shade {
     // highest detail.
     var share = 1.0;
     if soft.x > 0.5 {
+        // The mask already selected the nearest caster. Shade its silhouette
+        // once where different models overlap (notably a horse and rider).
+        let uv = (in.position.xy - view.viewport.xy) / view.viewport.zw;
+        let size = vec2<i32>(textureDimensions(shadow_mask));
+        let coord = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2(0), size - 1);
+        let nearest = caster_of(textureLoad(shadow_mask, coord, 0));
+        if nearest != 0u && nearest != (in.caster & 0xFFFFu) {
+            discard;
+        }
         share = coverage(in.position.xy, plane_of(in));
     }
     out.colour = vec4(0.0, 0.0, 0.0, DARKNESS * share);

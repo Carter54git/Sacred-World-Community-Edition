@@ -2258,6 +2258,7 @@ fn a_saved_follower_holds_again_what_it_held() {
         effects: None,
         rises: true,
         lain: Some(7.5),
+        live_talk: None,
         queue: SavedQueue(vec![Queued::Sound(7), Queued::Call("sprich_15".into())]),
     };
     let text = crate::saves::text_of(&following).unwrap();

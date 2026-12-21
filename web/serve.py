@@ -6,6 +6,9 @@ import json,re,sys
 
 WEB=Path(__file__).parent.resolve()
 class Handler(SimpleHTTPRequestHandler):
+    # Reuse connections for parallel archive ranges across multiple game clients.
+    protocol_version = 'HTTP/1.1'
+    timeout = 30
     def __init__(self,*args,**kwargs):
         super().__init__(*args,directory=str(WEB),**kwargs)
     def do_GET(self):

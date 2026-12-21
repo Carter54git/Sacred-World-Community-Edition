@@ -70,7 +70,7 @@ impl Class {
 
     /// The hero's script tree (`netscript/<tree>/`), whose start script places the hero and
     /// whose scripts the NPCs and the objects (`npcs`).
-    fn tree(self) -> &'static str {
+    pub(crate) fn tree(self) -> &'static str {
         match self {
             Class::Seraphim => "type_npc_seraphim",
             Class::Gladiator => "type_npc_gladiator",

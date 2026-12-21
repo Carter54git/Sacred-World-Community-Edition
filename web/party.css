@@ -1,0 +1,24 @@
+@font-face{font-family:Caroling;src:url(skin/caroling.ttf)}
+#party,#party *{box-sizing:border-box}
+#party [hidden],#party[hidden]{display:none!important}
+#party{position:fixed;inset:0;margin:auto;width:min(740px,97vw);height:fit-content;max-height:96vh;overflow:auto;padding:20px 28px;background:linear-gradient(#130f0ce8,#080504ef),url(skin/gui_main_ornament.png);border:4px ridge #877558;box-shadow:0 0 0 3px #17110f,0 10px 36px #000c,inset 0 0 28px #000;color:#ffedce;font:18px Antiqua,serif;text-shadow:1px 1px 2px #000;color-scheme:dark;cursor:url(skin/mouse_main.png) 1 1,auto}
+#party:not(.playing){outline:100vmax solid #0009}
+#party :is(h2,h3,button){color:#ffcb74;font:24px Caroling,serif;text-align:center;margin:0 0 12px}
+#party h3{font-size:21px}
+#desk{display:grid;grid-template-columns:42% 1fr;gap:24px}
+#party :is(input,select,button){background:#120d09bd;border:1px solid #796448;width:100%;padding:5px 9px;color:inherit;font:inherit;margin:3px 0}
+#party option{background:#19110c}
+#party button{cursor:inherit;color:#ffcf7a;font:19px Caroling,serif;background:linear-gradient(#57442c99,#090502)}
+#party button:hover,#party button:focus{color:white;border-color:#ebce91;text-shadow:0 0 8px #f90}
+#party :disabled{opacity:.58}
+#party footer{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#party #back{width:auto}
+#log,#games,#members{overflow:auto;overflow-wrap:anywhere}
+#games{max-height:310px}
+#members,#vitals{white-space:pre-line;line-height:1.6}
+#log{height:84px;padding:6px;background:#0006;border-top:1px solid #896844;margin-top:10px}
+#party.playing{inset:10px auto auto 10px;font-size:15px;width:min(350px,80vw);padding:6px 10px;border-width:2px;opacity:.88}
+#party.playing button{font-size:15px;width:auto;padding:3px 6px}
+@media(max-width:570px){#desk{grid-template-columns:1fr;gap:8px}#party{padding:10px}}
+
+#party{z-index:2147483647}

@@ -2,48 +2,28 @@
 <html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sacred · World Community Edition</title>
 <link rel="icon" href="data:,">
-<style>
-*{box-sizing:border-box}body{margin:0;background:#091417;color:#f6e8ce;font:16px/1.55 'Segoe UI',sans-serif;--gold:#efc585;--line:#edc88b52}
-body:before,body:after{content:"";position:fixed;inset:0;z-index:-2;background:url(ancaria.png) 87% center/cover}
-body:after{z-index:-1;background:linear-gradient(90deg,#051014fa,#091516dc 28%,#09151620 75%),linear-gradient(0deg,#030c0fee,transparent 30%)}
-main{display:flex;min-height:100svh;flex-direction:column;padding:5vh 7vw 4vh;justify-content:space-between}
-header,footer,.row,.actions{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
-header,footer{font-size:13px;letter-spacing:.06em;color:#ccd7ce}a{color:var(--gold);text-decoration:none}a:hover{text-decoration:underline}
-.brand{display:flex;align-items:center;gap:13px;font:17px Georgia;letter-spacing:3px;color:var(--gold)}
-.brand i{display:grid;place-items:center;border:1px solid;width:29px;height:29px;transform:rotate(45deg)}
-h1,h2,p{margin:0}h1{font:normal clamp(59px,8.1vw,130px)/1 Georgia;letter-spacing:.035em;background:linear-gradient(#fff6db 15%,#d49f59 68%,#ffecbd);background-clip:text;color:transparent;filter:drop-shadow(0 4px 7px #000)}
-h2{font:32px Georgia;color:#ffe3ae}section{width:max-content;max-width:100%;margin:6vh 0}
-.edition{display:flex;align-items:center;gap:12px;color:var(--gold);font:clamp(10px,1.15vw,17px) Georgia;letter-spacing:.22em;justify-content:center;margin:10px 0 5vh}
-.edition:before,.edition:after{content:"";height:1px;background:var(--line);flex:1}
-nav{display:grid;gap:9px;width:min(340px,100%);margin:auto}
-button,select{cursor:pointer;background:#0c191dea;color:#ffeac4;border:1px solid var(--line);font:inherit;padding:9px 14px;border-radius:3px}
-button:hover,button:focus-visible,select:focus{border-color:var(--gold);background:#273639;outline:1px solid #ffda9d44}
-nav button{font:21px Georgia;padding:15px 25px;display:flex;align-items:center;gap:20px;text-align:left}
-svg{width:22px;height:22px;fill:none;stroke:var(--gold);stroke-width:1.5}
-nav span{margin-left:auto;font:14px 'Segoe UI';color:#dfc698}
-#play{background:linear-gradient(#b14930,#782116);border-color:#f6b569;color:#fff4d3;justify-content:center;text-transform:uppercase;letter-spacing:4px;padding:19px;box-shadow:inset 0 0 0 3px #5b1b16,0 4px 18px #0005}
-#play:hover{filter:brightness(1.25)}footer{border-top:1px solid var(--line);padding-top:16px}
-dialog{background:#0b181dfc;color:inherit;width:min(760px,94vw);max-height:89svh;border:1px solid #a38052;padding:clamp(15px,3vw,34px);box-shadow:0 20px 90px #000b}
-dialog::backdrop{background:#0007;backdrop-filter:blur(5px)}
-p,small{color:#c1c9bf}p{margin:14px 0}article,label{display:flex;align-items:center;gap:12px;padding:15px 0;border-top:1px solid var(--line);flex-wrap:wrap}
-article div,label span{flex:1;min-width:145px;overflow-wrap:anywhere}article img{width:88px;max-height:72px;object-fit:contain}
-article button{padding:6px 10px;font-size:14px}small{display:block}input{accent-color:#dfb879}.danger{color:#fda58d}
-#status:before{content:"◆";color:#99d3ac;margin-right:9px}
-@media(max-width:600px){main{padding:4vh 5vw}body:after{background:#031013a6}section{margin:auto}footer,header{font-size:11px}.brand{font-size:13px}h2{font-size:24px}}
-</style>
-<main><header><div class="brand"><i>✦</i> OPEN SACRED</div><a href="https://github.com/Carter54git/Sacred-World-Community-Edition" target="_blank" rel="noopener">Сообщество ↗</a></header>
-<section><h1>SACRED</h1><div class="edition">WORLD COMMUNITY EDITION</div>
+<link rel="stylesheet" href="./menu.css?v=lang5">
+<div aria-hidden="true" class="scene"></div>
+<div aria-hidden="true" class="cave"></div>
+<main>
+<div class="brand"><img src="skin/gui_main_logo.png" alt="Sacred" onerror="this.hidden=true;this.style.display='none';this.nextElementSibling.hidden=false"><div hidden><b>Sacred</b></div>World Community Edition</div>
+<div class="language" role="group" aria-label="Язык / Language"><button lang="ru">RU</button> | <button lang="en">EN</button></div>
 <nav>
-<button id="play">Играть</button>
-<button id="saves"><svg viewBox="0 0 24 24"><path d="M5 3h14v18l-7-5-7 5Z M9 8h6"/></svg>Сохранения<span></span></button>
-<button id="heroes"><svg viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21v-3q8-10 16 0v3Z"/></svg>Персонажи<span></span></button>
-<button id="settings"><svg viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 18h9m4 0h5M3 12h12m4 0h2"/><circle cx="10" cy="6" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="14" cy="18" r="2"/></svg>Настройки</button>
-</nav></section>
-<footer><b id="status">Проверка файлов…</b><span>WebGPU &nbsp; / &nbsp; Alpha 0.1.0</span></footer></main>
-<dialog><div class="row"><h2></h2><button aria-label="Закрыть" onclick="this.closest('dialog').close()">✕</button></div><div id="content"></div></dialog>
-<template id="options"><p>Применяются при запуске игры. Данные персонажей сохраняются отдельно.</p>
-<label><span>Общая громкость</span><input type="range" min="0" max="100" id="volume"><output></output></label>
-<label><span>Фоновая загрузка</span><select id="cache"><option value="">Авто</option><option value="lowmem">Экономия памяти</option><option value="fullcache">Полная · до 2,4 ГБ</option></select></label>
-<label><span>Полноэкранный режим</span><input type="checkbox" id="fullscreen"></label>
-<div class="actions"><button id="reset">По умолчанию</button><button id="apply">Сохранить</button></div></template>
-<script type="module" src="./launcher.js"></script></html>
+<button id="play" data-en="Play">Играть</button>
+<button id="online" data-en="Co-op · test">Кооператив · тест</button>
+<button id="saves" data-en="Saved Games">Сохранения<span></span></button>
+<button id="heroes" data-en="Characters">Персонажи<span></span></button>
+<button id="settings" data-en="Settings">Настройки</button>
+<a href="https://sacred-tribute.com/map/" target="_blank" rel="noopener noreferrer" data-en="Interactive Map">Интерактивная карта</a>
+<a href="https://t.me/doszonemp/47234" target="_blank" rel="noopener noreferrer" data-en="Community">Сообщество</a>
+<a href="https://github.com/Carter54git/Sacred-World-Community-Edition" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<div id="status" role="status"></div><footer>OpenSacred · 0.1.1</footer>
+</main>
+<dialog><div class="panel"><i></i><i></i><i></i><i></i><h2></h2><button id="close" aria-label="Закрыть" onclick="this.closest('dialog').close()">✕</button><div id="content"></div></div></dialog>
+<template id="options"><p data-en="Changes apply when you start the game. Characters are stored separately.">Применяются при запуске игры. Данные персонажей сохраняются отдельно.</p>
+<label><span data-en="Master volume">Общая громкость</span><input type="range" min="0" max="100" id="volume"><output></output></label>
+<label><span data-en="Preloading">Фоновая загрузка</span><select id="cache"><option value="" data-en="Auto">Авто</option><option value="lowmem" data-en="Low memory">Экономия памяти</option><option value="fullcache" data-en="Full · up to 2.4 GB">Полная · до 2,4 ГБ</option></select></label>
+<label><span data-en="Fullscreen">Полноэкранный режим</span><input type="checkbox" id="fullscreen"></label>
+<div class="actions"><button id="reset" data-en="Defaults">По умолчанию</button><button id="apply" data-en="Save">Сохранить</button></div></template>
+<script type="module" src="./launcher.js?v=party1"></script></html>

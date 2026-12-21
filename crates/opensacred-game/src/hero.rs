@@ -1707,7 +1707,7 @@ pub fn run(
                         && !(riding && heights.barred_to_riders(cell, at))
                 };
                 let free =
-                    |cell, at| open(cell, at) && !(!through && crowd.stops(cell, at, me, !riding));
+                    |cell, at| open(cell, at) && !(!through && crowd.stops(cell, at, me, true));
                 let walkable = |cell| free(cell, level);
                 // Round what blocks the way and through the doors, on the course found as it took
                 // its order, found anew off it (a stair's landing); straight on toward a target
@@ -1755,7 +1755,7 @@ pub fn run(
                     let neighbours = |place| {
                         let mut next = heights.floored_neighbours(place, (start.1, goal), open);
                         next.retain(|&(cell, (at, ..))| {
-                            !(!through && crowd.stops(cell, at, me, !riding))
+                            !(!through && crowd.stops(cell, at, me, true))
                         });
                         next
                     };

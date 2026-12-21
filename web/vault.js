@@ -1,3 +1,5 @@
+const english=localStorage.getItem('sacred-language')==='en'
+const tr=(ru,en)=>english?en:ru
 // IndexedDB is the durable store. Rust needs synchronous reads while playing.
 const db = await new Promise((resolve,reject)=>{
  const q=indexedDB.open('sacred-world',1)
@@ -10,20 +12,20 @@ function transaction(fn,mode='readonly'){
   const t=db.transaction('files',mode,{durability:'strict'})
   const r=fn(t.objectStore('files'))
   t.oncomplete=()=>resolve(r?.result)
-  t.onabort=()=>reject(t.error || Error('Запись отменена'))
+  t.onabort=()=>reject(t.error || Error(tr('Запись отменена',"Write cancelled")))
  })
 }
 export const list=()=>transaction(s=>s.getAll())
 const put=f=>transaction(s=>s.put(f),'readwrite')
 const remove=p=>transaction(s=>s.delete(p),'readwrite')
 export const exclusive=fn=>navigator.locks.request('sacred-world-profile',{ifAvailable:true},lock=>{
- if(!lock)throw Error('Закройте игру в другой вкладке, чтобы изменить файлы.')
+ if(!lock)throw Error(tr('Закройте игру в другой вкладке, чтобы изменить файлы.',"Close the game in the other tab before editing files."))
  return fn()
 })
 export async function edit(path,data,previous){
  return exclusive(async()=>{
   const old=await transaction(s=>s.get(path))
-  if(old?.time!==previous)throw Error('Список изменился. Откройте раздел заново.')
+  if(old?.time!==previous)throw Error(tr('Список изменился. Откройте раздел заново.',"The list changed. Reopen this section."))
   return data?put({path,data,time:Date.now()}):remove(path)
  })
 }
@@ -41,15 +43,30 @@ export async function mountProfile(){
  globalThis.sacredPaths=p=>profile(p)?[...map.keys()].filter(k=>k.startsWith(p+'/')&&!k.endsWith('.partial')).join('\n'):paths(p)
  globalThis.sacredLength=p=>p==='profile/heroes'||p==='profile/saves'?0:profile(p)?get(p).length:length(p)
  globalThis.sacredRange=(p,a,n)=>profile(p)?get(p).subarray(a,a+n):range(p,a,n)
- let pending=0,failed=false
- addEventListener('beforeunload',e=>{if(pending||failed){e.preventDefault();e.returnValue=true}})
+ globalThis.sacredPartySelect=path=>{
+  if(!/^profile\/party\/NET[0-9]+\.ron$/.test(path))throw Error('Invalid character')
+  map.set('profile/heroes/hero08.ron',get(path))
+ }
+ // Rust produces a world plus a character synchronously. Commit both or neither.
+ const batch=new Map()
+ globalThis.sacredPartyCommit=(ok,silver)=>{
+  const files=[...batch.values()]
+  batch.clear()
+  if(!ok||!files.length)return
+  persist(transaction(store=>{
+   for(const f of files)store.put({...f,silver})
+  },'readwrite').then(()=>{for(const f of files)map.set(f.path,f.data)}))
+ }
+ const pending=new Set()
+ let failed=false
+ addEventListener('beforeunload',e=>{if(pending.size||failed){e.preventDefault();e.returnValue=true}})
  function persist(task){
-  pending++
+  pending.add(task)
   task.catch(err=>{
    failed=true
    console.error(err)
-   alert('Ошибка записи в браузер. Не закрывайте игру. Освободите место и сохранитесь снова.')
-  }).finally(()=>pending--)
+   alert(tr('Ошибка записи в браузер. Не закрывайте игру. Освободите место и сохранитесь снова.',"Could not save. Keep the game open, free up storage and save again."))
+  }).finally(()=>pending.delete(task))
  }
  globalThis.sacredStore=(p,data)=>{
   if(!profile(p)||!p.endsWith('.partial'))throw Error(p)
@@ -60,10 +77,15 @@ export async function mountProfile(){
   const data=get(p)
   if(dest){
    if(!profile(dest))throw Error(dest)
-   map.set(dest,data)
-   persist(put({path:dest,data,time:Date.now()}))
+   const file={path:dest,data,time:Date.now()}
+   if(/^profile\/(?:saves\/NET[0-9]+\.sav|party\/NET[0-9]+\.ron)$/.test(dest))batch.set(dest,file)
+   else{map.set(dest,data);persist(put(file))}
   }else if(!p.endsWith('.partial'))persist(remove(p))
   map.delete(p)
+ }
+ return async function flushProfile(){
+  while(pending.size)await Promise.allSettled([...pending])
+  return !failed
  }
 }
 // Read only the small RON header for previews. Reject oversized ZIP members.
@@ -80,14 +102,14 @@ export async function describe(data,hero=false){
    const name=decoder.decode(data.subarray(i+30,i+30+w(i+26)))
    const a=i+30+w(i+26)+w(i+28),b=a+u(i+18),size=u(i+22),method=w(i+8)
    total+=size
-   if(total>128*1024*1024||b>data.length||files.size>16||![0,8].includes(method))throw Error('Некорректный архив')
+   if(total>128*1024*1024||b>data.length||files.size>16||![0,8].includes(method))throw Error(tr('Некорректный архив',"Invalid archive"))
    files.set(name,{bytes:data.subarray(a,b),method,size})
    i=b
   }
-  if(u(i)!==0x02014b50||u(data.length-22)!==0x06054b50||!['header','hero','character','scripts','world','live'].every(n=>files.has(n+'.ron')))throw Error('Нужен файл OpenSacred .sav')
+  if(u(i)!==0x02014b50||u(data.length-22)!==0x06054b50||!['header','hero','character','scripts','world','live'].every(n=>files.has(n+'.ron')))throw Error(tr('Нужен файл OpenSacred .sav',"An OpenSacred .sav file is required"))
   async function read(name,limit){
    const {bytes,method,size}=files.get(name)
-   if(size>limit)throw Error('Слишком большой файл')
+   if(size>limit)throw Error(tr('Слишком большой файл',"File too large"))
    if(!method)return bytes
    const reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader()
    const out=new Uint8Array(size)
@@ -97,7 +119,7 @@ export async function describe(data,hero=false){
     if(done)break
     out.set(value,pos);pos+=value.length
    }
-   if(pos!==size)throw Error('Повреждённый архив')
+   if(pos!==size)throw Error(tr('Повреждённый архив',"Damaged archive"))
    return out
   }
   text=decoder.decode(await read('header.ron',65536))
@@ -105,6 +127,6 @@ export async function describe(data,hero=false){
   character=()=>read('character.ron',8388608)
  }
  const field=k=>text.match(new RegExp('\\b'+k+'\\s*:\\s*"?([^",)\\n]+)'))?.[1]
- if(!field('name')||!field('class')||(hero&&!/\bpack\s*:/.test(text)))throw Error('Неизвестный формат OpenSacred')
+ if(!field('name')||!field('class')||(hero&&!/\bpack\s*:/.test(text)))throw Error(tr('Неизвестный формат OpenSacred',"Unknown OpenSacred format"))
  return {name:field('name'),hero:field('hero'),type:field('class'),level:field('level'),picture,character}
 }

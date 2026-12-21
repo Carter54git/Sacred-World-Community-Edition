@@ -157,6 +157,7 @@ pub(crate) fn speech_of(
     }
     dialogue_of(talk, mind, npcs)
         .map(Speech::Dialogue)
+        .or_else(|| trades.is_some_and(|t| t.0 & opensacred_rules::quests::WIZARD != 0).then_some(Speech::Master))
         .or_else(|| generic(talk, mind).then(line).flatten().map(Speech::Line))
         .or_else(|| {
             let trades = trades.map_or(0, |trades| trades.0);
@@ -638,7 +639,9 @@ fn approach(
         let walks = *talking.walks.get_or_insert(distance > OPENS_WITHIN * reach);
         // An order waits for the world's next tick (`hero::take_orders`).
         let ended = !body.ordered() && body.target().is_none();
-        if !opens(distance, reach, walks, ended) {
+        // A stopped approach gets the same tolerance as a fresh click.
+        let retry = ended && talking.stops > 0 && distance <= OPENS_WITHIN * reach + crate::iso::CELL * 0.5;
+        if !retry && !opens(distance, reach, walks, ended) {
             if body.ordered() {
                 continue;
             }
@@ -761,6 +764,11 @@ fn open(world: &mut World, (hero, creature): (Entity, Entity), dialogue: &str, l
     }
     if lines.is_empty() {
         info!("talk: {dialogue} shows no text");
+        if creature != hero && line.is_none() && window.buttons.is_empty()
+            && world.get::<Trades>(creature).is_some_and(|t| t.0 & opensacred_rules::quests::WIZARD != 0)
+        {
+            crate::master::open(world, creature);
+        }
         end(world, hero, creature);
         return;
     }
@@ -1232,6 +1240,7 @@ fn spawn_window(
                             flex_direction: FlexDirection::Column,
                             width: Val::Px(TEXT_WIDTH),
                             min_height: Val::Px(tallest - FOOT),
+                            justify_content: JustifyContent::Center,
                             margin: UiRect {
                                 left: Val::Px(beside + TEXT_IN),
                                 top: Val::Px(DROP),

@@ -1621,6 +1621,17 @@ fn summon(
 /// the goblin god's child of a ring with its wand in its right hand
 /// (`GoblinLanding::summoned_wand`).
 fn make_summoned(world: &mut World, summoning: Summoning, at: Vec3) {
+    // Goblin balls can keep missing an unreachable target indefinitely. Count
+    // living ring summons at materialisation, including earlier rings this tick.
+    const MAX_GOBLINS_PER_MAGE: usize = 6;
+    if summoning.hired && matches!(summoning.creature, 76 | 142) {
+        let mut minions = world.query_filtered::<&Summoned, (With<Hired>, Without<Dies>)>();
+        if minions.iter(world).filter(|by| by.0 == summoning.caster)
+            .take(MAX_GOBLINS_PER_MAGE).count() >= MAX_GOBLINS_PER_MAGE
+        {
+            return;
+        }
+    }
     let floor = world
         .get_resource::<Heights>()
         .and_then(|heights| heights.floor(summoning.floor))

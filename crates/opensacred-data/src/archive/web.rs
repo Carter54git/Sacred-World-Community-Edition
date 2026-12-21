@@ -94,3 +94,16 @@ impl Entry { pub fn path(self) -> PathBuf { self.0 } }
 pub fn read_dir(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<Entry>>> {
     Ok(paths(dir)?.into_iter().map(|p| Ok(Entry(p))))
 }
+
+/// Notify the embedding page before the browser event loop shuts down.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = sacredReturnToLauncher)]
+    pub fn return_to_launcher();
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = sacredParty)]
+    pub fn party(message: &str) -> String;
+}

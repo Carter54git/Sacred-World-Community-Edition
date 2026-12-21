@@ -177,6 +177,8 @@ pub(super) fn door_clips(
 /// 0.45 and a tenth's roll (`0x44BCD0`, `0x695800`; #1166).
 pub(super) fn swing(
     mut commands: Commands,
+    time: Option<bevy::prelude::Res<bevy::prelude::Time>>,
+    mut holds: bevy::prelude::Local<std::collections::HashMap<Entity, f64>>,
     mut doors: Query<(Entity, &mut Door, &Swing)>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     mut npcs: ResMut<Npcs>,
@@ -187,6 +189,8 @@ pub(super) fn swing(
         Option<Res<crate::settings::Settings>>,
     ),
 ) {
+    let now = time.as_deref().map_or(0.0, |time| time.elapsed_secs_f64());
+    holds.retain(|_, until| *until > now);
     // No door's sound at the lowest sound quality (`0x695865`).
     let quiet = crate::settings::low_sound(settings.as_deref());
     let mut sound = |entity, door: &Door, open: bool| {
@@ -208,6 +212,16 @@ pub(super) fn swing(
         if swing.at_once {
             continue;
         }
+        // Avoid alternating NPC orders while a walker is still crossing the trigger.
+        // A manual close gets priority too. Scripted and manual changes always pass.
+        if !swing.by_hero && !swing.scripted && door.open != swing.open
+            && holds.contains_key(&entity)
+        {
+            if swing.open {
+                commands.entity(entity).remove::<Swing>();
+            }
+            continue;
+        }
         if !swing.open && !swing.by_hero && !swing.scripted && npcs.marked(&door) {
             commands.entity(entity).remove::<Swing>();
             continue;
@@ -217,6 +231,9 @@ pub(super) fn swing(
             bevy::log::debug!("npcs: {entity} is locked");
             commands.entity(entity).remove::<Swing>();
             continue;
+        }
+        if time.is_some() && door.player.is_some() && (swing.open || swing.by_hero) {
+            holds.insert(entity, now + 2.5);
         }
         let (Some((open, close)), Some(player)) = (door.clips, door.player) else {
             // Its clips not yet given, it waits, unless its model has none.
