@@ -2,7 +2,7 @@
 <html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sacred · World Community Edition</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="./menu.css?v=lang5">
+<link rel="stylesheet" href="./menu.css?v=log011">
 <div aria-hidden="true" class="scene"></div>
 <div aria-hidden="true" class="cave"></div>
 <main>
@@ -15,15 +15,34 @@
 <button id="heroes" data-en="Characters">Персонажи<span></span></button>
 <button id="settings" data-en="Settings">Настройки</button>
 <a href="https://sacred-tribute.com/map/" target="_blank" rel="noopener noreferrer" data-en="Interactive Map">Интерактивная карта</a>
+<button id="changelog" aria-haspopup="dialog" data-en="Change Log">История изменений</button>
 <a href="https://t.me/doszonemp/47234" target="_blank" rel="noopener noreferrer" data-en="Community">Сообщество</a>
 <a href="https://github.com/Carter54git/Sacred-World-Community-Edition" target="_blank" rel="noopener">GitHub</a>
 </nav>
 <div id="status" role="status"></div><footer>OpenSacred · 0.1.1</footer>
 </main>
-<dialog><div class="panel"><i></i><i></i><i></i><i></i><h2></h2><button id="close" aria-label="Закрыть" onclick="this.closest('dialog').close()">✕</button><div id="content"></div></div></dialog>
+<dialog aria-labelledby="modal-title"><div class="panel"><i></i><i></i><i></i><i></i><h2 id="modal-title"></h2><button id="close" aria-label="Закрыть" onclick="this.closest('dialog').close()">✕</button><div id="content"></div></div></dialog>
 <template id="options"><p data-en="Changes apply when you start the game. Characters are stored separately.">Применяются при запуске игры. Данные персонажей сохраняются отдельно.</p>
 <label><span data-en="Master volume">Общая громкость</span><input type="range" min="0" max="100" id="volume"><output></output></label>
 <label><span data-en="Preloading">Фоновая загрузка</span><select id="cache"><option value="" data-en="Auto">Авто</option><option value="lowmem" data-en="Low memory">Экономия памяти</option><option value="fullcache" data-en="Full · up to 2.4 GB">Полная · до 2,4 ГБ</option></select></label>
 <label><span data-en="Fullscreen">Полноэкранный режим</span><input type="checkbox" id="fullscreen"></label>
 <div class="actions"><button id="reset" data-en="Defaults">По умолчанию</button><button id="apply" data-en="Save">Сохранить</button></div></template>
-<script type="module" src="./launcher.js?v=party1"></script></html>
+<template id="history">
+<section class="release">
+<h3>0.1.1 · Alpha</h3>
+<ul>
+<li data-en="Hold Ctrl and right-click open ground to use the Gladiator’s Heavy Jump.">Гладиатор может выполнить «Тяжёлый прыжок» на свободное место по Ctrl + ПКМ.</li>
+<li data-en="During Attack, your hero turns towards the next enemy when the target changes.">Во время «Атаки» герой поворачивается к новой цели.</li>
+<li data-en="Picked-up items now show their names. Save confirmation buttons light up on hover.">После подбора видно название предмета. В окне перезаписи сохранения кнопки подсвечиваются при наведении.</li>
+<li data-en="New saves keep a companion’s current dialogue. Purchased horses retain their owner after loading.">В новых сохранениях учитывается текущий диалог спутника. Исправлена повторная продажа купленного коня после загрузки.</li>
+<li data-en="Townsfolk give each other time to pass through doors. Riders can move past friendly NPCs more easily.">Горожане дают друг другу пройти через дверь. Верхом стало легче объезжать мирных жителей.</li>
+<li data-en="Combat masters can offer services after quests. Goblin mages can summon up to six living fighters each.">После задания у комбомастера доступны его услуги. Каждый маг гоблинов может одновременно поддерживать до шести призванных бойцов.</li>
+</ul>
+</section>
+<section class="release">
+<h3>0.1.0 · Alpha</h3>
+<ul><li data-en="First browser release with a single-player campaign, local saves, eight character slots and launcher settings.">Первая браузерная сборка с одиночной кампанией, локальными сохранениями, восемью ячейками персонажей и настройками лаунчера.</li></ul>
+</section>
+<a class="releases" href="https://github.com/Carter54git/Sacred-World-Community-Edition/releases" target="_blank" rel="noopener noreferrer" data-en="All releases on GitHub ↗">Все выпуски на GitHub ↗</a>
+</template>
+<script type="module" src="./launcher.js?v=log011"></script></html>

@@ -86,3 +86,13 @@ body.portrait:not(:has(dialog[open])){--size:min(117svh,96vw);--axis:clamp(29vw,
 .language button:is([aria-pressed=true],:hover,:focus-visible){color:#ffdb86;text-shadow:0 0 6px #cf5900,1px 1px 2px #000}
 nav,.portrait nav{font-size:calc(var(--size)*.024);gap:.15em}
 @media(max-aspect-ratio:4/5){.portrait nav,nav{font-size:min(4.1vw,2.2svh)}.language{font-size:17px;top:1vh}}
+
+dialog.history{width:min(690px,92vw)}
+.history #content{max-height:min(74svh,calc(100svh - 126px));line-height:1.32}
+.release h3{display:flex;align-items:center;gap:14px;color:#ffce78;font:normal 21px Caroling,Antiqua,serif;margin:16px 0 10px}
+.release h3::after{content:"";height:1px;flex:1;background:linear-gradient(90deg,#ac895d,transparent)}
+.release ul{padding:0 6px 0 22px;margin:0;list-style:square}
+.release li{margin:0 0 8px;padding-left:4px}
+.release li::marker{color:#d39f56}
+.history .releases{display:block;width:fit-content;margin:18px auto 4px;color:#ffce78;text-decoration:underline;text-underline-offset:4px}
+.history .releases:hover,.history .releases:focus-visible{color:#ffffbf}

@@ -3,7 +3,7 @@ const tr=(ru,en)=>english?en:ru
 const $=s=>document.querySelector(s)
 document.documentElement.lang=english?'en':'ru'
 if(english){
- for(const root of [document,$('#options').content]){
+ for(const root of [document,$('#options').content,$('#history').content]){
   for(const el of root.querySelectorAll('[data-en]'))el.firstChild.data=el.dataset.en
  }
  $('#close').setAttribute('aria-label','Close')
@@ -139,6 +139,12 @@ $('#settings').onclick=()=>{
 document.querySelector('#online').onclick=()=>{
  const cache=prefs().cache
  location.href='game.html?online'+(cache?'&'+cache:'')
+}
+$('#changelog').onclick=()=>{
+ open(tr('История изменений','Change Log'))
+ modal.className='history'
+ body.append($('#history').content.cloneNode(true))
+ body.scrollTop=0
 }
 $('#play').onclick=()=>{
  const cache=prefs().cache
