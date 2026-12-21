@@ -680,11 +680,21 @@ pub fn stream(
     let here = sector_of(point);
     let near: HashSet<(u32, u32)> = around(here, KEEP_RADIUS).collect();
     // Built for a place the hero has left.
-    streamer.ready.retain(|(at, _)| near.contains(at));
+    streamer.ready.retain(|(at, built)| {
+        if near.contains(at) {
+            return true;
+        }
+        // A teleport can discard a sector midway through staged uploads.
+        for &sheet in built.ground.taken() {
+            pool.release(sheet);
+        }
+        false
+    });
     // A hero that arrives somewhere sees its place whole in its frame, as the original's (#1650),
     // and a walk never shows a sector missing.
     let at_once = streamer.at_once(point, view, fixed.is_some());
-    let whole = arriving || at_once.iter().any(|&at| !streamer.holds(at));
+    let missing_visible = at_once.iter().any(|&at| !streamer.holds(at));
+    let whole = arriving || missing_visible;
     if whole {
         let started = Instant::now();
         let waited = streamer.complete(&at_once);
@@ -795,10 +805,22 @@ pub fn stream(
             streamer.job = None;
         }
         let next = streamer.job.as_ref().map(|j| j.at).or_else(|| {
-            around(here, LOAD_RADIUS).find(|&at| !streamer.holds(at)
-                && !streamer.ready.iter().any(|(p, _)| *p == at))
+            // Warm the nearest edge first, rather than always starting in the
+            // northwest corner. Never change which sectors are active.
+            let side = iso::CELL * SIDE as f32;
+            let position = Vec2::new(point.x, point.z) / side;
+            around(here, LOAD_RADIUS)
+                .filter(|&at| !streamer.holds(at)
+                    && !streamer.ready.iter().any(|(p, _)| *p == at))
+                .min_by_key(|&(x, y)| {
+                    let corner = Vec2::new(x as f32, y as f32);
+                    let closest = position.clamp(corner, corner + Vec2::ONE);
+                    position.distance_squared(closest).to_bits()
+                })
         });
-        if !whole && let Some(at) = next && let Err(e) = streamer.web_step(at) {
+        // Nearest landings wait for settled() (all nine sectors). Once the
+        // visible set is ready, keep streaming even if the hero is still landing.
+        if !missing_visible && let Some(at) = next && let Err(e) = streamer.web_step(at) {
             streamer.job = None;
             streamer.finish(at, Err(e));
         }

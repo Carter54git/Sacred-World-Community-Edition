@@ -10,7 +10,7 @@
 //! `opensacred-game` (`paths`, `crowd`) keeps the world's points, the cells that the creatures
 //! stand on and the systems that walk them; this module is the rules alone.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::hash::Hash;
 
 use crate::Cell;
@@ -88,36 +88,52 @@ fn search<L: Copy + Eq + Hash>(
     arrives: impl Fn(L) -> bool,
     neighbours: impl Fn((Cell, L)) -> Vec<(Cell, L)>,
 ) -> Option<Vec<(Cell, L)>> {
-    let inside = |cell: Cell| {
-        let (x, y) = (
-            cell.0 - from.0.0 + WINDOW / 2,
-            cell.1 - from.0.1 + WINDOW / 2,
-        );
-        (0..WINDOW).contains(&x) && (0..WINDOW).contains(&y)
+    const SIDE: usize = WINDOW as usize;
+    const NONE: usize = usize::MAX;
+    let index = |cell: Cell| {
+        let x = cell.0 - from.0.0 + WINDOW / 2;
+        let y = cell.1 - from.0.1 + WINDOW / 2;
+        if (0..WINDOW).contains(&x) && (0..WINDOW).contains(&y) {
+            Some(usize::try_from(y).ok()? * SIDE + usize::try_from(x).ok()?)
+        } else {
+            None
+        }
     };
-    if !inside(to) {
-        return None;
-    }
-    // Where each reached place was reached from.
-    let mut came = HashMap::from([(from, from)]);
-    let mut queue = VecDeque::from([from]);
-    while let Some(place) = queue.pop_front() {
+    index(to)?;
+    // The search window is fixed. Index each cell directly, keeping a chain
+    // of distinct layers for stairs and doorways. The traversal vector doubles
+    // as a FIFO and stores parent indices, preserving neighbour tie order.
+    let mut heads = [NONE; SIDE * SIDE];
+    heads[index(from.0)?] = 0;
+    let mut visits = vec![(from, NONE, NONE)];
+    let mut current = 0;
+    while current < visits.len() {
+        let place = visits[current].0;
         if ends(place.0) && arrives(place.1) {
-            let mut way = vec![place];
-            let mut at = place;
-            while at != from {
-                at = *came.get(&at)?;
-                way.push(at);
+            let mut way = Vec::new();
+            while current != NONE {
+                let (point, parent, _) = visits[current];
+                way.push(point);
+                current = parent;
             }
             way.reverse();
             return Some(way);
         }
-        for next in neighbours(place) {
-            if inside(next.0) && !came.contains_key(&next) {
-                came.insert(next, place);
-                queue.push_back(next);
+        'next: for next in neighbours(place) {
+            let Some(cell) = index(next.0) else { continue };
+            let mut seen = heads[cell];
+            while seen != NONE {
+                let ((_, layer), _, previous) = visits[seen];
+                if layer == next.1 {
+                    continue 'next;
+                }
+                seen = previous;
             }
+            let previous = heads[cell];
+            heads[cell] = visits.len();
+            visits.push((next, current, previous));
         }
+        current += 1;
     }
     None
 }
@@ -1409,4 +1425,18 @@ mod tests {
         let points = DoorPoints::of((10, 10), (1.0, 0.0), one_side);
         assert_eq!(points.near((10.5, 6.0), false), Some((10, 11)));
     }
+
+    #[test]
+    fn revisiting_one_cell_on_another_floor_keeps_the_first_parent() {
+        let route = path_onto(((0, 0), 0), (0, 0), |level| level == 2, |place| {
+            match place {
+                ((0, 0), 0) => vec![((1, 0), 0), ((0, 1), 0)],
+                ((1, 0) | (0, 1), 0) => vec![((0, 0), 1)],
+                ((0, 0), 1) => vec![((0, 0), 0), ((0, 0), 1), ((0, 0), 2)],
+                _ => vec![],
+            }
+        });
+        assert_eq!(route, Some(vec![((0, 0), 0), ((1, 0), 0), ((0, 0), 1), ((0, 0), 2)]));
+    }
+
 }

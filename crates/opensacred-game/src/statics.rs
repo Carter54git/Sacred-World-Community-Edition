@@ -619,20 +619,14 @@ type Placed = HashMap<u32, (usize, usize, usize)>;
 struct Page {
     width: usize,
     height: usize,
-    levels: Vec<Vec<u8>>,
+    // GPU upload order, with all mip levels in one allocation.
+    pixels: Vec<u8>,
 }
 
-impl Page {
-    /// Its levels one after another, as the GPU's texture takes them.
-    fn pixels(&self) -> Vec<u8> {
-        self.levels.concat()
-    }
-}
+type PagePlan = (usize, Vec<(u32, usize, usize)>);
 
-/// Packs the sprites into pages, the tallest first along rows, the pages filled spread as
-/// `spread` says (a town's sector's 3 or 4 took one thread some 20 ms); returns the pages and
-/// where each sprite went: its page and the top-left corner of its image there.
-fn pack(sprites: &BTreeMap<u32, Assembled>, spread: Spread) -> (Vec<Page>, Placed) {
+/// The same layout is used for immediate builds and incremental browser builds.
+fn layout_pages(sprites: &BTreeMap<u32, Assembled>) -> (Vec<PagePlan>, Placed) {
     let mut order: Vec<(&u32, &Assembled)> = sprites.iter().collect();
     order.sort_by_key(|(id, s)| (std::cmp::Reverse(s.stride.1), **id));
     let mut placed = HashMap::new();
@@ -662,35 +656,36 @@ fn pack(sprites: &BTreeMap<u32, Assembled>, spread: Spread) -> (Vec<Page>, Place
     for (&id, &(page, x, y)) in &placed {
         on[page].push((id, x, y));
     }
-    let pages = parallel::map(
-        heights.into_iter().zip(on).collect(),
-        spread,
-        |(height, on)| {
-            // A whole multiple of the alignment tall, so that each level halves the one before.
-            let height = height.max(1).next_multiple_of(SPRITE_ALIGN);
-            let mut levels: Vec<Vec<u8>> = (0..SPRITE_LEVELS)
-                .map(|n| vec![0; 4 * (PAGE >> n) * (height >> n)])
-                .collect();
-            for (id, x, y) in on {
-                let sprite = &sprites[&id];
-                for (n, (level, image)) in levels.iter_mut().zip(&sprite.levels).enumerate() {
-                    let (width, rows) = (sprite.stride.0 >> n, sprite.stride.1 >> n);
-                    let (x, y) = (x >> n, y >> n);
-                    for row in 0..rows {
-                        let from = 4 * row * width;
-                        let at = 4 * ((y + row) * (PAGE >> n) + x);
-                        level[at..at + 4 * width].copy_from_slice(&image[from..from + 4 * width]);
-                    }
-                }
+    (heights.into_iter().zip(on).collect(), placed)
+}
+
+fn fill_page(sprites: &BTreeMap<u32, Assembled>, (height, on): PagePlan) -> Page {
+    let height = height.max(1).next_multiple_of(SPRITE_ALIGN);
+    let mut total = 0;
+    let offsets: [usize; SPRITE_LEVELS] = std::array::from_fn(|n| {
+        let start = total;
+        total += 4 * (PAGE >> n) * (height >> n);
+        start
+    });
+    let mut pixels = vec![0; total];
+    for (id, x, y) in on {
+        let sprite = &sprites[&id];
+        for (n, image) in sprite.levels.iter().enumerate() {
+            let (width, rows) = (sprite.stride.0 >> n, sprite.stride.1 >> n);
+            let (x, y) = (x >> n, y >> n);
+            for row in 0..rows {
+                let from = 4 * row * width;
+                let at = offsets[n] + 4 * ((y + row) * (PAGE >> n) + x);
+                pixels[at..at + 4 * width].copy_from_slice(&image[from..from + 4 * width]);
             }
-            Page {
-                width: PAGE,
-                height,
-                levels,
-            }
-        },
-    );
-    (pages, placed)
+        }
+    }
+    Page { width: PAGE, height, pixels }
+}
+
+fn pack(sprites: &BTreeMap<u32, Assembled>, spread: Spread) -> (Vec<Page>, Placed) {
+    let (plans, placed) = layout_pages(sprites);
+    (parallel::map(plans, spread, |plan| fill_page(sprites, plan)), placed)
 }
 
 /// The sprite of an object, if it has one with an image and is drawn as a sprite.
@@ -1189,12 +1184,15 @@ pub fn build(
         })
         .into_iter()
         .collect::<Result<_>>()?;
-    finish_build(assets, world, shadows, sector, spread, assembled)
+    let packed = pack(&assembled, spread);
+    finish_build(assets, world, shadows, sector, packed, assembled)
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) struct WebSprites {
     todo: Vec<u32>,
+    pending: Option<std::vec::IntoIter<PagePlan>>,
+    packed: (Vec<Page>, Placed),
     assembled: BTreeMap<u32, Assembled>,
 }
 
@@ -1207,7 +1205,7 @@ impl WebSprites {
             .filter_map(|object| sprite_of(object, sprites).map(|(id, _)| id)).collect();
         todo.sort_unstable();
         todo.dedup();
-        Self { todo, assembled: BTreeMap::new() }
+        Self { todo, assembled: BTreeMap::new(), pending: None, packed: Default::default() }
     }
 
     pub fn step(&mut self, dir: &Path, sprites: &Sprites) -> Result<bool> {
@@ -1219,12 +1217,22 @@ impl WebSprites {
                 return Ok(false);
             }
         }
+        if self.pending.is_none() {
+            let (plans, placed) = layout_pages(&self.assembled);
+            self.pending = Some(plans.into_iter());
+            self.packed.1 = placed;
+        }
+        // Leave the next atlas and mesh construction for separate browser frames.
+        if let Some(plan) = self.pending.as_mut().and_then(Iterator::next) {
+            self.packed.0.push(fill_page(&self.assembled, plan));
+            return Ok(false);
+        }
         Ok(true)
     }
 
     pub fn finish(self, shared: &crate::sectors::Shared, sector: &Sector) -> Result<Statics> {
         finish_build(&shared.assets, &shared.world, shared.shadows.as_deref(), sector,
-            Spread::Alone, self.assembled)
+            self.packed, self.assembled)
     }
 }
 
@@ -1233,13 +1241,13 @@ fn finish_build(
     world: &World,
     shadows: Option<&str>,
     sector: &Sector,
-    spread: Spread,
+    packed: (Vec<Page>, Placed),
     assembled: BTreeMap<u32, Assembled>,
 ) -> Result<Statics> {
     let dir = assets.join("world");
     let mut objects = Vec::new();
     flatten(&sector.statics, &mut objects);
-    let (pages, placed) = pack(&assembled, spread);
+    let (pages, placed) = packed;
     let shadow_size = shadows
         .map(|path| texture_size(&assets.join(path)))
         .transpose()?;
@@ -1411,17 +1419,15 @@ fn finish_build(
                 height: u32::try_from(page.height)?,
                 depth_or_array_layers: 1,
             };
-            let first = page.levels.first().cloned().unwrap_or_default();
-            let mut image = Image::new(
+            let mut image = Image::new_uninit(
                 size,
                 TextureDimension::D2,
-                first,
                 TextureFormat::Rgba8UnormSrgb,
                 RenderAssetUsages::RENDER_WORLD,
             );
             // The page's levels, which the shader takes by the zoom (#839).
-            image.texture_descriptor.mip_level_count = u32::try_from(page.levels.len())?;
-            image.data = Some(page.pixels());
+            image.texture_descriptor.mip_level_count = u32::try_from(SPRITE_LEVELS)?;
+            image.data = Some(page.pixels);
             Ok(Staged::Waiting(image))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2533,21 +2539,18 @@ pub(crate) mod tests {
         assert_eq!(pages.len(), 1);
         let page = &pages[0];
         assert_eq!((page.width, page.height), (PAGE, SPRITE_ALIGN));
-        assert_eq!(page.levels.len(), SPRITE_LEVELS);
-        for (n, level) in page.levels.iter().enumerate() {
-            assert_eq!(level.len(), 4 * (page.width >> n) * (page.height >> n));
-        }
-        assert_eq!(
-            page.pixels().len(),
-            page.levels.iter().map(Vec::len).sum::<usize>()
-        );
+        let lengths: Vec<_> = (0..SPRITE_LEVELS)
+            .map(|n| 4 * (page.width >> n) * (page.height >> n))
+            .collect();
+        assert_eq!(page.pixels.len(), lengths.iter().sum::<usize>());
         let (_, x1, y1) = placed[&1];
         let (_, x2, y2) = placed[&2];
         assert!([x1, y1, x2, y2].iter().all(|v| v % SPRITE_ALIGN == 0));
         assert!(x1 + 16 <= x2 || x2 + 8 <= x1 || y1 != y2);
         let at = |n: usize, x: usize, y: usize| {
             let at = 4 * (y * (page.width >> n) + x);
-            &page.levels[n][at..at + 4]
+            let start = lengths[..n].iter().sum::<usize>() + at;
+            &page.pixels[start..start + 4]
         };
         for n in 0..SPRITE_LEVELS {
             assert_eq!(at(n, (x1 + 15) >> n, (y1 + 7) >> n), red, "level {n}");
