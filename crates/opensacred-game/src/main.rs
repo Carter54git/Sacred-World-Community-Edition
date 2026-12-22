@@ -6,6 +6,15 @@
 // The packaged Windows build opens no console window (#1495).
 #![cfg_attr(all(windows, feature = "packaged"), windows_subsystem = "windows")]
 
+#[cfg(target_arch = "wasm32")]
+macro_rules! table {
+    ($($arg:tt)*) => { crate::webgl::make_table($($arg)*) };
+}
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! table {
+    ($($arg:tt)*) => { bevy::render::storage::ShaderBuffer::new($($arg)*) };
+}
+
 mod ai;
 mod ambience;
 mod arrow_elements;
@@ -260,6 +269,8 @@ mod settings;
 mod sfx;
 mod shaddar_slaves;
 mod shaders;
+#[cfg(target_arch = "wasm32")]
+mod webgl;
 mod shadow_dots;
 mod shadows;
 mod sheet_pool;

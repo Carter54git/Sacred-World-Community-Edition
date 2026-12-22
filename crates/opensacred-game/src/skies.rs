@@ -22,7 +22,10 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, BlendState, RenderPipelineDescriptor, ShaderType,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::storage::ShaderBuffer;
+#[cfg(target_arch = "wasm32")]
+use bevy::prelude::Image as ShaderBuffer;
 use bevy::shader::ShaderRef;
 use bevy::ui_render::prelude::{MaterialNode, UiMaterial};
 use bevy::ui_render::ui_material::UiMaterialKey;
@@ -101,9 +104,11 @@ struct Skies {
     #[texture(3)]
     #[sampler(4)]
     spark: Option<Handle<Image>>,
-    #[storage(5, read_only)]
+    #[cfg_attr(not(target_arch = "wasm32"), storage(5, read_only))]
+    #[cfg_attr(target_arch = "wasm32", texture(5, sample_type = "u_int"))]
     flakes: Handle<ShaderBuffer>,
-    #[storage(6, read_only)]
+    #[cfg_attr(not(target_arch = "wasm32"), storage(6, read_only))]
+    #[cfg_attr(target_arch = "wasm32", texture(6, sample_type = "u_int"))]
     cells: Handle<ShaderBuffer>,
     /// The world's light, the world camera's, of which the drops and the flakes are where they
     /// fall (`0x41B510`).
@@ -270,11 +275,11 @@ fn spawn(
         params: Params::default(),
         fog,
         spark,
-        flakes: buffers.add(ShaderBuffer::new(
+        flakes: buffers.add(table!(
             vec![Vec4::ZERO],
             RenderAssetUsages::default(),
         )),
-        cells: buffers.add(ShaderBuffer::new(
+        cells: buffers.add(table!(
             vec![UVec2::ZERO],
             RenderAssetUsages::default(),
         )),
@@ -443,11 +448,11 @@ fn draw(
             for (handle, data) in [
                 (
                     &material.flakes,
-                    ShaderBuffer::new(entries, RenderAssetUsages::default()),
+                    table!(entries, RenderAssetUsages::default()),
                 ),
                 (
                     &material.cells,
-                    ShaderBuffer::new(cells, RenderAssetUsages::default()),
+                    table!(cells, RenderAssetUsages::default()),
                 ),
             ] {
                 if let Some(mut buffer) = buffers.get_mut(handle) {

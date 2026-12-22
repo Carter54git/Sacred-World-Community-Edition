@@ -58,9 +58,10 @@ impl SheetPool {
         let side = u32::try_from(SHEET).unwrap_or(u32::MAX);
         let mut image = Image::new_uninit(
             Extent3d {
-                width: side,
-                height: side,
-                depth_or_array_layers: u32::from(LAYERS),
+                // Four sheets per slice fit the WebGL 2 minimum of 256 array layers.
+                width: side * 2,
+                height: side * 2,
+                depth_or_array_layers: u32::from(LAYERS) / 4,
             },
             TextureDimension::D2,
             // The sheets' values as stored, whole: the shader blends them as integers (`composed`
@@ -195,9 +196,9 @@ fn write(
                 texture: &gpu.texture,
                 mip_level: 0,
                 origin: Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: u32::from(layer),
+                    x: u32::from(layer & 1) * side,
+                    y: u32::from((layer >> 1) & 1) * side,
+                    z: u32::from(layer >> 2),
                 },
                 aspect: TextureAspect::All,
             },

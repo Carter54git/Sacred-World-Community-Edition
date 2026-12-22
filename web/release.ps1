@@ -20,8 +20,11 @@ $env:CFLAGS_wasm32_unknown_unknown = "--sysroot=$sys"
 $env:CXXFLAGS_wasm32_unknown_unknown = "--sysroot=$sys -isystem $sys/include/c++/v1"
 Push-Location $root
 try {
+    python web/gl_bevy.py "$Data"
+    if ($LASTEXITCODE) {throw "WebGL compatibility setup failed"}
+    $override = "$Data/webgl-deps/config.toml"
     if ($CheckOnly) {
-        cargo check --locked -p opensacred-game --target wasm32-unknown-unknown
+        cargo --config "$override" check --locked -p opensacred-game --target wasm32-unknown-unknown
         if ($LASTEXITCODE) {throw "cargo check failed"}
         return
     }
@@ -32,7 +35,7 @@ try {
     Copy-Item "$lib/libc++-noexcept.a" "$compat/libstdc++.a" -Force
     & "$llvm/clang.exe" --target=wasm32-unknown-unknown "--sysroot=$sys" -fno-builtin -O2 -c web/memory.c -o "$compat/memory.o"
     if ($LASTEXITCODE) {throw "C build failed"}
-    cargo --config web/speed.toml rustc --release -p opensacred-game --target wasm32-unknown-unknown --bin opensacred-game -- -L "native=$lib" -L "native=$env:CARGO_TARGET_DIR/compat" -l static=c++-noexcept -l static=c++abi-noexcept -l static=c -C "link-arg=$compat/memory.o" -C link-arg=--error-limit=0 -C "link-arg=--allow-undefined-file=$PWD/web/imports.txt" -C link-arg=--stack-first -C link-arg=-zstack-size=16777216
+    cargo --config "$override" --config web/speed.toml rustc --release -p opensacred-game --target wasm32-unknown-unknown --bin opensacred-game -- -L "native=$lib" -L "native=$env:CARGO_TARGET_DIR/compat" -l static=c++-noexcept -l static=c++abi-noexcept -l static=c -C "link-arg=$compat/memory.o" -C link-arg=--error-limit=0 -C "link-arg=--allow-undefined-file=$PWD/web/imports.txt" -C link-arg=--stack-first -C link-arg=-zstack-size=16777216
     if ($LASTEXITCODE) {throw "Rust build failed"}
     python web/bindings.py "$env:CARGO_TARGET_DIR/wasm32-unknown-unknown/release/opensacred-game.wasm" "$env:CARGO_TARGET_DIR/game.wasm"
     if ($LASTEXITCODE) {throw "CPAL metadata failed"}

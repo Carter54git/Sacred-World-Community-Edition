@@ -1,3 +1,4 @@
+import {supportsWebGL2} from './graphics.js'
 const english=localStorage.getItem('sacred-language')==='en'
 const tr=(ru,en)=>english?en:ru
 const $=s=>document.querySelector(s)
@@ -153,9 +154,10 @@ $('#play').onclick=()=>{
 addEventListener('pageshow',()=>refresh().catch(report))
 try{
  const files=await (await fetch('assets/archives.json')).json()
+ const glReady=supportsWebGL2()
  const ready=['data','world','models','ui','textures','sound','music'].every(n=>files['assets/'+n+'.zip'])
- $('#status').textContent=!ready?tr('Подготовьте файлы игры по инструкции README',"Prepare your game files as described in the README"):navigator.gpu?'':tr('Нужен браузер с WebGPU',"A browser with WebGPU is required")
- $('#online').disabled=$('#play').disabled=!ready||!navigator.gpu
+ $('#status').textContent=!ready?tr('Подготовьте файлы игры по инструкции README',"Prepare your game files as described in the README"):glReady?'':tr('Нужен браузер с WebGL 2',"A browser with WebGL 2 is required")
+ $('#online').disabled=$('#play').disabled=!ready||!glReady
 }catch{$('#status').textContent=tr('Запустите локальный сервер OpenSacred',"Start the local OpenSacred server")}
 
 // Button strip from the three original pieces used by the character screen.

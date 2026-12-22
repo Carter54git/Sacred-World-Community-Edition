@@ -67,3 +67,5 @@ Thumbs.db
 *.hero
 hero??.ron
 /opensacred-convert.exe
+
+/webgl-deps/

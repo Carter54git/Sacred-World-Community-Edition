@@ -36,9 +36,23 @@ struct Params {
 @group(1) @binding(4) var spark_sampler: sampler;
 /// The flakes of each cell of the snow's grid in turn: a centre and a half side, in the screen's
 /// pixels.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(1) @binding(5) var<storage, read> flakes: array<vec4<f32>>;
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(1) @binding(5) var flakes: texture_2d<u32>;
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn read_flakes(i: u32) -> vec4<f32> { return flakes[i]; }
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn read_flakes(i: u32) -> vec4<f32> { return bitcast<vec4<f32>>(textureLoad(flakes, vec2<i32>(i32(i % 256u), i32(i / 256u)), 0)); }
 /// Each cell's first flake and its count, row by row.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(1) @binding(6) var<storage, read> cells: array<vec2<u32>>;
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(1) @binding(6) var cells: texture_2d<u32>;
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn read_cells(i: u32) -> vec2<u32> { return cells[i]; }
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn read_cells(i: u32) -> vec2<u32> { return textureLoad(cells, vec2<i32>(i32(i % 256u), i32(i / 256u)), 0).xy; }
 /// The world's light, the night's pass's (`daynight::Night`), of which the drops and the flakes
 /// are where they fall.
 @group(1) @binding(7) var<uniform> night: light::Night;
@@ -112,10 +126,10 @@ fn snow(p: vec2<f32>, lit: vec3<f32>) -> vec3<f32> {
     if (cell.x < 0 || cell.y < 0 || u32(cell.x) >= cols || u32(cell.y) >= rows) {
         return vec3(0.0);
     }
-    let span = cells[u32(cell.y) * cols + u32(cell.x)];
+    let span = read_cells(u32(cell.y) * cols + u32(cell.x));
     var sum = vec3(0.0);
     for (var i = span.x; i < span.x + span.y; i++) {
-        let flake = flakes[i];
+        let flake = read_flakes(i);
         let d = p - flake.xy;
         if (abs(d.x) < flake.z && abs(d.y) < flake.z) {
             let uv = d / (2.0 * flake.z) + 0.5;

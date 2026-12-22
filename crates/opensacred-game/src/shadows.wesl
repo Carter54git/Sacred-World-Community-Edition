@@ -23,13 +23,34 @@ import bevy_pbr::render::{
 import package::order;
 
 /// Each model's anchor (`models::Anchors`), by the mesh's tag, as the models' shader takes it.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<storage, read> anchors: array<vec4<f32>>;
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var anchors: texture_2d<u32>;
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn read_anchors(i: u32) -> vec4<f32> { return anchors[i]; }
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn read_anchors(i: u32) -> vec4<f32> { return bitcast<vec4<f32>>(textureLoad(anchors, vec2<i32>(i32(i % 256u), i32(i / 256u)), 0)); }
 /// Each model's root (`shadows::Grounds`), by the mesh's tag: the plane of its shadow is at its
 /// height, as the original's is at the object's (`+0xF0`).
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var<storage, read> grounds: array<vec4<f32>>;
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var grounds: texture_2d<u32>;
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn read_grounds(i: u32) -> vec4<f32> { return grounds[i]; }
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn read_grounds(i: u32) -> vec4<f32> { return bitcast<vec4<f32>>(textureLoad(grounds, vec2<i32>(i32(i % 256u), i32(i / 256u)), 0)); }
 /// Each model's floor (`models::Anchors`), by the mesh's tag, as the models' shader takes it: for
 /// a model under a liquid's surface, how far back its place lies, third.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<storage, read> floors: array<vec4<f32>>;
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var floors: texture_2d<u32>;
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn read_floors(i: u32) -> vec4<f32> { return floors[i]; }
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn read_floors(i: u32) -> vec4<f32> { return bitcast<vec4<f32>>(textureLoad(floors, vec2<i32>(i32(i % 256u), i32(i / 256u)), 0)); }
 /// Where any model's shadow lies (`shadows::ShadowMask`), the size of the view: its red whole
 /// there and none elsewhere, its green and blue the nearest shadow's caster's number.
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var shadow_mask: texture_2d<f32>;
@@ -147,9 +168,9 @@ fn vertex(vertex_no_morph: Vertex) -> Flattened {
     let world = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
     let tag = mesh_functions::get_tag(vertex_no_morph.instance_index);
     var out: Flattened;
-    out.ground = grounds[tag].y;
-    out.anchor = anchors[tag];
-    out.sunk = floors[tag].z;
+    out.ground = read_grounds(tag).y;
+    out.anchor = read_anchors(tag);
+    out.sunk = read_floors(tag).z;
     out.caster = tag + 1u;
     out.position = position_world_to_clip(flatten(world.xyz, out.ground));
 @if(SOFT_EDGES)
@@ -227,7 +248,7 @@ fn counts(caster: u32, row: f32, own: Plane) -> f32 {
         return 1.0;
     }
     let tag = caster - 1u;
-    let theirs = plane_depth(row, anchors[tag], grounds[tag].y, floors[tag].z);
+    let theirs = plane_depth(row, read_anchors(tag), read_grounds(tag).y, read_floors(tag).z);
     let ours = plane_depth(row, own.anchor, own.ground, own.sunk);
     return select(0.0, 1.0, theirs > ours);
 }
