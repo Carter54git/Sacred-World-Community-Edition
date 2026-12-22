@@ -186,6 +186,8 @@ pub struct Streamer {
     #[cfg(target_arch = "wasm32")]
     job: Option<WebJob>,
     #[cfg(target_arch = "wasm32")]
+    previous_position: Option<Vec2>,
+    #[cfg(target_arch = "wasm32")]
     decoded: terrain::Decoded,
     shared: Arc<Shared>,
     /// The entities of each spawned sector, in the order of their places, which the sectors
@@ -296,6 +298,8 @@ impl Streamer {
             shared,
             #[cfg(target_arch = "wasm32")]
             job: None,
+            #[cfg(target_arch = "wasm32")]
+            previous_position: None,
             #[cfg(target_arch = "wasm32")]
             decoded: terrain::Decoded::default(),
             loaded: BTreeMap::new(),
@@ -804,11 +808,18 @@ pub fn stream(
         if streamer.job.as_ref().is_some_and(|j| streamer.holds(j.at) || !near.contains(&j.at)) {
             streamer.job = None;
         }
+        // Rank the same neighbourhood by the leading edge of motion. A jump
+        // has no useful heading, and must never drag in sectors behind it.
+        let side = iso::CELL * SIDE as f32;
+        let current = Vec2::new(point.x, point.z) / side;
+        let previous = streamer.previous_position.replace(current).unwrap_or(current);
+        let delta = current - previous;
+        let position = if !arriving && delta.length_squared() < 0.0025 {
+            current + delta.normalize_or_zero() * 0.22
+        } else {
+            current
+        };
         let next = streamer.job.as_ref().map(|j| j.at).or_else(|| {
-            // Warm the nearest edge first, rather than always starting in the
-            // northwest corner. Never change which sectors are active.
-            let side = iso::CELL * SIDE as f32;
-            let position = Vec2::new(point.x, point.z) / side;
             around(here, LOAD_RADIUS)
                 .filter(|&at| !streamer.holds(at)
                     && !streamer.ready.iter().any(|(p, _)| *p == at))
