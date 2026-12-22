@@ -1,4 +1,3 @@
-import {supportsWebGL2} from './graphics.js'
 const english=localStorage.getItem('sacred-language')==='en'
 const tr=(ru,en)=>english?en:ru
 const $=s=>document.querySelector(s)
@@ -18,7 +17,7 @@ for(const button of document.querySelectorAll('.language button')){
  }
 }
 const modal=$('dialog'),body=$('#content')
-const defaults={cache:'',volume:100,fullscreen:false}
+const defaults={fps:60,cache:'',volume:100,fullscreen:false}
 const prefs=()=>({...defaults,...JSON.parse(localStorage.getItem('sacred-options')||'{}')})
 const portrait=new Image()
 portrait.onload=()=>document.body.classList.add('portrait')
@@ -127,13 +126,13 @@ $('#heroes').onclick=()=>library(true).catch(report)
 $('#settings').onclick=()=>{
  open(tr('Настройки',"Settings"))
  body.append($('#options').content.cloneNode(true))
- const vol=$('#volume'),cache=$('#cache'),full=$('#fullscreen')
+ const fps=$('#fps'),vol=$('#volume'),cache=$('#cache'),full=$('#fullscreen')
  vol.oninput=()=>$('output').value=vol.value+'%'
- const display=p=>{vol.value=p.volume;vol.oninput();cache.value=p.cache;full.checked=p.fullscreen}
+ const display=p=>{fps.value=p.fps;vol.value=p.volume;vol.oninput();cache.value=p.cache;full.checked=p.fullscreen}
  display(prefs())
  $('#reset').onclick=()=>display(defaults)
  $('#apply').onclick=()=>{
-  localStorage.setItem('sacred-options',JSON.stringify({volume:+vol.value,cache:cache.value,fullscreen:full.checked}))
+  localStorage.setItem('sacred-options',JSON.stringify({fps:+fps.value,volume:+vol.value,cache:cache.value,fullscreen:full.checked}))
   modal.close()
  }
 }
@@ -154,10 +153,9 @@ $('#play').onclick=()=>{
 addEventListener('pageshow',()=>refresh().catch(report))
 try{
  const files=await (await fetch('assets/archives.json')).json()
- const glReady=supportsWebGL2()
  const ready=['data','world','models','ui','textures','sound','music'].every(n=>files['assets/'+n+'.zip'])
- $('#status').textContent=!ready?tr('Подготовьте файлы игры по инструкции README',"Prepare your game files as described in the README"):glReady?'':tr('Нужен браузер с WebGL 2',"A browser with WebGL 2 is required")
- $('#online').disabled=$('#play').disabled=!ready||!glReady
+ $('#status').textContent=!ready?tr('Подготовьте файлы игры по инструкции README',"Prepare your game files as described in the README"):navigator.gpu?'':tr('Нужен браузер с WebGPU',"A browser with WebGPU is required")
+ $('#online').disabled=$('#play').disabled=!ready||!navigator.gpu
 }catch{$('#status').textContent=tr('Запустите локальный сервер OpenSacred',"Start the local OpenSacred server")}
 
 // Button strip from the three original pieces used by the character screen.

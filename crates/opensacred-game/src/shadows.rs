@@ -51,10 +51,7 @@ use bevy::render::render_resource::{
     TextureUsages,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::storage::ShaderBuffer;
-#[cfg(target_arch = "wasm32")]
-use bevy::prelude::Image as ShaderBuffer;
 use bevy::render::texture::GpuImage;
 use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::{ShaderDefVal, ShaderRef};
@@ -145,14 +142,11 @@ pub struct ShadowMask {
 /// the [`ShadowMask`], for their edges.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 pub struct ShadowMaterial {
-    #[cfg_attr(not(target_arch = "wasm32"), storage(0, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(0, sample_type = "u_int"))]
+    #[storage(0, read_only)]
     anchors: Handle<ShaderBuffer>,
-    #[cfg_attr(not(target_arch = "wasm32"), storage(1, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(1, sample_type = "u_int"))]
+    #[storage(1, read_only)]
     grounds: Handle<ShaderBuffer>,
-    #[cfg_attr(not(target_arch = "wasm32"), storage(2, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(2, sample_type = "u_int"))]
+    #[storage(2, read_only)]
     floors: Handle<ShaderBuffer>,
     #[texture(3)]
     mask: Handle<Image>,
@@ -172,14 +166,11 @@ pub struct ShadowMaterial {
 /// its caster's number at the depth of its plane, through the shader's `mask`.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 pub struct MaskMaterial {
-    #[cfg_attr(not(target_arch = "wasm32"), storage(0, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(0, sample_type = "u_int"))]
+    #[storage(0, read_only)]
     anchors: Handle<ShaderBuffer>,
-    #[cfg_attr(not(target_arch = "wasm32"), storage(1, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(1, sample_type = "u_int"))]
+    #[storage(1, read_only)]
     grounds: Handle<ShaderBuffer>,
-    #[cfg_attr(not(target_arch = "wasm32"), storage(2, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(2, sample_type = "u_int"))]
+    #[storage(2, read_only)]
     floors: Handle<ShaderBuffer>,
 }
 
@@ -283,7 +274,7 @@ impl FromWorld for Grounds {
     fn from_world(world: &mut World) -> Self {
         let buffer = world
             .resource_mut::<Assets<ShaderBuffer>>()
-            .add(table!(
+            .add(ShaderBuffer::new(
                 vec![[0.0_f32; 4]],
                 RenderAssetUsages::default(),
             ));
@@ -358,11 +349,7 @@ fn level_image(size: UVec2) -> Image {
         RenderAssetUsages::default(),
     );
     image.texture_descriptor.usage =
-        TextureUsages::TEXTURE_BINDING | if cfg!(target_arch = "wasm32") {
-            TextureUsages::COPY_DST
-        } else {
-            TextureUsages::STORAGE_BINDING
-        };
+        TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
     image
 }
 
@@ -499,7 +486,7 @@ fn choose_level(
         };
         // As the shader's `per_unit`: the projection is orthographic, as many pixels across as up.
         let per_unit = camera.clip_from_view().y_axis.y * size.as_vec2().y * 0.5;
-        let level = if cfg!(target_arch = "wasm32") { 0 } else { level_for(per_unit) };
+        let level = level_for(per_unit);
         let wanted = level_size(size, level);
         let current = images
             .get(&mask.level_image)
@@ -701,7 +688,7 @@ pub fn ground(
     if changed {
         let data: Vec<[f32; 4]> = grounds.roots.iter().map(|r| r.to_array()).collect();
         if let Some(mut buffer) = buffers.get_mut(&grounds.buffer) {
-            *buffer = table!(data, RenderAssetUsages::default());
+            *buffer = ShaderBuffer::new(data, RenderAssetUsages::default());
         }
     }
 }
@@ -851,8 +838,6 @@ impl Plugin for ShadowsPlugin {
             )
             .add_systems(PostUpdate, follow_mask.before(CameraUpdateSystems))
             .add_systems(PostUpdate, choose_level.after(CameraUpdateSystems));
-        // WebGL 2 samples the original full-resolution mask without compute reduction.
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .init_resource::<LevelBindGroup>()

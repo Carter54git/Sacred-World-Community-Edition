@@ -19,12 +19,13 @@
 <a href="https://t.me/doszonemp/47267" target="_blank" rel="noopener noreferrer" data-en="Community">Сообщество</a>
 <a href="https://github.com/Carter54git/Sacred-World-Community-Edition" target="_blank" rel="noopener">GitHub</a>
 </nav>
-<div id="status" role="status"></div><footer>OpenSacred · 0.1.3 · WebGL 2</footer>
+<div id="status" role="status"></div><footer>OpenSacred · 0.1.3</footer>
 </main>
 <dialog aria-labelledby="modal-title"><div class="panel"><i></i><i></i><i></i><i></i><h2 id="modal-title"></h2><button id="close" aria-label="Закрыть" onclick="this.closest('dialog').close()">✕</button><div id="content"></div></div></dialog>
 <template id="options"><p data-en="Changes apply when you start the game. Characters are stored separately.">Применяются при запуске игры. Данные персонажей сохраняются отдельно.</p>
 <label><span data-en="Master volume">Общая громкость</span><input type="range" min="0" max="100" id="volume"><output></output></label>
 <label><span data-en="Preloading">Фоновая загрузка</span><select id="cache"><option value="" data-en="Auto">Авто</option><option value="lowmem" data-en="Low memory">Экономия памяти</option><option value="fullcache" data-en="Full · up to 2.4 GB">Полная · до 2,4 ГБ</option></select></label>
+<label><span data-en="Frame limit">Предел FPS</span><select id="fps"><option value="60">60</option><option value="30">30</option><option value="0" data-en="Display refresh rate">Частота экрана</option></select></label>
 <label><span data-en="Fullscreen">Полноэкранный режим</span><input type="checkbox" id="fullscreen"></label>
 <div class="actions"><button id="reset" data-en="Defaults">По умолчанию</button><button id="apply" data-en="Save">Сохранить</button></div></template>
 <template id="history">
@@ -63,4 +64,4 @@
 </section>
 <a class="releases" href="https://github.com/Carter54git/Sacred-World-Community-Edition/releases" target="_blank" rel="noopener noreferrer" data-en="All releases on GitHub ↗">Все выпуски на GitHub ↗</a>
 </template>
-<script type="module" src="./launcher.js?v=gl2a"></script></html>
+<script type="module" src="./launcher.js?v=gpu2"></script></html>

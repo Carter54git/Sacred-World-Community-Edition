@@ -49,10 +49,7 @@ use bevy::render::render_resource::{
     AsBindGroup, BlendComponent, BlendFactor, BlendOperation, RenderPipelineDescriptor,
     SpecializedMeshPipelineError, TextureFormat,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::storage::ShaderBuffer;
-#[cfg(target_arch = "wasm32")]
-use bevy::prelude::Image as ShaderBuffer;
 use bevy::shader::{ShaderDefVal, ShaderRef};
 use bevy::world_serialization::{WorldInstance, WorldInstanceReady};
 
@@ -142,18 +139,14 @@ pub enum Pass {
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 #[bind_group_data(InOrderKey)]
 pub struct InOrder {
-    #[cfg_attr(not(target_arch = "wasm32"), storage(100, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(100, sample_type = "u_int"))]
+    #[storage(100, read_only)]
     anchors: Handle<ShaderBuffer>,
-    #[cfg_attr(not(target_arch = "wasm32"), storage(101, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(101, sample_type = "u_int"))]
+    #[storage(101, read_only)]
     floors: Handle<ShaderBuffer>,
-    #[cfg_attr(not(target_arch = "wasm32"), storage(102, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(102, sample_type = "u_int"))]
+    #[storage(102, read_only)]
     lights: Handle<ShaderBuffer>,
     /// The effects' lights that shine ([`Anchors::effect_lights`], `fx_lights`).
-    #[cfg_attr(not(target_arch = "wasm32"), storage(109, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(109, sample_type = "u_int"))]
+    #[storage(109, read_only)]
     effect_lights: Handle<ShaderBuffer>,
     /// The effect's texture and the glow's under a [`Pass::Effect`]'s texels, and their offsets,
     /// the effect's in `x` and `y`, the glow's in `z` and `w` (`model_effects`).
@@ -439,16 +432,16 @@ impl FromWorld for Anchors {
     fn from_world(world: &mut World) -> Self {
         let mut buffers = world.resource_mut::<Assets<ShaderBuffer>>();
         let effects = vec![Vec4::ZERO; 2 * EFFECT_LIGHTS];
-        let effect_buffer = buffers.add(table!(
+        let effect_buffer = buffers.add(ShaderBuffer::new(
             effects.iter().map(|e| e.to_array()).collect::<Vec<_>>(),
             RenderAssetUsages::default(),
         ));
-        let light_buffer = buffers.add(table!(
+        let light_buffer = buffers.add(ShaderBuffer::new(
             vec![PLAIN_LIGHT.to_array()],
             RenderAssetUsages::default(),
         ));
         let mut zero = || {
-            buffers.add(table!(
+            buffers.add(ShaderBuffer::new(
                 vec![[0.0_f32; 4]],
                 RenderAssetUsages::default(),
             ))
@@ -1455,7 +1448,7 @@ pub fn place(
         ] {
             let data: Vec<[f32; 4]> = values.iter().map(|a| a.to_array()).collect();
             if let Some(mut buffer) = buffers.get_mut(handle) {
-                *buffer = table!(data, RenderAssetUsages::default());
+                *buffer = ShaderBuffer::new(data, RenderAssetUsages::default());
             }
         }
     }

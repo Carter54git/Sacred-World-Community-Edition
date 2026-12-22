@@ -55,7 +55,7 @@ export async function mount({localCache=false}={}) {
  // Only for the local server. Retain binary blocks outside the WASM heap.
  const hot=new Map(),chunk=65536
  if(localCache && ['127.0.0.1','localhost','[::1]'].includes(location.hostname) && typeof Worker!=='undefined'){
-   const worker=new Worker(new URL('./prefetch.js?v=gl2b',import.meta.url))
+   const worker=new Worker(new URL('./prefetch.js?v=gpu2',import.meta.url))
    const full=navigator.deviceMemory>=8 && new URLSearchParams(location.search).has('fullcache')
    const budget=(full?2400:navigator.deviceMemory>=8?1280:512)*1024*1024
    const archives=[]
@@ -70,7 +70,9 @@ export async function mount({localCache=false}={}) {
      const page={start,bytes:new Uint8Array(data)}
      for(let i=0;i<data.byteLength;i+=chunk)pages[(start+i)/chunk]=page
    }
-   worker.postMessage({archives,chunk,budget,full})
+   let revisions={}
+   try{revisions=JSON.parse(response.headers.get('X-Sacred-Revisions')||'{}')}catch{}
+   worker.postMessage({archives,chunk,budget,full,revisions})
  }
  globalThis.sacredRange = (name,offset,size) => {
    const length=globalThis.sacredLength(name)

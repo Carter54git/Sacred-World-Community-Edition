@@ -4,7 +4,7 @@
 
 [Windows alpha](https://github.com/Carter54git/Sacred-World-Community-Edition/releases/latest) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/Carter54git/Sacred-World-Community-Edition/issues/new/choose) · [Community](https://t.me/doszonemp/47267) · [Русский](README.ru.md)
 
-An unofficial community port of [OpenSacred](https://github.com/zarcsis/OpenSacred) running locally in Chrome with WebAssembly and WebGL 2. Single-player campaign, browser saves, eight character slots and basic settings are available. [Experimental co-op](party/README.md) supports 2–4 players. The host saves the world and each player saves their character locally. Quests, enemies and loot can diverge between clients. We welcome help with co-op design, performance, testing and localization.
+An unofficial community port of [OpenSacred](https://github.com/zarcsis/OpenSacred) running locally in Chrome with WebAssembly and WebGPU. Single-player campaign, browser saves, eight character slots and basic settings are available. [Experimental co-op](party/README.md) supports 2–4 players. The host saves the world and each player saves their character locally. Quests, enemies and loot can diverge between clients. We welcome help with co-op design, performance, testing and localization.
 
 ## Play
 

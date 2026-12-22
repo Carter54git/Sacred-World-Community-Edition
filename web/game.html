@@ -7,7 +7,6 @@
 <aside><div>Подготовка Анкарии…</div><progress></progress><a href="./">К лаунчеру</a></aside>
 <script type="importmap">{"imports":{"env":"./env.js","wasi_snapshot_preview1":"./env.js"}}</script>
 <script type="module">
-import {supportsWebGL2} from './graphics.js'
 const splash=document.querySelector('aside')
 const english=localStorage.getItem('sacred-language')==='en'
 const tr=(ru,en)=>english?en:ru
@@ -40,9 +39,9 @@ addEventListener('keydown',e=>{
  }
 },true)
 try{
- if(!supportsWebGL2())throw Error(tr('Нужен браузер с поддержкой WebGL 2.',"WebGL 2 is required."))
- const [{mount},{mountProfile},{default:init}]=await Promise.all([import('./sparse.js?v=gl2b'),import('./vault.js?v=party1'),import('./staged/opensacred_game.js?v=gl2a')])
- const [module_or_path]=await Promise.all([fetch('./staged/opensacred_game_bg.wasm?v=gl2a'),mount({localCache:!new URLSearchParams(location.search).has('lowmem')})])
+ if(!navigator.gpu)throw Error(tr('Нужен браузер с поддержкой WebGPU.',"A browser with WebGPU is required."))
+ const [{mount},{mountProfile},{default:init}]=await Promise.all([import('./sparse.js?v=gpu3'),import('./vault.js?v=party1'),import('./staged/opensacred_game.js?v=gpu3')])
+ const [module_or_path]=await Promise.all([fetch('./staged/opensacred_game_bg.wasm?v=gpu3'),mount({localCache:!new URLSearchParams(location.search).has('lowmem')})])
  if(!module_or_path.ok)throw Error(tr('Не найден модуль WASM. Установите сборку из Releases.',"WASM module missing. Install the build from Releases."))
  flushProfile=await mountProfile()
  const {setupParty}=await import('./party.js')

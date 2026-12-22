@@ -23,14 +23,7 @@ import package::{order, post::post_process, veil};
 /// point, the count of the points and the deeper fade's `k`; then each point on the original's
 /// screen with 1 where it has a first fading sprite, its place in the order and that sprite's
 /// place, in their order of drawing (`fade_points`).
-@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<storage, read> fade: array<vec4<f32>>;
-@if(SIXTEEN_BYTE_ALIGNMENT)
-@group(constants::MATERIAL_BIND_GROUP) @binding(2) var fade: texture_2d<u32>;
-@if(!SIXTEEN_BYTE_ALIGNMENT)
-fn read_fade(i: u32) -> vec4<f32> { return fade[i]; }
-@if(SIXTEEN_BYTE_ALIGNMENT)
-fn read_fade(i: u32) -> vec4<f32> { return bitcast<vec4<f32>>(textureLoad(fade, vec2<i32>(i32(i % 256u), i32(i / 256u)), 0)); }
 
 struct Vertex {
     /// The vertex in the world, from its sprite's cell: unused here (`on_screen`).
@@ -174,15 +167,14 @@ fn filtered(uv: vec2<f32>, source: vec4<i32>, alpha: f32, level: u32) -> vec4<f3
     return mix(top, bottom, t.y);
 }
 
-/// Fractional level for the orthographic screen, from the texels per pixel (#839).
+/// The level of the atlas, fractional, that the screen calls for at `uv`: the base 2 logarithm of
+/// the texels that a pixel spans, from 0, the image, where a texel covers a pixel or more, to the
+/// atlas's last level. The quads lie in the plane of the screen and the camera is orthographic, so
+/// that a pixel spans as many texels down as across, as many over the whole screen (#839). A
+/// miniature's atlas and the shadows' have one level alone.
 fn level_of(uv: vec2<f32>) -> f32 {
     let across = abs(dpdx(uv.x)) * f32(textureDimensions(atlas).x);
-    // Sprite pages have four mip levels. Miniatures and shadows have one.
-    // WebGL 2 cannot query textureNumLevels in the fragment shader.
-    var last = 0.0;
-@if(ALPHA_TEST) {
-    last = 3.0;
-}
+    let last = f32(textureNumLevels(atlas) - 1u);
     return clamp(log2(max(across, 1.0)), 0.0, last);
 }
 
@@ -213,27 +205,27 @@ const FADE_EDGE: f32 = 64.0;
 /// "Trees' fade per pixel", "Trees' deeper fade from the second on", "Trees' fade holes merged").
 /// The same as `statics::TreeFade::about`.
 fn faded(screen: vec2<f32>, place: f32) -> f32 {
-    let radius = read_fade(0).x;
+    let radius = fade[0].x;
     var alpha = 1.0;
     if radius <= 0.0 {
         return alpha;
     }
-    let count = u32(read_fade(0).z);
+    let count = u32(fade[0].z);
     for (var i = 0u; i < count; i ++) {
-        let point = read_fade(1u + 3u * i);
+        let point = fade[1u + 3u * i];
         let offset = screen - point.xy;
         if abs(offset.x) >= radius || abs(offset.y) >= radius {
             continue;
         }
         // Drawn after the point: nearer than its place.
-        if place <= order::toward(read_fade(2u + 3u * i), 0.0) {
+        if place <= order::toward(fade[2u + 3u * i], 0.0) {
             continue;
         }
-        let deeper = point.z > 0.5 && place > order::toward(read_fade(3u + 3u * i), 0.0);
-        let k = select(0.0, read_fade(0).w, deeper);
+        let deeper = point.z > 0.5 && place > order::toward(fade[3u + 3u * i], 0.0);
+        let k = select(0.0, fade[0].w, deeper);
         let t = min(length(offset) / radius, 1.0);
         let edge = clamp((radius - max(abs(offset.x), abs(offset.y))) / FADE_EDGE, 0.0, 1.0);
-        alpha = min(alpha, (read_fade(0).y * (1.0 - k * edge) + (255.0 - read_fade(0).y) * t) / 255.0);
+        alpha = min(alpha, (fade[0].y * (1.0 - k * edge) + (255.0 - fade[0].y) * t) / 255.0);
     }
     return alpha;
 }

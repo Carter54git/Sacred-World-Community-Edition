@@ -67,24 +67,12 @@ const LIST_4_FORWARD: f32 = 1000.0;
 /// Each model's light by its mesh's tag (`models::Anchors`): its ambient share `s` of the world's
 /// colour in `x`, 0.8 for an object and 0.3 for a creature, pulsing under the cursor (`hover`;
 /// #1460, #3108), and the world's colour at its place `g` in `yzw`, white by day.
-@if(FIXED_LIGHT && !SIXTEEN_BYTE_ALIGNMENT)
+@if(FIXED_LIGHT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<storage, read> slot_lights: array<vec4<f32>>;
-@if(FIXED_LIGHT && SIXTEEN_BYTE_ALIGNMENT)
-@group(constants::MATERIAL_BIND_GROUP) @binding(102) var slot_lights: texture_2d<u32>;
-@if(FIXED_LIGHT && !SIXTEEN_BYTE_ALIGNMENT)
-fn read_slot_lights(i: u32) -> vec4<f32> { return slot_lights[i]; }
-@if(FIXED_LIGHT && SIXTEEN_BYTE_ALIGNMENT)
-fn read_slot_lights(i: u32) -> vec4<f32> { return bitcast<vec4<f32>>(textureLoad(slot_lights, vec2<i32>(i32(i % 256u), i32(i / 256u)), 0)); }
 /// The effects' lights that shine (`fx_lights`, at most 7), two entries each: its place in the
 /// world with the reciprocal of the models' scale, then its colour, a colour of 0 shining none.
-@if(FIXED_LIGHT && !SIXTEEN_BYTE_ALIGNMENT)
+@if(FIXED_LIGHT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(109) var<storage, read> effect_lights: array<vec4<f32>>;
-@if(FIXED_LIGHT && SIXTEEN_BYTE_ALIGNMENT)
-@group(constants::MATERIAL_BIND_GROUP) @binding(109) var effect_lights: texture_2d<u32>;
-@if(FIXED_LIGHT && !SIXTEEN_BYTE_ALIGNMENT)
-fn read_effect_lights(i: u32) -> vec4<f32> { return effect_lights[i]; }
-@if(FIXED_LIGHT && SIXTEEN_BYTE_ALIGNMENT)
-fn read_effect_lights(i: u32) -> vec4<f32> { return bitcast<vec4<f32>>(textureLoad(effect_lights, vec2<i32>(i32(i % 256u), i32(i / 256u)), 0)); }
 
 /// The choice's figures' two lights (`0x6F1250`; docs/re/drawing.md, "The models drawn apart"):
 /// the directions toward them in the figures' scene, whose `(x, y, z)` is the client's `(x, z, y)`,
@@ -271,7 +259,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
     // default material's power 30 in each light's colour is added after the texture. The normal is
     // the vertices' own, unflipped, as the device takes it; the sun is the world's directional
     // light, its direction the original's.
-        let slot = read_slot_lights(mesh_functions::get_tag(in.instance_index));
+        let slot = slot_lights[mesh_functions::get_tag(in.instance_index)];
         let g = slot.yzw;
         let n = normalize(in.world_normal);
         let sun = lights.directional_lights[0].direction_to_light;
@@ -280,9 +268,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
 @if(SPECULAR) {
         highlight = g * pow(max(dot(n, normalize(sun + pbr_input.V)), 0.0), SPECULAR_POWER);
 }
-        for (var i = 0u; i < 7u; i++) {
-            let place = read_effect_lights(2u * i);
-            let colour = read_effect_lights(2u * i + 1u).rgb;
+        for (var i = 0u; i < arrayLength(&effect_lights) / 2u; i++) {
+            let place = effect_lights[2u * i];
+            let colour = effect_lights[2u * i + 1u].rgb;
             let to = place.xyz - in.world_position.xyz;
             let reach = length(to);
             let d = reach * place.w;

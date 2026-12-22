@@ -9,10 +9,7 @@
 //! meets its box, after which the sprites fade deeper about it (`statics::first_fading`, #3292).
 
 use bevy::prelude::*;
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::storage::ShaderBuffer;
-#[cfg(target_arch = "wasm32")]
-use bevy::prelude::Image as ShaderBuffer;
 use opensacred_rules::pick;
 
 use crate::frame::Step;

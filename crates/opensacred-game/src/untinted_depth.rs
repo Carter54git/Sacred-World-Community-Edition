@@ -34,9 +34,6 @@ use crate::models::{self, ModelMaterial};
 pub struct KeepsDepth;
 
 /// The usages of the world's depth that keeping it asks for: written into, and copied into.
-#[cfg(target_arch = "wasm32")]
-pub const USAGES: TextureUsages = TextureUsages::RENDER_ATTACHMENT;
-#[cfg(not(target_arch = "wasm32"))]
 pub const USAGES: TextureUsages = TextureUsages::RENDER_ATTACHMENT.union(TextureUsages::COPY_DST);
 
 /// The copy of a view's depth that [`keep`] makes and [`give_back`] lays back, in the render
@@ -215,11 +212,6 @@ pub struct UntintedDepthPlugin;
 
 impl Plugin for UntintedDepthPlugin {
     fn build(&self, app: &mut App) {
-        // WebGL 2 cannot copy a multisampled depth attachment. Retain the
-        // main camera depth and skip both the copy and its depth-only twins.
-        if cfg!(target_arch = "wasm32") {
-            return;
-        }
         app.add_plugins(ExtractComponentPlugin::<KeepsDepth>::default())
             .init_resource::<Made>()
             .add_systems(PostUpdate, (mark, twin));

@@ -55,10 +55,7 @@ use bevy::render::render_resource::{
     Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension,
     TextureFormat,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::storage::ShaderBuffer;
-#[cfg(target_arch = "wasm32")]
-use bevy::prelude::Image as ShaderBuffer;
 use bevy::shader::ShaderRef;
 use opensacred_data::texture;
 use opensacred_data::world::{
@@ -175,8 +172,7 @@ pub struct SpriteMaterial {
     #[uniform(1)]
     pub tint: Vec4,
     /// What the sprites of the types of bit [`FADES`] fade about ([`Fade`]), shared.
-    #[cfg_attr(not(target_arch = "wasm32"), storage(2, read_only))]
-    #[cfg_attr(target_arch = "wasm32", texture(2, sample_type = "u_int"))]
+    #[storage(2, read_only)]
     pub fade: Handle<ShaderBuffer>,
     pub pass: Pass,
     /// Whether the texels go through the original's alpha test first: a sprite's do, a
@@ -1675,7 +1671,7 @@ impl FromWorld for Fade {
         let last = vec![[0.0; 4]];
         let buffer = world
             .resource_mut::<Assets<ShaderBuffer>>()
-            .add(table!(
+            .add(ShaderBuffer::new(
                 last.clone(),
                 RenderAssetUsages::default(),
             ));
@@ -1722,7 +1718,7 @@ impl Fade {
         }
         self.last.clone_from(&data);
         if let Some(mut buffer) = buffers.get_mut(&self.buffer) {
-            *buffer = table!(data, RenderAssetUsages::default());
+            *buffer = ShaderBuffer::new(data, RenderAssetUsages::default());
         }
     }
 }

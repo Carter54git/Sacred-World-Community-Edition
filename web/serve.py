@@ -14,8 +14,12 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path=unquote(urlsplit(self.path).path).lstrip('/')
         if path=='assets/archives.json':
-            data=json.dumps({k:v.stat().st_size for k,v in self.server.archives.items()}).encode()
+            stats={k:v.stat() for k,v in self.server.archives.items()}
+            data=json.dumps({k:v.st_size for k,v in stats.items()}).encode()
             self.send_response(200)
+            versions={k:f'{v.st_ino:x}-{v.st_mtime_ns:x}-{v.st_size:x}' for k,v in stats.items() if k.count('/')==1}
+            self.send_header('X-Sacred-Revisions',json.dumps(versions))
+            self.send_header('Cache-Control','no-store')
             self.send_header('Content-Type','application/json')
             self.send_header('Content-Length',str(len(data)))
             self.end_headers()

@@ -44,9 +44,7 @@ fn diamond_origin(k: u32) -> vec2<i32> {
 
 /// Texel `p` of the diamond box of a tile, the low 15 bits of `tile`: its layer and its diamond.
 fn tile_texel(tile: u32, p: vec2<i32>) -> vec4<u32> {
-    let sheet = tile & 1023u;
-    let offset = vec2<i32>(i32(sheet & 1u), i32((sheet >> 1u) & 1u)) * 256;
-    return textureLoad(sheets, diamond_origin((tile >> 10u) & 31u) + p + offset, i32(sheet >> 2u), 0);
+    return textureLoad(sheets, diamond_origin((tile >> 10u) & 31u) + p, i32(tile & 1023u), 0);
 }
 
 /// Texel `p` of the diamond box of the stack that begins at `at`: from nothing, each layer's
