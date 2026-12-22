@@ -41,7 +41,7 @@ addEventListener('keydown',e=>{
 },true)
 try{
  if(!supportsWebGL2())throw Error(tr('Нужен браузер с поддержкой WebGL 2.',"WebGL 2 is required."))
- const [{mount},{mountProfile},{default:init}]=await Promise.all([import('./sparse.js'),import('./vault.js?v=party1'),import('./staged/opensacred_game.js?v=gl2a')])
+ const [{mount},{mountProfile},{default:init}]=await Promise.all([import('./sparse.js?v=gl2b'),import('./vault.js?v=party1'),import('./staged/opensacred_game.js?v=gl2a')])
  const [module_or_path]=await Promise.all([fetch('./staged/opensacred_game_bg.wasm?v=gl2a'),mount({localCache:!new URLSearchParams(location.search).has('lowmem')})])
  if(!module_or_path.ok)throw Error(tr('Не найден модуль WASM. Установите сборку из Releases.',"WASM module missing. Install the build from Releases."))
  flushProfile=await mountProfile()

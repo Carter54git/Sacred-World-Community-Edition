@@ -54,8 +54,8 @@ export async function mount({localCache=false}={}) {
  }))
  // Only for the local server. Retain binary blocks outside the WASM heap.
  const hot=new Map(),chunk=65536
- if(localCache && location.hostname==='127.0.0.1' && typeof Worker!=='undefined'){
-   const worker=new Worker(new URL('./prefetch.js',import.meta.url))
+ if(localCache && ['127.0.0.1','localhost','[::1]'].includes(location.hostname) && typeof Worker!=='undefined'){
+   const worker=new Worker(new URL('./prefetch.js?v=gl2b',import.meta.url))
    const full=navigator.deviceMemory>=8 && new URLSearchParams(location.search).has('fullcache')
    const budget=(full?2400:navigator.deviceMemory>=8?1280:512)*1024*1024
    const archives=[]
@@ -67,8 +67,8 @@ export async function mount({localCache=false}={}) {
    }
    worker.onmessage=({data:{name,start,data}})=>{
      const pages=hot.get(name)
-     const bytes=new Uint8Array(data)
-     for(let i=0;i<bytes.length;i+=chunk)pages[(start+i)/chunk]=bytes
+     const page={start,bytes:new Uint8Array(data)}
+     for(let i=0;i<data.byteLength;i+=chunk)pages[(start+i)/chunk]=page
    }
    worker.postMessage({archives,chunk,budget,full})
  }
@@ -80,18 +80,15 @@ export async function mount({localCache=false}={}) {
    const pages=hot.get(name),first=Math.floor(offset/chunk),last=Math.floor((offset+size-1)/chunk)
    if(pages?.[first] && pages[last]){
      const head=pages[first]
-     let base=first
-     while(base>0 && pages[base-1]===head)base--
-     const begin=offset-base*chunk
-     if(begin+size<=head.length)return head.subarray(begin,begin+size)
+     const begin=offset-head.start
+     if(begin+size<=head.bytes.length)return head.bytes.subarray(begin,begin+size)
      // A read may cross a transfer boundary or a hole in the sparse cache.
      let cursor=offset,joined=new Uint8Array(size)
      while(cursor<offset+size){
-       let i=Math.floor(cursor/chunk)
-       const bytes=pages[i]
-       if(!bytes)break
-       while(i>0 && pages[i-1]===bytes)i--
-       const pos=cursor-i*chunk
+       const page=pages[Math.floor(cursor/chunk)]
+       if(!page)break
+       const {bytes,start}=page
+       const pos=cursor-start
        const n=Math.min(bytes.length-pos,offset+size-cursor)
        if(n<=0)break
        joined.set(bytes.subarray(pos,pos+n),cursor-offset)

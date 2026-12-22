@@ -23,21 +23,36 @@ self.onmessage=async ({data:{archives,chunk,budget,full}})=>{
    if(cursor<Math.ceil(length/chunk))missing.push([cursor,Math.ceil(length/chunk)])
    runs=missing
   }
-  try{
-   for(const [a,b] of runs){
-    const limit=Math.min(b*chunk,length)
-    for(let start=a*chunk;start<limit;start+=chunk*64){
-     const end=Math.min(start+chunk*64,limit)-1
-     if(end-start+1>budget)break
+  // Reserve the budget in hint order. Keep at most three 4 MiB reads in flight.
+  const queue=[]
+  for(const [a,b] of runs){
+   const limit=Math.min(b*chunk,length)
+   for(let start=a*chunk;start<limit;start+=chunk*64){
+    const end=Math.min(start+chunk*64,limit)-1
+    if(end-start+1>budget)break
+    budget-=end-start+1
+    queue.push([start,end])
+   }
+  }
+  let next=0
+  async function pump(){
+   while(next<queue.length){
+    const [start,end]=queue[next++]
+    try{
      const r=await fetch(name,{headers:{Range:'bytes='+start+'-'+end}})
      if(r.status!==206 || r.headers.get('Content-Range')!=='bytes '+start+'-'+end+'/'+length)throw Error(name)
      const data=await r.arrayBuffer()
      if(data.byteLength!==end-start+1)throw Error(name)
-     budget-=data.byteLength
      self.postMessage({name,start,data},[data])
+    }catch(e){
+     budget+=end-start+1
+     console.warn('Skipping prefetch',name,e)
+     return
     }
    }
-  }catch(e){console.warn('Skipping prefetch',name,e)}
+  }
+  await Promise.all([pump(),pump(),pump()])
+  for(;next<queue.length;next++)budget+=queue[next][1]-queue[next][0]+1
  }
  }
  self.close()
