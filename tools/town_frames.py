@@ -1,8 +1,9 @@
 """Chrome frame-time regression test. Run from repository root with converted assets.
-Usage: python tools/town_frames.py <output-prefix> [game.html]
+Usage: python tools/town_frames.py <output-prefix> [game.html] [--field] [--gpu]
 Requires Playwright and Google Chrome. Uses a fresh browser profile.
 """
 import json
+import statistics
 import re
 from pathlib import Path
 import sys
@@ -13,7 +14,9 @@ sys.path.insert(0, 'web')
 import serve
 
 tag = sys.argv[1]
-page = sys.argv[2] if len(sys.argv) > 2 else 'game.html'
+page = next((arg for arg in sys.argv[2:] if not arg.startswith('--')), 'game.html')
+gpu = '--gpu' in sys.argv[2:]
+field = '--field' in sys.argv[2:]
 assets = Path('conversion/assets').resolve()
 if not (assets / 'world.zip').is_file():
     raise SystemExit('Prepare the local game archives in conversion/assets first.')
@@ -24,6 +27,8 @@ results = {}
 with sync_playwright() as p:
     browser = p.chromium.launch(channel='chrome')
     t = browser.new_page(viewport={'width': 1024, 'height': 768})
+    if gpu:
+        t.add_init_script(path=Path(__file__).with_name('render_times.js'))
     t.on('pageerror', lambda e: print('EXCEPTION', e))
     sectors = set()
 
@@ -71,9 +76,16 @@ with sync_playwright() as p:
 
     def sample(stage):
         data = t.evaluate('()=>({frames:frames13.splice(0),xhr:net13.splice(0)})')
+        if gpu:
+            passes = data['render_passes'] = t.evaluate('samples.splice(0)')
+            durations = [sum(row[-1] for row in frame) for frame in passes
+                         if any(row[0] == 'ui' for row in frame)]
+            if durations:
+                print(stage, 'median render pass sum (ms)', round(statistics.median(durations), 3),
+                      'samples', len(durations))
         results[stage] = data
         frames = sorted(data['frames'])
-        print(stage, 'frames', len(frames), 'p50/p95/p99/max ms',
+        print(stage, 'frames', len(frames), 'FPS', round(1000 * len(frames) / sum(frames), 2), 'p50/p95/p99/max ms',
               [round(frames[int((len(frames)-1)*q)],1) for q in (.5,.95,.99,1)],
               'over 50ms', sum(v > 50 for v in frames), 'XHR', len(data['xhr']))
 
@@ -94,6 +106,16 @@ with sync_playwright() as p:
     sample('startup')
     gate = missing(38)
     print('Gate missing', gate)
+    if field:
+        t.mouse.click(1460, 310, delay=150)
+        t.wait_for_timeout(4500)
+        sample('field')
+        t.mouse.move(1650, 340)
+        t.mouse.down()
+        t.wait_for_timeout(9000)
+        t.mouse.up()
+        sample('travel')
+        t.screenshot(path=tag+'-field.png')
     command('sector 52,39')
     t.wait_for_timeout(5000)
     sample('transfer')

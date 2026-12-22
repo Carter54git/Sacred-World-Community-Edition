@@ -15,4 +15,18 @@ for(const fps of [30,60,0])for(const hz of [60,120,144]){
  cancel(win,ticket)
  assert.equal(queue.size,0)
 }
+for(const online of [true,false]){
+ const [raf]=new Function('localStorage',text+';return [sacredFrame]')({getItem:()=>'{}'})
+ let focused=false,tick,n=0
+ const win={document:{hasFocus:()=>focused},location:{search:online?'?online':''},
+            requestAnimationFrame:f=>{tick=f;return 1}}
+ function frame(){n++;raf(win,frame)}
+ raf(win,frame)
+ for(let i=0;i<60;i++)tick(i*1000/60)
+ assert.equal(n,online?60:30)
+ focused=true
+ n=0
+ for(let i=60;i<120;i++)tick(i*1000/60)
+ assert.equal(n,60)
+}
 console.log('pacing OK')

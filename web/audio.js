@@ -59,3 +59,26 @@ function bufferOutput(ctx){
  }
 }
 
+// Decode away from the render thread at libopus's native rate, independent
+// of the physical output device. Playback and mixing still go through Kira.
+let decoder
+let active=0
+const waiting=[]
+globalThis.sacredDecodeOpus=async data=>{
+ if(active>=2)await new Promise(resolve=>waiting.push(resolve))
+ else active++
+ try{
+  decoder??=new OfflineAudioContext(2,1,48000)
+  const sound=await decoder.decodeAudioData(data.buffer)
+  if(sound.sampleRate!==48000 || !sound.length || sound.numberOfChannels>2)
+   throw Error('Unsupported Opus layout')
+  const left=sound.getChannelData(0)
+  return [left,sound.numberOfChannels===1?left:sound.getChannelData(1)]
+ }finally{
+  const next=waiting.shift()
+  if(next)next()
+  else active--
+ }
+}
+globalThis.sacredAudioYield=()=>globalThis.scheduler?.yield?.() ??
+ new Promise(resolve=>setTimeout(resolve,0))

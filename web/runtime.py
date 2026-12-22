@@ -3,7 +3,7 @@ import sys
 p=Path(__file__).parent/(sys.argv[1] if len(sys.argv)>1 else 'pkg')/'opensacred_game.js'
 s=p.read_text(encoding="utf-8")
 if "new lAudioContext(arg0);" in s:
- s="import {gameAudio} from '../audio.js';\n"+s.replace("new lAudioContext(arg0);","gameAudio(new lAudioContext(arg0));")
+ s="import {gameAudio} from '../audio.js?v=opus1';\n"+s.replace("new lAudioContext(arg0);","gameAudio(new lAudioContext(arg0));")
  p.write_text(s,encoding="utf-8")
 if 'function gpuOffsets(' not in s:
  # Cache only the view, never the offset values. WebGPU reads these immediately.
@@ -31,11 +31,16 @@ if 'function sacredFrame(' not in s:
  s+='''
 const frameLimit=JSON.parse(localStorage.getItem('sacred-options')||'{}').fps ?? 60
 const pendingFrames=new Map()
-let deadline=0
+let deadline=0, previousLimit=0
 function sacredFrame(win,callback){
     if(frameLimit!==60 && frameLimit!==30)return win.requestAnimationFrame(callback)
-    const interval=1000/frameLimit
     const tick=time=>{
+        // Avoid drawing a full-rate second window when the user switches apps.
+        const background=win.document?.hasFocus()===false &&
+            !new URLSearchParams(win.location.search).has('online')
+        const limit=background ? 30 : frameLimit
+        if(limit!==previousLimit){deadline=0;previousLimit=limit}
+        const interval=1000/limit
         if(time+0.75<deadline){
             pendingFrames.set(id,win.requestAnimationFrame(tick))
             return

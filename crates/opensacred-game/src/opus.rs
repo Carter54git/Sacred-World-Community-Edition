@@ -38,6 +38,14 @@ impl AssetLoader for OpusLoader {
     ) -> io::Result<AudioSource> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
+        // Long ambience and music must not hold the game thread while libopus
+        // decodes an entire track. Keep tiny effects on the low-latency path.
+        #[cfg(target_arch = "wasm32")]
+        if bytes.len() >= 48 * 1024
+            && let Some(sound) = browser::decode_track(&bytes).await
+        {
+            return Ok(AudioSource { sound });
+        }
         Ok(AudioSource {
             sound: decode(bytes)?,
         })
@@ -155,5 +163,54 @@ mod tests {
         // FFmpeg's sine is at an eighth of the full scale, made stereo 3 dB lower.
         assert!((0.08..0.1).contains(&peak), "{peak}");
         assert!(decode(b"OggS but not".to_vec()).is_err());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod browser {
+    use super::{Frame, StaticSoundData, StaticSoundSettings};
+    use js_sys::{Array, Float32Array, Uint8Array};
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(catch, js_name = sacredDecodeOpus)]
+        async fn decode_opus(data: Uint8Array) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(catch, js_name = sacredAudioYield)]
+        async fn yield_audio() -> Result<JsValue, JsValue>;
+    }
+
+    pub(super) async fn decode_track(bytes: &[u8]) -> Option<StaticSoundData> {
+        // A private copy is required: Web Audio detaches its input buffer.
+        let result = decode_opus(Uint8Array::from(bytes)).await.ok()?;
+        let channels = result.dyn_into::<Array>().ok()?;
+        let left = channels.get(0).dyn_into::<Float32Array>().ok()?;
+        let right = channels.get(1).dyn_into::<Float32Array>().ok()?;
+        let len = left.length();
+        if len == 0 || right.length() != len {
+            return None;
+        }
+        const BLOCK: u32 = 16384;
+        let mut l = vec![0.0; BLOCK as usize];
+        let mut r = vec![0.0; BLOCK as usize];
+        let mut frames = Vec::with_capacity(len as usize);
+        let mut start = web_time::Instant::now();
+        for pos in (0..len).step_by(BLOCK as usize) {
+            let end = pos.saturating_add(BLOCK).min(len);
+            let n = (end - pos) as usize;
+            left.subarray(pos, end).copy_to(&mut l[..n]);
+            right.subarray(pos, end).copy_to(&mut r[..n]);
+            frames.extend((0..n).map(|i| Frame::new(l[i], r[i])));
+            if start.elapsed().as_millis() >= 2 && end < len {
+                let _ = yield_audio().await;
+                start = web_time::Instant::now();
+            }
+        }
+        Some(StaticSoundData {
+            sample_rate: 48_000,
+            frames: frames.into(),
+            settings: StaticSoundSettings::default(),
+            slice: None,
+        })
     }
 }

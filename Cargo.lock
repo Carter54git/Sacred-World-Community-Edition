@@ -4891,6 +4891,7 @@ dependencies = [
  "clap",
  "fluent-syntax",
  "jiff",
+ "js-sys",
  "kira",
  "opensacred-data",
  "opensacred-locate",
@@ -4910,6 +4911,8 @@ dependencies = [
  "symphonia",
  "symphonia-adapter-libopus",
  "toml_edit",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-time",
  "winreg",
 ]
