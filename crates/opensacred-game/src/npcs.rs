@@ -926,179 +926,67 @@ impl Plugin for NpcsPlugin {
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(target_arch = "wasm32")]
 mod web_pose {
     use super::Npc;
-    use bevy::animation::{AnimatedBy, AnimationTargetId, advance_animations, animate_targets};
-    use bevy::camera::visibility::{DynamicSkinnedMeshBounds, VisibilitySystems};
+    use bevy::animation::{AnimatedBy, advance_animations, animate_targets};
     use bevy::prelude::*;
     use std::collections::HashSet;
 
-    #[derive(Component)]
-    struct DeferredTarget(AnimationTargetId);
-
-    #[derive(Component)]
-    struct DeferredBounds;
-
-    #[derive(Default)]
-    struct Poses {
+    #[derive(Resource, Default)]
+    struct DeferredPoses {
         distant: HashSet<Entity>,
-        previous: HashSet<Entity>,
-        hidden: HashSet<Entity>,
+        links: Vec<(Entity, Entity)>,
     }
 
     pub(super) fn install(app: &mut App) {
-        app.add_systems(
+        app.init_resource::<DeferredPoses>().add_systems(
             PostUpdate,
             (
                 defer.after(advance_animations).before(animate_targets),
-                bounds
-                    .after(VisibilitySystems::VisibilityPropagate)
-                    .before(VisibilitySystems::CalculateBounds),
+                restore.after(animate_targets).before(bevy::transform::TransformSystems::Propagate),
             ),
         );
     }
 
-    // Only the imported scene child may be hidden. The NPC root belongs to
-    // building visibility, gameplay, targeting and save systems.
-    type SceneChild = (
-        With<AnimationPlayer>,
-        With<ChildOf>,
-        Without<Npc>,
-        Without<crate::buildings::Layered>,
-    );
-
+    // Only omit bone curve evaluation. Keep the players advancing so
+    // attacks, AI and transitions use the same clocks on and off screen.
     fn defer(
-        mut commands: Commands,
         cameras: Query<(&Transform, &Projection), crate::iso::Eye>,
         actors: Query<(&Transform, &Npc)>,
-        mut scenes: Query<&mut Visibility, SceneChild>,
-        targets: Query<(Entity, Ref<AnimatedBy>, Ref<AnimationTargetId>)>,
-        sleeping: Query<(Entity, Option<&AnimatedBy>, &DeferredTarget, Has<AnimationTargetId>)>,
-        mut state: Local<Poses>,
+        mut targets: Query<(Entity, &mut AnimatedBy)>,
+        mut state: ResMut<DeferredPoses>,
     ) {
+        let Ok((eye, Projection::Orthographic(view))) = cameras.single() else { return };
+        if view.area.width() <= 1.0 { return }
         let state = &mut *state;
-        std::mem::swap(&mut state.previous, &mut state.distant);
         state.distant.clear();
-        // Keep clips, transitions and game clocks running. If the camera is
-        // unavailable, wake every deferred model rather than leaving stale poses.
-        if let Ok((eye, Projection::Orthographic(view))) = cameras.single()
-            && view.area.width() > 1.0
-        {
-            let bounds = view.area.inflate(8.0 * crate::iso::CELL);
-            let rotation = eye.rotation.inverse();
-            for (at, npc) in &actors {
-                if let Some(player) = npc.player {
-                    let local = rotation * (at.translation - eye.translation);
-                    if !bounds.contains(local.truncate()) {
-                        state.distant.insert(player);
-                    }
+        let bounds = view.area.inflate(8.0 * crate::iso::CELL);
+        let rotation = eye.rotation.inverse();
+        for (at, npc) in &actors {
+            if let Some(player) = npc.player {
+                let local = rotation * (at.translation - eye.translation);
+                if !bounds.contains(local.truncate()) {
+                    state.distant.insert(player);
                 }
             }
         }
-        let distant = &state.distant;
-        state.hidden.retain(|&id| {
-            let Ok(mut visibility) = scenes.get_mut(id) else { return false };
-            if *visibility != Visibility::Hidden {
-                return false;
+        if state.distant.is_empty() { return }
+        for (id, mut link) in &mut targets {
+            if state.distant.contains(&link.0) {
+                state.links.push((id, link.0));
+                link.bypass_change_detection().0 = Entity::PLACEHOLDER;
             }
-            if distant.contains(&id) {
-                return true;
-            }
-            *visibility = Visibility::Inherited;
-            false
-        });
-        if distant.is_empty() && state.previous.is_empty() && sleeping.is_empty() {
-            return;
         }
-        for &id in distant.difference(&state.previous) {
-            if let Ok(mut visibility) = scenes.get_mut(id)
-                && *visibility == Visibility::Inherited
+    }
+
+    fn restore(mut targets: Query<&mut AnimatedBy>, mut state: ResMut<DeferredPoses>) {
+        for (id, player) in state.links.drain(..) {
+            if let Ok(mut link) = targets.get_mut(id)
+                && link.0 == Entity::PLACEHOLDER
             {
-                *visibility = Visibility::Hidden;
-                state.hidden.insert(id);
-            }
-        }
-        // Keep AnimatedBy intact. Missing target IDs skip Bevy's curve work
-        // entirely, including the failed player lookup for each distant bone.
-        for (id, player, saved, replaced) in &sleeping {
-            if replaced {
-                commands.entity(id).remove::<DeferredTarget>();
-            } else if player.is_none_or(|link| !distant.contains(&link.0)) {
-                commands.entity(id).remove::<DeferredTarget>().insert(saved.0);
-            }
-        }
-        if distant.is_empty() {
-            return;
-        }
-        let changed = *distant != state.previous;
-        for (id, player, target) in &targets {
-            if (changed || player.is_changed() || target.is_added()) && distant.contains(&player.0) {
-                commands.entity(id).remove::<AnimationTargetId>().insert(DeferredTarget(*target));
+                link.bypass_change_detection().0 = player;
             }
         }
     }
-
-    // Hidden meshes do not need a fresh union of every joint's transformed
-    // bounds. Restore the original marker before culling on the first visible frame.
-    fn bounds(
-        mut commands: Commands,
-        meshes: Query<
-            (Entity, &InheritedVisibility, Has<DeferredBounds>),
-            (
-                Or<(With<DynamicSkinnedMeshBounds>, With<DeferredBounds>)>,
-                Or<(Changed<InheritedVisibility>, Added<DynamicSkinnedMeshBounds>)>,
-            ),
-        >,
-    ) {
-        for (id, visible, deferred) in &meshes {
-            if visible.get() && deferred {
-                commands.entity(id).remove::<DeferredBounds>().insert(DynamicSkinnedMeshBounds);
-            } else if !visible.get() && !deferred {
-                commands.entity(id).remove::<DynamicSkinnedMeshBounds>().insert(DeferredBounds);
-            }
-        }
-    }
-
-    #[test]
-    fn distant_model_wakes_without_overriding_game_visibility() {
-        let mut app = App::new();
-        install(&mut app);
-        let camera = app.world_mut().spawn((
-            Camera3d::default(),
-            Projection::Orthographic(OrthographicProjection {
-                area: Rect::new(-512., -384., 512., 384.),
-                ..OrthographicProjection::default_3d()
-            }),
-            Transform::default(),
-        )).id();
-        let root = app.world_mut().spawn(Transform::from_xyz(10000., 0., 0.)).id();
-        let player = app.world_mut().spawn((
-            AnimationPlayer::default(), Visibility::Inherited, ChildOf(root),
-        )).id();
-        app.world_mut().entity_mut(root).insert(Npc::with_player(player));
-        let target = AnimationTargetId::from_name(&Name::new("arm"));
-        let bone = app.world_mut().spawn((AnimatedBy(player), target)).id();
-        app.update();
-        assert_eq!(app.world().get::<Visibility>(player), Some(&Visibility::Hidden));
-        assert!(app.world().get::<AnimationTargetId>(bone).is_none());
-        assert_eq!(app.world().get::<AnimatedBy>(bone).unwrap().0, player);
-        let late = app.world_mut().spawn((AnimatedBy(player), target)).id();
-        app.update();
-        assert!(app.world().get::<AnimationTargetId>(late).is_none());
-        app.world_mut().entity_mut(root).insert(Transform::default());
-        app.update();
-        assert_eq!(app.world().get::<Visibility>(player), Some(&Visibility::Inherited));
-        for id in [bone, late] {
-            assert_eq!(app.world().get::<AnimationTargetId>(id), Some(&target));
-        }
-        app.world_mut().entity_mut(player).insert(Visibility::Hidden);
-        app.world_mut().entity_mut(root).insert(Transform::from_xyz(10000., 0., 0.));
-        app.update();
-        app.world_mut().despawn(camera);
-        app.update();
-        assert_eq!(app.world().get::<Visibility>(player), Some(&Visibility::Hidden));
-        assert_eq!(app.world().get::<AnimationTargetId>(bone), Some(&target));
-    }
-
 }
