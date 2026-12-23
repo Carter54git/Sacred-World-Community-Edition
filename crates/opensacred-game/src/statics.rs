@@ -1190,7 +1190,12 @@ pub fn build(
 }
 
 #[cfg(target_arch = "wasm32")]
+#[path = "web_atlas.rs"]
+mod web_atlas;
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) struct WebSprites {
+    atlas: Option<web_atlas::Job>,
     todo: Vec<u32>,
     pending: Option<std::vec::IntoIter<PagePlan>>,
     packed: (Vec<Page>, Placed),
@@ -1199,17 +1204,31 @@ pub(crate) struct WebSprites {
 
 #[cfg(target_arch = "wasm32")]
 impl WebSprites {
-    pub fn new(sector: &Sector, sprites: &Sprites) -> Self {
+    pub fn new(at: (u32, u32), sector: &Sector, sprites: &Sprites) -> Self {
         let mut objects = Vec::new();
         flatten(&sector.statics, &mut objects);
         let mut todo: Vec<_> = objects.into_iter()
             .filter_map(|object| sprite_of(object, sprites).map(|(id, _)| id)).collect();
         todo.sort_unstable();
         todo.dedup();
-        Self { todo, assembled: BTreeMap::new(), pending: None, packed: Default::default() }
+        Self { atlas: web_atlas::Job::new(at, &todo, sprites), todo, assembled: BTreeMap::new(), pending: None, packed: Default::default() }
     }
 
-    pub fn step(&mut self, dir: &Path, sprites: &Sprites) -> Result<bool> {
+    pub fn step(&mut self, dir: &Path, sprites: &Sprites, urgent: bool) -> Result<bool> {
+        if let Some(mut job) = self.atlas.take() {
+            match job.step(urgent) {
+                Some(false) => {
+                    self.atlas = Some(job);
+                    return Ok(false);
+                }
+                Some(true) => {
+                    self.assembled = std::mem::take(&mut job.assembled);
+                    self.packed = std::mem::take(&mut job.packed);
+                    return Ok(true);
+                }
+                None => {} // Untouched todo list permits normal decoding.
+            }
+        }
         let start = web_time::Instant::now();
         while let Some(id) = self.todo.pop() {
             let sprite = sprites.sprites[usize::try_from(id)?].as_ref().context("missing sprite")?;

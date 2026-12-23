@@ -2,9 +2,17 @@
 from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit,unquote
-import json,re,sys
+import json,re,sys,hashlib,functools
 
 WEB=Path(__file__).parent.resolve()
+@functools.lru_cache(maxsize=2)
+def world_hash(path,revision):
+    digest=hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda:stream.read(1024*1024),b''):
+            digest.update(block)
+    return digest.hexdigest().encode()
+
 class Handler(SimpleHTTPRequestHandler):
     # Reuse connections for parallel archive ranges across multiple game clients.
     protocol_version = 'HTTP/1.1'
@@ -13,6 +21,16 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*args,directory=str(WEB),**kwargs)
     def do_GET(self):
         path=unquote(urlsplit(self.path).path).lstrip('/')
+        if path=='assets/world.sha256' and 'assets/world.zip' in self.server.archives:
+            file=self.server.archives['assets/world.zip']
+            st=file.stat()
+            data=world_hash(file,(st.st_ino,st.st_size,st.st_mtime_ns))
+            self.send_response(200)
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path=='assets/archives.json':
             stats={k:v.stat() for k,v in self.server.archives.items()}
             data=json.dumps({k:v.st_size for k,v in stats.items()}).encode()

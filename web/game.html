@@ -40,8 +40,8 @@ addEventListener('keydown',e=>{
 },true)
 try{
  if(!navigator.gpu)throw Error(tr('Нужен браузер с поддержкой WebGPU.',"A browser with WebGPU is required."))
- const [{mount},{mountProfile},{default:init}]=await Promise.all([import('./sparse.js?v=014'),import('./vault.js?v=party1'),import('./staged/opensacred_game.js?v=014')])
- const [module_or_path]=await Promise.all([fetch('./staged/opensacred_game_bg.wasm?v=014'),mount({localCache:!new URLSearchParams(location.search).has('lowmem')})])
+ const [{mount},{mountProfile},{default:init}]=await Promise.all([import('./sparse.js?v=atlas1'),import('./vault.js?v=party1'),import('./staged/opensacred_game.js?v=atlas1')])
+ const [module_or_path]=await Promise.all([fetch('./staged/opensacred_game_bg.wasm?v=atlas1'),mount({localCache:!new URLSearchParams(location.search).has('lowmem')})])
  if(!module_or_path.ok)throw Error(tr('Не найден модуль WASM. Установите сборку из Releases.',"WASM module missing. Install the build from Releases."))
  flushProfile=await mountProfile()
  const {setupParty}=await import('./party.js')

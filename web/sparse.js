@@ -1,5 +1,7 @@
 // Synchronous bridge for the engine's read_at. Keep whole ZIPs out of wasm memory.
 export async function mount({localCache=false}={}) {
+ // Optional bridge: low-memory mode and unverified worlds stay on Rust.
+ globalThis.sacredAtlasBegin=()=>0
  const response = await fetch('assets/archives.json')
  if (!response.ok) throw Error('Missing archive index')
  const files = new Map(Object.entries(await response.json()))
@@ -73,8 +75,15 @@ export async function mount({localCache=false}={}) {
    let revisions={}
    try{revisions=JSON.parse(response.headers.get('X-Sacred-Revisions')||'{}')}catch{}
    worker.postMessage({archives,chunk,budget,full,revisions})
+   const world='assets/world.zip'
+   if(hot.has(world) && ![...files.keys()].some(k=>k.startsWith('assets/overlays/')) &&
+      !new URLSearchParams(location.search).has('noatlas')){
+     import('./atlas/stream.js?v=1').then(({install})=>
+       install(files.get(world),(offset,size)=>globalThis.sacredRange(world,offset,size,true),revisions[world])
+     ).catch(err=>console.warn('Using standard sprite loader',err))
+   }
  }
- globalThis.sacredRange = (name,offset,size) => {
+ globalThis.sacredRange = (name,offset,size,cachedOnly=false) => {
    const length=globalThis.sacredLength(name)
    if (offset<0 || size<1 || offset+size>length) throw RangeError(name)
    const entry=startup.get(name)
@@ -98,6 +107,7 @@ export async function mount({localCache=false}={}) {
      }
      if(cursor===offset+size)return joined
    }
+   if (cachedOnly) return null
    if (size>2*blockSize) return fetchBytes(name,offset,size)
    let result
    for (let cursor=offset; cursor<offset+size;) {

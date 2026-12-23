@@ -324,14 +324,14 @@ impl Streamer {
 
     /// Starts building sector `at` in the background.
     #[cfg(target_arch = "wasm32")]
-    fn web_step(&mut self, at: (u32, u32)) -> Result<()> {
+    fn web_step(&mut self, at: (u32, u32), urgent: bool) -> Result<()> {
         let shared = &self.shared;
         if self.job.is_none() {
             if let Some(sector) = terrain::read_sector(&shared.assets, &shared.world, at)? {
                 self.job = Some(WebJob {
                     at,
                     tiles: self.decoded.pending(&sector),
-                    sprites: statics::WebSprites::new(&sector, &shared.sprites),
+                    sprites: statics::WebSprites::new(at, &sector, &shared.sprites),
                     sector,
                     ground: None,
                 });
@@ -349,7 +349,7 @@ impl Streamer {
             }
             return Ok(());
         }
-        if !job.sprites.step(&dir, &shared.sprites)? {
+        if !job.sprites.step(&dir, &shared.sprites, urgent)? {
             return Ok(());
         }
         let job = self.job.take().unwrap();
@@ -420,7 +420,7 @@ impl Streamer {
             && wanted.contains(&at)
         {
             while self.job.is_some() {
-                if let Err(error) = self.web_step(at) {
+                if let Err(error) = self.web_step(at, true) {
                     self.job = None;
                     self.finish(at, Err(error));
                 }
@@ -839,7 +839,7 @@ pub fn stream(
         });
         // Nearest landings wait for settled() (all nine sectors). Once the
         // visible set is ready, keep streaming even if the hero is still landing.
-        if !missing_visible && let Some(at) = next && let Err(e) = streamer.web_step(at) {
+        if !missing_visible && let Some(at) = next && let Err(e) = streamer.web_step(at, false) {
             streamer.job = None;
             streamer.finish(at, Err(e));
         }
