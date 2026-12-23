@@ -931,61 +931,95 @@ mod web_pose {
     use super::Npc;
     use bevy::animation::{AnimatedBy, advance_animations, animate_targets};
     use bevy::prelude::*;
-    use std::collections::HashSet;
+    use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 
     #[derive(Resource, Default)]
     struct DeferredPoses {
-        distant: HashSet<Entity>,
-        links: Vec<(Entity, Entity)>,
+        distant: EntityHashSet,
+        next: EntityHashSet,
+        // Key by the bone's full generational ID. Never reuse a previous
+        // player's link if the scene replaced or removed AnimatedBy.
+        links: EntityHashMap<Entity>,
     }
 
     pub(super) fn install(app: &mut App) {
-        app.init_resource::<DeferredPoses>().add_systems(
+        app.add_systems(
             PostUpdate,
-            (
-                defer.after(advance_animations).before(animate_targets),
-                restore.after(animate_targets).before(bevy::transform::TransformSystems::Propagate),
-            ),
+            defer.after(advance_animations).before(animate_targets),
         );
+        // Diagnostic control for the frame benchmark. Rebind every distant
+        // target every frame, as on builds without persistent pose links.
+        if js_sys::Reflect::get(&js_sys::global(), &"sacredRefreshPoses".into())
+            .ok().and_then(|v| v.as_bool()) == Some(true)
+        {
+            app.add_systems(
+                PostUpdate,
+                refresh.after(animate_targets).before(bevy::transform::TransformSystems::Propagate),
+            );
+        }
+        app.init_resource::<DeferredPoses>();
     }
 
-    // Only omit bone curve evaluation. Keep the players advancing so
-    // attacks, AI and transitions use the same clocks on and off screen.
-    fn defer(
-        cameras: Query<(&Transform, &Projection), crate::iso::Eye>,
-        actors: Query<(&Transform, &Npc)>,
-        mut targets: Query<(Entity, &mut AnimatedBy)>,
-        mut state: ResMut<DeferredPoses>,
-    ) {
-        let Ok((eye, Projection::Orthographic(view))) = cameras.single() else { return };
-        if view.area.width() <= 1.0 { return }
-        let state = &mut *state;
+    fn refresh(mut targets: Query<&mut AnimatedBy>, mut state: ResMut<DeferredPoses>) {
         state.distant.clear();
-        let bounds = view.area.inflate(8.0 * crate::iso::CELL);
-        let rotation = eye.rotation.inverse();
-        for (at, npc) in &actors {
-            if let Some(player) = npc.player {
-                let local = rotation * (at.translation - eye.translation);
-                if !bounds.contains(local.truncate()) {
-                    state.distant.insert(player);
-                }
-            }
-        }
-        if state.distant.is_empty() { return }
-        for (id, mut link) in &mut targets {
-            if state.distant.contains(&link.0) {
-                state.links.push((id, link.0));
-                link.bypass_change_detection().0 = Entity::PLACEHOLDER;
-            }
-        }
-    }
-
-    fn restore(mut targets: Query<&mut AnimatedBy>, mut state: ResMut<DeferredPoses>) {
-        for (id, player) in state.links.drain(..) {
+        for (id, player) in state.links.drain() {
             if let Ok(mut link) = targets.get_mut(id)
                 && link.0 == Entity::PLACEHOLDER
             {
                 link.bypass_change_detection().0 = player;
+            }
+        }
+    }
+
+    // Only suspend bone curves. Animation clocks, transition weights and AI
+    // keep advancing. Restore before evaluation on the first visible frame.
+    fn defer(
+        cameras: Query<(&Transform, &Projection), crate::iso::Eye>,
+        actors: Query<(&Transform, &Npc)>,
+        mut targets: Query<(Entity, &mut AnimatedBy)>,
+        mut removed: RemovedComponents<AnimatedBy>,
+        mut state: ResMut<DeferredPoses>,
+    ) {
+        let state = &mut *state;
+        for id in removed.read() {
+            state.links.remove(&id);
+        }
+        state.next.clear();
+        if let Ok((eye, Projection::Orthographic(view))) = cameras.single()
+            && view.area.width() > 1.0
+        {
+            let bounds = view.area.inflate(8.0 * crate::iso::CELL);
+            let rotation = eye.rotation.inverse();
+            for (at, npc) in &actors {
+                if let Some(player) = npc.player {
+                    let local = rotation * (at.translation - eye.translation);
+                    if !bounds.contains(local.truncate()) {
+                        state.next.insert(player);
+                    }
+                }
+            }
+        }
+        let changed = state.next != state.distant;
+        std::mem::swap(&mut state.next, &mut state.distant);
+        if state.distant.is_empty() && state.links.is_empty() {
+            return;
+        }
+        for (id, mut link) in &mut targets {
+            if !changed && !link.is_changed() {
+                continue;
+            }
+            if link.0 == Entity::PLACEHOLDER {
+                if let Some(&player) = state.links.get(&id)
+                    && !state.distant.contains(&player)
+                {
+                    link.bypass_change_detection().0 = player;
+                    state.links.remove(&id);
+                }
+            } else if state.distant.contains(&link.0) {
+                state.links.insert(id, link.0);
+                link.bypass_change_detection().0 = Entity::PLACEHOLDER;
+            } else {
+                state.links.remove(&id);
             }
         }
     }

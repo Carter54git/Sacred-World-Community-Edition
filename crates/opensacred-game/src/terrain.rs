@@ -1348,7 +1348,7 @@ impl Decoded {
                 let name = world.sheets.get(usize::try_from(id)?).context("missing tile sheet")?;
                 read_texture(&dir.join(name))
             })?;
-            if start.elapsed().as_millis() >= 4 {
+            if start.elapsed().as_millis() >= 2 {
                 return Ok(false);
             }
         }
@@ -1360,13 +1360,21 @@ impl Decoded {
     /// Sheet `sheet`, which `decode` decodes unless another build has or is decoding it; that
     /// one's build then waits for it.
     fn get(&self, sheet: u32, decode: impl FnOnce() -> Result<Rgba>) -> Result<Arc<Rgba>> {
-        let cell = self
-            .0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("the tile sheets' lock poisoned"))?
-            .entry(sheet)
-            .or_default()
-            .clone();
+        let mut cache = self.0.lock()
+            .map_err(|_| anyhow::anyhow!("the tile sheets' lock poisoned"))?;
+        // Bound repeated teleports even when no background job gets a turn.
+        #[cfg(target_arch = "wasm32")]
+        if cache.len() >= 512 && !cache.contains_key(&sheet) {
+            cache.retain(|_, cell| {
+                cell.get().and_then(Option::as_ref)
+                    .is_some_and(|pixels| Arc::strong_count(pixels) > 1)
+            });
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+        }
+        let cell = cache.entry(sheet).or_default().clone();
+        drop(cache);
         let mut failed = None;
         let decoded =
             cell.get_or_init(|| decode().map(Arc::new).map_err(|e| failed = Some(e)).ok());

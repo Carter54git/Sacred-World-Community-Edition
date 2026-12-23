@@ -1,5 +1,5 @@
 """Chrome frame-time regression test. Run from repository root with converted assets.
-Usage: python tools/town_frames.py <output-prefix> [game.html] [--field] [--gpu]
+Usage: python tools/town_frames.py <output-prefix> [game.html] [--field] [--gpu] [--refresh-poses]
 Requires Playwright and Google Chrome. Uses a fresh browser profile.
 """
 import json
@@ -29,6 +29,8 @@ with sync_playwright() as p:
     t = browser.new_page(viewport={'width': 1024, 'height': 768})
     if gpu:
         t.add_init_script(path=Path(__file__).with_name('render_times.js'))
+    if '--refresh-poses' in sys.argv:
+        t.add_init_script('window.sacredRefreshPoses=true')
     t.on('pageerror', lambda e: print('EXCEPTION', e))
     sectors = set()
 
@@ -83,6 +85,7 @@ with sync_playwright() as p:
             if durations:
                 print(stage, 'median render pass sum (ms)', round(statistics.median(durations), 3),
                       'samples', len(durations))
+        data['heap'] = t.evaluate('sacredMemory().buffer.byteLength')
         results[stage] = data
         frames = sorted(data['frames'])
         print(stage, 'frames', len(frames), 'FPS', round(1000 * len(frames) / sum(frames), 2), 'p50/p95/p99/max ms',

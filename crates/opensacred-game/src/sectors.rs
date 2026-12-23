@@ -413,15 +413,34 @@ impl Streamer {
             .copied()
             .filter(|&at| !self.holds(at) && !self.ready.iter().any(|(ready, _)| *ready == at))
             .collect();
+        // A camera move can bring a partially packed sector into view.
+        // Consume its remaining work instead of decoding its assets twice.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(at) = self.job.as_ref().map(|job| job.at)
+            && wanted.contains(&at)
+        {
+            while self.job.is_some() {
+                if let Err(error) = self.web_step(at) {
+                    self.job = None;
+                    self.finish(at, Err(error));
+                }
+            }
+        }
         let new: Vec<_> = wanted
             .iter()
-            .filter(|at| !self.building.contains_key(at))
+            .filter(|at| !self.building.contains_key(at) && !self.holds(**at)
+                && !self.ready.iter().any(|(ready, _)| ready == *at))
             .copied()
             .collect();
         let shared = &*self.shared;
-        let decoded = terrain::Decoded::default();
+        // A visible sector can need the same sheets as its neighbours or
+        // the in-flight job. Reuse those pixels, even on a teleport.
+        #[cfg(not(target_arch = "wasm32"))]
+        let decoded = &terrain::Decoded::default();
+        #[cfg(target_arch = "wasm32")]
+        let decoded = &self.decoded;
         let built = parallel::map(new, Spread::Wide, |at| {
-            (at, build(shared, at, Spread::Wide, &decoded))
+            (at, build(shared, at, Spread::Wide, decoded))
         });
         for (at, result) in built {
             self.finish(at, result);

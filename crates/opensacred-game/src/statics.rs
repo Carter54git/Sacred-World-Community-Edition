@@ -659,7 +659,8 @@ fn layout_pages(sprites: &BTreeMap<u32, Assembled>) -> (Vec<PagePlan>, Placed) {
     (heights.into_iter().zip(on).collect(), placed)
 }
 
-fn fill_page(sprites: &BTreeMap<u32, Assembled>, (height, on): PagePlan) -> Page {
+fn fill_page(sprites: &BTreeMap<u32, Assembled>, plan: &PagePlan) -> Page {
+    let (height, on) = (plan.0, &plan.1);
     let height = height.max(1).next_multiple_of(SPRITE_ALIGN);
     let mut total = 0;
     let offsets: [usize; SPRITE_LEVELS] = std::array::from_fn(|n| {
@@ -668,7 +669,7 @@ fn fill_page(sprites: &BTreeMap<u32, Assembled>, (height, on): PagePlan) -> Page
         start
     });
     let mut pixels = vec![0; total];
-    for (id, x, y) in on {
+    for &(id, x, y) in on {
         let sprite = &sprites[&id];
         for (n, image) in sprite.levels.iter().enumerate() {
             let (width, rows) = (sprite.stride.0 >> n, sprite.stride.1 >> n);
@@ -685,7 +686,7 @@ fn fill_page(sprites: &BTreeMap<u32, Assembled>, (height, on): PagePlan) -> Page
 
 fn pack(sprites: &BTreeMap<u32, Assembled>, spread: Spread) -> (Vec<Page>, Placed) {
     let (plans, placed) = layout_pages(sprites);
-    (parallel::map(plans, spread, |plan| fill_page(sprites, plan)), placed)
+    (parallel::map(plans, spread, |plan| fill_page(sprites, &plan)), placed)
 }
 
 /// The sprite of an object, if it has one with an image and is drawn as a sprite.
@@ -1213,7 +1214,7 @@ impl WebSprites {
         while let Some(id) = self.todo.pop() {
             let sprite = sprites.sprites[usize::try_from(id)?].as_ref().context("missing sprite")?;
             self.assembled.insert(id, read_sprite(dir, id, sprite)?);
-            if start.elapsed().as_millis() >= 4 {
+            if start.elapsed().as_millis() >= 2 {
                 return Ok(false);
             }
         }
@@ -1221,10 +1222,19 @@ impl WebSprites {
             let (plans, placed) = layout_pages(&self.assembled);
             self.pending = Some(plans.into_iter());
             self.packed.1 = placed;
+            return Ok(false);
         }
         // Leave the next atlas and mesh construction for separate browser frames.
         if let Some(plan) = self.pending.as_mut().and_then(Iterator::next) {
-            self.packed.0.push(fill_page(&self.assembled, plan));
+            let pixels = fill_page(&self.assembled, &plan);
+            // Placement is unique. The quad builder only needs the metadata,
+            // so release source mipmaps before allocating another atlas.
+            for (id, _, _) in plan.1 {
+                if let Some(sprite) = self.assembled.get_mut(&id) {
+                    sprite.levels.clear();
+                }
+            }
+            self.packed.0.push(pixels);
             return Ok(false);
         }
         Ok(true)
