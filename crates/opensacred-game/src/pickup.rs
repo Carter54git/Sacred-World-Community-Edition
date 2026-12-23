@@ -888,7 +888,7 @@ pub(crate) struct Taking<'w, 's> {
     for_quest: MessageWriter<'w, TakenForQuest>,
     tables: Option<Res<'w, crate::drops::Tables>>,
     texts: Option<Res<'w, crate::lines::Texts>>,
-    notices: Option<ResMut<'w, crate::info_lines::Shown>>,
+    heroes: Query<'w, 's, Entity, With<crate::hero::Body>>,
     shown: Option<Res<'w, crate::inventory::Shown>>,
     remarks: MessageWriter<'w, crate::remarks::Remark>,
     jumps: MessageWriter<'w, crate::drops::Jump>,
@@ -968,7 +968,7 @@ impl Taking<'_, '_> {
     /// (`scripts`). A quest's item that the scripts laid goes among the main quest's items with
     /// `UI_QUESTBOOK_WRITING` (the event `(9, 0x81)`), and the scripts run its taking's function
     /// (`Take:`, `0x4A71F0`; #1256).
-    fn take(&mut self, item: Entity) {
+    fn take(&mut self, item: Entity, picker: Entity) {
         let Ok((lying, quest, script_item, kept)) = self.items.get(item) else {
             return;
         };
@@ -1031,12 +1031,32 @@ impl Taking<'_, '_> {
                 }
             }
         }
-        // Notify only once ownership has changed, including auto-equip and area pickup.
-        if lying.dropped.kind != Kind::Gold
-            && let (Some(texts), Some(notices)) = (self.texts.as_deref(), self.notices.as_deref_mut())
-            && let Some(name) = crate::cursors::item_name(texts, self.tables.as_deref(), &lying.dropped, None)
-        {
-            notices.0.push(name.to_owned());
+        // The line over the picker: its gold or its item's name (the engine's event of the
+        // kind 6, `0x558080`): gold and an item pale yellow, a quest's item violet.
+        let name = if lying.dropped.kind == Kind::Gold {
+            let word = self
+                .texts
+                .as_deref()
+                .and_then(|texts| texts.named("1004"))
+                .unwrap_or_default();
+            Some(format!("{} {word}", lying.dropped.amount).trim_end().to_owned())
+        } else {
+            self.texts.as_deref().and_then(|texts| {
+                crate::cursors::item_name(texts, self.tables.as_deref(), &lying.dropped, None)
+                    .map(str::to_owned)
+            })
+        };
+        if let Some(name) = name {
+            let colour = if quest.is_some() {
+                0xFFFF_80FF
+            } else {
+                0xFFFF_FF80
+            };
+            crate::lines::Says::add(
+                &mut self.commands,
+                picker,
+                crate::lines::Says::own(name, crate::tooltip::argb(colour)),
+            );
         }
         // A `CreateObj`'s item taken is not laid again as its sector comes back (#1296), and its
         // taking's function runs (#2891).
@@ -1222,7 +1242,7 @@ pub(crate) fn take(
             });
             continue;
         }
-        taking.take(picks.0);
+        taking.take(picks.0, hero);
     }
 }
 
@@ -1344,7 +1364,7 @@ pub(crate) fn picking(
         };
         if !picking.taken && time >= picking.length / 2.0 {
             picking.taken = true;
-            taking.take(picking.item);
+            taking.take(picking.item, hero);
         }
         if finished {
             taking.commands.entity(hero).remove::<Picking>();
@@ -1635,8 +1655,11 @@ fn take_about(taking: &mut Taking, here: Vec3, items: Vec<(Entity, Vec3)>) -> bo
         })
         .map(|(item, _)| item)
         .collect();
+    let Some(hero) = taking.heroes.iter().next() else {
+        return false;
+    };
     for &item in &about {
-        taking.take(item);
+        taking.take(item, hero);
     }
     !about.is_empty()
 }

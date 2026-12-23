@@ -112,20 +112,23 @@ fn unquote(value: &str) -> String {
 /// and the experience's of a reward, seen 2026-10-28, #1386): each its text, its colour, how long
 /// it still shows, and its label once it has one. Lines in their place take their labels away
 /// ([`replaced`]); [`Says::push`] adds one under them.
-#[derive(Component)]
+#[derive(Component, Clone, Debug)]
 pub struct Says {
     lines: Vec<Said>,
 }
 
 /// One of a creature's lines.
+#[derive(Clone, Debug)]
 struct Said {
     line: Line,
     color: Color,
     left: f32,
     label: Option<Entity>,
+    higher: f32,
 }
 
 /// A line's text: one of the game's texts by its name, or a text of its own (a number).
+#[derive(Clone, Debug)]
 enum Line {
     Named(String),
     Own(String),
@@ -149,6 +152,7 @@ impl Says {
                 color,
                 left: SHOWS,
                 label: None,
+                higher: 0.0,
             }],
         }
     }
@@ -256,7 +260,7 @@ fn show(
         // higher with no word; one of `+0x1C` n above 1 90·n higher.
         for said in &mut says.lines {
             let (risen, share) = run(SHOWS - said.left);
-            let (left, at_top) = (Val::Px(point.x - WIDTH / 2.0), Val::Px(top - risen));
+            let (left, at_top) = (Val::Px(point.x - WIDTH / 2.0), Val::Px(top - said.higher - risen));
             top += LINE_HEIGHT;
             let color = said.color.with_alpha(said.color.alpha() * share);
             match said.label.map(|label| nodes.get_mut(label)) {
