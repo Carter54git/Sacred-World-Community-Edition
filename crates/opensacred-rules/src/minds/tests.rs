@@ -3520,12 +3520,10 @@ fn a_follower_on_a_floor_rolls_each_points_floor_before_it() {
 
 #[test]
 fn a_follower_far_away_is_put_behind_its_master_first() {
-    let points: Vec<Spot> = put_near(at(0.0, 0.0), 0.0, put_radius(1.0, None)).collect();
+    let points: Vec<Spot> = put_near(at(0.0, 0.0), 0.0, 1.0).collect();
     assert_eq!(points.len(), 63);
     assert!((points[0].x + 1024.0).abs() < 0.01 && points[0].y.abs() < 0.01);
-    let near: Vec<Spot> = put_near(at(0.0, 0.0), 0.0, put_radius(2.0, None))
-        .take(1)
-        .collect();
+    let near: Vec<Spot> = put_near(at(0.0, 0.0), 0.0, 2.0).take(1).collect();
     assert!((near[0].length() - 512.0).abs() < 0.01);
 }
 

@@ -2,9 +2,9 @@
 //! tile sheets, stacks and mesh, liquid surfaces and sprite quads, `terrain`, `liquids` and
 //! `statics`) and spawned when ready; those far away go. A hero that arrives somewhere (the
 //! game's start, a teleport, a command, its rise) finds the sectors in view about it whole: its
-//! frame waits for them (#1650); under the fixed step it waits for the whole 3 Г— 3, so that what
+//! frame waits for them (#1650); under the fixed step it waits for the whole 3 × 3, so that what
 //! enters the world does not depend on the window ([`Streamer::at_once`]). An effect that acts
-//! and follows nothing ends as its sector leaves the 3 Г— 3 about the hero ([`EndsIdle`],
+//! and follows nothing ends as its sector leaves the 3 × 3 about the hero ([`EndsIdle`],
 //! [`end_idle`]), and a creature there stands off the timer until it comes back ([`OffTimer`],
 //! [`off_timer`]). The cells of the sectors that a walking creature's way reaches are read where
 //! they are not yet ([`walkers_cells`]), and those of the sectors far from the hero go
@@ -32,7 +32,7 @@ use crate::tables::Tables;
 use crate::terrain::Heights;
 use crate::{blended, daynight, iso, liquids, statics, terrain};
 
-/// Sectors around the hero's that load: a radius of 1 is 3 Г— 3.
+/// Sectors around the hero's that load: a radius of 1 is 3 × 3.
 const LOAD_RADIUS: i64 = 1;
 /// Loaded sectors farther than this go.
 const KEEP_RADIUS: i64 = 2;
@@ -387,7 +387,7 @@ impl Streamer {
         }
     }
 
-    /// The sectors of the 3 Г— 3 about world point `p` that come in within the frame: those that
+    /// The sectors of the 3 × 3 about world point `p` that come in within the frame: those that
     /// `view` shows ([`in_view`]); under the fixed step (`fixed`) all of them, whatever the view,
     /// so that one script with one seed brings the same sectors into the world in the same frames
     /// at any window size.
@@ -401,7 +401,7 @@ impl Streamer {
 
     /// Builds every sector of `at_once` ([`Streamer::at_once`]) that is neither in place nor
     /// ready, all at once, and waits for them, those building already among them; answers how
-    /// many it waited for. The original's view takes the 3 Г— 3 about its centre
+    /// many it waited for. The original's view takes the 3 × 3 about its centre
     /// whenever the centre changes (`0x62A5C0`) through its sector cache (`0x634340`), which reads
     /// a sector not in memory on the spot (`0x637790`), so that its frame waits for them; here a
     /// sector's tile sheets and sprites' pages are textures to upload, and those out of view
@@ -523,7 +523,7 @@ pub fn brought_in(hero: Vec3, at: Vec3) -> bool {
 }
 
 /// Whether the world point `at` lies in one of the active sectors about the hero at `hero`, the
-/// 3 Г— 3 within [`LOAD_RADIUS`] of its sector (docs/re/movement.md, "The active sectors").
+/// 3 × 3 within [`LOAD_RADIUS`] of its sector (docs/re/movement.md, "The active sectors").
 pub fn active(hero: Vec3, at: Vec3) -> bool {
     near_hero(sector_of(hero), sector_of(at))
 }
@@ -554,7 +554,7 @@ fn around((x, y): (i64, i64), radius: i64) -> impl Iterator<Item = (u32, u32)> {
 }
 
 /// What the world's camera shows about the point it looks at: half its width and half its
-/// height on the original's screen at zoom 1 (`iso`), `384В·z` high at the zoom `z` and as wide as
+/// height on the original's screen at zoom 1 (`iso`), `384·z` high at the zoom `z` and as wide as
 /// the window's proportions make it; at the widest zoom on a 16:9 screen 1,365 by 768.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View(Vec2);
@@ -574,7 +574,7 @@ impl View {
 }
 
 /// Where world point `p` shows on the original's screen at zoom 1, in pixels right and down,
-/// the ground's origin at 0: `48 (cx в€’ cy)`, `24 (cx + cy)` for the ground's point of the global
+/// the ground's origin at 0: `48 (cx − cy)`, `24 (cx + cy)` for the ground's point of the global
 /// cell `(cx, cy)`, a point above the ground higher by its height.
 fn on_screen(p: Vec3) -> Vec2 {
     Vec2::new(p.dot(iso::right()), -p.dot(iso::up())) * iso::PIXELS_PER_UNIT
@@ -615,11 +615,11 @@ fn meets(at: (u32, u32), reach: [u16; 4], centre: Vec2, view: View) -> bool {
         })
 }
 
-/// The sectors of the 3 Г— 3 about world point `p` that a view of `view` about it shows, by how
+/// The sectors of the 3 × 3 about world point `p` that a view of `view` about it shows, by how
 /// far what each draws reaches past its cells (`reach`, #1656): at the original's zoom 1 some
 /// 2.4 an arrival on average, against 3.5 within half a sector along both axes of the ground
 /// before, and at the widest zoom 3.6 with the tall sprites of a sector below the screen's edge.
-/// The rest of the 3 Г— 3 follows in the background, out of view.
+/// The rest of the 3 × 3 follows in the background, out of view.
 fn in_view(
     p: Vec3,
     view: View,
@@ -632,7 +632,7 @@ fn in_view(
 /// Spawns the sectors that are ready, starts building those that come near the hero, and
 /// despawns those far from it with what stands in them ([`Streamer::going`]); the sectors in view
 /// of a hero that arrives somewhere, or of one near a sector not in yet, come in within the frame,
-/// in the order of their places, and under the fixed step the whole 3 Г— 3 ([`Streamer::at_once`]).
+/// in the order of their places, and under the fixed step the whole 3 × 3 ([`Streamer::at_once`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "a Bevy system takes its resources one by one"
@@ -904,7 +904,7 @@ pub struct EndsIdle;
 /// Ends each effect of [`EndsIdle`] whose place lies outside the sectors within [`LOAD_RADIUS`]
 /// of the hero's, the hero's place taken as [`stream`] takes it: its look goes as at its own end.
 /// A sight plays out there, and a persistent effect runs on while its sector is loaded:
-/// - docs/decisions/spawning.md, "Sights play out outside the 3 Г— 3";
+/// - docs/decisions/spawning.md, "Sights play out outside the 3 × 3";
 /// - docs/decisions/spawning.md, "Persistent effects run on while their sectors are loaded".
 #[expect(
     clippy::type_complexity,
@@ -921,7 +921,7 @@ pub fn end_idle(
     let here = sector_of(point);
     for (entity, at) in &effects {
         if !near_hero(here, sector_of(at.translation)) {
-            debug!("sectors: {entity} ends as its sector leaves the 3 Г— 3 about the hero");
+            debug!("sectors: {entity} ends as its sector leaves the 3 × 3 about the hero");
             commands.entity(entity).despawn();
         }
     }
@@ -931,7 +931,7 @@ pub fn end_idle(
 /// (its thought, its walk, its queue, its strikes, its arts' and its effects' seconds and its
 /// regeneration; its clips at a speed of 0, `npc_time`), while it keeps its place and its
 /// components and the scripts and the others still reach it ([`off_timer`]). The creatures of the
-/// ring about the 3 Г— 3 stand so with what they did, where the original's exit destroys most of
+/// ring about the 3 × 3 stand so with what they did, where the original's exit destroys most of
 /// them (docs/decisions/spawning.md, "Sectors' creatures kept and seeded").
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct OffTimer;
@@ -942,7 +942,7 @@ pub struct OffTimer;
 /// was made outside them (which takes the rest of its sector off with it), and how far it is from
 /// the hero. No follower stands, nor a creature whose teleport is under way
 /// (`script_attacks::Phase`): docs/decisions/spawning.md, "Followers and teleports run on outside
-/// the 3 Г— 3".
+/// the 3 × 3".
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its queries with their filters"
@@ -995,7 +995,7 @@ pub fn off_timer(
 /// creature's way's search meets ([`reached`]) and that it does not hold, for the walkers in the
 /// active sectors, which step: the original's ways read any sector's cells through its sector
 /// cache, from the sector's file where they are not in memory (`0x634340`; docs/re/movement.md,
-/// "The way's reach and its sectors"), so that a creature that walks out of the 3 Г— 3 finds its
+/// "The way's reach and its sectors"), so that a creature that walks out of the 3 × 3 finds its
 /// way onto the first cell of the idle sector beyond, where it stops (`npcs::walk`).
 #[expect(
     clippy::type_complexity,
@@ -1245,7 +1245,7 @@ mod tests {
     #[test]
     fn an_acting_effect_ends_as_its_sector_leaves_the_3_by_3_about_the_hero() {
         // docs/re/spawning.md, "The sectors' functions": the exit destroys an FX object that
-        // follows nothing as its sector leaves the 3 Г— 3 about the hero (`0x4954C0`).
+        // follows nothing as its sector leaves the 3 × 3 about the hero (`0x4954C0`).
         use bevy::ecs::system::RunSystemOnce;
         let size = iso::CELL * SIDE as f32;
         let at = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
@@ -1372,9 +1372,9 @@ mod tests {
         let off = |world: &bevy::ecs::world::World, entity| world.get::<OffTimer>(entity).is_some();
         run(&mut world);
         assert!(!off(&world, near) && !off(&world, east) && !off(&world, south));
-        // Made outside the 3 Г— 3, a follower and a creature that teleports run.
+        // Made outside the 3 × 3, a follower and a creature that teleports run.
         assert!(!off(&world, follower) && !off(&world, phasing));
-        // One that walks out of the 3 Г— 3 runs on to 6,900 from the hero.
+        // One that walks out of the 3 × 3 runs on to 6,900 from the hero.
         world.entity_mut(east).insert(at(52.05, 50.5));
         world.entity_mut(south).insert(at(50.5, 52.05));
         run(&mut world);
@@ -1382,16 +1382,16 @@ mod tests {
         world.entity_mut(east).insert(at(52.6, 50.5));
         run(&mut world);
         assert!(off(&world, east) && !off(&world, south));
-        // A creature made outside the 3 Г— 3 stands, and the others of its sector with it.
+        // A creature made outside the 3 × 3 stands, and the others of its sector with it.
         let made = spawn(&mut world, 50.5, 52.5);
         run(&mut world);
         assert!(off(&world, made) && off(&world, south));
-        // As the hero moves on, a sector that leaves the 3 Г— 3 stands its creatures.
+        // As the hero moves on, a sector that leaves the 3 × 3 stands its creatures.
         world.entity_mut(hero).insert(at(49.5, 50.5));
         run(&mut world);
         assert!(off(&world, near));
         assert!(!off(&world, follower) && !off(&world, phasing));
-        // Back within the 3 Г— 3, a creature runs again, and one outside stands on.
+        // Back within the 3 × 3, a creature runs again, and one outside stands on.
         world.entity_mut(hero).insert(at(50.5, 50.5));
         run(&mut world);
         assert!(!off(&world, near));
@@ -1466,7 +1466,7 @@ mod tests {
             in_view(corner, close, |at| streamer.reach(at)).count()
         );
         assert_eq!(streamer.complete(&shown), shown.len());
-        // Each is known to be missing as the frame goes on, the rest of the 3 Г— 3 not yet asked
+        // Each is known to be missing as the frame goes on, the rest of the 3 × 3 not yet asked
         // for.
         assert!(streamer.building.is_empty());
         assert_eq!(streamer.missing.len(), shown.len());
@@ -1492,7 +1492,7 @@ mod tests {
             assert_eq!(streamer.at_once(middle, view, true), whole);
         }
         // Without it, the view decides: in the middle of a sector at zoom 1 the grid's sectors,
-        // each taking the most reach, are fewer than the 3 Г— 3.
+        // each taking the most reach, are fewer than the 3 × 3.
         let shown = streamer.at_once(middle, View::of(1.0, 16.0 / 9.0), false);
         assert!(shown.len() < whole.len());
         assert_eq!(

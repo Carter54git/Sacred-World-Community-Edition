@@ -128,24 +128,10 @@ fn hash_all(root: &Path, paths: &[String]) -> Result<Vec<FileHash>> {
         .collect()
 }
 
-fn local_sources(game_dir: &Path, command: &str) -> Result<Vec<String>> {
-    let mut names = sources(command)?;
-    if command == "text" && !game_dir.join("scripts/us/global.res").is_file()
-        && game_dir.join("scripts/ru/global.res").is_file()
-    {
-        for name in &mut names {
-            if name == "scripts/us/global.res" {
-                *name = "scripts/ru/global.res".into();
-            }
-        }
-    }
-    Ok(names)
-}
-
 /// Records the run of `command`: its sources in `game_dir` and every file under
 /// `<out>/<command>/`.
 pub fn record(game_dir: &Path, out: &Path, command: &str) -> Result<RunManifest> {
-    let sources = hash_all(game_dir, &local_sources(game_dir, command)?)?;
+    let sources = hash_all(game_dir, &sources(command)?)?;
     let mut outputs = Vec::new();
     files(out, &out.join(command), &mut outputs)?;
     outputs.sort();
@@ -202,7 +188,7 @@ pub fn up_to_date(game_dir: &Path, out: &Path, command: &str, converter: &str) -
         return Ok(false);
     }
     let names: Vec<String> = manifest.sources.iter().map(|s| s.path.clone()).collect();
-    if names != local_sources(game_dir, command)? || hash_all(game_dir, &names)? != manifest.sources {
+    if names != sources(command)? || hash_all(game_dir, &names)? != manifest.sources {
         return Ok(false);
     }
     let mut outputs = Vec::new();

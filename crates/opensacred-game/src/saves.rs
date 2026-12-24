@@ -10,15 +10,15 @@
 //!
 //! The saves of an older layout keep loading (#4097): a field added to a saved structure is an
 //! `Option`, or takes `#[serde(default)]` where its type's default is the state that an older save
-//! stands for, else `#[serde(default = "вЂ¦")]`; a renamed field or variant keeps its old name by
-//! `#[serde(alias = "вЂ¦")]`; a removed field is passed over by the read. A removed variant, a
+//! stands for, else `#[serde(default = "…")]`; a renamed field or variant keeps its old name by
+//! `#[serde(alias = "…")]`; a removed field is passed over by the read. A removed variant, a
 //! changed type, or a new field with no right state for older saves is a deliberate break, made
 //! only where keeping them costs more than it is worth: it removes the recorded layouts that it
 //! cannot read, and its pull request names it. Each layout since the RON saves is recorded in
 //! `saves-layouts/` beside the crate's manifest, and a test reads sample saves of every one with
 //! today's types (`layouts`).
 //!
-//! A part lists what differs from nothing of it (#4100; docs/10 В§10): a field whose absence is
+//! A part lists what differs from nothing of it (#4100; docs/10 §10): a field whose absence is
 //! plainly harmless takes a default, the state that the game is in where there is nothing of it
 //! (an empty list, `false`, a counter at 0, the zoom and the shots' chain at 1), so that a save
 //! can be written or trimmed by hand; what anchors a save (the header, the hero's place, the seed,
@@ -320,7 +320,7 @@ impl Character {
     }
 
     /// The items in its equipment's slots by the slots, as a hero's summary keeps them (`+0x8C`,
-    /// docs/02 В§9), what its figure on a pedestal wears (`0x6F4E60`): those its pack wears, and
+    /// docs/02 §9), what its figure on a pedestal wears (`0x6F4E60`): those its pack wears, and
     /// in the hands' slots, 12 the left's and 13 the right's, the halves of its selected weapon
     /// set, which the pack does not hold.
     pub fn equipment(&self) -> Vec<(u8, u32)> {

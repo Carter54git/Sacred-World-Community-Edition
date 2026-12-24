@@ -125,7 +125,7 @@ pub fn interface_images(
             Some(found) => Ok(found),
             None => {
                 let mut r =
-                    image.at(image.table_address(IMAGES_ADDRESS) + index * IMAGE_SIZE, 4, "interface's image")?;
+                    image.at(IMAGES_ADDRESS + index * IMAGE_SIZE, 4, "interface's image")?;
                 let start = r.offset();
                 let stored = r.u32()?;
                 Err(r.error_at(
@@ -156,7 +156,7 @@ const MOST_IMAGES: u32 = 8_192;
 
 /// The entry `index` of the images' table, none where its stored index is not its own.
 fn entry(image: &Image<'_>, index: u32) -> Result<Option<InterfaceImage>> {
-    let at = image.table_address(IMAGES_ADDRESS) + index * IMAGE_SIZE;
+    let at = IMAGES_ADDRESS + index * IMAGE_SIZE;
     let mut r = image.at(at, 0x54, "interface's image")?;
     let entry = r.bytes(0x54, "interface's image")?;
     let stored = u32::from_le_bytes(entry[..4].try_into().unwrap_or_default());

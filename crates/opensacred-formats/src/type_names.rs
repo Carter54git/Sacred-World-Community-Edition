@@ -19,7 +19,7 @@ pub fn type_names(exe: &[u8]) -> Result<Vec<(u32, String)>> {
     let image = Image::parse(exe)?;
     let mut names = Vec::new();
     for index in 0..MOST {
-        let mut r = image.at(image.table_address(ADDRESS) + index * ENTRY, 0x44, "type's name")?;
+        let mut r = image.at(ADDRESS + index * ENTRY, 0x44, "type's name")?;
         let entry = r.bytes(0x44, "type's name")?;
         let kind = u32::from_le_bytes(entry[..4].try_into().unwrap_or_default());
         let name = &entry[4..];

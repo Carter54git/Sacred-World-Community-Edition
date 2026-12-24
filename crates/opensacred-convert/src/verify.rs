@@ -61,10 +61,7 @@ fn read_checked(
     let bytes = read_game_file(&file)?;
     let found = hex(&Sha256::digest(&bytes));
     let variant = variants.iter().any(|e| e.path == path && e.sha256 == found);
-    // GOG RU 2.28. Only this executable has the separately mapped data tables.
-    let ru = path == "Sacred.exe"
-        && found == "3b480ace2e3c219870b7c6ead996ca9d1b3a4ff2aa5fcd90551af52282958191";
-    if found != expected && !variant && !ru {
+    if found != expected && !variant {
         bail!(
             "{} is not the GOG or Steam Sacred Gold 2.28 file: its SHA-256 is {found}, the GOG \
              manifest's {expected}; its data is read from that build's addresses",

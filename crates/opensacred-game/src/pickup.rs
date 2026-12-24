@@ -887,8 +887,6 @@ pub(crate) struct Taking<'w, 's> {
     to_run: MessageWriter<'w, TakenToRun>,
     for_quest: MessageWriter<'w, TakenForQuest>,
     tables: Option<Res<'w, crate::drops::Tables>>,
-    texts: Option<Res<'w, crate::lines::Texts>>,
-    notices: Option<ResMut<'w, crate::info_lines::Shown>>,
     shown: Option<Res<'w, crate::inventory::Shown>>,
     remarks: MessageWriter<'w, crate::remarks::Remark>,
     jumps: MessageWriter<'w, crate::drops::Jump>,
@@ -1030,13 +1028,6 @@ impl Taking<'_, '_> {
                     self.pack.bind_use(function);
                 }
             }
-        }
-        // Notify only once ownership has changed, including auto-equip and area pickup.
-        if lying.dropped.kind != Kind::Gold
-            && let (Some(texts), Some(notices)) = (self.texts.as_deref(), self.notices.as_deref_mut())
-            && let Some(name) = crate::cursors::item_name(texts, self.tables.as_deref(), &lying.dropped, None)
-        {
-            notices.0.push(name.to_owned());
         }
         // A `CreateObj`'s item taken is not laid again as its sector comes back (#1296), and its
         // taking's function runs (#2891).

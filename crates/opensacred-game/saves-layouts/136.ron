@@ -117,7 +117,7 @@
     "Foe": STRUCT([{"creature":U32},{"level":U32},{"health":U32},{"attack":F32},{"defence":F32},{"damage":F32},{"resistance":F32},{"damage_shares":TUPLEARRAY(CONTENT:U32,SIZE:4)},{"resistance_shares":TUPLEARRAY(CONTENT:U32,SIZE:4)}]),
     "Fog": STRUCT([{"cell":TUPLEARRAY(CONTENT:I32,SIZE:2)},{"level":OPTION(TUPLE([U32,U32,U16]))},{"spell_level":U32},{"left":F32}]),
     "FollowersSummoning": STRUCT([{"master":U64},{"creature":U32},{"level":U32},{"left":F32}]),
-    "Following": STRUCT([{"made":TYPENAME("Made")},{"stood":TYPENAME("Stood")},{"flags":U32},{"side":U8},{"stands":TYPENAME("InTheWay")},{"escorted":BOOL},{"listed":BOOL},{"hands":SEQ(TUPLE([U32,TYPENAME("Hand"),OPTION(TYPENAME("ItemValues"))]))},{"given":OPTION(TYPENAME("Given"))},{"effects":OPTION(TYPENAME("Effects"))},{"rises":BOOL},{"lain":OPTION(F32)},{"queue":TYPENAME("SavedQueue")},{"live_talk":OPTION(OPTION(STR))}]),
+    "Following": STRUCT([{"made":TYPENAME("Made")},{"stood":TYPENAME("Stood")},{"flags":U32},{"side":U8},{"stands":TYPENAME("InTheWay")},{"escorted":BOOL},{"listed":BOOL},{"hands":SEQ(TUPLE([U32,TYPENAME("Hand"),OPTION(TYPENAME("ItemValues"))]))},{"given":OPTION(TYPENAME("Given"))},{"effects":OPTION(TYPENAME("Effects"))},{"rises":BOOL},{"lain":OPTION(F32)},{"queue":TYPENAME("SavedQueue")}]),
     "ForceOfHell": STRUCT([{"system":TYPENAME("System")},{"seconds":F32}]),
     "Frenzy": NEWTYPESTRUCT(F32),
     "Frosting": STRUCT([{"cell":TUPLEARRAY(CONTENT:I32,SIZE:2)},{"level":OPTION(TUPLE([U32,U32,U16]))},{"spell":U32},{"left":F32}]),

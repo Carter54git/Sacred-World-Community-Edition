@@ -142,24 +142,6 @@ pub(crate) fn spawn<B: Component + Copy>(
                                     Pickable::IGNORE,
                                 )],
                             ))
-                            .observe(|event: On<bevy::picking::events::PointerOver>, children: Query<&Children>, mut colours: Query<&mut TextColor>| {
-                                if let Ok(nodes) = children.get(event.entity) {
-                                    for child in nodes.iter() {
-                                        if let Ok(mut colour) = colours.get_mut(child) {
-                                            colour.0 = Color::srgb(1.0, 0.79, 0.27);
-                                        }
-                                    }
-                                }
-                            })
-                            .observe(|event: On<bevy::picking::events::PointerOut>, children: Query<&Children>, mut colours: Query<&mut TextColor>| {
-                                if let Ok(nodes) = children.get(event.entity) {
-                                    for child in nodes.iter() {
-                                        if let Ok(mut colour) = colours.get_mut(child) {
-                                            colour.0 = Color::WHITE;
-                                        }
-                                    }
-                                }
-                            })
                             .observe(click)
                             .id();
                         spawned.push((button, answer));

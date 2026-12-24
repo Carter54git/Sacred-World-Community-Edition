@@ -108,16 +108,13 @@ const DIFFICULTY_BITS: u32 = 0x0F00_0000;
 const OWN_CLASSES: u32 = CLASS_BITS | opensacred_rules::equipment::NO_CLASS;
 
 /// What a tooltip tells of an item's type (#1273): its record's word `+0x04` (its classes, its
-/// quality and its difficulty), its weapon's kind and its record's parent, the level it asks and
-/// its own (`+0x14`, `+0x19`, as the file holds them), its other requirements (the strength, the
-/// dexterity, the charisma, the endurance, the skill and its level) and its price.
+/// quality and its difficulty), its weapon's kind, the level it asks and its own (`+0x14`,
+/// `+0x19`, as the file holds them), its other requirements (the strength, the dexterity, the
+/// charisma, the endurance, the skill and its level) and its price.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Record {
     pub word: u32,
     pub kind: u8,
-    /// Its weapon's record's parent (`Weapon.pak +0x24`), 0 for none, by which a fist weapon of
-    /// a derived type is told ([`opensacred_rules::sets::grip_type`]).
-    pub parent: u32,
     pub asked: u8,
     pub level: u8,
     pub requirements: [u8; 6],
@@ -726,7 +723,6 @@ impl Tables {
             Some(Record {
                 word: *word,
                 kind: *kind,
-                parent: self.parents.get(&item).copied().unwrap_or(0),
                 asked,
                 level,
                 requirements: [strength, dexterity, charisma, endurance, skill, skill_level],
@@ -776,12 +772,6 @@ impl Tables {
             .get(&item)
             .or_else(|| self.records.get(&slot))
             .map_or(0, |&(_, kind, _)| kind)
-    }
-
-    /// The type by which a weapon of the type `item` is told a fist weapon: its record's parent
-    /// where it has one, else `item` ([`opensacred_rules::sets::grip_type`]).
-    pub fn grip_type(&self, item: u32) -> u32 {
-        opensacred_rules::sets::grip_type(item, self.parents.get(&item).copied().unwrap_or(0))
     }
 
     /// Where the model of an item of the type `item` lies in a weapon set's slot of the bar, from

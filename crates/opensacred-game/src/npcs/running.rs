@@ -378,11 +378,8 @@ pub(crate) fn script_records(
                     mind.dialogue = false;
                 }
                 if let Some(trader) = &state.stock {
-                    let trader = trader.clone();
-                    commands.entity(entity).queue(move |mut horse: bevy::ecs::world::EntityWorldMut| {
-                        if !horse.contains::<crate::riding::OwnHorse>() {
-                            horse.insert(crate::stables::Stabled { trader });
-                        }
+                    commands.entity(entity).insert(crate::stables::Stabled {
+                        trader: trader.clone(),
                     });
                 }
                 // Its flags word, as its placement's (`0x461540`, #2426): the arena's dark

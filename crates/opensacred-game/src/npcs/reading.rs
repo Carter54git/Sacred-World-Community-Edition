@@ -516,7 +516,7 @@ impl Npcs {
     /// alone; none for another item.
     pub(crate) fn grip(&self, item: u32) -> Option<equipment::Grip> {
         let gear = self.gear.get(&item)?;
-        let root = opensacred_rules::sets::grip_type(item, gear.parent);
+        let root = if gear.parent == 0 { item } else { gear.parent };
         match gear.category {
             WEAPON => Some(equipment::grip(gear.kind.unwrap_or(0), root)),
             SHIELD => Some(equipment::Grip::default()),

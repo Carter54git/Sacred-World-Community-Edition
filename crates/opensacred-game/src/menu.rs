@@ -1,4 +1,4 @@
-//! The main menu, its submenus and the choice of the hero (docs/10 В§4). The main
+//! The main menu, its submenus and the choice of the hero (docs/10 §4). The main
 //! menu is the original's (docs/re/menus.md, #1118): its picture of 12 tiles over its moving water
 //! (`ripples`, #1127), the column of its items in Carolingia, gold, lit under the cursor with a
 //! glow and fading in as a menu replaces another, and the Multiplayer and Extras submenus, whose
@@ -594,7 +594,7 @@ enum Quits {
 }
 
 /// The number of the question that the main menu asks before it quits, 1 to 8, of a roll of
-/// `rand()` (`0x71248D`): `вЊЉroll/32767 В· 7 + 1вЊ‹`, the 8 for the largest roll alone.
+/// `rand()` (`0x71248D`): `⌊roll/32767 · 7 + 1⌋`, the 8 for the largest roll alone.
 fn quit_question(roll: u32) -> u32 {
     #[expect(
         clippy::cast_possible_truncation,

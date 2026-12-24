@@ -89,11 +89,6 @@ pub struct Makes {
 }
 
 impl Makes {
-    /// The art it makes, 0 in a save that kept none.
-    pub(crate) fn art(&self) -> u16 {
-        self.art
-    }
-
     /// Whether an order to walk is lost while it makes its art: the maker's `+0x200` bit
     /// `0x10` (`0x52EE6B`, `arts::holds_bit`), which the ice druid's BFG and energy bolts
     /// hold to their end and the arts of strikes (1059, 1066, 1067) never set, whatever

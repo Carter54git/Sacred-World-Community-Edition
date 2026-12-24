@@ -38,10 +38,6 @@ pub struct Summary {
 pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
     let mut summary = Summary::default();
     for (source, locale) in LANGUAGES {
-        // Keep the asset key used by the game. English spelling repairs
-        // must never be applied to the Russian dialogue.
-        let ru = !game_dir.join(source).is_file() && game_dir.join("scripts/ru/global.res").is_file();
-        let source = if ru { "scripts/ru/global.res" } else { source };
         let data = read_game_file(&game_dir.join(source))?;
         let res = GlobalRes::parse(&data).context(source)?;
         let mut ftl = format!(
@@ -52,11 +48,6 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
             let text = entry
                 .text()
                 .with_context(|| format!("{source}: string {} is not UTF-16", entry.id))?;
-            if ru {
-                let _ = writeln!(ftl, "id-{} = {}", entry.id, pattern(&text));
-                summary.strings += 1;
-                continue;
-            }
             let text = match text_repairs::apply(&text_repairs::WORDS, entry.id, &text) {
                 Outcome::None => text,
                 Outcome::Repaired(repaired, words) => {
@@ -72,7 +63,7 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
             let _ = writeln!(ftl, "id-{} = {}", entry.id, pattern(&text));
             summary.strings += 1;
         }
-        for word in text_repairs::WORDS.iter().filter(|_| !ru) {
+        for word in &text_repairs::WORDS {
             for &id in word.ids.iter().filter(|&&id| res.get(id).is_none()) {
                 summary.warnings.push(format!(
                     "{source}: string {id}, whose {} a repair replaces, is missing",
@@ -81,7 +72,7 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
             }
         }
         let mut added = String::new();
-        for (name, text) in text_repairs::added().into_iter().filter(|_| !ru) {
+        for (name, text) in text_repairs::added() {
             let id = text_repairs::id_of(&name);
             if res.get(id).is_some() {
                 summary.warnings.push(format!(

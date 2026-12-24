@@ -28,7 +28,7 @@ use bevy::tasks::futures_lite::{AsyncRead, stream};
 use opensacred_data::archive::{self, Archive, OVERLAYS};
 
 /// The archives' name of the path `relative` to the assets: its parts between `/`, `.` and `..`
-/// resolved (the world names its atlases `world/../textures/вЂ¦`); none for a path outside them.
+/// resolved (the world names its atlases `world/../textures/…`); none for a path outside them.
 fn name_of(relative: &Path) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for part in relative.components() {

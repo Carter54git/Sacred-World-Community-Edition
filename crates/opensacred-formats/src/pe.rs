@@ -45,25 +45,6 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    /// Only the known static data tables move in the Russian build. Code,
-    /// resources and stored pointers are read at their own addresses.
-    pub fn table_address(&self, address: u32) -> u32 {
-        if self.data.len() == 11_747_328
-            && self.at(0x008e_b334, 12, "RU type name")
-                .and_then(|mut r| r.bytes(12, "type"))
-                .is_ok_and(|s| s == b"TYPE_INVALID")
-        {
-            // The GUI table has another 16 bytes of displacement.
-            if address == crate::portraits::IMAGES_ADDRESS {
-                address - 0x1008
-            } else {
-                address - 0xff8
-            }
-        } else {
-            address
-        }
-    }
-
     /// Reads the headers and the section table of the file `data`.
     pub fn parse(data: &'a [u8]) -> Result<Self> {
         let mut r = Reader::new(data);

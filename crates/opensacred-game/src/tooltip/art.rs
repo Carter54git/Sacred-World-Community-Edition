@@ -692,12 +692,7 @@ fn restriction(spell: Option<u8>, weapon: Option<u8>) -> Option<&'static str> {
             kind = if may(flags, true) { 2 } else { 1 };
         }
     }
-    let two_handed = opensacred_rules::arts::TWO_HANDED_ONLY;
-    if [spell, weapon]
-        .into_iter()
-        .flatten()
-        .any(|f| f & two_handed != 0)
-    {
+    if [spell, weapon].into_iter().flatten().any(|f| f & 4 != 0) {
         kind = 4;
     }
     match kind {

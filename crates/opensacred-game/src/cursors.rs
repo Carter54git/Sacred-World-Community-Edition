@@ -634,9 +634,6 @@ fn choose(
             let effects = hero.and_then(|(.., effects, _)| effects);
             let riding =
                 hero.and_then(|(holding, .., seat)| crate::riding::riding_with(seat, holding));
-            let class = hero
-                .and_then(|(holding, ..)| holding)
-                .map_or(0, |holding| holding.class);
             // The art of the hero's form for the selected one (`0x552370`).
             let art = opensacred_rules::arts::right_button(art, arts.kind, |key| {
                 effects.is_some_and(|effects| effects.holds_any(&[key]))
@@ -743,7 +740,7 @@ fn choose(
             crate::making::may_make(
                 arts,
                 art,
-                (effects, locks, (pack.as_deref(), class), riding),
+                (effects, locks, pack.as_deref(), riding),
                 standing,
             )
             .is_ok()

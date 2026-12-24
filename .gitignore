@@ -57,13 +57,3 @@ __pycache__/
 *.swp
 .DS_Store
 Thumbs.db
-
-/gamefiles/
-/conversion/
-/web-target/
-/engine-target/
-/dist/
-*.sav
-*.hero
-hero??.ron
-/opensacred-convert.exe

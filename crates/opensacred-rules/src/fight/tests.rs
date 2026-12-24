@@ -3,7 +3,6 @@ use opensacred_data::tables::{BalanceValue, BalanceVariable};
 use super::*;
 use crate::spawning::Rng;
 
-mod guns;
 mod hero_kills;
 mod multipliers;
 

@@ -245,9 +245,6 @@ pub struct Following {
     pub(super) rises: bool,
     pub(super) lain: Option<f32>,
     pub(super) queue: SavedQueue,
-    // None is an older save. Some(None) means the script cleared the dialogue.
-    #[serde(default)]
-    pub(super) live_talk: Option<Option<String>>,
 }
 
 impl Following {
@@ -317,7 +314,6 @@ pub(super) fn followed(
         rises,
         lain,
         queue: SavedQueue::default(),
-        live_talk: None,
     }
 }
 
@@ -390,7 +386,6 @@ pub fn following(world: &mut bevy::prelude::World) -> Vec<Following> {
                     (mind, way.stands),
                     kept,
                 );
-                following.live_talk = Some(world.get::<Talk>(entity).map(|talk| talk.0.clone()));
                 if let Some(queue) = queue {
                     following.queue = queue.saved(now);
                 }
@@ -529,7 +524,6 @@ pub fn lay_again(world: &mut bevy::prelude::World, bodies: Vec<SavedBody>) {
             rises: false,
             lain: None,
             queue: SavedQueue::default(),
-        live_talk: None,
         };
         let entity = match world.run_system_cached_with(respawn_following, following) {
             Ok(Ok(entity)) => entity,
@@ -613,7 +607,6 @@ pub fn animals_again(world: &mut bevy::prelude::World, animals: Vec<SavedAnimal>
             rises: false,
             lain: None,
             queue: SavedQueue::default(),
-        live_talk: None,
         };
         match world.run_system_cached_with(respawn_following, following) {
             Ok(Ok(_)) => {}
@@ -693,7 +686,6 @@ pub fn mount_of(world: &mut bevy::prelude::World) -> Option<Following> {
         rises: false,
         lain: None,
         queue: SavedQueue::default(),
-        live_talk: None,
     })
 }
 
@@ -779,7 +771,7 @@ pub(super) fn respawn_following(
         ..
     } = following;
     let mut roams = None;
-    let (mut placement, placed) = match made {
+    let (placement, placed) = match made {
         Made::Kept(at, index) => {
             let placement = npcs
                 .placements
@@ -813,11 +805,6 @@ pub(super) fn respawn_following(
             (npcs.requested(&request, &data.0.assets)?, None)
         }
     };
-    // Keep the quest's current conversation instead of replaying the recruitment.
-    if let Some(talk) = following.live_talk {
-        placement.dialogue = talk.is_some();
-        placement.talk = talk;
-    }
     let entity = respawn(
         &mut commands,
         &placement,

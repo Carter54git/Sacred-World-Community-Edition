@@ -421,11 +421,8 @@ fn name_lines(item: &Item, words: &Words) -> Vec<Line> {
         if !lore.is_empty() {
             lines.push(Line::of(lore, WHITE));
         }
-        // The kinds held in both hands, the muskets among them, and the fist weapons, a derived
-        // one's by its record's parent (`0x5CECD0`; docs/decisions/items.md, "Muskets held in
-        // both hands").
-        let grip = opensacred_rules::sets::grip_type(item.item, item.record.parent);
-        if opensacred_rules::sets::two_handed(item.record.kind, grip) {
+        // The kinds held in both hands and the fist weapons (`0x5CECD0`).
+        if opensacred_rules::sets::two_handed(item.record.kind, item.item) {
             lines.push(Line::of(words.of("EWX_TWOHANDED"), WHITE));
         }
     }
@@ -887,14 +884,13 @@ mod tests {
 
     #[test]
     fn a_two_handed_weapon_and_a_fist_weapon_say_so() {
-        let weapon = |item, kind, parent| Item {
+        let weapon = |item, kind| Item {
             item,
             name: "Weapon",
             category: WEAPON,
             record: Record {
                 word: CLASSES,
                 kind,
-                parent,
                 ..Record::default()
             },
             price: 0,
@@ -908,23 +904,18 @@ mod tests {
             takers: None,
             set: None,
         };
-        let two_handed = |item, kind, parent| {
-            name_lines(&weapon(item, kind, parent), &words())
+        let two_handed = |item, kind| {
+            name_lines(&weapon(item, kind), &words())
                 .iter()
                 .any(|line| texts(line) == "<EWX_TWOHANDED>")
         };
         // A sword's kind is held in one hand, a staff's in both, and the fist weapons 4067 to
-        // 4072 in both whatever their kind, a derived one by its record's parent.
-        assert!(!two_handed(4000, 0, 0));
-        assert!(two_handed(4000, 2, 0));
-        assert!(two_handed(4067, 0, 0));
-        assert!(two_handed(4072, 0, 0));
-        assert!(!two_handed(4073, 0, 0));
-        assert!(two_handed(2885, 0, 4067));
-        assert!(!two_handed(2804, 0, 1210));
-        // A musket in both hands, a pistol in one.
-        assert!(two_handed(1853, 14, 0));
-        assert!(!two_handed(1855, 13, 0));
+        // 4072 in both whatever their kind.
+        assert!(!two_handed(4000, 0));
+        assert!(two_handed(4000, 2));
+        assert!(two_handed(4067, 0));
+        assert!(two_handed(4072, 0));
+        assert!(!two_handed(4073, 0));
     }
 
     #[test]

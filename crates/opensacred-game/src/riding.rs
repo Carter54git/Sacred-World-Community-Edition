@@ -376,8 +376,6 @@ pub fn own(world: &mut World, horse: Entity) {
         streamer.disown(horse);
     }
     if let Ok(mut entity) = world.get_entity_mut(horse) {
-        // Respawning a saved mount may also restore the trader from its placement.
-        entity.remove::<crate::stables::Stabled>();
         entity.insert((OwnHorse, DespawnOnExit(AppState::InGame)));
     }
 }
@@ -1122,31 +1120,17 @@ fn called(
         return Called::Walks(here + about);
     }
     let heading = crate::followers::heading(hero);
-    match crate::followers::near_master(
-        here,
-        heading,
-        (0, 0),
-        opensacred_rules::minds::put_radius(zoom, None),
-        heights,
-    ) {
+    match crate::followers::near_master(here, heading, (0, 0), zoom, heights) {
         Some((at, _)) => Called::Put(at, Some(here)),
         None => Called::Put(here, None),
     }
 }
 
-/// Whether the horse's button calls the hero's own horse `far` from him (`0x530D68`): from
-/// farther than [`horses::BUTTON_MOUNTS_WITHIN`], the hero not `riding`, on the ground (not
-/// `upstairs`) and outside a dungeon (the places of `0x63D260`, **hypothesis**: the dungeons;
-/// docs/re/horses.md, "The horse's button, the call and the horse left alone").
-fn calls(far: f32, riding: bool, upstairs: bool, in_dungeon: bool) -> bool {
-    far > horses::BUTTON_MOUNTS_WITHIN && !riding && !upstairs && !in_dungeon
-}
-
 /// A left click on the horse's button of the portraits' column (`0x6D6C70`): within 250 of the
 /// hero's own horse the ride order (the creature event 7), as a click on the horse gives it,
 /// which gets a rider off; farther the call (the event `0x116`, `0x530D68`): a living horse,
-/// the hero on foot on the ground outside a dungeon, comes to him ([`called`], [`calls`]), and
-/// the hero goes to mount it, with one of its whistles (#1180).
+/// the hero on foot on the ground, comes to him ([`called`]), and the hero goes to mount it,
+/// with one of its whistles (#1180).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments"
@@ -1168,10 +1152,9 @@ fn press_horse(
             (With<Horse>, Without<Dies>),
         >,
     ),
-    (heights, cameras, dungeons): (
+    (heights, cameras): (
         Res<crate::terrain::Heights>,
         Query<&Projection, crate::iso::Eye>,
-        Option<Res<crate::daynight::Dungeons>>,
     ),
     mut sounds: MessageWriter<crate::sfx::Play>,
 ) {
@@ -1191,12 +1174,11 @@ fn press_horse(
         return;
     };
     let here = hero.translation;
-    let in_dungeon = dungeons
-        .as_deref()
-        .is_some_and(|dungeons| dungeons.holds(here.x, here.z));
+    // Not followed (#5556): no horse is put or called where the master's sector is one of
+    // `0x63D260`'s places (the dungeons).
     if let Ok((mut at, mind, mut way, mut layered)) = horses.get_mut(horse) {
         let far = (at.translation - here).xz().length();
-        if calls(far, seat.is_some(), body.level().is_some(), in_dungeon) {
+        if far > horses::BUTTON_MOUNTS_WITHIN && seat.is_none() && body.level().is_none() {
             let mut about = || {
                 let roll = dice.0.below(horses::CALLED_ABOUT + 1);
                 f32::from(u16::try_from(roll).unwrap_or(0))
@@ -1603,17 +1585,6 @@ mod tests {
             buildings: Vec::new(),
         });
         heights
-    }
-
-    #[test]
-    fn the_horses_button_calls_it_from_afar_to_a_hero_on_foot_on_the_ground_outside_a_dungeon() {
-        // docs/re/horses.md, "The horse's button, the call and the horse left alone" (`0x530D68`).
-        let far = horses::BUTTON_MOUNTS_WITHIN + 1.0;
-        assert!(calls(far, false, false, false));
-        assert!(!calls(horses::BUTTON_MOUNTS_WITHIN, false, false, false));
-        assert!(!calls(far, true, false, false));
-        assert!(!calls(far, false, true, false));
-        assert!(!calls(far, false, false, true));
     }
 
     #[test]

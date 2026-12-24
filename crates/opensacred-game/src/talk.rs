@@ -157,13 +157,6 @@ pub(crate) fn speech_of(
     }
     dialogue_of(talk, mind, npcs)
         .map(Speech::Dialogue)
-        .or_else(|| {
-            use opensacred_rules::quests::{MERCHANT, SMITH, WIZARD};
-            // Only a dedicated master takes priority over a generic greeting.
-            trades
-                .is_some_and(|t| t.0 & (SMITH | MERCHANT | WIZARD) == WIZARD)
-                .then_some(Speech::Master)
-        })
         .or_else(|| generic(talk, mind).then(line).flatten().map(Speech::Line))
         .or_else(|| {
             let trades = trades.map_or(0, |trades| trades.0);
@@ -645,9 +638,7 @@ fn approach(
         let walks = *talking.walks.get_or_insert(distance > OPENS_WITHIN * reach);
         // An order waits for the world's next tick (`hero::take_orders`).
         let ended = !body.ordered() && body.target().is_none();
-        // A stopped approach gets the same tolerance as a fresh click.
-        let retry = ended && talking.stops > 0 && distance <= OPENS_WITHIN * reach + crate::iso::CELL * 0.5;
-        if !retry && !opens(distance, reach, walks, ended) {
+        if !opens(distance, reach, walks, ended) {
             if body.ordered() {
                 continue;
             }
@@ -704,7 +695,12 @@ fn approach(
                 });
             }
             Speech::Master => {
-                commands.queue(move |world: &mut World| master(world, hero, creature));
+                // Not followed (#5431): the talk readies every spell and weapon art of the hero,
+                // 1000 s taken off the regeneration each has still to run (`0x52A83F`).
+                commands.queue(move |world: &mut World| {
+                    crate::master::open(world, creature);
+                    end(world, hero, creature);
+                });
             }
             Speech::Horses => {
                 commands.queue(move |world: &mut World| {
@@ -765,12 +761,6 @@ fn open(world: &mut World, (hero, creature): (Entity, Entity), dialogue: &str, l
     }
     if lines.is_empty() {
         info!("talk: {dialogue} shows no text");
-        if creature != hero && line.is_none() && window.buttons.is_empty()
-            && world.get::<Trades>(creature).is_some_and(|t| t.0 & opensacred_rules::quests::WIZARD != 0)
-        {
-            master(world, hero, creature);
-            return;
-        }
         end(world, hero, creature);
         return;
     }
@@ -1242,7 +1232,6 @@ fn spawn_window(
                             flex_direction: FlexDirection::Column,
                             width: Val::Px(TEXT_WIDTH),
                             min_height: Val::Px(tallest - FOOT),
-                            justify_content: JustifyContent::Center,
                             margin: UiRect {
                                 left: Val::Px(beside + TEXT_IN),
                                 top: Val::Px(DROP),
@@ -1407,17 +1396,6 @@ fn first_tick(mut talkings: Query<&mut Talking>) {
             talking.first_ends();
         }
     }
-}
-
-/// Shows the combat master's window for `creature` and ends the talk of `hero` with it, every
-/// spell and weapon art of the hero ready, as the talk's `0x562470` with −1000 s for each kind
-/// takes what each has still to run to 0 (`0x52A83F`; docs/re/arts.md, "The regeneration").
-fn master(world: &mut World, hero: Entity, creature: Entity) {
-    crate::master::open(world, creature);
-    if let Some(mut arts) = world.get_resource_mut::<crate::arts::HeroArts>() {
-        arts.ready();
-    }
-    end(world, hero, creature);
 }
 
 /// Ends the talk of `hero` with `creature`: the creature free to go again.
@@ -1827,46 +1805,6 @@ mod tests {
         app.world_mut().entity_mut(hero).remove::<Talking>();
         app.update();
         assert!(!deaf(&app) && app.world().get::<Listens>(listener).is_none());
-    }
-
-    #[test]
-    fn a_talk_with_a_combat_master_readies_every_art_as_his_window_shows() {
-        // docs/re/arts.md, "The regeneration".
-        let mut world = World::new();
-        world.init_resource::<Messages<crate::sfx::Play>>();
-        let entry = |table, id, time| opensacred_data::heroes::HeroArt {
-            table,
-            id,
-            level: 1,
-            bonus: 0,
-            flags: 0,
-            time,
-            factor: 1.0,
-            remaining: 0.0,
-        };
-        let template = [entry(1, 18, 24.0), entry(2, 1071, 15.0)];
-        let mut arts = crate::arts::HeroArts::new_game(
-            std::path::Path::new("no assets"),
-            1,
-            &template,
-            Vec::new(),
-            None,
-        );
-        arts.start(18);
-        arts.start(1071);
-        world.insert_resource(arts);
-        let left = |world: &World| -> Vec<f32> {
-            let arts = world.resource::<crate::arts::HeroArts>();
-            arts.arts.entries.iter().map(|e| e.remaining).collect()
-        };
-        assert_eq!(left(&world), [24.0, 15.0]);
-        let creature = world.spawn((Still, Talks)).id();
-        let hero = world.spawn(Talking::with(creature, true)).id();
-        master(&mut world, hero, creature);
-        assert_eq!(left(&world), [0.0, 0.0]);
-        let shown = world.get_resource::<crate::master::Master>();
-        assert!(shown.is_some_and(|shown| shown.creature == creature));
-        assert!(world.get::<Talking>(hero).is_none() && world.get::<Talks>(creature).is_none());
     }
 
     #[test]

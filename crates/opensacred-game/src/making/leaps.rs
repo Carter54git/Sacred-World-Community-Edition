@@ -247,7 +247,7 @@ pub(super) fn jump(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             time: playing.seconds * arts::JUMP_FLIGHT,
             flown: 0.0,
             peak,
-            stops: playing.target != hero && arts::flight_stops(arts.kind),
+            stops: arts::flight_stops(arts.kind),
         });
         arts.start(making.art);
     } else if playing.struck == 1 && due(1.0 - lands, done) {

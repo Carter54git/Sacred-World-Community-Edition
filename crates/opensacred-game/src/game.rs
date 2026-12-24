@@ -70,7 +70,7 @@ impl Class {
 
     /// The hero's script tree (`netscript/<tree>/`), whose start script places the hero and
     /// whose scripts the NPCs and the objects (`npcs`).
-    pub(crate) fn tree(self) -> &'static str {
+    fn tree(self) -> &'static str {
         match self {
             Class::Seraphim => "type_npc_seraphim",
             Class::Gladiator => "type_npc_gladiator",
@@ -1020,10 +1020,7 @@ fn begin(
     screen: Res<LoadingScreen>,
     assets: Res<AssetServer>,
     mut games: Local<u64>,
-    mut interface_font: Local<Option<Handle<Font>>>,
 ) {
-    // Keep a strong handle between the loading screen and transient combat labels (#5783).
-    interface_font.get_or_insert_with(|| assets.load(FONT));
     let (shared, sound) = (Arc::clone(&data.0), Arc::clone(&index.0));
     // The hero of the heroes' folder of the slot `NewGame::chosen`, whose character the game's
     // hero takes as it stands (`saves::Chosen`, #2552, #4193).

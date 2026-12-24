@@ -6482,22 +6482,13 @@ pub fn on_the_way(here: Spot, master: Spot, stepping_off: bool, reaims: bool) ->
     }
 }
 
-/// The radius about its master at which a follower is put (`0x4EBF20`): [`PUT_AT`] over the
-/// camera's `zoom`, or, for one that its master's teleport carries, its own `size` over 1
-/// (`0x4EBFD7`–`0x4EC001`, `+0x2B8` bit 2).
-pub fn put_radius(zoom: f32, carried: Option<u32>) -> f32 {
-    match carried {
-        Some(size) => f32::from(u16::try_from(size).unwrap_or(u16::MAX)),
-        None => PUT_AT / zoom.max(f32::EPSILON),
-    }
-}
-
-/// The points about its master at `master`, of the heading `heading`, that a follower is put at,
-/// in the order tried, the first it may stand on with a way to the master taken (`0x4EBF20`):
-/// `radius` ([`put_radius`]) from the master, from straight behind its heading in the world round
+/// The points about its master at `master`, of the heading `heading`, that a follower far from
+/// it is put at, in the order tried, the first it may stand on with a way to the master taken
+/// (`0x4EBF20`): `1024/zoom` from the master, from straight behind its heading in the world round
 /// by 0.1 radians, 63 of them (docs/decisions/ai.md, "A follower or a horse put from behind its
 /// master").
-pub fn put_near(master: Spot, heading: f32, radius: f32) -> impl Iterator<Item = Spot> {
+pub fn put_near(master: Spot, heading: f32, zoom: f32) -> impl Iterator<Item = Spot> {
+    let radius = PUT_AT / zoom.max(f32::EPSILON);
     (0..PUT_TRIES).map(move |i| {
         let angle = heading + std::f32::consts::PI + PUT_STEP * f32::from(i);
         master + Spot::new(angle.cos(), angle.sin()) * radius

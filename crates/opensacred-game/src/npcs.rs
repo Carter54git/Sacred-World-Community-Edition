@@ -13,12 +13,12 @@
 //! model has no walk, then stands (docs/decisions/netscript.md, "NPCs sent by scripts walk the
 //! hero's way").
 //!
-//! What the operands mean is read off the data (**hypothesis**, docs/02 В§7.3): the first `0x02`
+//! What the operands mean is read off the data (**hypothesis**, docs/02 §7.3): the first `0x02`
 //! is the creature, which is also the `items.pak` slot of its model (`SOLDIER.GRN`, `HORSE.GRN`),
 //! the further `0x02` its equipment (swords, bows, shields); `0x04` its position, the
 //! name of a `DefPos` record (whose two `0x0B` give the global cell) or a global cell `(x, y, 0)`;
 //! `0x03` a heading in degrees, an angle on the screen that the client takes into the grid's axes
-//! (`0x44DDC0`, docs/02 В§7.3, `heading`). A `CreateObj` record has the same `0x02`, `0x04` and
+//! (`0x44DDC0`, docs/02 §7.3, `heading`). A `CreateObj` record has the same `0x02`, `0x04` and
 //! `0x03`, and names its trigger and its contents in `0x29` and `0x41` (**hypothesis**, by the
 //! same reading); one of `0x8E` lays a quest's item, which the hero picks up and whose `0x41`
 //! function its taking runs ([`QuestItem`], #1256), named by its `res:` name's text where it has
@@ -39,7 +39,7 @@
 //! goes to melee and back changes them (`rearm`, #396), with its values and its clips.
 //!
 //! The model takes the texture its `items.pak` record names at `+0x08`, a `texture.pak` record,
-//! in place of the GRN's own (docs/02 В§6.1): the chests, vases and coffins of `chest.grn`,
+//! in place of the GRN's own (docs/02 §6.1): the chests, vases and coffins of `chest.grn`,
 //! `vase_01.grn` and `coffin_01.grn` have none of their own, and the soldiers, horses, wolves
 //! and citizens wear their record's variant of their model's skin.
 //!
@@ -321,7 +321,7 @@ struct Placement {
     /// first came near ([`Npcs::near`]). Not saved: a load makes it again of its record.
     #[serde(skip)]
     region: Option<u16>,
-    /// Whether it is an effect of the start's of a type off the persistent list outside the 3 Г— 3
+    /// Whether it is an effect of the start's of a type off the persistent list outside the 3 × 3
     /// sectors about its start, which the original makes at once in a sector that no `Enter` has
     /// marked and its tick ends at its first run (`0x5A6210`, [`opensacred_rules::particles::ends_at_start`], #3049): never
     /// placed.
@@ -415,7 +415,7 @@ impl Placement {
 
     /// Whether a `RegionChange` list may turn an NPC's type as its `CreateNPC` runs: one that
     /// makes no trader and carries a `0x6B` of 0, which a record without the tag does not, its
-    /// value then в€’1 (`0x482F41`, #1063, seen in the original, #1102).
+    /// value then −1 (`0x482F41`, #1063, seen in the original, #1102).
     fn turns(&self) -> bool {
         self.made.1 && !self.object && self.trades == 0 && self.listed
     }
@@ -484,7 +484,7 @@ pub struct Npcs {
     /// ([`Self::living_groups`]).
     played: HashSet<usize>,
     /// The hero's level and survival counter as each region first came near, a sector of it
-    /// coming into the 3 Г— 3, when the original runs its `Init` (`0x492880`; docs/re/spawning.md,
+    /// coming into the 3 × 3, when the original runs its `Init` (`0x492880`; docs/re/spawning.md,
     /// "The sectors' functions"); a save keeps them.
     near: HashMap<u16, (u32, fight::Played)>,
     /// The play's records of the world in the batches that [`script_records`] placed, in order,
@@ -649,7 +649,7 @@ type Spot = (i32, i32, i32);
 
 /// An object that a script places (a `CreateObj` record), and its logical position: the centre
 /// of its `0x04` cell on its level, which the client keeps as the object's position while it
-/// draws the model at its `0x20` (`drawn_at`, `0x485C10`, docs/02 В§7.3). The cell that a chest
+/// draws the model at its `0x20` (`drawn_at`, `0x485C10`, docs/02 §7.3). The cell that a chest
 /// takes in the creatures' way, a door's distances, the doors that the creatures choose and the
 /// model's place among the sprites go by it, as the client chains the object into its cell's
 /// list (`0x5FCCB0`) that the row walk draws (`0x62AE90`); the model and its shadow by the

@@ -54,11 +54,6 @@ pub struct Follower {
     /// hire of the scripts and a saved party's, by which it has an entry in the portraits'
     /// column; clear for the summoned, the Vampiress's arts' and the raised (#3102).
     listed: bool,
-    /// The count of its master's engine's teleports it has seen (`hero::Body::engine_puts`), none
-    /// before its first tick.
-    puts_seen: Option<u32>,
-    /// Whether its master's teleport carries it (`+0x2B8` bit 2), until it is put by him.
-    carried: bool,
 }
 
 /// A follower's doing as a save keeps it (#3767): whether it steps off from its master; its
@@ -101,8 +96,6 @@ impl Follower {
             stepping_off: false,
             escorted: false,
             listed: true,
-            puts_seen: None,
-            carried: false,
         }
     }
 }
@@ -425,8 +418,6 @@ fn hire(world: &mut World, entity: Entity, master: Entity, listed: bool) {
             stepping_off: false,
             escorted: false,
             listed,
-            puts_seen: None,
-            carried: false,
         },
         crate::ai::Woken,
     ));
@@ -963,8 +954,8 @@ pub(crate) fn view_zoom(cameras: &Query<&Projection, crate::iso::Eye>) -> f32 {
 }
 
 /// The first point behind a master at `master` of the heading `heading`, round about it at
-/// [`minds::put_near`]'s points at `radius` ([`minds::put_radius`]), where a follower or a horse
-/// may stand on the master's floor number `on` there, with the level of its own floor number `own` there, where the put moves it,
+/// [`minds::put_near`]'s points, where a follower or a horse may stand on the master's floor
+/// number `on` there, with the level of its own floor number `own` there, where the put moves it,
 /// and a way from it to the master (`0x4EBF20`, `sdk_ENGINE_TP`; docs/re/ai.md, "Followers"); a
 /// floor that the point's building lacks is the ground ([`Heights::on_floor`]). None where no
 /// point serves.
@@ -973,10 +964,10 @@ pub(crate) fn near_master(
     master: Vec3,
     heading: f32,
     (on, own): (usize, usize),
-    radius: f32,
+    zoom: f32,
     heights: &Heights,
 ) -> Option<(Vec3, crate::terrain::Level)> {
-    minds::put_near(spot(master), heading, radius).find_map(|to| {
+    minds::put_near(spot(master), heading, zoom).find_map(|to| {
         let cell = crate::paths::cell_of(to.x, to.y);
         let tested = heights.on_floor(cell, on);
         let level = heights.on_floor(cell, own);
@@ -1200,20 +1191,10 @@ fn keep(
         else {
             continue;
         };
-        // Its master's teleport carries it, fighting or casting, once he has landed
-        // (`sdk_ENGINE_TP`, `0x54D9D0`; docs/re/ai.md, "Followers", "The hero").
-        let puts = body.engine_puts();
-        if follower
-            .puts_seen
-            .replace(puts)
-            .is_some_and(|seen| seen != puts)
-        {
-            follower.carried = true;
-        }
-        if follower.carried && body.landing() {
+        // Its cast runs its course (the AI's state 6).
+        if casting {
             continue;
         }
-        let carried = std::mem::take(&mut follower.carried);
         let master = master_at.translation;
         let here = transform.translation;
         // The first point behind the master, round about it, where it may stand on the master's
@@ -1221,9 +1202,8 @@ fn keep(
         let level = body.level();
         let of = follower.master;
         let floors = (heights.floor_number(level), heights.floor_number(way.level));
-        let radius = minds::put_radius(zoom, carried.then(|| mind.size()));
         let put_near = |commands: &mut Commands| {
-            let put = near_master(master, heading(master_at), floors, radius, &heights);
+            let put = near_master(master, heading(master_at), floors, zoom, &heights);
             if let Some((at, level)) = put {
                 debug!("followers: {entity} is put near {} at {at:?}", of);
                 commands
@@ -1236,23 +1216,6 @@ fn keep(
             }
             put.is_some()
         };
-        // Carried, its home is the master's new place, and it is put near him, else on his place
-        // with his floor (`0x4EC21A`–`0x4EC234`).
-        if carried {
-            mind.home = spot(master);
-            if !put_near(&mut commands) {
-                debug!("followers: {entity} is put on {of}'s place");
-                commands
-                    .entity(entity)
-                    .remove::<Walk>()
-                    .insert((PutAt { at: master, level }, crate::npcs::JustPlaced));
-            }
-            continue;
-        }
-        // Its cast runs its course (the AI's state 6).
-        if casting {
-            continue;
-        }
         // Farther than 2,000 it leaves its fight to be put near the master that stands, no walk
         // of its (`0x545E0E`).
         if minds::pulled(spot(here), spot(master), body.moving().is_none()) {
@@ -2014,31 +1977,21 @@ mod tests {
         // A master upstairs puts a follower on the ground about him, off the house, his floor's
         // number naming the ground there.
         let upstairs = crate::iso::ground(5.5, 4.5);
-        let (at, level) = near_master(
-            upstairs,
-            0.0,
-            (2, 0),
-            minds::put_radius(1.0, None),
-            &heights,
-        )
-        .unwrap();
+        let (at, level) = near_master(upstairs, 0.0, (2, 0), 1.0, &heights).unwrap();
         assert_eq!(level, None);
         assert_eq!(heights.building_at(cell(at)), None);
         // A follower upstairs is put on the ground about a master outside.
         let outside = crate::iso::ground(5.5, 30.5);
-        let (at, level) =
-            near_master(outside, 0.0, (0, 1), minds::put_radius(1.0, None), &heights).unwrap();
+        let (at, level) = near_master(outside, 0.0, (0, 1), 1.0, &heights).unwrap();
         assert_eq!(level, None);
         assert!(heights.walkable_on(cell(at), None));
         // Near a master on floor 1, one on floor 1 too stands on it over the house's mass; one on
         // the ground passes that point, which its own floor refuses, for one it may stand on.
         let inside = crate::iso::ground(5.5, 5.5);
-        let (over, level) =
-            near_master(inside, 4.0, (1, 1), minds::put_radius(10.0, None), &heights).unwrap();
+        let (over, level) = near_master(inside, 4.0, (1, 1), 10.0, &heights).unwrap();
         assert_eq!(level, first);
         assert!(!heights.walkable_on(cell(over), None));
-        let (beside, level) =
-            near_master(inside, 4.0, (1, 0), minds::put_radius(10.0, None), &heights).unwrap();
+        let (beside, level) = near_master(inside, 4.0, (1, 0), 10.0, &heights).unwrap();
         assert_eq!(level, None);
         assert!(
             heights.walkable_on(cell(beside), None) && heights.walkable_on(cell(beside), first)
@@ -2211,64 +2164,6 @@ mod tests {
     }
 
     #[test]
-    fn the_heros_teleport_puts_its_followers_near_it_at_their_size_once_it_has_landed() {
-        // docs/re/ai.md, "Followers", "The hero" and "Put near the master" (`sdk_ENGINE_TP`,
-        // `0x54D9D0`, `0x4EBFD7`–`0x4EC001`, `0x4EC21A`–`0x4EC234`).
-        use bevy::ecs::system::RunSystemOnce;
-
-        let carried = |heights: Heights| {
-            let mut world = World::new();
-            world.insert_resource(Dice(Rng::of(1, 2, 3)));
-            world.insert_resource(heights);
-            world.init_resource::<Nearest>();
-            world.init_resource::<List>();
-            let start = crate::iso::ground(10.5, 10.5);
-            let hero = world
-                .spawn((Transform::from_translation(start), Body::standing()))
-                .id();
-            let at = crate::iso::ground(14.5, 10.5);
-            let mind = Mind::new(at, 0x2001, (false, false), None, [70.0, 180.0], (76, 2));
-            let size = mind.size();
-            let hired = world
-                .spawn((
-                    mind,
-                    Transform::from_translation(at),
-                    InTheWay::of(0, 0, None),
-                ))
-                .id();
-            hire(&mut world, hired, hero, true);
-            world.run_system_once(keep).unwrap();
-            world.flush();
-            assert!(world.get::<PutAt>(hired).is_none());
-            // Put far off, the hero carries it once it has landed.
-            let to = crate::iso::ground(100.5, 30.5);
-            let mut transform = *world.get::<Transform>(hero).unwrap();
-            world.get_mut::<Body>(hero).unwrap().put(
-                &mut transform,
-                to,
-                crate::hero::Arrival::On(Some(0)),
-            );
-            world.entity_mut(hero).insert(transform);
-            world.run_system_once(keep).unwrap();
-            world.flush();
-            assert!(world.get::<PutAt>(hired).is_none());
-            world.get_mut::<Body>(hero).unwrap().landed();
-            world.run_system_once(keep).unwrap();
-            world.flush();
-            assert_eq!(world.get::<Mind>(hired).unwrap().home, spot(to));
-            let put = world.get::<PutAt>(hired).unwrap().at;
-            (
-                (put - to).xz().length(),
-                f32::from(u16::try_from(size).unwrap()),
-            )
-        };
-        // On an open field at its own size from the hero, else on the hero's place.
-        let (off, size) = carried(crate::ai::tests::open_field());
-        assert!((off - size).abs() < 0.01, "{off} for {size}");
-        assert_eq!(carried(Heights::default()).0, 0.0);
-    }
-
-    #[test]
     fn a_follower_goes_to_its_master_at_its_last_steps_gait_and_at_a_run_before_its_first() {
         // docs/re/ai.md, "Followers", "Moving" (`0x4F6100`).
         use bevy::ecs::system::RunSystemOnce;
@@ -2380,8 +2275,6 @@ mod tests {
             stepping_off: false,
             escorted: false,
             listed: false,
-            puts_seen: None,
-            carried: false,
         };
         let mind = |flags| {
             Mind::new(
@@ -2433,8 +2326,6 @@ mod tests {
             stepping_off: false,
             escorted: false,
             listed: true,
-            puts_seen: None,
-            carried: false,
         };
         // Quest 59's companion, kept to rise; one of no `0x6B`; one of a creature's; a body put
         // back lying.
@@ -2579,8 +2470,6 @@ mod tests {
             stepping_off: false,
             escorted: false,
             listed: true,
-            puts_seen: None,
-            carried: false,
         };
         let dead = |world: &mut World, master, rises: bool| {
             let mut bleeding = crate::effects::Effects::default();
@@ -2652,8 +2541,6 @@ mod tests {
             stepping_off: false,
             escorted: false,
             listed: false,
-            puts_seen: None,
-            carried: false,
         };
         let mut rose = [false; 2];
         for seed in 0..32 {

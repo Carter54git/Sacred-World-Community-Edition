@@ -49,7 +49,6 @@ A file's line is changed by changing its header.
 ## `crates/opensacred-data`
 
 - `crates/opensacred-data/src/archive.rs`: The game's asset archives
-- `crates/opensacred-data/src/archive/web.rs`: Browser backend of the normal archive reader
 - `crates/opensacred-data/src/converted.rs`: The assets converted for a player
 - `crates/opensacred-data/src/heroes.rs`: The converted heroes
 - `crates/opensacred-data/src/lib.rs`: Open-format types shared by the converter and the game

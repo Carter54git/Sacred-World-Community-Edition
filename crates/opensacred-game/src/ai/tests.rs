@@ -2221,47 +2221,6 @@ fn a_walking_guard_far_from_the_hero_goes_dormant_its_walk_going_on() {
 }
 
 #[test]
-fn a_townsperson_of_a_dialogue_keeps_still_beyond_the_range() {
-    // docs/re/ai.md, "Range, dialogue and the far ones" (`0x4F0A6A`–`0x4F0A81`): it returns
-    // before the range's test and the dusk's put.
-    let after = |dialogue: bool| {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .insert_resource(Minds {
-                rng: crate::seed::dice(1),
-            })
-            .init_resource::<Crowd>()
-            .init_resource::<Nearest>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<Clock>()
-            .init_resource::<Daemon>()
-            .insert_resource(open_field())
-            .add_systems(Update, behave);
-        let here = at_cell(10.5, 10.5);
-        app.world_mut().spawn((
-            Transform::from_translation(here + Vec3::X * 2_000.0),
-            Body::standing(),
-        ));
-        let mut mind = Mind::new(here, 0x8, (false, true), None, [70.0, 180.0], (32, 7));
-        mind.active = true;
-        mind.dialogue = dialogue;
-        let townsperson = app
-            .world_mut()
-            .spawn((
-                mind,
-                Transform::from_translation(here),
-                InTheWay::of(0, 0, None),
-            ))
-            .id();
-        app.update();
-        let put = app.world().get::<PutAt>(townsperson).is_some();
-        (app.world().get::<Mind>(townsperson).unwrap().active, put)
-    };
-    assert_eq!(after(true), (true, false));
-    assert_eq!(after(false), (false, false));
-}
-
-#[test]
 fn a_held_creature_parts_not_from_its_crowded_cell() {
     // docs/re/ai.md, "A held creature": the hold stops the standing action (`0x5448CA`), whose
     // parting it is (`0x544890`).

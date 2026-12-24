@@ -116,7 +116,7 @@ impl Raw {
 pub struct Archive {
     path: PathBuf,
     /// The archive's file, open while the archive is: an entry is read at its offset, from any
-    /// thread at once, without opening the file anew, which took some 40 Вµs a read of the
+    /// thread at once, without opening the file anew, which took some 40 µs a read of the
     /// hundreds that a sector of the game makes, and did not get faster over threads (#1654).
     file: InputFile,
     entries: HashMap<String, Entry>,

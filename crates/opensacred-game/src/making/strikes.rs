@@ -336,8 +336,9 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         playing.act();
         return;
     };
-    // Face the same replacement target that receives this strike, for every class.
+    // The Dark Elf's turns him to a new target (`0x506CAF`).
     if chosen != playing.target
+        && making.art == opensacred_rules::casts::DARK_ELFS_ATTACKE
         && let Ok((_, at, ..)) = creatures.get(chosen)
     {
         let toward = (at.translation() - here).with_y(0.0);

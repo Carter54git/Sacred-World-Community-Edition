@@ -65,10 +65,8 @@ pub(crate) fn point_reached(
 /// original's handler of the order takes it (about `0x52FE40`, docs/re/arts.md, "The right
 /// button", #654), and with Ctrl held does nothing, the walk to himself that the original's then
 /// posts doing nothing (`0x52FE9D`, seen, #3434); a ready art that the launch test refuses stops
-/// him ([`stand_refused`]). With Ctrl held a leap, a special arrow or a class's bow art with a
-/// bow in hand is made on bare ground too, at its point, its launch test skipped
-/// ([`opensacred_rules::arts::launch_skipped`]). A press of the left button ends an order not yet
-/// under way. A held hero takes no press (`hero_held`).
+/// him ([`stand_refused`]). A press of the left button ends an order not yet under way. A held
+/// hero takes no press (`hero_held`).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments, its queries with their filters"
@@ -160,15 +158,6 @@ pub(crate) fn aim(
         });
         let launch = launch(&arts, art);
         let spell = art < 1000;
-        let ctrl = keys.pressed(crate::controls::Action::StrikeAtOnce);
-        // Ctrl held skips the launch test of a leap, a special arrow or a class's bow art with a
-        // bow in hand (`0x4FD462`).
-        let skips = ctrl
-            && opensacred_rules::arts::launch_skipped(
-                art,
-                arts.kind,
-                holding.map_or(0, |holding| holding.class),
-            );
         // The right button on the hero himself, picked, makes him the target (seen: the
         // Gladiator's 1015, of the launch type 2, made on himself so, and on himself by a click
         // on the ground too; refused on a hostile creature).
@@ -177,18 +166,15 @@ pub(crate) fn aim(
         // walk takes it (`0x617BF6` to `0x617C1D`; `pick`), else where the cursor's line meets
         // the hero's height (docs/re/arts.md, "The right button").
         let along = (at.translation().y - ray.origin.y) / ray.direction.y;
-        let landing = heights
+        let ground = heights
             .as_deref()
             .zip(buildings.as_deref())
             .and_then(|(heights, buildings)| {
                 crate::pick::pick(ray, heights, buildings, (at.translation().y, body.level()))
             })
-            ;
-        let ground = landing.as_ref().map_or(ray.origin + ray.direction.as_vec3() * along, |picked| picked.point);
-        let ground_jump = ctrl && arts::style(art) == Some(Style::Jump) && picked.is_none();
-        if ground_jump && landing.is_none() {
-            continue;
-        }
+            .map_or(ray.origin + ray.direction.as_vec3() * along, |picked| {
+                picked.point
+            });
         // Whether a creature alive is under the cursor, which an art of the launch type 2 that
         // is no friend's refuses.
         let over_creature =
@@ -197,7 +183,6 @@ pub(crate) fn aim(
         // point; none where the launch test makes him his own target, so that he keeps his
         // facing (`0x51D840`; docs/decisions/arts.md, "Self-made arts keep the maker's facing").
         let (target, place, point) = match (launch, on_hero, picked) {
-            _ if ground_jump => (hero, ground, Some(ground)),
             (Some(3), ..) => (hero, ground, Some(ground)),
             (Some(4), ..) => match dead {
                 Some((corpse, place)) => (corpse, place, Some(ground)),
@@ -262,12 +247,11 @@ pub(crate) fn aim(
             // pick of himself dropped (`0x51D840`, `0x61762A`; seen for the traps, the guns and
             // the spells, #4046).
             (Some(0), _, None) => (hero, ground, Some(ground)),
-            _ if skips => (hero, ground, Some(ground)),
+            // Not followed (#5441): Ctrl held makes a leap, a special arrow or a class's bow art
+            // with a bow in hand at the ground's point, its launch test skipped (`0x4FD462`).
             _ => continue,
         };
         let riding = crate::riding::riding_with(seat, holding);
-        // The class of what the hero holds, which the launch test asks (`0x546F80(0)`).
-        let class = holding.map_or(0, |holding| holding.class);
         // From the saddle an art that may not be made on horseback reaches the horse, whose
         // trample it starts where it may (`0x52FEEB`, `trample`).
         if let Some(bow) = riding
@@ -282,7 +266,7 @@ pub(crate) fn aim(
         // nothing played, nothing told (`arts::click`).
         let ready = arts.arts.get(art).is_none() || arts.arts.ready(art);
         let refusal = 'refusal: {
-            if !ready || skips || ground_jump {
+            if !ready {
                 break 'refusal None;
             }
             // The launch test's levels (`opensacred_rules::arts::launch_refused`, #3857): the
@@ -355,6 +339,7 @@ pub(crate) fn aim(
             }
             None
         };
+        let ctrl = keys.pressed(crate::controls::Action::StrikeAtOnce);
         match arts::click(ready, ctrl, || refusal.is_none()) {
             arts::Click::Nothing => {
                 info!("making: {art} is not ready: under Ctrl the hero does nothing");
@@ -384,7 +369,7 @@ pub(crate) fn aim(
                 match may_make(
                     &arts,
                     art,
-                    (effects, locks, (pack.as_deref(), class), riding),
+                    (effects, locks, pack.as_deref(), riding),
                     standing,
                 ) {
                     Ok(()) => {

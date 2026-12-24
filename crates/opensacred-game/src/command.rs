@@ -1974,14 +1974,13 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                         &Body,
                     ), With<Body>>();
                     let heights = world.get_resource::<Heights>();
-                    let (effects, riding, class, standing) = heroes
+                    let (effects, riding, standing) = heroes
                         .iter(world)
                         .next()
                         .map(|(effects, seat, holding, transform, body)| {
                             (
                                 effects.cloned(),
                                 crate::riding::riding_with(seat, holding),
-                                holding.map_or(0, |holding| holding.class),
                                 heights.map(|heights| {
                                     crate::making::standing(
                                         heights,
@@ -2018,7 +2017,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                             (
                                 effects.as_ref(),
                                 effects.as_ref(),
-                                (world.get_resource::<crate::pickup::Pack>(), class),
+                                world.get_resource::<crate::pickup::Pack>(),
                                 riding,
                             ),
                             standing,

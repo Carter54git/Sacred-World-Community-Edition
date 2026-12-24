@@ -1,4 +1,4 @@
-//! `scripts/<language>/global.res` (docs/02 В§8): the game's strings by the hash of their name.
+//! `scripts/<language>/global.res` (docs/02 §8): the game's strings by the hash of their name.
 //! `"SZ\0\0"`, then 23,123 records of 16 bytes `{u32 id, u32 offset, u32 flags, u32 length}`
 //! sorted by id, then the UTF-16LE strings without terminators, one after another. An offset
 //! counts from byte 4. Confirmed on every record by `tools/analysis/formats/global_res_dump.py`.
@@ -45,7 +45,7 @@ impl<'a> GlobalRes<'a> {
         let file = Reader::new(data);
         let mut r = file.clone();
         let magic: [u8; 4] = r.array("global.res magic")?;
-        if magic != MAGIC && u32::from_le_bytes(magic) != 23_128 {
+        if magic != MAGIC {
             return Err(file.error(ErrorKind::Signature { what: "global.res" }));
         }
         // The records end where the first string starts.
@@ -62,9 +62,6 @@ impl<'a> GlobalRes<'a> {
             ));
         }
         let count = first / RECORD_SIZE;
-        if magic != MAGIC && count != to_usize(u32::from_le_bytes(magic)) {
-            return Err(file.error(ErrorKind::Signature { what: "global.res" }));
-        }
         let mut records = r.take(first, "global.res records")?;
         let mut entries: Vec<Entry<'a>> = Vec::with_capacity(count);
         let mut previous: Option<u32> = None;
@@ -156,24 +153,12 @@ mod tests {
     }
 
     #[test]
-    fn russian_header_requires_its_record_count() {
-        let mut data = table(&[(1, "Акт I")]);
-        data[..4].copy_from_slice(&23_128_u32.to_le_bytes());
-        assert!(GlobalRes::parse(&data).is_err());
-        let records: Vec<_> = (1..=23_128).map(|id| (id, "Акт I")).collect();
-        let mut data = table(&records);
-        data[..4].copy_from_slice(&23_128_u32.to_le_bytes());
-        let text = GlobalRes::parse(&data).unwrap();
-        assert_eq!(text.get(23_128).unwrap().text().unwrap(), "Акт I");
-    }
-
-    #[test]
     fn reads_strings_by_id() {
-        let data = table(&[(49, "Seraphim"), (50, "Gladiator"), (60, " BrГјcke ")]);
+        let data = table(&[(49, "Seraphim"), (50, "Gladiator"), (60, " Brücke ")]);
         let res = GlobalRes::parse(&data).unwrap();
         assert_eq!(res.entries().len(), 3);
         assert_eq!(res.get(50).unwrap().text().unwrap(), "Gladiator");
-        assert_eq!(res.get(60).unwrap().text().unwrap(), " BrГјcke ");
+        assert_eq!(res.get(60).unwrap().text().unwrap(), " Brücke ");
         assert!(res.get(51).is_none());
     }
 
@@ -193,7 +178,7 @@ mod tests {
 
     #[test]
     fn the_hash_matches_the_game() {
-        // docs/02 В§8: `res:1` and `res:1024`; case does not matter.
+        // docs/02 §8: `res:1` and `res:1024`; case does not matter.
         assert_eq!(sacred_hash(b"1"), 49);
         assert_eq!(sacred_hash(b"1024"), 71_320_567);
         assert_eq!(sacred_hash(b"seraphim"), sacred_hash(b"SERAPHIM"));
