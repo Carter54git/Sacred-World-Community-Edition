@@ -28,6 +28,8 @@ use bevy::prelude::{
 };
 use opensacred_data::world::{Cell, SIDE, Sector};
 
+use crate::fixed_step::LoadTracked as _;
+
 use crate::blended::{self, Layer, Sorted};
 use crate::daynight::{self, Clock};
 use crate::files;
@@ -434,7 +436,7 @@ impl Liquids {
             .take(spec.frames)
             .map(|file| {
                 assets
-                    .load_builder()
+                    .load_tracked_builder()
                     .with_settings(|settings: &mut ImageLoaderSettings| {
                         settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                             address_mode_u: ImageAddressMode::Repeat,

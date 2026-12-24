@@ -90,6 +90,16 @@ impl Container {
     pub fn opens(&self) -> bool {
         !self.emptied
     }
+
+    /// The container's trigger name (`CreateObj`'s `0x29`), if any.
+    pub(crate) fn trigger(&self) -> Option<&str> {
+        self.trigger.as_deref()
+    }
+
+    /// The container's open (`open`) or close (`!open`) clip and its animation player entity.
+    pub(crate) fn clip(&self, open: bool) -> Option<(AnimationNodeIndex, Entity)> {
+        if open { self.clip } else { self.closing }.zip(self.player)
+    }
 }
 
 /// How near a container the hero opens it without a walk, in world units (`0x53A856`).
@@ -137,16 +147,18 @@ impl crate::doings::Saves for Opens {
     }
 }
 
-/// What a container of the type `kind` sounds as it opens, by `0x695800`'s choice: the chests'
-/// and the barrels' profile 605 (5200 to 5213 and 5220), the shrines' 609 (5214, 5215), the
-/// vase's 610 (5218), the book stand's 611 (5222), the graves' `GRAVE_OPEN01` or `02` (324, 325)
-/// at even odds by `heads`; none for another type.
-fn opening_sound(kind: u32, heads: bool) -> Option<sfx::Of> {
+/// What a container of the type `kind` sounds as it opens (`open`) or closes (`!open`), by
+/// `0x695800`'s choice: the chests' and the barrels' profile 605 (5200 to 5213 and 5220), the
+/// shrines' 609 (5214, 5215), the vase's 610 (5218), the book stand's 611 (5222), the graves'
+/// `GRAVE_OPEN01` or `02` (324, 325) at even odds by `heads` whatever the group; none for another
+/// type.
+pub(crate) fn sound(kind: u32, open: bool, heads: bool) -> Option<sfx::Of> {
+    let group = if open { sfx::OPEN } else { sfx::CLOSE };
     match kind {
-        5200..=5213 | 5220 => Some(sfx::Of::Profile(605, sfx::OPEN)),
-        5214 | 5215 => Some(sfx::Of::Profile(609, sfx::OPEN)),
-        5218 => Some(sfx::Of::Profile(610, sfx::OPEN)),
-        5222 => Some(sfx::Of::Profile(611, sfx::OPEN)),
+        5200..=5213 | 5220 => Some(sfx::Of::Profile(605, group)),
+        5214 | 5215 => Some(sfx::Of::Profile(609, group)),
+        5218 => Some(sfx::Of::Profile(610, group)),
+        5222 => Some(sfx::Of::Profile(611, group)),
         5216 | 5217 | 5219 | 5223..=5226 => Some(sfx::Of::Id(if heads { 324 } else { 325 })),
         _ => None,
     }
@@ -214,10 +226,11 @@ fn open(
     mut containers: Query<(&Object, &mut Container)>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     mut heroes: Query<(Entity, &Transform, &Body, &mut Opens)>,
-    (mut npcs, mut heights, crowd): (
+    (mut npcs, mut heights, crowd, passes): (
         ResMut<Npcs>,
         ResMut<Heights>,
         Option<Res<crate::crowd::Crowd>>,
+        hero::HeroPasses,
     ),
     (speed, mut stash): (
         Res<hero::GameSpeed>,
@@ -246,13 +259,13 @@ fn open(
             continue;
         }
         commands.entity(hero).remove::<Opens>();
-        // The hostile creatures on the line stop it (`0x53BEDC` with the container's id, #3360).
+        // The creatures on the line stop it per the hero's step rules (`0x53BEDC`).
         let level = body.level();
+        let pass = passes.of(hero);
         let walkable = |cell| {
-            heights.walkable_on(cell, level)
-                && crowd
-                    .as_deref()
-                    .is_none_or(|crowd| !crowd.stops(cell, level, hero, true))
+            heights
+                .straight_level(cell, level)
+                .is_some_and(|at| pass.passes(&heights, crowd.as_deref(), cell, at))
         };
         if !container.opens() || !opens_from(transform.translation, at.at, walkable) {
             continue;
@@ -269,7 +282,7 @@ fn open(
                 .set_speed(speed.0);
         }
         // No sound at the lowest sound quality (`0x695865`).
-        if let Some(sound) = opening_sound(container.kind, dice.0.below(2) == 0)
+        if let Some(sound) = sound(container.kind, true, dice.0.below(2) == 0)
             .filter(|_| !crate::settings::low_sound(settings.as_deref()))
         {
             sounds.write(sfx::Play {
@@ -381,11 +394,12 @@ type Making<'w> = (
     Option<Res<'w, Npcs>>,
 );
 
-/// What a container's fill takes of its opener: its experience, its pack, its arts, the class's
-/// runes given and the survival counter.
+/// What a container's fill takes of its opener: its experience, its pack, its town chest, its
+/// arts, the class's runes given and the survival counter.
 type Opener<'w> = (
     Res<'w, crate::fight::Experience>,
     Res<'w, crate::pickup::Pack>,
+    Option<Res<'w, crate::town_stash::Chest>>,
     Option<Res<'w, crate::arts::HeroArts>>,
     ResMut<'w, crate::rewards::RunesGiven>,
     Option<Res<'w, crate::drops::Survival>>,
@@ -398,6 +412,7 @@ type Around<'w, 's> = (
     Option<Res<'w, crate::game::Difficulty>>,
     Res<'w, Heights>,
     Option<Res<'w, crate::crowd::Crowd>>,
+    hero::HeroPasses<'w, 's>,
 );
 
 /// The hero as a container's fill reads it: its entity, its place, its base values, its body and
@@ -421,8 +436,8 @@ fn fill(
     In((opened, fills)): In<(Entity, Vec<Record>)>,
     mut commands: Commands,
     (tables, mut dice, assets, npcs): Making,
-    (experience, pack, arts, mut given, played): Opener,
-    (containers, difficulty, heights, crowd): Around,
+    (experience, pack, chest, arts, mut given, played): Opener,
+    (containers, difficulty, heights, crowd, passes): Around,
     heroes: Query<Hero>,
     lying: Query<&crate::drops::Lying>,
 ) {
@@ -446,7 +461,12 @@ fn fill(
     let level = experience.0.level;
     let difficulty = difficulty.map(|d| d.0).unwrap_or_default();
     let mut opener = crate::drops::hero(base, level);
-    crate::drops::carrying(&mut opener, &pack, arts.as_deref(), tables);
+    crate::drops::carrying(
+        &mut opener,
+        (&pack, chest.as_deref()),
+        arts.as_deref(),
+        tables,
+    );
     let icon_in_world = lying
         .iter()
         .any(|lying| (5101..=5106).contains(&lying.dropped.item))
@@ -508,7 +528,7 @@ fn fill(
                 // The point that `FillChest` asks for is two of its own values, which no test
                 // passes (`0x4A07D0`): the first free point about the hero.
                 let place = crate::paths::about_hero(
-                    (hero, hero_point, body.level()),
+                    (passes.of(hero), hero_point, body.level()),
                     (&heights, crowd.as_deref()),
                     false,
                 );
@@ -564,6 +584,8 @@ fn raise(
         hostile: None,
         immortal: false,
         roams: false,
+        heading: None,
+        items: Vec::new(),
     };
     commands.queue(move |world: &mut World| {
         match world.run_system_cached_with(crate::npcs::spawn_creatures, spawn) {
@@ -656,7 +678,10 @@ fn close_stash(
     mut containers: Query<&mut Container>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     (mut npcs, mut heights, speed): (ResMut<Npcs>, ResMut<Heights>, Res<hero::GameSpeed>),
-    mut sounds: MessageWriter<sfx::Play>,
+    (mut sounds, settings): (
+        MessageWriter<sfx::Play>,
+        Option<Res<crate::settings::Settings>>,
+    ),
 ) {
     let Some(stash) = opened.0.filter(|_| !shown.0) else {
         return;
@@ -674,11 +699,13 @@ fn close_stash(
             .play(&mut player, clip, Duration::ZERO)
             .set_speed(speed.0);
     }
-    sounds.write(sfx::Play {
-        sound: sfx::Of::Profile(605, sfx::CLOSE),
-        at: Some(stash),
-        rate: (0.45, sfx::Roll::Tenths),
-    });
+    if !crate::settings::low_sound(settings.as_deref()) {
+        sounds.write(sfx::Play {
+            sound: sfx::Of::Profile(605, sfx::CLOSE),
+            at: Some(stash),
+            rate: (0.45, sfx::Roll::Tenths),
+        });
+    }
     if let Some(trigger) = &container.trigger {
         crate::npcs::close_container_trigger(&mut npcs, &mut heights, trigger);
     }
@@ -763,17 +790,18 @@ mod tests {
 
     #[test]
     fn a_container_sounds_by_its_type() {
-        let profile = |kind| match opening_sound(kind, true) {
+        let profile = |kind, open| match sound(kind, open, true) {
             Some(sfx::Of::Profile(profile, group)) => Some((profile, group)),
             _ => None,
         };
-        assert_eq!(profile(5207), Some((605, sfx::OPEN)));
-        assert_eq!(profile(5214), Some((609, sfx::OPEN)));
-        assert_eq!(profile(5218), Some((610, sfx::OPEN)));
-        assert_eq!(profile(5222), Some((611, sfx::OPEN)));
-        assert!(matches!(opening_sound(5216, true), Some(sfx::Of::Id(324))));
-        assert!(matches!(opening_sound(5216, false), Some(sfx::Of::Id(325))));
-        assert!(opening_sound(5195, true).is_none());
+        assert_eq!(profile(5207, true), Some((605, sfx::OPEN)));
+        assert_eq!(profile(5207, false), Some((605, sfx::CLOSE)));
+        assert_eq!(profile(5214, true), Some((609, sfx::OPEN)));
+        assert_eq!(profile(5218, true), Some((610, sfx::OPEN)));
+        assert_eq!(profile(5222, true), Some((611, sfx::OPEN)));
+        assert!(matches!(sound(5216, true, true), Some(sfx::Of::Id(324))));
+        assert!(matches!(sound(5216, false, false), Some(sfx::Of::Id(325))));
+        assert!(sound(5195, true, true).is_none());
     }
 
     #[test]
@@ -784,5 +812,163 @@ mod tests {
         assert!(!container(5201, true).opens());
         assert!(container(STASH, false).opens());
         assert!(!container(STASH, true).opens());
+    }
+
+    #[test]
+    fn containers_open_applies_unseen_riding_trampling_and_wading_rules() {
+        use bevy::ecs::system::RunSystemOnce;
+        #[derive(Clone, Copy)]
+        enum Setup {
+            FootHostile,
+            UnseenHostile,
+            RidingPeaceful,
+            TramplingPeaceful,
+            FootWater,
+            DaemonWadingWater,
+        }
+        let opens_chest = |setup: Setup| {
+            let mut world = World::new();
+            world.insert_resource(Npcs::bare(&[]));
+            world.insert_resource(hero::GameSpeed(1.0));
+            world.init_resource::<crate::town_stash::Opened>();
+            world.init_resource::<Shown>();
+            world.insert_resource(crate::drops::Dice(opensacred_rules::spawning::Rng::of(
+                0, 0, 0,
+            )));
+            world.init_resource::<Messages<sfx::Play>>();
+            let mut hero_res = hero::Hero::new(String::new(), Default::default(), Vec3::ZERO);
+            hero_res.creature = match setup {
+                Setup::DaemonWadingWater => 9,
+                _ => 3,
+            };
+            world.insert_resource(hero_res);
+
+            let mut row = [0x40_u8; 8];
+            if matches!(setup, Setup::FootWater | Setup::DaemonWadingWater) {
+                // Wadable low nibble 2 (`WATERA` 0x92, heights 0 < 2).
+                row[2] = 0x92;
+                row[3] = 0x92;
+            }
+            let mut heights = Heights::row(&row);
+            // Close row 1 along the line so `ways::straight` cannot bypass a single isolated cell
+            // (`y = -1` is unloaded).
+            for x in 1..=5 {
+                heights.occupy((x, 1), None);
+            }
+            world.insert_resource(heights);
+
+            let hero_pos = crate::iso::ground(1.5, 0.5);
+            let chest_pos = crate::iso::ground(4.5, 0.5);
+            let chest = world
+                .spawn((
+                    Object {
+                        at: chest_pos,
+                        level: None,
+                    },
+                    Container::new(5201, Handle::default(), (None, None), 0, false),
+                ))
+                .id();
+            let hero = world
+                .spawn((
+                    Transform::from_translation(hero_pos),
+                    Body::standing(),
+                    Opens(chest, true, 0),
+                ))
+                .id();
+            let mut crowd = crate::crowd::Crowd::default();
+            crowd.add((1, 0), hero, crate::crowd::InTheWay::of(0, 0, None));
+            match setup {
+                Setup::FootHostile | Setup::UnseenHostile => {
+                    let foe = world.spawn_empty().id();
+                    crowd.add(
+                        (3, 0),
+                        foe,
+                        crate::crowd::InTheWay::of(0, crate::crowd::flags_word([0x12]), None),
+                    );
+                    if matches!(setup, Setup::UnseenHostile) {
+                        world.entity_mut(hero).insert(crate::spells::Unseen {
+                            after: 0.0,
+                            left: 10.0,
+                        });
+                    }
+                }
+                Setup::RidingPeaceful | Setup::TramplingPeaceful => {
+                    let npc = world.spawn_empty().id();
+                    crowd.add((3, 0), npc, crate::crowd::InTheWay::of(0, 0, None));
+                    let mut horse = world.spawn_empty();
+                    if matches!(setup, Setup::TramplingPeaceful) {
+                        horse.insert(crate::trample::Trampling::for_test());
+                    }
+                    let horse = horse.id();
+                    world.entity_mut(hero).insert(crate::riding::Seat::Riding {
+                        horse,
+                        speeds: [200.0, 300.0],
+                        offset: Vec3::ZERO,
+                    });
+                }
+                Setup::DaemonWadingWater => {
+                    let mut effects = crate::effects::Effects::default();
+                    effects.add(
+                        opensacred_rules::fight::Effect {
+                            art: u32::from(opensacred_rules::arts::FORM),
+                            ..opensacred_rules::fight::Effect::new(50, 0.0)
+                        },
+                        30.0,
+                    );
+                    world.entity_mut(hero).insert(effects);
+                }
+                Setup::FootWater => {}
+            }
+            world.insert_resource(crowd);
+            world.run_system_once(open).unwrap();
+            world.get::<Container>(chest).unwrap().emptied
+        };
+        assert!(!opens_chest(Setup::FootHostile));
+        assert!(opens_chest(Setup::UnseenHostile));
+        assert!(!opens_chest(Setup::RidingPeaceful));
+        assert!(opens_chest(Setup::TramplingPeaceful));
+        assert!(!opens_chest(Setup::FootWater));
+        assert!(opens_chest(Setup::DaemonWadingWater));
+    }
+
+    #[test]
+    fn closing_town_stash_at_low_sound_quality_clicks_without_profile_605() {
+        let run = |sound_quality: u8| {
+            let mut app = App::new();
+            let stash = app
+                .world_mut()
+                .spawn(Container::new(
+                    5209,
+                    Handle::default(),
+                    (None, None),
+                    0,
+                    true,
+                ))
+                .id();
+            let mut settings = crate::settings::Settings::default();
+            settings.sound.quality = sound_quality;
+            app.insert_resource(Shown(false))
+                .insert_resource(crate::town_stash::Opened(Some(stash)))
+                .insert_resource(Npcs::bare(&[]))
+                .init_resource::<Heights>()
+                .init_resource::<hero::GameSpeed>()
+                .insert_resource(settings)
+                .add_message::<sfx::Play>()
+                .add_systems(Update, close_stash);
+            app.update();
+            app.world_mut()
+                .resource_mut::<bevy::prelude::Messages<sfx::Play>>()
+                .drain()
+                .map(|play| play.sound)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(0), [sfx::Of::Id(crate::inventory::CLICK)]);
+        assert_eq!(
+            run(1),
+            [
+                sfx::Of::Id(crate::inventory::CLICK),
+                sfx::Of::Profile(605, sfx::CLOSE),
+            ]
+        );
     }
 }

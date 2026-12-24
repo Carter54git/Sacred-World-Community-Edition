@@ -54,6 +54,11 @@ pub struct Follower {
     /// hire of the scripts and a saved party's, by which it has an entry in the portraits'
     /// column; clear for the summoned, the Vampiress's arts' and the raised (#3102).
     listed: bool,
+    /// The count of its master's engine's teleports it has seen (`hero::Body::engine_puts`), none
+    /// before its first tick.
+    puts_seen: Option<u32>,
+    /// Whether its master's teleport carries it (`+0x2B8` bit 2), until it is put by him.
+    carried: bool,
 }
 
 /// A follower's doing as a save keeps it (#3767): whether it steps off from its master; its
@@ -96,6 +101,8 @@ impl Follower {
             stepping_off: false,
             escorted: false,
             listed: true,
+            puts_seen: None,
+            carried: false,
         }
     }
 }
@@ -106,6 +113,15 @@ impl Follower {
 /// again stays. The portraits' column shows its listed ones in that order (`bar`).
 #[derive(Resource, Default, Debug)]
 pub(crate) struct List(pub(crate) Vec<Entity>);
+
+/// The sort key of `entity` in `list` ([`List`]), placing unlisted followers after listed ones by
+/// their entity index (`0x50E6C0`; docs/re/arts.md, "The Vampiress's").
+pub(crate) fn order(list: Option<&List>, entity: Entity) -> (usize, u32) {
+    let at = list
+        .and_then(|list| list.0.iter().position(|&listed| listed == entity))
+        .unwrap_or(usize::MAX);
+    (at, entity.index_u32())
+}
 
 /// Keeps the list `list` in step with the followers `theirs`: each that left gives its place to
 /// the list's last, in the list's order, and the newcomers come after by their entities' indices.
@@ -201,6 +217,14 @@ pub struct Summoning {
     creature: u32,
     level: u32,
     left: f32,
+}
+
+#[cfg(test)]
+impl Summoning {
+    /// Its master, the creature it makes and that creature's level, for the other modules' tests.
+    pub(crate) fn makes(&self) -> (Entity, u32, u32) {
+        (self.master, self.creature, self.level)
+    }
 }
 
 impl bevy::ecs::entity::MapEntities for Summoning {
@@ -355,6 +379,8 @@ fn hire_summoned(world: &mut World, summoning: Summoning, at: Vec3) {
         hostile: Some(false),
         immortal: false,
         roams: true,
+        heading: None,
+        items: Vec::new(),
     };
     let made = match world.run_system_cached_with(crate::npcs::spawn_creatures, request) {
         Ok(Ok(made)) => made,
@@ -374,10 +400,10 @@ fn hire_summoned(world: &mut World, summoning: Summoning, at: Vec3) {
     }
 }
 
-/// A summoned follower's flags word takes bit 0 after its hiring (`0x5B4216`; seen in the
-/// original, #1013: the Vampiress's wolf of the flags `0x101`), so that it stops its master's
-/// steps as a hostile creature does (`0x4F7E10`, docs/re/movement.md, "The objects in the
-/// way"); the hero's hostiles are taken by their sides (`crowd::look`), which it is not of.
+/// A summoned follower's flags word takes bit 0 after its hiring (`0x5B4216`; docs/re/movement.md,
+/// "The objects in the way"); `Crowd::stops` still spares the hero's own followers (`+0x39C`
+/// pointing to the stepper). The hero's hostiles are taken by their sides (`crowd::look`), which
+/// it is not of.
 fn summoned(world: &mut World, entity: Entity) {
     let Ok(mut creature) = world.get_entity_mut(entity) else {
         return;
@@ -396,8 +422,6 @@ fn summoned(world: &mut World, entity: Entity) {
 /// side 3 where it was the animals' or hostile to its master, out of the hero's hostiles; with an
 /// entry in the portraits' column where `listed` (the hire's third argument, #3102).
 fn hire(world: &mut World, entity: Entity, master: Entity, listed: bool) {
-    // Not followed (#5557): `sdk_HIRE` keeps the worn items of 19 slots as kind-100 records of
-    // `+0xB0` bit 8, put back on at a dismissal or a letting go.
     let Ok(mut creature) = world.get_entity_mut(entity) else {
         return;
     };
@@ -406,18 +430,21 @@ fn hire(world: &mut World, entity: Entity, master: Entity, listed: bool) {
         if mind.side == 6 || mind.hostile() {
             mind.side = HIRED_SIDE;
         }
+        mind.wake();
     }
     if let Some(mut way) = creature.get_mut::<InTheWay>() {
         way.stands.hostile = false;
     }
-    // Woken as it is hired, its sight running where it sees the hero (`sdk_HIRE`, `0x54CFD6`,
-    // #3149).
+    // Woken as it is hired, its sight running where it sees the hero (`sdk_HIRE`: `0x54D0BB` for
+    // a hero's hire, `0x54CFD6` for a creature's; #3149).
     creature.insert((
         Follower {
             master,
             stepping_off: false,
             escorted: false,
             listed,
+            puts_seen: None,
+            carried: false,
         },
         crate::ai::Woken,
     ));
@@ -438,6 +465,31 @@ pub(crate) fn rehire(
     }
 }
 
+/// Makes `entity` an escort by `CreateNPC`'s event `0x10B` (`0x530415`; docs/re/ai.md, "The
+/// scripts' hired followers"): sets its master, ORs the flag 4 into its own word without masking
+/// other bits, wakes it, and lists it as kept; its side and level stay as they were.
+fn escort_event(world: &mut World, entity: Entity, master: Entity) {
+    let Ok(mut creature) = world.get_entity_mut(entity) else {
+        return;
+    };
+    if let Some(mut mind) = creature.get_mut::<Mind>() {
+        mind.flags |= minds::ESCORTED;
+        mind.wake();
+    }
+    creature.insert((
+        Follower {
+            master,
+            stepping_off: false,
+            escorted: true,
+            listed: true,
+            puts_seen: None,
+            carried: false,
+        },
+        crate::ai::Woken,
+    ));
+    info!("followers: {master} escorts {entity}");
+}
+
 /// Makes the hired `entity` an escort, a follower of the flag 4 in place of the follower's flag
 /// (`minds::escorted_flags`, `0x462A99`–`0x462AAC`).
 fn escort(world: &mut World, entity: Entity) {
@@ -450,12 +502,14 @@ fn escort(world: &mut World, entity: Entity) {
 }
 
 /// Lets the follower `entity` go, out of its master's list already (the event `0x10B`'s handler
-/// without a master; docs/re/ai.md, "Letting go"): its flags word's bits 4 and `0x100` cleared,
+/// without a master; docs/re/ai.md, "Letting go"): the items the hero gave it thrown down and its
+/// own put back on (`crate::mercenaries::let_go`), its flags word's bits 4 and `0x100` cleared,
 /// its side and home kept. One that a script keeps to rise ([`RisesAgain`], `+0x2B7` bit 8)
 /// rises where it stands, dead or alive, its health full, its bleeding, poison and knock-out
 /// ended and out of its fight (`0x53E460(0)`); any other alive stops where it stands, its walk,
 /// strike and cast ended (`0x54E6D0(1, 0)`), and a dead one lies on.
 fn let_go(world: &mut World, entity: Entity) {
+    crate::mercenaries::let_go(world, entity);
     let Ok(mut creature) = world.get_entity_mut(entity) else {
         return;
     };
@@ -530,15 +584,19 @@ fn take_hires(world: &mut World) {
                 if let Some(mut streamer) = world.get_resource_mut::<crate::sectors::Streamer>() {
                     streamer.disown(entity);
                 }
-                hire(world, entity, hero, true);
-                if hire_of == Hire::Escorts {
-                    escort(world, entity);
-                }
-                if hire_of == Hire::Fights || by_state {
-                    let level = world
-                        .get_resource::<crate::fight::Experience>()
-                        .map_or(1, |experience| experience.level);
-                    crate::npcs::level_follower(world, entity, level, true);
+                if hire_of == Hire::Escorts && !by_state {
+                    escort_event(world, entity, hero);
+                } else {
+                    hire(world, entity, hero, true);
+                    if hire_of == Hire::Escorts {
+                        escort(world, entity);
+                    }
+                    if world.contains_resource::<crate::npcs::Npcs>() {
+                        let level = world
+                            .get_resource::<crate::fight::Experience>()
+                            .map_or(1, |experience| experience.level);
+                        crate::npcs::level_follower(world, entity, level, true);
+                    }
                 }
             }
             (_, None) => {}
@@ -566,8 +624,9 @@ fn call_bat(world: &mut World, master: Entity, (bat, most): (u32, u32)) {
         .filter(|(_, follower, mind, _)| follower.master == master && mind.creature == bat)
         .map(|(entity, ..)| entity)
         .collect();
-    // Her list's order, the oldest first (**hypothesis**: the entities' order is the hires').
-    theirs.sort();
+    // Her list's order, the oldest first (`0x50E6C0`; docs/re/arts.md, "The Vampiress's").
+    let list = world.get_resource::<List>();
+    theirs.sort_unstable_by_key(|&entity| order(list, entity));
     let gone = (theirs.len() + 1).saturating_sub(usize::try_from(most).unwrap_or(1));
     for &entity in theirs.iter().take(gone) {
         info!("followers: {entity} goes for {master}'s new bat");
@@ -588,7 +647,8 @@ fn call_bat(world: &mut World, master: Entity, (bat, most): (u32, u32)) {
         .map_or(1, |experience| experience.level);
     let middle = world.get_resource::<crate::npcs::Npcs>().and_then(|npcs| {
         let (x, y) = (u32::try_from(cell.0).ok()?, u32::try_from(cell.1).ok()?);
-        npcs.middle((x, y))
+        let (lo, hi) = npcs.level_range((x, y))?;
+        Some(opensacred_rules::arts::hire_middle(lo, hi))
     });
     let Some(heights) = world.get_resource::<Heights>() else {
         return;
@@ -610,6 +670,8 @@ fn call_bat(world: &mut World, master: Entity, (bat, most): (u32, u32)) {
         hostile: Some(false),
         immortal: false,
         roams: true,
+        heading: None,
+        items: Vec::new(),
     };
     let made = match world.run_system_cached_with(crate::npcs::spawn_creatures, request) {
         Ok(Ok(made)) => made,
@@ -637,16 +699,22 @@ fn call_bat(world: &mut World, master: Entity, (bat, most): (u32, u32)) {
             continue;
         };
         if let Some(mut mind) = called.get_mut::<Mind>() {
-            mind.flags |= opensacred_rules::arts::BATS_FLAGS;
-            // Its art's mark: the blood bat feeds her, the distracting bat swoops, the guarding
-            // bat guards her (`0x511FB4`, `0x5116A0`, `0x51092F`; #3589, #4103).
-            mind.bat_marked(opensacred_rules::arts::bat_mark(bat));
+            mark_bat(&mut mind, bat);
         }
         if let Some(mut way) = called.get_mut::<InTheWay>() {
             way.stands.stops = false;
         }
         info!("followers: a bat {bat} of level {level}, {entity}, for {master}");
     }
+}
+
+/// Gives a called bat `mind` of type `bat` its flags, unconditional side 3, and its art's mark:
+/// the blood bat feeds her, the distracting bat swoops, the guarding bat guards her (`0x511FB4`,
+/// `0x5116A0`, `0x51092F`; docs/re/arts.md, "The Vampiress's", the bats).
+fn mark_bat(mind: &mut Mind, bat: u32) {
+    mind.flags |= opensacred_rules::arts::BATS_FLAGS;
+    mind.side = HIRED_SIDE;
+    mind.bat_marked(opensacred_rules::arts::bat_mark(bat));
 }
 
 /// The flags word's bit of a raised dead creature (`+0x1F4` bit `0x2000000`, `0x511088`), by
@@ -780,6 +848,8 @@ fn raise_dead(world: &mut World, master: Entity, corpse: Entity, level: u32, sec
         hostile: Some(false),
         immortal: false,
         roams: true,
+        heading: None,
+        items: Vec::new(),
     };
     let made = match world.run_system_cached_with(crate::npcs::spawn_creatures, request) {
         Ok(Ok(made)) => made,
@@ -801,6 +871,7 @@ fn raise_dead(world: &mut World, master: Entity, corpse: Entity, level: u32, sec
         };
         if let Some(mut mind) = raised.get_mut::<Mind>() {
             mind.flags |= RAISED;
+            mind.side = HIRED_SIDE;
         }
         if let Some(seconds) = seconds {
             let mut effects = crate::effects::Effects::default();
@@ -833,13 +904,16 @@ fn stand_up(
         .entity_mut(corpse)
         .remove::<(Dies, crate::npcs::Corpse, Stashed)>()
         .insert((mind, stashed.way));
-    crate::npcs::raised_level(world, corpse, level.clamp(1, MOST_LEVEL));
+    if world.contains_resource::<crate::npcs::Npcs>() {
+        crate::npcs::raised_level(world, corpse, level.clamp(1, MOST_LEVEL));
+    }
     hire(world, corpse, master, false);
     let Ok(mut raised) = world.get_entity_mut(corpse) else {
         return;
     };
     if let Some(mut mind) = raised.get_mut::<Mind>() {
         mind.flags |= RAISED;
+        mind.side = HIRED_SIDE;
     }
     if let Some(seconds) = seconds {
         let lifetime = opensacred_rules::fight::Effect::new(crate::effects::LIFETIME, 0.0);
@@ -864,7 +938,7 @@ pub fn spiders(commands: &mut Commands, target: Entity, count: u32, level: u32) 
 
 /// Makes the spider arrow's spiders ([`spiders`]).
 fn make_spiders(world: &mut World, target: Entity, count: u32, level: u32) {
-    use opensacred_rules::arts::{SPIDER, SPIDERS_FLAGS, SPIDERS_LIVE, SPIDERS_SIDE};
+    use opensacred_rules::arts::{SPIDER, SPIDERS_LIVE, SPIDERS_SIDE, spiders_word};
     let (Some(at), Some(way)) = (
         world.get::<Transform>(target).map(|at| at.translation),
         world.get::<InTheWay>(target).map(|way| way.level),
@@ -897,6 +971,8 @@ fn make_spiders(world: &mut World, target: Entity, count: u32, level: u32) {
         hostile: Some(false),
         immortal: false,
         roams: true,
+        heading: None,
+        items: Vec::new(),
     };
     let made = match world.run_system_cached_with(crate::npcs::spawn_creatures, request) {
         Ok(Ok(made)) => made,
@@ -918,7 +994,7 @@ fn make_spiders(world: &mut World, target: Entity, count: u32, level: u32) {
             continue;
         };
         if let Some(mut mind) = spider.get_mut::<Mind>() {
-            mind.flags = SPIDERS_FLAGS;
+            mind.flags = spiders_word(mind.flags);
             mind.side = SPIDERS_SIDE;
             mind.send_at(target);
         }
@@ -954,8 +1030,8 @@ pub(crate) fn view_zoom(cameras: &Query<&Projection, crate::iso::Eye>) -> f32 {
 }
 
 /// The first point behind a master at `master` of the heading `heading`, round about it at
-/// [`minds::put_near`]'s points, where a follower or a horse may stand on the master's floor
-/// number `on` there, with the level of its own floor number `own` there, where the put moves it,
+/// [`minds::put_near`]'s points at `radius` ([`minds::put_radius`]), where a follower or a horse
+/// may stand on the master's floor number `on` there, with the level of its own floor number `own` there, where the put moves it,
 /// and a way from it to the master (`0x4EBF20`, `sdk_ENGINE_TP`; docs/re/ai.md, "Followers"); a
 /// floor that the point's building lacks is the ground ([`Heights::on_floor`]). None where no
 /// point serves.
@@ -964,10 +1040,10 @@ pub(crate) fn near_master(
     master: Vec3,
     heading: f32,
     (on, own): (usize, usize),
-    zoom: f32,
+    radius: f32,
     heights: &Heights,
 ) -> Option<(Vec3, crate::terrain::Level)> {
-    minds::put_near(spot(master), heading, zoom).find_map(|to| {
+    minds::put_near(spot(master), heading, radius).find_map(|to| {
         let cell = crate::paths::cell_of(to.x, to.y);
         let tested = heights.on_floor(cell, on);
         let level = heights.on_floor(cell, own);
@@ -1008,7 +1084,7 @@ struct Alerted {
 }
 
 /// What the alerts of the creatures `comers` that come at the masters (each with where it stands
-/// and whether at range, [`minds::defends`]) do to the followers `listed`, in their masters'
+/// and whether from afar, [`minds::defends`]) do to the followers `listed`, in their masters'
 /// lists' order (`0x4E0010`; docs/re/ai.md, "Followers", "Its foes", "Its flight"): each walks its
 /// master's list, which
 /// - a follower that fights the comer already ends;
@@ -1037,8 +1113,8 @@ fn alerts(
         let Some(at) = master_at(master) else {
             continue;
         };
-        for &(comer, comer_at, ranged) in comers {
-            if !minds::defends(spot(at), spot(comer_at), ranged) {
+        for &(comer, comer_at, afar) in comers {
+            if !minds::defends(spot(at), spot(comer_at), afar) {
                 continue;
             }
             for one in listed.iter().filter(|one| one.master == master) {
@@ -1145,11 +1221,14 @@ fn keep(
     >,
 ) {
     let zoom = view_zoom(&cameras);
-    // The creatures that fight the hero, which come at it.
+    // The creatures that fight the hero, which come at it, and whether each alerts from afar.
     let attackers: Vec<(Entity, Vec3, bool)> = others
         .iter()
         .filter(|(_, _, mind)| mind.hostile() && mind.fighting() && mind.foe().is_none())
-        .map(|(entity, at, mind)| (entity, at.translation(), mind.ranged))
+        .map(|(entity, at, mind)| {
+            let afar = minds::alerts_from_afar(mind.ranged, mind.mark(), mind.spell);
+            (entity, at.translation(), afar)
+        })
         .collect();
     // The alerts of the creatures that come at the masters, each walking its master's list in
     // its order, the hero's followers' list's (`0x4E0010`).
@@ -1191,10 +1270,20 @@ fn keep(
         else {
             continue;
         };
-        // Its cast runs its course (the AI's state 6).
-        if casting {
+        // Its master's teleport carries it, fighting or casting, once he has landed
+        // (`sdk_ENGINE_TP`, `0x54D9D0`; docs/re/ai.md, "Followers", "The hero").
+        let puts = body.engine_puts();
+        if follower
+            .puts_seen
+            .replace(puts)
+            .is_some_and(|seen| seen != puts)
+        {
+            follower.carried = true;
+        }
+        if follower.carried && body.landing() {
             continue;
         }
+        let carried = std::mem::take(&mut follower.carried);
         let master = master_at.translation;
         let here = transform.translation;
         // The first point behind the master, round about it, where it may stand on the master's
@@ -1202,8 +1291,9 @@ fn keep(
         let level = body.level();
         let of = follower.master;
         let floors = (heights.floor_number(level), heights.floor_number(way.level));
+        let radius = minds::put_radius(zoom, carried.then(|| mind.size()));
         let put_near = |commands: &mut Commands| {
-            let put = near_master(master, heading(master_at), floors, zoom, &heights);
+            let put = near_master(master, heading(master_at), floors, radius, &heights);
             if let Some((at, level)) = put {
                 debug!("followers: {entity} is put near {} at {at:?}", of);
                 commands
@@ -1216,6 +1306,23 @@ fn keep(
             }
             put.is_some()
         };
+        // Carried, its home is the master's new place, and it is put near him, else on his place
+        // with his floor (`0x4EC21A`–`0x4EC234`).
+        if carried {
+            mind.home = spot(master);
+            if !put_near(&mut commands) {
+                debug!("followers: {entity} is put on {of}'s place");
+                commands
+                    .entity(entity)
+                    .remove::<Walk>()
+                    .insert((PutAt { at: master, level }, crate::npcs::JustPlaced));
+            }
+            continue;
+        }
+        // Its cast runs its course (the AI's state 6).
+        if casting {
+            continue;
+        }
         // Farther than 2,000 it leaves its fight to be put near the master that stands, no walk
         // of its (`0x545E0E`).
         if minds::pulled(spot(here), spot(master), body.moving().is_none()) {
@@ -1288,28 +1395,38 @@ fn keep(
             continue;
         }
         // At the master's gait, its last step's as it stands, and a run before its first
-        // (`0x4F6100`).
+        // (`0x4F6100`). Its walk stops within `minds::ARRIVES` (170) of its master on the
+        // master's floor (`+0x160 == +0x24`, `0x4F4770`, `0x5987E8`).
         let runs = body.gait() != Some(Gait::Walk);
-        let to_master = |within: f32| {
+        let master_entity = follower.master;
+        let master_level = body.level();
+        let same_floor = way.level == master_level;
+        let to_master = || {
             let walk = if runs {
                 Walk::run(master, way.level, mind.run)
             } else {
                 Walk::to(master, way.level, mind.speed)
             };
-            walk.within(within)
+            walk.onto(master_level)
+                .within(minds::ARRIVES)
+                .tracking(master_entity)
         };
         let nearest_hostile = (!nearest.hostiles.is_empty()).then_some(nearest.distance);
         if walk.is_some() {
             // One of the flag 4 heads again but while a hostile is near the hero (`0x4F4F10`).
             let reaims = !follower.escorted || minds::escort_reaimed(nearest_hostile);
-            match minds::on_the_way(spot(here), spot(master), follower.stepping_off, reaims) {
+            match minds::on_the_way(
+                spot(here),
+                spot(master),
+                same_floor,
+                follower.stepping_off,
+                reaims,
+            ) {
                 Some(OnTheWay::PutNear) => {
                     put_near(&mut commands);
                 }
                 Some(OnTheWay::HeadsAgain) => {
-                    commands
-                        .entity(entity)
-                        .insert(to_master(minds::FOLLOWER_STOPS));
+                    commands.entity(entity).insert(to_master());
                 }
                 Some(OnTheWay::Stops) => {
                     commands.entity(entity).remove::<Walk>();
@@ -1359,6 +1476,11 @@ fn keep(
         }
         let flees = minds::escort_flees(spot(here), spot(master), danger);
         match keeps {
+            // A child escort of the flag 4 goes dormant farther than 1,500 instead of being put
+            // near the hero (`0x4EF3BC`–`0x4EF448`; docs/re/ai.md, "The scripts' hired followers").
+            Keeps::PutNear if follower.escorted && mind.is_child() => {
+                mind.partner_far((master - here).xz().length(), &mut dice.0);
+            }
             Keeps::PutNear => {
                 put_near(&mut commands);
             }
@@ -1368,9 +1490,7 @@ fn keep(
                     "followers: {entity} walks to {} from {d:.0}",
                     follower.master
                 );
-                commands
-                    .entity(entity)
-                    .insert(to_master(minds::FOLLOWER_STOPS));
+                commands.entity(entity).insert(to_master());
             }
             Keeps::Stands => {}
             // The bats never step off.
@@ -1388,14 +1508,29 @@ fn keep(
                     }
                 };
                 let on_floor = floor.map_or(0, |(_, floor)| floor);
+                let radius = opensacred_rules::ways::radius(mind.creature);
                 let reaches = |&(to, on): &(minds::Spot, u8)| {
-                    crate::ai::way_onto(here, way.level, (to, Some(onto(on))), &heights)
+                    crate::ai::way_onto_wide(
+                        here,
+                        way.level,
+                        (to, Some(onto(on))),
+                        radius,
+                        &heights,
+                    )
                 };
-                // One of the flag 4 tries its ten points 220 off at random, and where it reaches
-                // none stands, or flees in danger, its flight's order left (`0x4FCC80`).
+                // One of the flag 4 tries its ten points 220 off at random, testing each by the
+                // straight way on its own floor (`0x4EF613`, `0x4FCC80` with own id and flag 0),
+                // and where it reaches none stands, or flees in danger, its flight's order left.
+                let straight = |&(to, _): &(minds::Spot, u8)| {
+                    crate::paths::straight(here.xz(), Vec2::new(to.x, to.y), |cell| {
+                        heights
+                            .line_level(cell, usize::from(on_floor))
+                            .is_some_and(|at| heights.walkable_on(cell, at))
+                    })
+                };
                 let (to, on) = if follower.escorted {
                     let points = minds::escort_stepping_off(spot(master), on_floor, &mut dice.0);
-                    match points.iter().copied().find(reaches) {
+                    match points.iter().copied().find(straight) {
                         Some(point) => point,
                         None => {
                             if flees {
@@ -1429,7 +1564,9 @@ fn keep(
                 } else {
                     Walk::to(to, way.level, mind.speed)
                 };
-                commands.entity(entity).insert(walk.onto(onto(on)));
+                commands
+                    .entity(entity)
+                    .insert(walk.onto(onto(on)).stepping_off());
             }
         }
     }
@@ -1462,13 +1599,13 @@ fn paces(
         let time = effects.map_or(1.0, |effects| {
             opensacred_rules::fight::time_factor(&effects.list())
         });
-        let pace = hero.pace * time;
-        if (npc.pace() - pace).abs() > PACE_DIFFERS {
+        let pace = hero.pace;
+        if (npc.pace() - pace).abs() > PACE_DIFFERS || (npc.time() - time).abs() > PACE_DIFFERS {
             debug!(
-                "followers: {} keeps its master's pace {pace:.2}",
+                "followers: {} keeps its master's pace {pace:.2} (time {time:.2})",
                 mind.creature
             );
-            crate::npcs::repace(&mut mind, &mut npc, pace);
+            crate::npcs::repace(&mut mind, &mut npc, pace, time);
         }
     }
 }
@@ -1507,7 +1644,7 @@ fn faint(
     fallen: Query<(Entity, &Follower, &Dies), (Added<Dies>, With<RisesAgain>)>,
 ) {
     for (entity, follower, dies) in &fallen {
-        if dies.fallen || !heroes.contains(follower.master) {
+        if dies.fallen || dies.sudden || !heroes.contains(follower.master) {
             continue;
         }
         debug!("followers: {entity} falls unconscious");
@@ -1566,15 +1703,15 @@ fn rise_again(
     }
 }
 
-/// Raises each follower of the hero `hero` made of a placement (the scripts' and the hirelings',
-/// not the summoned nor the raised), whose level stands below the hero's new level `level`
-/// scaled, as the hero's own setting of its level raises those of its list it keeps (`0x564D60`
-/// at its end, read 2026-11-18 for #2896; `npcs::level_follower`).
+/// Raises each kept follower of the hero `hero` ([`Follower::listed`], not the summoned nor the
+/// raised), whose level stands below the hero's new level `level` scaled, as the hero's own
+/// setting of its level raises those of its list it keeps (`0x564D60` at its end;
+/// `npcs::level_follower`).
 pub(crate) fn rise_with(world: &mut World, hero: Entity, level: u32) {
     let followers: Vec<Entity> = world
-        .query_filtered::<(Entity, &Follower), With<crate::npcs::Placed>>()
+        .query::<(Entity, &Follower)>()
         .iter(world)
-        .filter(|(_, follower)| follower.master == hero)
+        .filter(|(_, follower)| follower.master == hero && follower.listed)
         .map(|(entity, _)| entity)
         .collect();
     for follower in followers {
@@ -1704,30 +1841,47 @@ mod tests {
     fn a_scripts_escort_takes_the_flag_4_in_place_of_the_followers_and_keeps_it_hired_again() {
         let mut world = World::new();
         let hero = world.spawn(Body::standing()).id();
-        let creature = |flags| {
-            Mind::new(
+        let creature = |flags, side| {
+            let mut mind = Mind::new(
                 Vec3::ZERO,
                 flags,
                 (false, false),
                 None,
                 [70.0, 180.0],
                 (76, 2),
-            )
+            );
+            mind.side = side;
+            mind
         };
-        let escort = world.spawn((creature(0x2001), Hired(Hire::Escorts))).id();
+        // A `CreateNPC` escort (`0x10B`, #5575) ORs flag 4 alone without masking other bits or
+        // changing its side.
+        let create_escort = world
+            .spawn((creature(0x4001, 6), Hired(Hire::Escorts)))
+            .id();
+        // A `SetNPCState` escort (`ByState`) goes through `sdk_HIRE` first: masked flags, side 3.
+        let state_escort = world
+            .spawn((creature(0x4001, 6), Hired(Hire::Escorts), ByState))
+            .id();
         take_hires(&mut world);
-        let mind = world.get::<Mind>(escort).unwrap();
+        let mind = world.get::<Mind>(create_escort).unwrap();
         assert!(!mind.follows());
-        assert_eq!(mind.flags, 0x2000 | minds::ESCORTED);
-        assert!(world.get::<Follower>(escort).unwrap().escorted());
-        // A load's party hires its escort again so, and its other followers as followers.
-        let again = world.spawn(creature(0x2001)).id();
+        assert_eq!(mind.flags, 0x4001 | minds::ESCORTED);
+        assert_eq!(mind.side, 6);
+        assert!(world.get::<Follower>(create_escort).unwrap().escorted());
+        let mind = world.get::<Mind>(state_escort).unwrap();
+        assert!(!mind.follows());
+        assert_eq!(mind.flags, minds::ESCORTED);
+        assert_eq!(mind.side, HIRED_SIDE);
+        assert!(world.get::<Follower>(state_escort).unwrap().escorted());
+        // A load's party hires its escort again with the mask (`0x60BB41`), and its other
+        // followers as followers.
+        let again = world.spawn(creature(0x2001, 3)).id();
         rehire(&mut world, again, hero, (true, true));
         assert_eq!(
             world.get::<Mind>(again).unwrap().flags,
             0x2000 | minds::ESCORTED
         );
-        let hired = world.spawn(creature(0x2001)).id();
+        let hired = world.spawn(creature(0x2001, 3)).id();
         rehire(&mut world, hired, hero, (false, true));
         assert_eq!(
             world.get::<Mind>(hired).unwrap().flags,
@@ -1806,6 +1960,8 @@ mod tests {
             targeted: false,
             hero_size: 20,
             outdoors: true,
+            fly_slot: false,
+            ghost: false,
             ground: true,
             strikes_down: false,
             levels_meet: true,
@@ -1842,6 +1998,7 @@ mod tests {
             word: crate::fight::Word::None,
             ward: false,
             object: false,
+            weapon: None,
         };
         world.write_message(hit(goblin, hero));
         world.write_message(hit(goblin, far_master));
@@ -1977,21 +2134,31 @@ mod tests {
         // A master upstairs puts a follower on the ground about him, off the house, his floor's
         // number naming the ground there.
         let upstairs = crate::iso::ground(5.5, 4.5);
-        let (at, level) = near_master(upstairs, 0.0, (2, 0), 1.0, &heights).unwrap();
+        let (at, level) = near_master(
+            upstairs,
+            0.0,
+            (2, 0),
+            minds::put_radius(1.0, None),
+            &heights,
+        )
+        .unwrap();
         assert_eq!(level, None);
         assert_eq!(heights.building_at(cell(at)), None);
         // A follower upstairs is put on the ground about a master outside.
         let outside = crate::iso::ground(5.5, 30.5);
-        let (at, level) = near_master(outside, 0.0, (0, 1), 1.0, &heights).unwrap();
+        let (at, level) =
+            near_master(outside, 0.0, (0, 1), minds::put_radius(1.0, None), &heights).unwrap();
         assert_eq!(level, None);
         assert!(heights.walkable_on(cell(at), None));
         // Near a master on floor 1, one on floor 1 too stands on it over the house's mass; one on
         // the ground passes that point, which its own floor refuses, for one it may stand on.
         let inside = crate::iso::ground(5.5, 5.5);
-        let (over, level) = near_master(inside, 4.0, (1, 1), 10.0, &heights).unwrap();
+        let (over, level) =
+            near_master(inside, 4.0, (1, 1), minds::put_radius(10.0, None), &heights).unwrap();
         assert_eq!(level, first);
         assert!(!heights.walkable_on(cell(over), None));
-        let (beside, level) = near_master(inside, 4.0, (1, 0), 10.0, &heights).unwrap();
+        let (beside, level) =
+            near_master(inside, 4.0, (1, 0), minds::put_radius(10.0, None), &heights).unwrap();
         assert_eq!(level, None);
         assert!(
             heights.walkable_on(cell(beside), None) && heights.walkable_on(cell(beside), first)
@@ -2164,6 +2331,64 @@ mod tests {
     }
 
     #[test]
+    fn the_heros_teleport_puts_its_followers_near_it_at_their_size_once_it_has_landed() {
+        // docs/re/ai.md, "Followers", "The hero" and "Put near the master" (`sdk_ENGINE_TP`,
+        // `0x54D9D0`, `0x4EBFD7`–`0x4EC001`, `0x4EC21A`–`0x4EC234`).
+        use bevy::ecs::system::RunSystemOnce;
+
+        let carried = |heights: Heights| {
+            let mut world = World::new();
+            world.insert_resource(Dice(Rng::of(1, 2, 3)));
+            world.insert_resource(heights);
+            world.init_resource::<Nearest>();
+            world.init_resource::<List>();
+            let start = crate::iso::ground(10.5, 10.5);
+            let hero = world
+                .spawn((Transform::from_translation(start), Body::standing()))
+                .id();
+            let at = crate::iso::ground(14.5, 10.5);
+            let mind = Mind::new(at, 0x2001, (false, false), None, [70.0, 180.0], (76, 2));
+            let size = mind.size();
+            let hired = world
+                .spawn((
+                    mind,
+                    Transform::from_translation(at),
+                    InTheWay::of(0, 0, None),
+                ))
+                .id();
+            hire(&mut world, hired, hero, true);
+            world.run_system_once(keep).unwrap();
+            world.flush();
+            assert!(world.get::<PutAt>(hired).is_none());
+            // Put far off, the hero carries it once it has landed.
+            let to = crate::iso::ground(100.5, 30.5);
+            let mut transform = *world.get::<Transform>(hero).unwrap();
+            world.get_mut::<Body>(hero).unwrap().put(
+                &mut transform,
+                to,
+                crate::hero::Arrival::On(Some(0)),
+            );
+            world.entity_mut(hero).insert(transform);
+            world.run_system_once(keep).unwrap();
+            world.flush();
+            assert!(world.get::<PutAt>(hired).is_none());
+            world.get_mut::<Body>(hero).unwrap().landed();
+            world.run_system_once(keep).unwrap();
+            world.flush();
+            assert_eq!(world.get::<Mind>(hired).unwrap().home, spot(to));
+            let put = world.get::<PutAt>(hired).unwrap().at;
+            (
+                (put - to).xz().length(),
+                f32::from(u16::try_from(size).unwrap()),
+            )
+        };
+        // On an open field at its own size from the hero, else on the hero's place.
+        let (off, size) = carried(crate::ai::tests::open_field());
+        assert!((off - size).abs() < 0.01, "{off} for {size}");
+        assert_eq!(carried(Heights::default()).0, 0.0);
+    }
+
+    #[test]
     fn a_follower_goes_to_its_master_at_its_last_steps_gait_and_at_a_run_before_its_first() {
         // docs/re/ai.md, "Followers", "Moving" (`0x4F6100`).
         use bevy::ecs::system::RunSystemOnce;
@@ -2198,7 +2423,7 @@ mod tests {
         let moment = crate::doings::Moment::default();
         let saved = |walk: &Walk| crate::doings::Saves::saved(walk, &moment);
         let walk = |(entity, _): (Entity, Vec3)| world.get::<Walk>(entity).and_then(saved);
-        let goes = |walk: Walk| saved(&walk.within(minds::FOLLOWER_STOPS));
+        let goes = |walk: Walk| saved(&walk.onto(None).within(minds::ARRIVES));
         assert_eq!(walk(after_a_run), goes(Walk::run(after_a_run.1, None, run)));
         assert_eq!(
             walk(after_a_walk),
@@ -2275,6 +2500,8 @@ mod tests {
             stepping_off: false,
             escorted: false,
             listed: false,
+            puts_seen: None,
+            carried: false,
         };
         let mind = |flags| {
             Mind::new(
@@ -2326,6 +2553,8 @@ mod tests {
             stepping_off: false,
             escorted: false,
             listed: true,
+            puts_seen: None,
+            carried: false,
         };
         // Quest 59's companion, kept to rise; one of no `0x6B`; one of a creature's; a body put
         // back lying.
@@ -2470,6 +2699,8 @@ mod tests {
             stepping_off: false,
             escorted: false,
             listed: true,
+            puts_seen: None,
+            carried: false,
         };
         let dead = |world: &mut World, master, rises: bool| {
             let mut bleeding = crate::effects::Effects::default();
@@ -2541,6 +2772,8 @@ mod tests {
             stepping_off: false,
             escorted: false,
             listed: false,
+            puts_seen: None,
+            carried: false,
         };
         let mut rose = [false; 2];
         for seed in 0..32 {
@@ -2581,5 +2814,428 @@ mod tests {
             rose[usize::from(rises)] = true;
         }
         assert_eq!(rose, [true, true]);
+    }
+
+    /// A world of three bats of the type 596 of `her`, one of 595 of hers and one of 596 of
+    /// another, spawned in that order, after a call of a bat of 596 of the number `most`: whether
+    /// each died, its health 0.
+    fn bats_after_a_call(most: u32) -> Vec<bool> {
+        let mut world = World::new();
+        let her = world.spawn_empty().id();
+        let another = world.spawn_empty().id();
+        let mut bat = |kind: u32, master: Entity| {
+            let mind = Mind::new(
+                Vec3::ZERO,
+                minds::FOLLOWS,
+                (false, false),
+                None,
+                [70.0, 180.0],
+                (kind, 0),
+            );
+            let health = Health {
+                current: 50,
+                most: 50,
+                level: 1,
+            };
+            world.spawn((mind, Follower::of(master), health)).id()
+        };
+        let bats = [
+            bat(596, her),
+            bat(596, her),
+            bat(596, her),
+            bat(595, her),
+            bat(596, another),
+        ];
+        call_bat(&mut world, her, (596, most));
+        bats.iter()
+            .map(|&bat| {
+                world.get::<Dies>(bat).is_some()
+                    && world
+                        .get::<Health>(bat)
+                        .is_some_and(|health| health.current == 0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_called_bat_kills_as_many_of_hers_of_its_type_as_pass_its_number_and_no_other() {
+        // docs/re/arts.md, "The Vampiress's", the bats: the case counts the bats of its type in
+        // her list and adds 1 for the new one, and while that passes the number it sets the
+        // health of the list's ones to 0: they die.
+        let killed = |most| {
+            let died = bats_after_a_call(most);
+            assert_eq!(died[3..], [false, false]);
+            died.iter().filter(|&&died| died).count()
+        };
+        assert_eq!(killed(2), 2);
+        assert_eq!(killed(4), 0);
+    }
+
+    #[test]
+    fn a_called_bat_kills_the_first_of_her_list() {
+        assert_eq!(bats_after_a_call(2), [true, true, false, false, false]);
+        // When `List` holds a custom order (as after a swap-remove), `call_bat` follows `List`.
+        let mut world = World::new();
+        let her = world.spawn_empty().id();
+        let mut bat = || {
+            let mind = Mind::new(
+                Vec3::ZERO,
+                minds::FOLLOWS,
+                (false, false),
+                None,
+                [70.0, 180.0],
+                (596, 0),
+            );
+            let health = Health {
+                current: 50,
+                most: 50,
+                level: 1,
+            };
+            world.spawn((mind, Follower::of(her), health)).id()
+        };
+        let bats = [bat(), bat(), bat()];
+        world.insert_resource(List(vec![bats[2], bats[0], bats[1]]));
+        call_bat(&mut world, her, (596, 2));
+        let died: Vec<bool> = bats
+            .iter()
+            .map(|&entity| world.get::<Dies>(entity).is_some())
+            .collect();
+        assert_eq!(died, [true, false, true]);
+    }
+
+    #[test]
+    fn a_raised_peaceful_corpse_and_a_called_bat_take_the_hired_side_3() {
+        // docs/re/arts.md, "The Vampiress's", 1034 and the bats: both set side 3 unconditionally,
+        // even when the corpse or bat had another non-hostile side.
+        let mut world = World::new();
+        let master = world.spawn_empty().id();
+        let mut peaceful = Mind::new(Vec3::ZERO, 0, (false, false), None, [70.0, 180.0], (76, 8));
+        peaceful.side = 7;
+        assert!(!peaceful.hostile());
+        let stashed = Stashed {
+            mind: peaceful,
+            way: InTheWay::of(0, 0, None),
+            lain: 0.0,
+        };
+        let corpse = world.spawn((Dies::unkilled(), stashed.clone())).id();
+        stand_up(&mut world, (master, corpse), stashed, 5, Some(60.0));
+        let mind = world.get::<Mind>(corpse).expect("raised mind");
+        assert_eq!(mind.side, HIRED_SIDE);
+        assert_ne!(mind.flags & RAISED, 0);
+
+        let mut bat = Mind::new(Vec3::ZERO, 0, (false, false), None, [70.0, 180.0], (596, 0));
+        bat.side = 7;
+        mark_bat(&mut bat, 596);
+        assert_eq!(bat.side, HIRED_SIDE);
+        assert_ne!(bat.flags & opensacred_rules::arts::BATS_FLAGS, 0);
+    }
+
+    #[test]
+    fn rise_with_levels_kept_followers_and_not_unkept_placed_ones() {
+        // docs/re/ai.md, "Followers" (`0x564D60`): a hero's level-up raises followers with the
+        // keep byte (`Follower::listed`), not raised or summoned creatures that happen to carry
+        // `Placed`.
+        let mut world = World::new();
+        world.insert_resource(crate::npcs::Npcs::bare(&[]));
+        let hero = world.spawn_empty().id();
+        let mut spawn_follower = |listed: bool, placed: bool| {
+            let mut mind = Mind::new(
+                Vec3::ZERO,
+                minds::FOLLOWS,
+                (false, false),
+                None,
+                [70.0, 180.0],
+                (76, 2),
+            );
+            mind.level = 1;
+            let mut follower = Follower::of(hero);
+            follower.listed = listed;
+            let mut entity = world.spawn((
+                Transform::default(),
+                mind,
+                follower,
+                Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+                crate::fight::Combat(opensacred_rules::fight::Combat {
+                    attack: 10.0,
+                    defence: 10.0,
+                    damage: [[0.0; 2]; 4],
+                    resistance: [0.0; 4],
+                    damping: [0; 4],
+                    speed: 100.0,
+                    pace: 100.0,
+                    multipliers: [1.0; 4],
+                    resistance_factors: [1.0; 4],
+                    spells: [1.0; 4],
+                    cast: opensacred_rules::fight::CAST_SPEED,
+                    attributes: [0.0; 6],
+                    attack_factor: 1.0,
+                    defence_factor: 1.0,
+                }),
+                crate::npcs::Arms::wearing_values(opensacred_rules::fight::ItemValues::default()),
+                crate::npcs::Npc::with_player(Entity::PLACEHOLDER),
+            ));
+            if placed {
+                entity.insert(crate::npcs::Placed::test_kept());
+            }
+            entity.id()
+        };
+        let kept = spawn_follower(true, false);
+        let raised_placed = spawn_follower(false, true);
+        rise_with(&mut world, hero, 20);
+        assert!(world.get::<Health>(kept).unwrap().level > 1);
+        assert_eq!(world.get::<Health>(raised_placed).unwrap().level, 1);
+    }
+
+    #[test]
+    fn follower_stops_at_170_on_masters_floor_not_200_or_another_floor() {
+        // #6135: a follower walking to its master keeps walking at 185 until < 170 on the
+        // master's floor, and does not stop at 100 while on another floor.
+        let mut app = App::new();
+        app.add_plugins(bevy::prelude::MinimalPlugins)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ))
+            .insert_resource(Dice(Rng::of(1, 2, 3)))
+            .insert_resource(Heights::house())
+            .init_resource::<Nearest>()
+            .init_resource::<List>()
+            .init_resource::<crate::crowd::Crowd>()
+            .init_resource::<crate::hero::GameSpeed>()
+            .init_resource::<crate::frame::WorldTick>()
+            .add_systems(Update, (keep, crate::npcs::walk).chain());
+        let cell_pt = |c: (i32, i32)| {
+            let p = crate::paths::centre(c);
+            Vec3::new(p.x, 0.0, p.y)
+        };
+        // Master stands on pure grass at (5, 8) outside the house (cells 4..=6, rows 4..=6).
+        let master_pos = cell_pt((5, 8));
+        let hero = app
+            .world_mut()
+            .spawn((Transform::from_translation(master_pos), Body::standing()))
+            .id();
+        let make_mind = || {
+            Mind::new(
+                master_pos,
+                minds::FOLLOWS,
+                (false, false),
+                None,
+                [70.0, 200.0],
+                (76, 2),
+            )
+        };
+        let npc = || crate::npcs::Npc::with_player(Entity::PLACEHOLDER);
+        let layered = |level: crate::terrain::Level| crate::buildings::Layered {
+            building: None,
+            layer: i32::from(level.is_some()),
+            open: false,
+        };
+        // 1. Same floor at distance 185: keeps walking (does not stop at 200), stops once < 170.
+        let same_floor = app
+            .world_mut()
+            .spawn((
+                make_mind(),
+                Follower::of(hero),
+                Transform::from_translation(master_pos + Vec3::X * 185.0),
+                InTheWay::of(0, 0, None),
+                layered(None),
+                npc(),
+                Walk::run(master_pos, None, 200.0)
+                    .onto(None)
+                    .within(minds::ARRIVES)
+                    .tracking(hero),
+            ))
+            .id();
+        // 2. Different floor (house inside at (5, 5), distance ~161 < 170): does NOT stop while
+        // on another floor.
+        let inside = Some((0, 0, 1));
+        let other_pos = cell_pt((5, 5));
+        assert!((other_pos - master_pos).xz().length() < minds::ARRIVES);
+        let other_floor = app
+            .world_mut()
+            .spawn((
+                make_mind(),
+                Follower::of(hero),
+                Transform::from_translation(other_pos),
+                InTheWay::of(0, 0, inside),
+                layered(inside),
+                npc(),
+                Walk::run(master_pos, inside, 200.0)
+                    .onto(None)
+                    .within(minds::ARRIVES)
+                    .tracking(hero),
+            ))
+            .id();
+        app.update();
+        app.update();
+        assert!(app.world().get::<Walk>(same_floor).is_some());
+        assert!(app.world().get::<Walk>(other_floor).is_some());
+        // Step `same_floor` until distance drops below 170: walk ends there.
+        for _ in 0..20 {
+            app.update();
+            if app.world().get::<Walk>(same_floor).is_none() {
+                break;
+            }
+        }
+        assert!(app.world().get::<Walk>(same_floor).is_none());
+        let final_d = (app
+            .world()
+            .get::<Transform>(same_floor)
+            .unwrap()
+            .translation
+            - master_pos)
+            .xz()
+            .length();
+        assert!(final_d < minds::ARRIVES, "{final_d}");
+        // Once `other_floor` reaches master's floor at distance < 170, it stops.
+        app.world_mut()
+            .get_mut::<Transform>(other_floor)
+            .unwrap()
+            .translation = master_pos + Vec3::X * 100.0;
+        app.world_mut()
+            .get_mut::<InTheWay>(other_floor)
+            .unwrap()
+            .level = None;
+        app.world_mut().entity_mut(other_floor).insert(
+            Walk::run(master_pos, None, 200.0)
+                .onto(None)
+                .within(minds::ARRIVES)
+                .tracking(hero),
+        );
+        app.update();
+        assert!(app.world().get::<Walk>(other_floor).is_none());
+    }
+
+    #[test]
+    fn escorted_follower_step_off_requires_straight_way_not_bfs_detour() {
+        // #6149 (`0x4EF613`): flag-4 escorted follower step-off tests candidate points with
+        // `paths::straight` (`0x4FCC80`) on the follower's own floor, not `ai::way_onto` (BFS).
+        // A 2-cell-thick horizontal corridor (`y = 30`, walled at `y = 28..=29`, `y = 31..=32`,
+        // and `x = 28..=29`, opening east past `x = 37`) blocks every straight line except due
+        // east while leaving all exterior points reachable by BFS around the east mouth.
+        use opensacred_data::world::{Cell, SIDE, Sector};
+        let grass = Cell {
+            tile: 0,
+            overlays: Vec::new(),
+            heights: [0; 4],
+            light: [255; 4],
+            heights2: [0; 4],
+            offsets: [0; 2],
+            flags: 0,
+            ground: 0x40,
+        };
+        let wall = Cell {
+            ground: 0x41,
+            ..grass.clone()
+        };
+        let mut cells = vec![grass; SIDE * SIDE];
+        for x in 25..=37_usize {
+            for y in [28_usize, 29, 31, 32] {
+                cells[y * SIDE + x] = wall.clone();
+            }
+        }
+        for y in 28..=32_usize {
+            for x in [28_usize, 29] {
+                cells[y * SIDE + x] = wall.clone();
+            }
+        }
+        let mut heights = Heights::default();
+        heights.add(&Sector {
+            x: 0,
+            y: 0,
+            id: 0,
+            liquids: [0; 2],
+            cells,
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        });
+        let center = {
+            let p = crate::paths::centre((30, 30));
+            Vec3::new(p.x, 0.0, p.y)
+        };
+        let escort_pos = center + Vec3::X * 20.0;
+        let straight = |to: minds::Spot| {
+            crate::paths::straight(escort_pos.xz(), Vec2::new(to.x, to.y), |c| {
+                heights
+                    .line_level(c, 0)
+                    .is_some_and(|at| heights.walkable_on(c, at))
+            })
+        };
+        let seed = (0_u32..500)
+            .find(|&s| {
+                let candidates = minds::escort_stepping_off(spot(center), 0, &mut Rng::of(s, 2, 3));
+                candidates.iter().any(|&(to, _)| {
+                    crate::ai::way_onto(escort_pos, None, (to, Some(None)), &heights)
+                }) && candidates.iter().all(|&(to, _)| !straight(to))
+            })
+            .expect("seed with BFS-reachable but straight-blocked step-off candidates");
+        let mut app = App::new();
+        app.add_plugins(bevy::prelude::MinimalPlugins)
+            .insert_resource(Dice(Rng::of(seed, 2, 3)))
+            .insert_resource(heights)
+            .init_resource::<Nearest>()
+            .init_resource::<List>()
+            .add_systems(Update, keep);
+        let hero = app
+            .world_mut()
+            .spawn((Transform::from_translation(center), Body::standing()))
+            .id();
+        let escort = app
+            .world_mut()
+            .spawn((
+                Mind::new(
+                    center,
+                    minds::ESCORTED,
+                    (false, false),
+                    None,
+                    [70.0, 200.0],
+                    (76, 2),
+                ),
+                Follower {
+                    escorted: true,
+                    ..Follower::of(hero)
+                },
+                Transform::from_translation(escort_pos),
+                InTheWay::of(0, 0, None),
+            ))
+            .id();
+        app.update();
+        assert!(
+            app.world().get::<Walk>(escort).is_none(),
+            "escorted follower must not step off when only a BFS detour exists"
+        );
+    }
+
+    #[test]
+    fn sudden_death_of_rising_follower_plays_no_faint_or_butterflies() {
+        let mut app = App::new();
+        app.add_message::<crate::voices::Speak>()
+            .add_systems(Update, faint);
+        let hero = app.world_mut().spawn(Body::standing()).id();
+        let mut dies = Dies::default();
+        dies.sudden = true;
+        let sudden = app
+            .world_mut()
+            .spawn((Follower::of(hero), RisesAgain, dies))
+            .id();
+        app.update();
+        let spoken: Vec<_> = app
+            .world_mut()
+            .resource_mut::<bevy::prelude::Messages<crate::voices::Speak>>()
+            .drain()
+            .collect();
+        assert!(spoken.is_empty(), "sudden death spoke: {spoken:?}");
+        assert_eq!(
+            app.world_mut()
+                .query::<&crate::knockouts::Unmade>()
+                .iter(app.world())
+                .count(),
+            0,
+            "sudden death spawned knockout butterflies for {sudden}"
+        );
     }
 }

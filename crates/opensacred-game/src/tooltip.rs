@@ -35,6 +35,7 @@ mod set;
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
+use bevy::text::LineHeight;
 use opensacred_rules::drops::Dropped;
 
 use crate::arts::HeroArts;
@@ -44,6 +45,7 @@ use crate::choice::Layer;
 use crate::cursors::item_name;
 use crate::drops::Tables;
 use crate::fight::{Combat, Experience, Rules};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, FONT};
 use crate::hero::Body;
 use crate::hud::Pointer;
@@ -57,6 +59,12 @@ pub(crate) const PANEL: Color = Color::linear_rgba(0.0, 0.0, 0.0, 0.5);
 pub(crate) const INSET: f32 = 4.0;
 const LINE: f32 = 20.0;
 pub(crate) const FONT_SIZE: f32 = 20.0;
+/// Font 7 (AntiquaSSK 8, `tmHeight` 13, `0x64DD1C`–`0x64DD38`) used by style bit `0x8000`
+/// (`0x75B390`) when the bonuses list (`0x8009`, `0x6D7B80`) or set list (`0x808B`, `0x6B7F0F`)
+/// exceeds [`SHRINK_OVER`] characters.
+const SMALL_LINE: f32 = 13.0;
+const SMALL_FONT_SIZE: f32 = 13.0;
+const SHRINK_OVER: usize = 700;
 /// The tooltip's place from the item's top right, and how far it keeps within the screen.
 const FROM_ITEM: Vec2 = Vec2::new(16.0, 16.0);
 pub(crate) const MARGIN: f32 = 16.0;
@@ -100,10 +108,46 @@ pub(crate) fn name_colour(tables: &Tables, dropped: &Dropped) -> u32 {
     )
 }
 
+/// The colour of an object of type `item` without a dropped instance (`0x5C13C0`), derived from
+/// its `weapons.ron` / `items.ron` / `item_sets.ron` record ([`lines::name_colour_of`]).
+pub(crate) fn type_colour(tables: &Tables, item: u32) -> u32 {
+    let record = tables.record(item);
+    let quality = u8::try_from((record.word >> 16) & 0xF).unwrap_or(0);
+    lines::name_colour_of(
+        tables.set_name(item).is_some(),
+        tables.category(item),
+        record.word,
+        quality,
+    )
+}
+
 /// A colour of an ARGB word, in the frame's sRGB values (`hud`).
 pub(crate) fn argb(colour: u32) -> Color {
     let [a, r, g, b] = colour.to_be_bytes().map(|c| f32::from(c) / 255.0);
     Color::linear_rgba(r, g, b, a)
+}
+
+/// The strike and hurled damages of the hero's weapons for 1013 and 1054 (`art::Thrown`), shared
+/// by the art's tooltip and the statistics window (`0x56ACD0`).
+pub(crate) fn thrown(
+    holding: Option<&crate::fight::Holding>,
+    combat: &crate::fight::Combat,
+    tables: Option<&Tables>,
+    sets: Option<&crate::sets::WeaponSets>,
+) -> art::Thrown {
+    art::Thrown {
+        strike: holding
+            .is_some_and(|holding| holding.0.weapon)
+            .then_some(combat.damage),
+        hurled: tables.zip(sets).and_then(|(tables, sets)| {
+            let item = sets.hurled()?;
+            Some(
+                tables
+                    .own_values(item)
+                    .hurled_damage(combat.attributes, None),
+            )
+        }),
+    }
 }
 
 /// A piece of a tooltip's line: a text in its colour (`\c`, `\w`), or an image of the
@@ -138,6 +182,7 @@ pub(crate) struct Weighing<'w, 's> {
     /// The hero's points spent on its attributes (`fight::Base::extras`).
     bases: Query<'w, 's, &'static crate::fight::Base, With<Body>>,
     holding: Query<'w, 's, &'static crate::fight::Holding, With<Body>>,
+    effects: Query<'w, 's, &'static crate::effects::Effects, With<Body>>,
     difficulty: Option<Res<'w, crate::game::Difficulty>>,
     clips: Option<Res<'w, crate::hero::Clips>>,
     clock: Option<Res<'w, crate::daynight::Clock>>,
@@ -230,17 +275,31 @@ impl Weighing<'_, '_> {
             .collect()
     }
 
+    /// The panel key and mapped art of a taskbar art slot (`art` mapped for the hero's form via
+    /// [`opensacred_rules::arts::right_button`]; docs/re/arts.md, "The parameters and the
+    /// callers"): the Vampiress's day/night counterpart and the Daemon's form pair.
+    fn art_in_slot(&self, slot: usize, art: u16) -> Option<(u32, u16)> {
+        let art = self.arts.as_deref().map_or(art, |arts| {
+            let effects = self.effects.iter().next();
+            opensacred_rules::arts::right_button(art, arts.kind, |key| {
+                effects.is_some_and(|effects| effects.holds_any(&[key]))
+            })
+        });
+        let key = u32::try_from(slot).ok()? << 16 | u32::from(art);
+        Some((key, art))
+    }
+
     /// The tooltip's lines of the art `art` of the texts `texts` (`0x5893B0`, #1694), and with
     /// `next` a held art's next level (the spells page's, #1696).
     fn art_lines(&self, art: u16, texts: Option<&Texts>, next: bool) -> Vec<Line> {
         let (Some(arts), Some(combat)) = (self.arts.as_deref(), self.heroes.iter().next()) else {
             return Vec::new();
         };
-        // The day of the original's renderer, 05:20 to 20:20.
+        // The day of the original's renderer (`0x41BA60`: strictly between 05:20 and 20:20).
         let day = self
             .clock
             .as_deref()
-            .is_none_or(|clock| (320..1220).contains(&clock.minute()));
+            .is_none_or(crate::daynight::Clock::is_day);
         let hero = art::Hero {
             kind: arts.kind,
             level: self.experience.0.level,
@@ -262,24 +321,12 @@ impl Weighing<'_, '_> {
                 .clips
                 .as_deref()
                 .is_some_and(|clips| clips.arts.iter().any(|art| art.halved)),
-            thrown: art::Thrown {
-                strike: self
-                    .holding
-                    .iter()
-                    .next()
-                    .is_some_and(|holding| holding.0.weapon)
-                    .then_some(combat.damage),
-                hurled: self.tables.as_deref().zip(self.sets.as_deref()).and_then(
-                    |(tables, sets)| {
-                        let item = sets.hurled()?;
-                        Some(
-                            tables
-                                .own_values(item)
-                                .hurled_damage(combat.attributes, None),
-                        )
-                    },
-                ),
-            },
+            thrown: thrown(
+                self.holding.iter().next(),
+                combat,
+                self.tables.as_deref(),
+                self.sets.as_deref(),
+            ),
             night_times: self
                 .holding
                 .iter()
@@ -459,9 +506,22 @@ pub(crate) const WHITE: u32 = 0xFFFF_FFFF;
 #[derive(Component)]
 struct Root;
 
-/// The camera, the light and the models of a tooltip's sockets' items.
+/// The models of a tooltip's sockets' items (despawned on hover change; the camera stays).
 #[derive(Component, Clone)]
 struct Scene;
+
+/// Persistent camera and render target for tooltip socket item models.
+#[derive(Resource)]
+struct SocketPicture {
+    /// Offscreen render target resized when the hovered item's socket count changes.
+    target: Handle<Image>,
+    /// Material referencing [`Self::target`].
+    layer: Handle<Layer>,
+    /// Persistent `Camera3d` rendering `MODELS`, auto-idled by `item_pictures::DrawnOnChange`.
+    camera: Entity,
+    /// Last logical socket row size configured on [`Self::camera`].
+    size: Vec2,
+}
 
 /// Where the item that a tooltip shows lies: the backpack's grid, a page of a merchant's (#1618),
 /// a weapon set's slot of the bar (#1689), a slot of the equipment window (#1704), the smith's
@@ -516,12 +576,21 @@ const FROM_SLOT: Vec2 = Vec2::new(32.0 - 64.0, -128.0);
 const FROM_FRAME: f32 = 8.0;
 
 /// The tooltip shown: what it shows (the grid's item by its key), its place on the original's
-/// screen before it is kept within it.
+/// screen before it is kept within it, and its live content container refreshed when dynamic
+/// lines change while hovered (`0x6E8876`).
 #[derive(Component)]
 struct Panel {
     source: Source,
     key: u32,
     at: Vec2,
+    /// Child column holding the tooltip's line rows, cleared in place when lines change.
+    lines_box: Entity,
+    /// Lines currently drawn in [`Self::lines_box`].
+    lines: Vec<Line>,
+    /// Socket kinds currently drawn below [`Self::lines_box`]; a change rebuilds the panel.
+    kinds: Vec<u8>,
+    /// Socketed item types currently drawn in [`Scene`]; a change rebuilds the panel.
+    socketed: Vec<u32>,
 }
 
 /// The merchant's window's page and its stock, whose items show their tooltips too.
@@ -572,7 +641,13 @@ fn grid(
     (weighing, sheet): (Weighing, crate::riding::HorseSheet),
     (images, assets): (Res<UiImages>, Res<AssetServer>),
     (mut targets, mut layers): (ResMut<Assets<Image>>, ResMut<Assets<Layer>>),
-    (panels, scenes): (Query<(Entity, &Panel)>, Query<Entity, With<Scene>>),
+    mut socket_picture: Option<ResMut<SocketPicture>>,
+    mut socket_cameras: Query<(
+        &mut crate::item_pictures::WindowPixels,
+        &mut Projection,
+        &mut Transform,
+    )>,
+    (mut panels, scenes): (Query<(Entity, &mut Panel)>, Query<Entity, With<Scene>>),
     (roots, frames): (
         Query<Entity, With<Root>>,
         Query<&crate::equipment::SlotFrame>,
@@ -702,7 +777,7 @@ fn grid(
         let at = crate::inventory::screen_point(&pointer, &ui_scale, &windows)?;
         let count = slots.as_deref()?.0;
         let (slot, corner, art) = crate::art_slots::hovered(art_slots.as_deref()?, count, at)?;
-        let key = u32::try_from(slot).ok()? << 16 | u32::from(art);
+        let (key, art) = weighing.art_in_slot(slot, art)?;
         Some((
             Source::ArtSlot,
             key,
@@ -743,29 +818,24 @@ fn grid(
         .flatten()
         .or_else(held_by_set)
         .or_else(art_in_slot);
-    let current = panels.iter().next();
-    if current.map(|(_, panel)| (panel.source, panel.key))
-        == under.as_ref().map(|(source, key, ..)| (*source, *key))
-    {
-        return;
-    }
-    if let Some((entity, _)) = current {
-        commands.entity(entity).despawn();
-    }
-    for scene in &scenes {
-        commands.entity(scene).despawn();
-    }
+    let current = panels.iter_mut().next();
     let Some((source, key, corner, shows)) = under else {
+        if let Some((entity, _)) = current {
+            commands.entity(entity).despawn();
+        }
+        for scene in &scenes {
+            commands.entity(scene).despawn();
+        }
         return;
     };
-    let root = roots
-        .iter()
-        .next()
-        .unwrap_or_else(|| commands.spawn(root()).id());
+    let same_target = current
+        .as_ref()
+        .is_some_and(|(_, panel)| (panel.source, panel.key) == (source, key));
     let (dropped, view) = match shows {
         Shows::Item(dropped) => (dropped, false),
         Shows::Viewed(dropped) => (dropped, true),
         Shows::Art(_) | Shows::Sets => {
+            let shrink = matches!(shows, Shows::Sets);
             let lines = match shows {
                 Shows::Art(art) => {
                     // From the saddle a slot's art that may not be made on horseback, or its
@@ -795,13 +865,54 @@ fn grid(
                 _ => weighing.set_lines(texts.as_deref()),
             };
             if lines.is_empty() {
+                if let Some((entity, _)) = current {
+                    commands.entity(entity).despawn();
+                }
+                for scene in &scenes {
+                    commands.entity(scene).despawn();
+                }
                 return;
             }
-            let (panel, _) = spawn(&mut commands, (&images, &assets), corner, (&lines, &[]));
+            if let Some((entity, mut panel)) = current {
+                if same_target {
+                    if panel.lines != lines {
+                        commands.entity(panel.lines_box).despawn_children();
+                        add_line_rows(
+                            &mut commands,
+                            (&images, &assets),
+                            panel.lines_box,
+                            &lines,
+                            shrink,
+                        );
+                        panel.lines = lines;
+                        panel.at = corner;
+                    }
+                    return;
+                }
+                commands.entity(entity).despawn();
+            }
+            for scene in &scenes {
+                commands.entity(scene).despawn();
+            }
+            let root = roots
+                .iter()
+                .next()
+                .unwrap_or_else(|| commands.spawn(root()).id());
+            let (panel, lines_box, _) = spawn(
+                &mut commands,
+                (&images, &assets),
+                corner,
+                (&lines, &[]),
+                shrink,
+            );
             commands.entity(panel).insert(Panel {
                 source,
                 key,
                 at: corner,
+                lines_box,
+                lines,
+                kinds: Vec::new(),
+                socketed: Vec::new(),
             });
             commands.entity(root).add_child(panel);
             return;
@@ -846,26 +957,120 @@ fn grid(
                 let count = tables.sockets(&dropped);
                 kinds.into_iter().take(count).collect()
             });
-    let (panel, row) = spawn(&mut commands, (&images, &assets), corner, (&lines, &kinds));
+    let socketed: Vec<u32> = dropped
+        .socketed
+        .iter()
+        .take(kinds.len())
+        .map(|socket| socket.item.item)
+        .collect();
+    if let Some((entity, mut panel)) = current {
+        if same_target && panel.kinds == kinds && panel.socketed == socketed {
+            if panel.lines != lines {
+                commands.entity(panel.lines_box).despawn_children();
+                add_line_rows(
+                    &mut commands,
+                    (&images, &assets),
+                    panel.lines_box,
+                    &lines,
+                    false,
+                );
+                panel.lines = lines;
+                panel.at = corner;
+            }
+            return;
+        }
+        commands.entity(entity).despawn();
+    }
+    for scene in &scenes {
+        commands.entity(scene).despawn();
+    }
+    let root = roots
+        .iter()
+        .next()
+        .unwrap_or_else(|| commands.spawn(root()).id());
+    let (panel, lines_box, row) = spawn(
+        &mut commands,
+        (&images, &assets),
+        corner,
+        (&lines, &kinds),
+        false,
+    );
     commands.entity(panel).insert(Panel {
         source,
         key,
         at: corner,
+        lines_box,
+        lines,
+        kinds: kinds.clone(),
+        socketed,
     });
     commands.entity(root).add_child(panel);
     // The sockets' items' models at their squares' centres, over the squares.
-    if let (Some(row), Some(tables)) = (row, weighing.tables.as_deref()) {
+    if let (Some(row), Some(tables)) = (row, weighing.tables.as_deref())
+        && !dropped.socketed.is_empty()
+    {
+        let size = sockets_size(kinds.len());
         let scale = windows
             .iter()
             .next()
             .map_or(1.0, |window| window.height() / bar::SCREEN.y);
-        backpack::spawn_picture(
-            &mut commands,
-            (&mut targets, &mut layers),
-            scale,
-            (row, sockets_size(kinds.len())),
-            (MODELS, Scene),
-        );
+        let layer = match socket_picture.as_deref_mut().and_then(|pic| {
+            socket_cameras
+                .get_mut(pic.camera)
+                .ok()
+                .map(|cam| (pic, cam))
+        }) {
+            Some((pic, (mut window_pixels, mut projection, mut place))) => {
+                if pic.size != size {
+                    pic.size = size;
+                    *window_pixels = crate::item_pictures::WindowPixels::Part(size);
+                    crate::item_pictures::resize(
+                        &pic.target,
+                        crate::item_pictures::pixels(size, scale),
+                        (&mut targets, &mut layers),
+                    );
+                    (*projection, *place) = crate::item_pictures::view(size);
+                }
+                pic.layer.clone()
+            }
+            None => {
+                let target = targets.add(crate::item_pictures::target(
+                    crate::item_pictures::pixels(size, scale),
+                ));
+                let layer = layers.add(Layer {
+                    figures: target.clone(),
+                });
+                let camera = commands
+                    .spawn(crate::item_pictures::camera(
+                        target.clone(),
+                        (crate::item_pictures::WindowPixels::Part(size), size),
+                        (-2, MODELS),
+                    ))
+                    .id();
+                if let Some(ref mut pic) = socket_picture {
+                    pic.target = target;
+                    pic.layer = layer.clone();
+                    pic.camera = camera;
+                    pic.size = size;
+                } else {
+                    commands.insert_resource(SocketPicture {
+                        target,
+                        layer: layer.clone(),
+                        camera,
+                        size,
+                    });
+                }
+                layer
+            }
+        };
+        let picture = commands
+            .spawn((
+                bar::placed(Vec2::ZERO, size),
+                bevy::ui_render::prelude::MaterialNode(layer),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(row).add_child(picture);
         for (k, socket) in (0_u8..).zip(&dropped.socketed).take(kinds.len()) {
             let kind = socket.item.item;
             let Some((model, texture, pose)) = tables.look(kind) else {
@@ -917,17 +1122,67 @@ fn root() -> impl Bundle {
     )
 }
 
-/// A tooltip's window of `lines` at `at` of the original's screen: its panel, its lines and its
-/// border; and with the sockets of the kinds `sockets` their row of squares (`0x5C0A70`), the
-/// window [`SOCKETS_ROOM`] higher and at least 40 a socket and 16 wide ([`sockets_least`],
-/// `0x6E7AF0`). The panel, and the row that the sockets' items' models go into.
+/// Line height and font size for a tooltip: font 7 (`SMALL_LINE`, `SMALL_FONT_SIZE`,
+/// `0x64DD1C`–`0x64DD38`) when style bit `0x8000` is enabled (`shrink`) and character count
+/// exceeds [`SHRINK_OVER`] (`0x75B390`, `0x6D7B80`, `0x6B7F0F`), else font 1 (`LINE`, `FONT_SIZE`).
+fn tooltip_metrics(chars: usize, shrink: bool) -> (f32, f32) {
+    if shrink && chars > SHRINK_OVER {
+        (SMALL_LINE, SMALL_FONT_SIZE)
+    } else {
+        (LINE, FONT_SIZE)
+    }
+}
+
+/// Rendered character count of `lines`, including one line break between consecutive lines, for
+/// style bit `0x8000`'s [`SHRINK_OVER`] threshold (`0x6B7F0F`).
+fn lines_chars(lines: &[Line]) -> usize {
+    let text: usize = lines
+        .iter()
+        .flat_map(|line| &line.0)
+        .map(|piece| match piece {
+            Piece::Text(text, _) => text.chars().count(),
+            Piece::Image(..) => 0,
+        })
+        .sum();
+    text + lines.len().saturating_sub(1)
+}
+
+/// Rendered character count of `runs` (from [`coloured`]), for style bit `0x8000`'s
+/// [`SHRINK_OVER`] threshold (`0x6D7B80`).
+fn runs_chars(runs: &[(String, u32)]) -> usize {
+    runs.iter().map(|(words, _)| words.chars().count()).sum()
+}
+
+/// Spawns `lines` as [`line_row`] children inside `container`, shrinking to font 7 when `shrink`
+/// is set and the rendered text exceeds [`SHRINK_OVER`] characters (`0x75B390`, `0x6B7F0F`).
+fn add_line_rows(
+    commands: &mut Commands,
+    (images, assets): (&UiImages, &AssetServer),
+    container: Entity,
+    lines: &[Line],
+    shrink: bool,
+) {
+    let font = assets.load_tracked(FONT);
+    let metrics = tooltip_metrics(lines_chars(lines), shrink);
+    for line in lines {
+        let row = line_row(commands, (images, assets), &font, line, metrics);
+        commands.entity(container).add_child(row);
+    }
+}
+
+/// A tooltip's window of `lines` at `at` of the original's screen: its panel, its lines' column,
+/// and its border; with `shrink` set (style bit `0x8000`, `0x75B390`), text longer than
+/// [`SHRINK_OVER`] characters switches to font 7 (`SMALL_LINE`, `SMALL_FONT_SIZE`); and with the
+/// sockets of the kinds `sockets` their row of squares (`0x5C0A70`), the window [`SOCKETS_ROOM`]
+/// higher and at least 40 a socket and 16 wide ([`sockets_least`], `0x6E7AF0`). Returns the panel,
+/// its replaceable lines container, and the row that the sockets' items' models go into.
 fn spawn(
     commands: &mut Commands,
     (images, assets): (&UiImages, &AssetServer),
     at: Vec2,
     (lines, sockets): (&[Line], &[u8]),
-) -> (Entity, Option<Entity>) {
-    let font = assets.load(FONT);
+    shrink: bool,
+) -> (Entity, Entity, Option<Entity>) {
     let row_size = sockets_size(sockets.len());
     let panel = commands
         .spawn((
@@ -948,10 +1203,17 @@ fn spawn(
             Pickable::IGNORE,
         ))
         .id();
-    for line in lines {
-        let row = line_row(commands, (images, assets), &font, line, (LINE, FONT_SIZE));
-        commands.entity(panel).add_child(row);
-    }
+    let lines_box = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .id();
+    add_line_rows(commands, (images, assets), lines_box, lines, shrink);
+    commands.entity(panel).add_child(lines_box);
     let sockets_row = (!sockets.is_empty()).then(|| {
         // The room below the lines, and the row at the panel's bottom left over it: each socket a
         // square of its kind's colour, and the image 171 tinted by it.
@@ -1011,7 +1273,7 @@ fn spawn(
         row_node
     });
     add_border(commands, (images, assets), panel);
-    (panel, sockets_row)
+    (panel, lines_box, sockets_row)
 }
 
 /// A row of `line`'s texts and images, `height` high, its texts in `font` of `size`: an image as
@@ -1034,7 +1296,7 @@ pub(crate) fn line_row(
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 padding: UiRect::right(Val::Px(
-                    SPACE * f32::from(u16::try_from(left_out).unwrap_or(u16::MAX)),
+                    font_space(size) * f32::from(u16::try_from(left_out).unwrap_or(u16::MAX)),
                 )),
                 ..default()
             },
@@ -1147,7 +1409,7 @@ fn border() -> [(u32, Node, [bool; 2]); 8] {
                 None,
                 Some(6.0),
             ),
-            [false, false],
+            [false, true],
         ),
         // The left and the right down the whole height, 6 wide.
         (
@@ -1239,26 +1501,27 @@ fn kept(at: Vec2, size: Vec2) -> Vec2 {
 /// A control's tooltip of the style `0x209` (the combos page's symbols, the master's controls):
 /// its window, and its centre on the original's screen.
 #[derive(Component)]
-struct Tip(Vec2);
+pub(crate) struct Tip(Vec2);
 
 /// A control's tooltip of the style `0x20B` (the horse's button's own text, `0x6D7AB4`): the
 /// top right corner of its window on the original's screen, kept 16 pixels within it (#2301).
 #[derive(Component)]
 struct TipRight(Vec2);
 
-/// [`spawn_tip_in`] of the style `0x20B`: the text's panel with its top right corner at `corner`.
-pub(crate) fn spawn_tip_right_in(
+/// [`spawn_live_tip_in`] of the style `0x20B`: the text's panel with its top right corner at
+/// `corner`.
+pub(crate) fn spawn_live_tip_right_in(
     commands: &mut Commands,
     assets: &AssetServer,
     (text, corner): (&str, Vec2),
     frame: Frame,
-) -> Entity {
-    let panel = spawn_tip_in(commands, assets, (text, corner), frame);
+) -> LiveTip {
+    let tip = spawn_live_tip_in(commands, assets, (text, corner), frame, false);
     commands
-        .entity(panel)
+        .entity(tip.panel)
         .remove::<Tip>()
         .insert(TipRight(corner));
-    panel
+    tip
 }
 
 /// A control's tooltip of the style `0xB` (the inventory's sort button's, `0x6C63C0`): the top
@@ -1338,6 +1601,27 @@ impl Rest {
         };
         (gone, due)
     }
+
+    /// The control whose tooltip is showing, once [`TIP_AFTER`] has passed and until the pointer
+    /// leaves it (`0x7327B0`, `0x6E8876`).
+    pub(crate) fn showing(&self) -> Option<u32> {
+        match self.0 {
+            Some((control, _, true)) => Some(control),
+            _ => None,
+        }
+    }
+}
+
+/// A control's tooltip spawned with a replaceable body node so callers can refresh live text or
+/// lines in place while hovered (`0x6E8876`, `0x6D7B80`) without hiding or moving the panel.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveTip {
+    /// Container [`TipRoot`] despawned when hover leaves.
+    pub(crate) root: Entity,
+    /// Panel holding [`Tip`] (or [`TipRight`]), padding and optional border.
+    pub(crate) panel: Entity,
+    /// Child container holding text or line rows, cleared on refresh.
+    body: Entity,
 }
 
 /// Where a control's tooltip stands: on the original's screen centred along the window, as the
@@ -1365,17 +1649,71 @@ pub(crate) fn spawn_tip_in(
     (text, centre): (&str, Vec2),
     frame: Frame,
 ) -> Entity {
-    let font = TextFont {
-        font: assets.load(FONT).into(),
-        font_size: FontSize::Px(FONT_SIZE),
-        ..default()
-    };
+    spawn_live_tip_in(commands, assets, (text, centre), frame, false).panel
+}
+
+/// Spawns a styled text node for `text` inside `body` and returns the panel's right padding
+/// widened by collapsed consecutive spaces.
+fn add_tip_text(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    body: Entity,
+    text: &str,
+    shrink: bool,
+) -> f32 {
     // A run of spaces draws as one, as the original's padded numbers show ("0/ 300" of
     // `%6d/%6d`), while the panel keeps the width of the text as written, each space left out
-    // widening it by the original's space (**hypothesis** and **estimate** by the frames of the
-    // health's and the experience's tooltips).
+    // widening it by the font's space width (`tmHeight >> 2`, `0x64DEF5`–`0x64DF05`).
     let (drawn, left_out) = one_space(text);
-    let widened = INSET + SPACE * f32::from(u16::try_from(left_out).unwrap_or(u16::MAX));
+    let runs = coloured(&drawn);
+    let (line_height, size) = tooltip_metrics(runs_chars(&runs), shrink);
+    let font = TextFont {
+        font: assets.load_tracked(FONT).into(),
+        font_size: FontSize::Px(size),
+        ..default()
+    };
+    let text_node = commands
+        .spawn((
+            Text::default(),
+            font.clone(),
+            LineHeight::Px(line_height),
+            TextLayout {
+                linebreak: LineBreak::NoWrap,
+                ..default()
+            },
+            TextColor(argb(WHITE)),
+            Pickable::IGNORE,
+        ))
+        .with_children(|line| {
+            for (words, colour) in runs {
+                line.spawn((TextSpan::new(words), font.clone(), TextColor(argb(colour))));
+            }
+        })
+        .id();
+    commands.entity(body).add_child(text_node);
+    INSET + font_space(size) * f32::from(u16::try_from(left_out).unwrap_or(u16::MAX))
+}
+
+/// [`spawn_tip_in`] returning a [`LiveTip`] that can be refreshed in place via
+/// [`update_live_tip_text`]; when `shrink` is set (style bit `0x8000`, `0x6D7B80`), text longer
+/// than [`SHRINK_OVER`] characters switches to font 7 (`SMALL_LINE`, `SMALL_FONT_SIZE`).
+pub(crate) fn spawn_live_tip_in(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    (text, centre): (&str, Vec2),
+    frame: Frame,
+    shrink: bool,
+) -> LiveTip {
+    let body = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .id();
+    let widened = add_tip_text(commands, assets, body, text, shrink);
     let panel = commands
         .spawn((
             Tip(centre),
@@ -1396,28 +1734,26 @@ pub(crate) fn spawn_tip_in(
             Visibility::Hidden,
             Pickable::IGNORE,
         ))
-        .with_children(|panel| {
-            panel
-                .spawn((
-                    Text::default(),
-                    font.clone(),
-                    TextLayout {
-                        linebreak: LineBreak::NoWrap,
-                        ..default()
-                    },
-                    TextColor(argb(WHITE)),
-                    Pickable::IGNORE,
-                ))
-                .with_children(|line| {
-                    for (words, colour) in coloured(&drawn) {
-                        line.spawn((TextSpan::new(words), font.clone(), TextColor(argb(colour))));
-                    }
-                });
-        })
         .id();
+    commands.entity(panel).add_child(body);
     let root = tip_root(commands, frame);
     commands.entity(root).add_child(panel);
-    panel
+    LiveTip { root, panel, body }
+}
+
+/// Replaces the text inside an already-shown [`LiveTip`] without hiding or moving its panel
+/// (`0x6E8876`, `0x6D7B80`), updating the panel's right padding and font size.
+pub(crate) fn update_live_tip_text(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    tip: &LiveTip,
+    panel_node: &mut Node,
+    text: &str,
+    shrink: bool,
+) {
+    commands.entity(tip.body).despawn_children();
+    let widened = add_tip_text(commands, assets, tip.body, text, shrink);
+    panel_node.padding.right = Val::Px(widened);
 }
 
 /// The root of a control's tooltip in `frame`: the original's screen, or the column's along the
@@ -1457,7 +1793,27 @@ pub(crate) fn spawn_lines_tip_in(
     (lines, centre): (&[Line], Vec2),
     frame: Frame,
 ) -> Entity {
-    let font = assets.load(FONT);
+    spawn_live_lines_tip_in(commands, (images, assets), (lines, centre), frame).panel
+}
+
+/// [`spawn_lines_tip_in`] returning a [`LiveTip`] whose rows can be refreshed in place via
+/// [`update_live_lines_tip`] while hovered (`0x6E8876`, `0x6D7B80`).
+pub(crate) fn spawn_live_lines_tip_in(
+    commands: &mut Commands,
+    (images, assets): (&UiImages, &AssetServer),
+    (lines, centre): (&[Line], Vec2),
+    frame: Frame,
+) -> LiveTip {
+    let body = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .id();
+    add_line_rows(commands, (images, assets), body, lines, false);
     let panel = commands
         .spawn((
             Tip(centre),
@@ -1475,17 +1831,35 @@ pub(crate) fn spawn_lines_tip_in(
             Pickable::IGNORE,
         ))
         .id();
-    for line in lines {
-        let row = line_row(commands, (images, assets), &font, line, (LINE, FONT_SIZE));
-        commands.entity(panel).add_child(row);
-    }
+    commands.entity(panel).add_child(body);
     let root = tip_root(commands, frame);
     commands.entity(root).add_child(panel);
-    panel
+    LiveTip { root, panel, body }
 }
 
-/// The width that the original's tooltip measures a space at (**estimate**).
-const SPACE: f32 = 6.5;
+/// Replaces the line rows inside an already-shown [`LiveTip`] without hiding or moving its panel
+/// (`0x6E8876`, `0x6D7B80`).
+pub(crate) fn update_live_lines_tip(
+    commands: &mut Commands,
+    (images, assets): (&UiImages, &AssetServer),
+    tip: &LiveTip,
+    lines: &[Line],
+) {
+    commands.entity(tip.body).despawn_children();
+    add_line_rows(commands, (images, assets), tip.body, lines, false);
+}
+
+/// Space width (`tmHeight >> 2`, `0x64DEF5`–`0x64DF05`, `0x651810`): 5 px for font 1
+/// (`tmHeight` 20), 6 for font 3 (25), 7 for font 6 (28), and 3 for font 7 (13).
+fn font_space(size: f32) -> f32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "font pixel height is a small positive integer (13..=28)"
+    )]
+    let height = size.round().max(0.0) as u32;
+    f32::from(u16::try_from(height >> 2).unwrap_or(u16::MAX))
+}
 
 /// The pieces of `line` with each run of spaces as one, across its texts, an image ending a run,
 /// and how many spaces it left out.
@@ -1531,9 +1905,11 @@ fn one_space(text: &str) -> (String, usize) {
     (drawn, left_out)
 }
 
-/// A text of `global.res` as its colours' tags paint it: `<colorw=AARRGGBB>` the word after it,
-/// `<color=…>` and `<colorl=…>` the rest of its line, white else; `<n>` a line's break, the other
-/// tags left out.
+/// A text of `global.res` as its colours' tags paint it (`0x673AD0`, `0x64E9C0`): `<color=…>`
+/// sets the persistent base colour across line breaks until another `<color=…>`, `<colorl=…>`
+/// overrides until `<n>` and restores the base colour, `<colorw=AARRGGBB>` overrides the next
+/// word and restores the active colour, white initially; `<n>` is a line break and other tags are
+/// left out.
 pub(crate) fn coloured(text: &str) -> Vec<(String, u32)> {
     let mut runs: Vec<(String, u32)> = Vec::new();
     let mut push = |words: &str, colour: u32| {
@@ -1545,7 +1921,7 @@ pub(crate) fn coloured(text: &str) -> Vec<(String, u32)> {
             _ => runs.push((words.to_owned(), colour)),
         }
     };
-    let (mut word, mut line) = (None, None);
+    let (mut base, mut line, mut word) = (WHITE, None::<u32>, None::<u32>);
     let mut rest = text;
     while !rest.is_empty() {
         let open = rest.find('<').unwrap_or(rest.len());
@@ -1555,7 +1931,7 @@ pub(crate) fn coloured(text: &str) -> Vec<(String, u32)> {
             push(&words[..end], colour);
             words = &words[end..];
         }
-        push(words, line.unwrap_or(WHITE));
+        push(words, line.unwrap_or(base));
         let Some(close) = rest[open..].find('>') else {
             break;
         };
@@ -1566,12 +1942,15 @@ pub(crate) fn coloured(text: &str) -> Vec<(String, u32)> {
                 .and_then(|hex| u32::from_str_radix(hex, 16).ok())
         };
         if tag == "n" {
-            push("\n", WHITE);
             line = None;
+            push("\n", base);
         } else if let Some(colour) = colour("colorw=") {
             word = Some(colour);
-        } else if let Some(colour) = colour("colorl=").or_else(|| colour("color=")) {
+        } else if let Some(colour) = colour("colorl=") {
             line = Some(colour);
+        } else if let Some(colour) = colour("color=") {
+            base = colour;
+            line = None;
         }
     }
     runs
@@ -1650,7 +2029,10 @@ impl Plugin for TooltipPlugin {
                         matches!(state.get(), AppState::InGame | AppState::Menu)
                     })
                 }),
-        );
+        )
+        .add_systems(OnExit(AppState::InGame), |mut commands: Commands| {
+            commands.remove_resource::<SocketPicture>();
+        });
     }
 }
 
@@ -1722,8 +2104,10 @@ mod tests {
     }
 
     #[test]
-    fn a_texts_tags_colour_a_word_or_the_rest_of_its_line() {
+    fn a_texts_tags_colour_a_word_a_line_or_persist_across_line_breaks() {
         const YELLOW: u32 = 0xFFFF_FF80;
+        const GREEN: u32 = 0xFF00_FF00;
+        const RED: u32 = 0xFFFF_0000;
         assert_eq!(
             coloured("<colorw=FFFFFF80>Inventory [I]"),
             [("Inventory".to_owned(), YELLOW), (" [I]".to_owned(), WHITE)]
@@ -1739,7 +2123,21 @@ mod tests {
         );
         assert_eq!(
             coloured("<color=FFFFFF80> Day<n>Night <unknown>x"),
+            [(" Day\nNight x".to_owned(), YELLOW)]
+        );
+        assert_eq!(
+            coloured("<colorl=FFFFFF80> Day<n>Night <unknown>x"),
             [(" Day".to_owned(), YELLOW), ("\nNight x".to_owned(), WHITE)]
+        );
+        assert_eq!(
+            coloured("<color=FFFFFF80>a<n>b <colorw=FF00FF00>c d<n><colorl=FFFF0000>e<n>f"),
+            [
+                ("a\nb ".to_owned(), YELLOW),
+                ("c".to_owned(), GREEN),
+                (" d\n".to_owned(), YELLOW),
+                ("e".to_owned(), RED),
+                ("\nf".to_owned(), YELLOW),
+            ]
         );
         assert_eq!(coloured("plain"), [("plain".to_owned(), WHITE)]);
         assert_eq!(
@@ -1775,14 +2173,58 @@ mod tests {
     #[test]
     fn a_tooltip_shows_once_after_its_rest() {
         let mut rest = Rest::default();
+        assert_eq!(rest.showing(), None);
         assert_eq!(rest.step(Some(1), 0.0), (true, None));
+        assert_eq!(rest.showing(), None);
         assert_eq!(rest.step(Some(1), 0.2), (false, None));
+        assert_eq!(rest.showing(), None);
         assert_eq!(rest.step(Some(1), 0.4), (false, Some(1)));
+        assert_eq!(rest.showing(), Some(1));
         assert_eq!(rest.step(Some(1), 0.9), (false, None));
+        assert_eq!(rest.showing(), Some(1));
         // Another control's starts its own rest, the one shown going.
         assert_eq!(rest.step(Some(2), 1.0), (true, None));
+        assert_eq!(rest.showing(), None);
         assert_eq!(rest.step(None, 1.1), (true, None));
+        assert_eq!(rest.showing(), None);
         assert_eq!(rest.step(None, 1.2), (false, None));
+    }
+
+    #[test]
+    fn style_bit_8000_switches_to_font_7_strictly_above_700_chars() {
+        assert_eq!(tooltip_metrics(700, true), (LINE, FONT_SIZE));
+        assert_eq!(tooltip_metrics(701, true), (SMALL_LINE, SMALL_FONT_SIZE));
+        assert_eq!(tooltip_metrics(701, false), (LINE, FONT_SIZE));
+        // `lines_chars` counts characters across lines plus line breaks between them.
+        let at_limit = vec![
+            Line::of("a".repeat(350), WHITE),
+            Line::of("b".repeat(349), WHITE),
+        ];
+        assert_eq!(lines_chars(&at_limit), 700);
+        assert_eq!(
+            tooltip_metrics(lines_chars(&at_limit), true),
+            (LINE, FONT_SIZE)
+        );
+        let over_limit = vec![
+            Line::of("a".repeat(350), WHITE),
+            Line::of("b".repeat(350), WHITE),
+        ];
+        assert_eq!(lines_chars(&over_limit), 701);
+        assert_eq!(
+            tooltip_metrics(lines_chars(&over_limit), true),
+            (SMALL_LINE, SMALL_FONT_SIZE)
+        );
+        // `runs_chars` counts rendered characters without markup tags, counting `<n>` as 1.
+        let tagged = format!(
+            "<colorl=FF449BEA>{}<n><colorl=FFD8AB30>{}",
+            "a".repeat(350),
+            "b".repeat(350)
+        );
+        assert_eq!(runs_chars(&coloured(&tagged)), 701);
+        assert_eq!(
+            tooltip_metrics(runs_chars(&coloured(&tagged)), true),
+            (SMALL_LINE, SMALL_FONT_SIZE)
+        );
     }
 
     #[test]
@@ -1802,5 +2244,484 @@ mod tests {
             argb(0xFFAF_AFAF),
             Color::linear_rgba(175.0 / 255.0, 175.0 / 255.0, 175.0 / 255.0, 1.0)
         );
+    }
+
+    #[test]
+    fn a_combos_slot_tells_its_steps_then_its_time_over_its_speed_all_white() {
+        // docs/re/arts.md, "A combo's description", the mode 3.
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_data::text::message;
+        let weapon_art = opensacred_data::tables::WeaponArt {
+            id: 1059,
+            name: 1590,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            value_3c: 0,
+            regeneration: [4.0, 0.5],
+            distance: 0,
+            launch: 1,
+            factor: [1.0, 0.0],
+            value_58: [0.0, 0.0],
+            value_60: [0, 0],
+            value_68: [0, 0],
+            classes: 1,
+            flags: 0,
+        };
+        let mut world = World::new();
+        world.init_resource::<Rules>();
+        world.init_resource::<Experience>();
+        world.insert_resource(HeroArts {
+            tables: std::sync::Arc::new(opensacred_data::tables::Arts {
+                spells: Vec::new(),
+                weapon_arts: vec![weapon_art],
+            }),
+            ..default()
+        });
+        world.insert_resource(Texts::of(&format!(
+            "id-1590 = Art\n{} = Time\n{} = s\n",
+            message("1107"),
+            message("1146")
+        )));
+        let mut combos = crate::combos::HeroCombos::default();
+        combos.0[0].steps[0] = Some((1059, 2));
+        combos.0[0].time = 30.0;
+        combos.0[0].speed = 2.0;
+        // The third empty, its time 1.0 at the speed 1.0; the fourth's speed 0, its time alone.
+        combos.0[3].time = 7.0;
+        combos.0[3].speed = 0.0;
+        let ids = combos.0.map(|combo| combo.id);
+        world.insert_resource(combos);
+        let mut lines = |art: u16| {
+            world
+                .run_system_once(move |weighing: Weighing, texts: Res<Texts>| {
+                    weighing.combo_lines(art, Some(&texts))
+                })
+                .unwrap()
+        };
+        let white = |texts: &[&str]| -> Vec<Line> {
+            texts.iter().map(|text| Line::of(*text, WHITE)).collect()
+        };
+        assert_eq!(lines(ids[0]), white(&["Art: 2", "Time: 15.0s"]));
+        assert_eq!(lines(ids[2]), white(&["Time: 1.0s"]));
+        assert_eq!(lines(ids[3]), white(&["Time: 7.0s"]));
+        // None for an art that is no combo.
+        assert_eq!(lines(1059), []);
+    }
+
+    #[test]
+    fn a_taskbar_art_slots_tooltip_maps_to_the_heros_form_and_changes_its_key() {
+        // docs/re/arts.md, "The parameters and the callers" (`Weighing::art_in_slot`).
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_rules::fight::{Effect, effects::KEPT};
+        let weapon_art = |id: u16, name: u32| opensacred_data::tables::WeaponArt {
+            id,
+            name,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            value_3c: 0,
+            regeneration: [4.0, 0.5],
+            distance: 0,
+            launch: 1,
+            factor: [1.0, 0.0],
+            value_58: [0.0, 0.0],
+            value_60: [0, 0],
+            value_68: [0, 0],
+            classes: 1,
+            flags: 0,
+        };
+        let mut world = World::new();
+        world.init_resource::<Rules>();
+        world.init_resource::<Experience>();
+        world.insert_resource(Texts::of(
+            "id-9001 = Art1091\nid-9002 = Art1094\nid-9003 = Art1073\nid-9004 = Art1038\n",
+        ));
+        let tables = std::sync::Arc::new(opensacred_data::tables::Arts {
+            spells: Vec::new(),
+            weapon_arts: vec![
+                weapon_art(1091, 9001),
+                weapon_art(1094, 9002),
+                weapon_art(1073, 9003),
+                weapon_art(1038, 9004),
+            ],
+        });
+        let hero = world
+            .spawn((
+                Body::standing(),
+                Combat(opensacred_rules::fight::Combat {
+                    attack: 0.0,
+                    defence: 0.0,
+                    damage: [[0.0; 2]; 4],
+                    resistance: [0.0; 4],
+                    damping: [0; 4],
+                    speed: 100.0,
+                    pace: 130.0,
+                    multipliers: [1.0; 4],
+                    resistance_factors: [1.0; 4],
+                    spells: [1.0; 4],
+                    cast: 100.0,
+                    attributes: [0.0; 6],
+                    attack_factor: 1.0,
+                    defence_factor: 1.0,
+                }),
+                crate::effects::Effects::default(),
+            ))
+            .id();
+        world.insert_resource(HeroArts {
+            kind: 9,
+            tables: tables.clone(),
+            ..default()
+        });
+        let probe = |world: &mut World, slot: usize, art: u16| -> (u32, u16, String) {
+            world
+                .run_system_once(move |weighing: Weighing, texts: Res<Texts>| {
+                    let (key, mapped) = weighing
+                        .art_in_slot(slot, art)
+                        .expect("slot maps to a panel key");
+                    let lines = weighing.art_lines(mapped, Some(&texts), false);
+                    let first = match lines.first().and_then(|line| line.0.first()) {
+                        Some(Piece::Text(text, _)) => text.clone(),
+                        other => panic!("expected first text piece, got {other:?}"),
+                    };
+                    (key, mapped, first)
+                })
+                .unwrap()
+        };
+        // Daemon without 1094's effect: slot 1091 shows 1094's lines and key.
+        let (key_off, mapped_off, title_off) = probe(&mut world, 0, 1091);
+        assert_eq!(
+            (key_off, mapped_off, title_off.as_str()),
+            (1094, 1094, "Art1094")
+        );
+        // Once the Daemon holds an effect keyed by 1094, the same slot maps to 1091 and its key changes.
+        world
+            .entity_mut(hero)
+            .get_mut::<crate::effects::Effects>()
+            .unwrap()
+            .add(
+                Effect {
+                    id: KEPT,
+                    whole: 0,
+                    value: 0.0,
+                    art: 1094,
+                    level: 0,
+                },
+                30.0,
+            );
+        let (key_on, mapped_on, title_on) = probe(&mut world, 0, 1091);
+        assert_eq!(
+            (key_on, mapped_on, title_on.as_str()),
+            (1091, 1091, "Art1091")
+        );
+        assert_ne!(key_off, key_on);
+        // Vampiress by day vs by night: slot 1073 maps to 1073 by day and 1038 by night, changing its key.
+        world.resource_mut::<HeroArts>().kind = 6;
+        let (day_key, day_mapped, day_title) = probe(&mut world, 2, 1073);
+        assert_eq!(
+            (day_key, day_mapped, day_title.as_str()),
+            ((2 << 16) | 1073, 1073, "Art1073")
+        );
+        world.resource_mut::<HeroArts>().kind = opensacred_rules::arts::VAMPIRESS_BY_NIGHT;
+        let (night_key, night_mapped, night_title) = probe(&mut world, 2, 1073);
+        assert_eq!(
+            (night_key, night_mapped, night_title.as_str()),
+            ((2 << 16) | 1038, 1038, "Art1038")
+        );
+        assert_ne!(day_key, night_key);
+    }
+
+    #[test]
+    fn art_tooltip_treats_minute_320_as_not_day_like_clock_is_day() {
+        // docs/re/daynight.md (`0x41BA60`, #5885): day is strictly `320 < t < 1220`, so 05:20
+        // (minute 320) uses the night wolf multiplier, while 05:21 (minute 321) uses the day one.
+        use crate::daynight::Clock;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Experience>();
+        world.init_resource::<Rules>();
+        world.insert_resource(Texts::of("id-1070 = Level\nid-9026 = Wolf\n"));
+        let wolf = opensacred_data::tables::WeaponArt {
+            id: 1026,
+            name: 9026,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            value_3c: 0,
+            regeneration: [10.0, 0.5],
+            distance: 0,
+            launch: 1,
+            factor: [1.0, 0.0],
+            value_58: [0.0, 0.0],
+            value_60: [0, 0],
+            value_68: [0, 0],
+            classes: 1,
+            flags: 0,
+        };
+        let tables = std::sync::Arc::new(opensacred_data::tables::Arts {
+            spells: Vec::new(),
+            weapon_arts: vec![wolf],
+        });
+        let arts = opensacred_rules::arts::Arts {
+            entries: vec![opensacred_rules::arts::Entry {
+                table: opensacred_rules::arts::Table::WeaponArts,
+                art: 1026,
+                level: 10,
+                bonus: 0,
+                flags: 0,
+                time: 10.0,
+                factor: 1.0,
+                remaining: 0.0,
+            }],
+        };
+        world.insert_resource(HeroArts {
+            kind: 6,
+            arts,
+            tables,
+            ..default()
+        });
+        world.spawn((
+            Body::standing(),
+            Combat(opensacred_rules::fight::Combat {
+                attack: 0.0,
+                defence: 0.0,
+                damage: [[0.0; 2]; 4],
+                resistance: [0.0; 4],
+                damping: [0; 4],
+                speed: 100.0,
+                pace: 130.0,
+                multipliers: [1.0; 4],
+                resistance_factors: [1.0; 4],
+                spells: [1.0; 4],
+                cast: 100.0,
+                attributes: [0.0; 6],
+                attack_factor: 1.0,
+                defence_factor: 1.0,
+            }),
+            crate::effects::Effects::default(),
+        ));
+        let lines_at = |world: &mut World, clock: Clock| -> Vec<String> {
+            world.insert_resource(clock);
+            world
+                .run_system_once(|weighing: Weighing, texts: Res<Texts>| {
+                    weighing
+                        .art_lines(1026, Some(&texts), false)
+                        .into_iter()
+                        .map(|line| {
+                            line.0
+                                .into_iter()
+                                .filter_map(|piece| match piece {
+                                    Piece::Text(text, _) => Some(text),
+                                    Piece::Image(..) => None,
+                                })
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        let at_320 = lines_at(&mut world, Clock::at(5, 20));
+        let at_321 = lines_at(&mut world, Clock::at(5, 21));
+        let at_night = lines_at(&mut world, Clock::at(0, 0));
+        assert_eq!(at_320, at_night);
+        assert_ne!(at_320, at_321);
+    }
+
+    #[test]
+    fn tooltip_border_flips_bottom_bar_vertically() {
+        let pieces = border();
+        assert_eq!(pieces[0].2, [false, false]);
+        assert_eq!(pieces[1].2, [false, true]);
+    }
+
+    #[test]
+    fn live_tip_updates_text_and_switches_to_font_7_in_place_without_hiding() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Font>();
+        let assets = app.world().resource::<AssetServer>().clone();
+        let mut commands = app.world_mut().commands();
+        let tip = spawn_live_tip_in(
+            &mut commands,
+            &assets,
+            ("Health:  100/ 120", Vec2::new(400.0, 200.0)),
+            Frame::Column,
+            true,
+        );
+        app.world_mut().flush();
+        // Simulate layout completion (`centre_tips` unhiding the panel).
+        *app.world_mut().get_mut::<Visibility>(tip.panel).unwrap() = Visibility::Inherited;
+        let first_span_text = |world: &mut World| -> (String, FontSize, LineHeight) {
+            let text_entity = world.get::<Children>(tip.body).unwrap()[0];
+            let font = world.get::<TextFont>(text_entity).unwrap().font_size;
+            let line = *world.get::<LineHeight>(text_entity).unwrap();
+            let span_entity = world.get::<Children>(text_entity).unwrap()[0];
+            let text = world.get::<TextSpan>(span_entity).unwrap().0.clone();
+            (text, font, line)
+        };
+        assert_eq!(
+            first_span_text(app.world_mut()),
+            (
+                "Health: 100/ 120".to_owned(),
+                FontSize::Px(FONT_SIZE),
+                LineHeight::Px(LINE)
+            )
+        );
+        // Live update in place keeps the panel visible and switches font above 700 chars.
+        let long = "x".repeat(701);
+        let mut panel_node = app.world().get::<Node>(tip.panel).unwrap().clone();
+        let mut commands = app.world_mut().commands();
+        update_live_tip_text(&mut commands, &assets, &tip, &mut panel_node, &long, true);
+        app.world_mut().flush();
+        *app.world_mut().get_mut::<Node>(tip.panel).unwrap() = panel_node;
+        assert_eq!(
+            app.world().get::<Visibility>(tip.panel),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(
+            first_span_text(app.world_mut()),
+            (
+                long,
+                FontSize::Px(SMALL_FONT_SIZE),
+                LineHeight::Px(SMALL_LINE)
+            )
+        );
+    }
+
+    #[test]
+    fn grid_refreshes_art_slot_tooltip_in_place_when_lines_change() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Font>();
+        app.init_asset::<Image>();
+        let images = UiImages::default();
+        let assets = app.world().resource::<AssetServer>().clone();
+        let initial = vec![Line::of("Attack: 10", WHITE)];
+        let (panel, lines_box, _) = {
+            let mut commands = app.world_mut().commands();
+            spawn(
+                &mut commands,
+                (&images, &assets),
+                Vec2::new(500.0, 500.0),
+                (&initial, &[]),
+                true,
+            )
+        };
+        app.world_mut().flush();
+        let font_size_of = |world: &mut World| -> (String, FontSize) {
+            let row = world.get::<Children>(lines_box).unwrap()[0];
+            let text_entity = world.get::<Children>(row).unwrap()[0];
+            let text = world.get::<Text>(text_entity).unwrap().0.clone();
+            let size = world.get::<TextFont>(text_entity).unwrap().font_size;
+            (text, size)
+        };
+        assert_eq!(
+            font_size_of(app.world_mut()),
+            ("Attack: 10".to_owned(), FontSize::Px(FONT_SIZE))
+        );
+        let updated = vec![Line::of("a".repeat(701), WHITE)];
+        {
+            let mut commands = app.world_mut().commands();
+            commands.entity(lines_box).despawn_children();
+            add_line_rows(&mut commands, (&images, &assets), lines_box, &updated, true);
+        }
+        app.world_mut().flush();
+        assert!(app.world().get_entity(panel).is_ok());
+        assert_eq!(
+            font_size_of(app.world_mut()),
+            ("a".repeat(701), FontSize::Px(SMALL_FONT_SIZE))
+        );
+    }
+
+    #[test]
+    fn collapsed_space_padding_uses_font_space_width() {
+        assert_eq!(font_space(FONT_SIZE), 5.0);
+        assert_eq!(font_space(SMALL_FONT_SIZE), 3.0);
+        assert_eq!(font_space(25.0), 6.0);
+        assert_eq!(font_space(28.0), 7.0);
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Font>();
+        let images = UiImages::default();
+        let assets = app.world().resource::<AssetServer>().clone();
+        let font = assets.load_tracked(FONT);
+
+        // `spawn_tip_in` (font 1): 7 collapsed spaces -> INSET + 7 * 5.0 = 39.0.
+        let panel_f1 = {
+            let mut commands = app.world_mut().commands();
+            spawn_tip_in(
+                &mut commands,
+                &assets,
+                ("Experience:      0/   300", Vec2::ZERO),
+                Frame::Column,
+            )
+        };
+        // `spawn_live_tip_in` over 700 chars (font 7): 2 collapsed spaces -> INSET + 2 * 3.0 = 10.0.
+        let long = format!("{}   x", "a".repeat(700));
+        let tip_f7 = {
+            let mut commands = app.world_mut().commands();
+            spawn_live_tip_in(
+                &mut commands,
+                &assets,
+                (&long, Vec2::ZERO),
+                Frame::Screen,
+                true,
+            )
+        };
+        // `line_row` for font 1 (size 20) and blacksmith-style font 7 (size 13, taller row height).
+        let line = Line::of("a   b", WHITE); // 2 collapsed spaces.
+        let (row_f1, row_f7) = {
+            let mut commands = app.world_mut().commands();
+            let f1 = line_row(
+                &mut commands,
+                (&images, &assets),
+                &font,
+                &line,
+                (LINE, FONT_SIZE),
+            );
+            let f7 = line_row(
+                &mut commands,
+                (&images, &assets),
+                &font,
+                &line,
+                (20.0, SMALL_FONT_SIZE),
+            );
+            (f1, f7)
+        };
+        app.world_mut().flush();
+
+        assert_eq!(
+            app.world().get::<Node>(panel_f1).unwrap().padding.right,
+            Val::Px(INSET + 7.0 * 5.0)
+        );
+        assert_eq!(
+            app.world().get::<Node>(tip_f7.panel).unwrap().padding.right,
+            Val::Px(INSET + 2.0 * 3.0)
+        );
+        assert_eq!(
+            app.world().get::<Node>(row_f1).unwrap().padding.right,
+            Val::Px(2.0 * 5.0)
+        );
+        assert_eq!(
+            app.world().get::<Node>(row_f7).unwrap().padding.right,
+            Val::Px(2.0 * 3.0)
+        );
+    }
+
+    #[test]
+    fn type_colour_uses_record_quality_and_set_without_dropped_instance() {
+        // Plain container/object with no quality bits -> `PLAIN` (`0xFFEFEFEF`).
+        // Quality 15 (unique) -> `0xFFC19A33`.
+        // Set item -> `SET_PIECE` (`0xFF15FF25`).
+        let tables = Tables::of_items(&[(100, 0, 0), (101, 0, 0), (102, 0, 0)])
+            .with_record_words(&[(100, 0), (101, 15 << 16)])
+            .with_set_items(&[102]);
+        assert_eq!(type_colour(&tables, 100), lines::PLAIN);
+        assert_eq!(type_colour(&tables, 101), 0xFFC1_9A33);
+        assert_eq!(type_colour(&tables, 102), lines::SET_PIECE);
     }
 }

@@ -83,6 +83,12 @@ impl Glow {
             self.picture = picture.clone();
         }
     }
+
+    /// Whether this glow already shows `part` of `picture` at `alpha`.
+    pub(crate) fn matches(&self, picture: &Handle<Image>, part: Rect, alpha: f32) -> bool {
+        let wanted = Vec4::new(part.min.x, part.min.y, part.width(), part.height());
+        self.picture == *picture && self.glow.part == wanted && self.glow.alpha == alpha
+    }
 }
 
 impl UiMaterial for Glow {
@@ -273,26 +279,40 @@ fn glow(
         red,
         low.then_some(alpha),
         (&mut node, &mut visibility),
-        glows.get_mut(&material.0).as_deref_mut(),
+        (&material.0, &mut glows),
     );
 }
 
 /// A ring's glow of the part of `red` drawn, at `alpha` where its health is low, else hidden.
+/// Keeps the glow node visible across `alpha == 0.0` sine troughs while low so `ui_layers`
+/// does not split and merge bands on every pulse cycle, and skips mutating `glows` when unchanged.
 fn lay_glow(
     red: &ImageNode,
     alpha: Option<f32>,
     (node, visibility): (&mut Node, &mut Mut<'_, Visibility>),
-    glow: Option<&mut Glow>,
+    (handle, glows): (&Handle<Glow>, &mut Assets<Glow>),
 ) {
     let part = red.rect.filter(|rect| rect.height() > 0.0);
-    let (Some(part), Some(alpha)) = (part, alpha.filter(|&alpha| alpha > 0.0)) else {
+    let (Some(part), Some(alpha)) = (part, alpha) else {
         visibility.set_if_neq(Visibility::Hidden);
         return;
     };
     visibility.set_if_neq(Visibility::Inherited);
-    node.width = Val::Px(part.width() + 2.0 * GLOW_REACH);
-    node.height = Val::Px(part.height() + 2.0 * GLOW_REACH);
-    if let Some(glow) = glow {
+    let width = Val::Px(part.width() + 2.0 * GLOW_REACH);
+    let height = Val::Px(part.height() + 2.0 * GLOW_REACH);
+    if node.width != width {
+        node.width = width;
+    }
+    if node.height != height {
+        node.height = height;
+    }
+    if glows
+        .get(handle)
+        .is_some_and(|glow| glow.matches(&red.image, part, alpha))
+    {
+        return;
+    }
+    if let Some(mut glow) = glows.get_mut(handle) {
         glow.of(&red.image, part, alpha);
     }
 }
@@ -345,7 +365,7 @@ fn entry_glow(
             red,
             low.then_some(alpha),
             (&mut node, &mut visibility),
-            glows.get_mut(&material.0).as_deref_mut(),
+            (&material.0, &mut glows),
         );
     }
 }
@@ -448,5 +468,41 @@ mod tests {
         assert!((sonar_alpha(10.0) - 249.0 / 255.0).abs() < 1e-6);
         assert!((sonar_alpha(250.0) - 127.0 / 255.0).abs() < 1e-6);
         assert!(sonar_alpha(500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn glow_stays_visible_at_zero_alpha_trough_and_skips_redundant_writes() {
+        let mut glows = Assets::<Glow>::default();
+        let handle = glows.add(Glow::empty());
+        let red = ImageNode {
+            rect: Some(Rect::new(0.0, 0.0, 32.0, 20.0)),
+            ..default()
+        };
+        let mut world = World::new();
+        let entity = world.spawn((Node::default(), Visibility::Hidden)).id();
+        {
+            let mut q = world.query::<(&mut Node, &mut Visibility)>();
+            let (mut node, mut vis) = q.get_mut(&mut world, entity).unwrap();
+            lay_glow(
+                &red,
+                Some(0.0),
+                (&mut node, &mut vis),
+                (&handle, &mut glows),
+            );
+            assert_eq!(*vis, Visibility::Inherited);
+            assert!(
+                glows
+                    .get(&handle)
+                    .unwrap()
+                    .matches(&red.image, red.rect.unwrap(), 0.0)
+            );
+        }
+        // Hidden again once health is no longer low.
+        {
+            let mut q = world.query::<(&mut Node, &mut Visibility)>();
+            let (mut node, mut vis) = q.get_mut(&mut world, entity).unwrap();
+            lay_glow(&red, None, (&mut node, &mut vis), (&handle, &mut glows));
+            assert_eq!(*vis, Visibility::Hidden);
+        }
     }
 }

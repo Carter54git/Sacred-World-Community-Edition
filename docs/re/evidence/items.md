@@ -38,3 +38,21 @@ The claims it bears: docs/re/items.md, "The levels every reader sees" and "The s
 - The gold landed about 1.0 s later, at about 643.78.
 
 The claims it bears: docs/re/items.md, "On the ground".
+
+## Six muskets 1853 made at the level 1
+
+**Seen** 2026-12-20 for #5802 under the driver (docs/03 §3.8), in a Dwarf's new game on bronze, the hero of the level 1.
+- The driver's `item 1853` six times, the hero's own drop forced to the type; the preset `item` and a probe at `0x5D5702` (the worth in `EAX`, the made record at `ESI`: its flags `+0x04`, its levels `+0x14` and `+0x18`, its damages `+0x1C` to `+0x2A`, `A` and `D`).
+- Each call of the maker: the level 1, the key 0 and the type 1853.
+- Each record: the flags `0x91401F00`, the level asked 1 and the level 1 (`+0x19`), `D` 0.
+
+  | Worth | The physical | The fire | `A` |
+  |---|---|---|---|
+  | 679 | 18 to 21 | 0 | 6 |
+  | 687 | 18 to 21 | 0 | 0 |
+  | 799 | 14 to 17 | 3 to 4 | 0 |
+  | 719 | 18 to 21 | 0 | 6 |
+  | 832 | 18 to 21 | 0 | 10 |
+  | 647 | 18 to 21 | 0 | 0 |
+
+The claims it bears: docs/re/items.md, "Example: a base musket".

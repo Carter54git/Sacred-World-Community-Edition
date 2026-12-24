@@ -17,8 +17,7 @@ pub(crate) fn may_knock(level: u32, mind: &minds::Mind, boss: bool) -> bool {
 /// creature of `mind`, a boss where `boss` (its rank, [`is_boss`]) (`0x4FC9D0`,
 /// `arts::knockback_chance`).
 pub(crate) fn knocks_back(dice: &mut Rng, level: u32, mind: &Mind, boss: bool) -> bool {
-    let chance = arts::knockback_chance(level, (mind.creature, mind.level), boss, mind.big);
-    to_f32(dice.below(100)) < chance
+    arts::knocks_back(level, (mind.creature, mind.level), (boss, mind.big), dice)
 }
 
 /// Whether the creature `entity` is a boss (`+0x1F4` bit `0x80000`), by its rank.
@@ -207,7 +206,17 @@ pub(super) fn knock(
         ),
         Option<&crate::arrows::Size>,
     )>,
-    others: Query<(Entity, &Transform, &Mind, &Health), (Without<Knocked>, Without<Dies>)>,
+    others: Query<
+        (
+            Entity,
+            &Transform,
+            &Mind,
+            &Health,
+            Option<&crate::crowd::InTheWay>,
+            Option<&crate::arrows::Size>,
+        ),
+        (Without<Knocked>, Without<Dies>),
+    >,
     mut hits: MessageWriter<fight::Hit>,
 ) {
     let dt = time.delta_secs().min(arts::KNOCKBACK_STEP);
@@ -228,19 +237,27 @@ pub(super) fn knock(
                 level,
                 time.delta_secs(),
             );
-            // The first creature it meets, alive, not big, not flying, nearer than the two
-            // sizes: struck by its thrower, his ordinary strike, which lands without a roll as his
-            // art has ended (`0x56B130`), thrown on along its way, held 2 s; it keeps 0.9 of its
-            // speed (`0x44DFE0`'s blows).
+            // The first creature it meets, alive, not big, not flying, on its floor, nearer than
+            // the two sizes: struck by its thrower, his ordinary strike, which lands without a
+            // roll as his art has ended (`0x56B130`), thrown on along its way, held 2 s; it keeps
+            // 0.9 of its speed (`0x44DFE0`'s blows).
             let own = size.map_or(crate::arrows::size(0), |size| size.0);
             let here = transform.translation.xz();
             if let Some((other, at)) = others
                 .iter()
-                .filter(|&(e, _, mind, health)| {
-                    e != entity && e != knock.by && !mind.big && health.current > 0
+                .filter(|&(e, at, mind, health, other_way, other_size)| {
+                    let other_size = other_size.map_or(crate::arrows::size(0), |size| size.0);
+                    e != entity
+                        && e != knock.by
+                        && other_way.and_then(|way| way.level) == level
+                        && arts::thrown_meets(
+                            (opensacred_rules::minds::Spot::new(here.x, here.y), own),
+                            (crate::followers::spot(at.translation), other_size),
+                            (mind.big, health.current > 0),
+                        )
                 })
                 .map(|(e, at, ..)| (e, at.translation))
-                .find(|(_, at)| (at.xz() - here).length() < own + crate::arrows::size(0))
+                .next()
             {
                 let to_it = (at.xz() - here).into();
                 debug!("making: {entity} thrown knocks {other} over");
@@ -255,6 +272,7 @@ pub(super) fn knock(
                     word: fight::Word::None,
                     ward: false,
                     object: false,
+                    weapon: None,
                 });
                 // Its dying clip at the rate 1.0 (`0x44DFE0`'s blows, #3141).
                 commands.entity(other).queue(stop).insert((
@@ -303,7 +321,7 @@ pub(super) fn knock(
 }
 
 /// The least health of a creature that the stop ends what it does at (`0x54E788`).
-const STOPPED_FROM: u32 = 2;
+pub(crate) const STOPPED_FROM: u32 = 2;
 
 /// Stops the creature `creature` as a knock does, before its [`Knocked`] (the event 3's stop
 /// `0x54E6D0(0, 1)`; docs/re/arts.md, "The kicks"): its walk, its strikes, its art ordered or in
@@ -331,6 +349,22 @@ pub(crate) fn stop(mut creature: EntityWorldMut) {
     if acting {
         creature.remove::<crate::npcs::ScriptClip>();
     }
+}
+
+/// Holds the creature `entity` for `seconds` as every hold but the bare-handed `Attacke`'s does
+/// (docs/re/ai.md, "The holds that stop"): stopped first ([`stop`]), so that the art or the cast
+/// it was making ends, then stunned where it stands (`opensacred_rules::minds::Mind::stunned`);
+/// its commands, for what the hold gives it after.
+pub(crate) fn stun<'a>(
+    commands: &'a mut Commands,
+    entity: Entity,
+    seconds: f32,
+) -> EntityCommands<'a> {
+    let mut held = commands.entity(entity);
+    held.queue(stop)
+        .entry::<Mind>()
+        .and_modify(move |mut mind| mind.stunned(seconds));
+    held
 }
 
 /// A creature knocked back leaves its fight and is held until its timer fires with its slide

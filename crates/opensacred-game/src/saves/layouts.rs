@@ -264,25 +264,78 @@ impl<'a> Sampler<'a> {
 /// The samples of every recorded layout that do not read with today's types: the version, the
 /// part, the sample's number and the error.
 fn unread(layouts: &BTreeMap<u32, Registry>) -> Vec<String> {
-    let mut unread = Vec::new();
-    for (version, layout) in layouts {
-        let older = OLDER
-            .into_iter()
-            .filter(|(part, ..)| !layout.contains_key(*part))
-            .map(|(part, from, read)| (from, read, format!("{part} of its {from}")));
-        let parts = PARTS
-            .into_iter()
-            .filter(|(part, _)| layout.contains_key(*part))
-            .map(|(part, read)| (part, read, part.to_owned()));
-        for (part, read, what) in parts.chain(older) {
-            for (number, sample) in samples(layout, part).iter().enumerate() {
-                if let Err(error) = read(sample) {
-                    unread.push(format!("{version}.ron's {what}, sample {number}: {error}"));
-                }
-            }
-        }
+    use std::collections::HashMap;
+
+    use rayon::prelude::*;
+
+    struct Check {
+        version: u32,
+        what: String,
+        number: usize,
+        reader: usize,
+        sample: String,
     }
-    unread
+    let readers: Vec<Read> = PARTS
+        .iter()
+        .map(|(_, read)| *read)
+        .chain(OLDER.iter().map(|(.., read)| *read))
+        .collect();
+    let checks: Vec<Check> = layouts
+        .iter()
+        .flat_map(|(&version, layout)| {
+            let older = OLDER
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (part, ..))| !layout.contains_key(*part))
+                .map(|(i, (part, from, _))| {
+                    (from, PARTS.len() + i, format!("{part} of its {from}"))
+                });
+            let parts = PARTS
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (part, _))| layout.contains_key(*part))
+                .map(|(i, (part, _))| (part, i, part.to_owned()));
+            parts
+                .chain(older)
+                .flat_map(move |(part, reader, what)| {
+                    samples(layout, part)
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(number, sample)| Check {
+                            version,
+                            what: what.clone(),
+                            number,
+                            reader,
+                            sample,
+                        })
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // Deduplicate identical `(reader, sample)` pairs across versions and variants so each distinct
+    // RON sample is deserialized once, in parallel.
+    let unique: Vec<(usize, &str)> = checks
+        .iter()
+        .map(|check| (check.reader, check.sample.as_str()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let results: HashMap<(usize, &str), Option<String>> = unique
+        .into_par_iter()
+        .map(|(reader, sample)| ((reader, sample), (readers[reader])(sample).err()))
+        .collect();
+    checks
+        .iter()
+        .filter_map(|check| {
+            let error = results
+                .get(&(check.reader, check.sample.as_str()))
+                .and_then(Option::as_ref)?;
+            Some(format!(
+                "{}.ron's {}, sample {}: {error}",
+                check.version, check.what, check.number
+            ))
+        })
+        .collect()
 }
 
 #[test]

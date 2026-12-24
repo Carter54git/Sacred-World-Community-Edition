@@ -432,6 +432,17 @@ The claims it bears: docs/re/ai.md, "A hireling's hands".
 
 The claims it bears: docs/re/ai.md, "A hireling's hands".
 
+## A hireling's own crossbow
+
+**Seen** 2026-12-21 for #5557 in the running original (the driver of #448): a new game of the Seraphim on bronze under the god mode, beside the garrison of 52,39; a probe at `0x54B363` (the hire's walk of the items, the item and the slot), and `0x556A30`, `0x555E00` and `0x5563D0` traced with their arguments and answers, and the AI's dying state.
+- The driver's `hire 30` (an archer of the type 288) walked one item, the heavy crossbow 31 of the type 1731 (the kind 12) in the slot 12; the archer kept it in its left hand, and its damage went from 43.1–48.1 to 42.6–47.6 as the hire set its level from 4 to 3.
+- A press on its entry with the cursor empty took off the slots 13 (empty) and 12, each answering 0, and the cursor held nothing; in the same frame the archer's update ran the put-back on itself, whose `sdk_EQUIP` put the crossbow 31 back into the slot 12.
+- The sword 1711, made by the driver's `item` and taken onto the cursor, pressed on its entry went into the slot 13 (`sdk_EQUIP` answering 0), then the slot 12 came off answering 0, the cursor empty after; the archer held the sword and no longer the crossbow, and its damage became 28–41.
+- Brought to 1 health and struck dead by two goblins, the archer took its dying state; 14 frames later the hero's put-back took the sword off the slot 13 (answering it) and put nothing back on; the sword lay on the ground at the hero's cell, two cells from the body.
+- The second archer, 32, was hired (its crossbow 33 walked), the game saved and loaded; the save's log listed the crossbow 31 at the place 0,0,0 and the archer 32's record 9 bytes longer than its fellows' of 1,225; the load ran no hire's walk, and a press on the archer 32's entry took its crossbow off answering 0 and put it back in the same frame, as before the save.
+
+The claims it bears: docs/re/ai.md, "A hireling's own items", "A hireling's hands".
+
 ## A black magician 264's summon
 
 Seen 2026-11-03 in the running original (#1869): a black magician 264 of level 30 and the side 14, made by the driver beside the Seraphim, summoned a 567 of level 30, hostile, of the side 14 and the flags `0x1`, with no master, which fought her; it summoned no other in 40 s while that one lived.
@@ -549,6 +560,15 @@ The line's top rose 5 pixels each 0.2 s, from 242 at 1.12 s to 222 at 1.92 s, 25
 
 The claims it bears: docs/re/ai.md, "The lines over the creatures".
 
+## A reward's gold and experience lines at three zooms
+
+**Seen** 2026-12-21 for #5559 in the running original (the driver of #448): a new game of the Seraphim on bronze under the god mode, at 3300,2585 on the meadow, the driver's `gold 5000` and then `script belohnung203`, a reward that takes 500 gold and gives experience in one run, at the zooms 1, 0.5 and 2; the frames' text rows counted by colour.
+Each run showed a red gold line (a loss) over a yellow experience line, both centred on one column and rising together.
+Their baselines stood 20 pixels apart at the zoom 1, 40 at the zoom 0.5 and 16 at the zoom 2.
+A first run at the zoom 0.5, with two goblins striking the hero, showed them 50 apart, their damage numbers among the lines.
+
+The claims it bears: docs/re/ai.md, "The lines over the creatures".
+
 ## A pause's resume: the Mage's spell 26 read paused
 
 **Seen** 2026-12-04: the Mage's spell 26 of 15 s read paused, six pauses of 0.5 s against the frames between them: by the key P some 0.3 s a resume, by the setter some 0.17; and the same 0.2 to 0.3 s seen 2026-12-03 with the timer's byte written alone.
@@ -608,3 +628,178 @@ The claims it bears: docs/re/ai.md, "Dormant and awake", "The hero's AI's state 
 - the gate 5: `script rede222` made its `CreateNPC`'s 132, of the key 17436 and the flags `0x8002000` (the tags `0x74` and `0x45`), hostile 30 cells from the hero; it reached the gate 5 at each of 28 looks and never the gate 6.
 
 The claims it bears: docs/re/ai.md, "The idle action"; docs/re/spawning.md, "The sectors' functions".
+
+## Hostile goblins of the flags 0 after the effect 14, and a fill's soldier
+
+**Seen** 2026-12-20 for #5674 under the driver of #448 (the Seraphim of a new game on bronze under the god mode at 3274,2530 to 3274,2536; immortal goblin warriors 76 of the level 2 made hostile by `spawn` one to three cells off; `effect 14 1 --whole 1 --seconds 3` on a goblin; probes at the strike's tail `0x535AC0` and `0x535DA0`, at the rule of the word 0 `0x5445D9` and at the effect's end `0x58765E`, each reading the creature's id and its flags word; the creatures' states polled about every 0.17 s):
+- a goblin turned so went from the flags `0x40001` to `0x40000` and the AI's state 2.0 within 0.24 s;
+- the effect's end (`0x58765E`) left it hostile with the flags 0, and for the 57 s polled after it the goblin stood and stepped one to three cells from the standing and walking hero, its AI's state 0.0 at every poll but one (0.1, back to 0.0 at the next), its action 0, 1 or 2 and now and then the fidget 0.102, wandering up to some 12 cells, and never took her for its target;
+- in that time nothing reached `0x535AC0`, `0x535DA0` or `0x5445D9` for it;
+- the hero's click-strike at it, 94 s after the effect's end, reached `0x535AC0` with the goblin, the attacker 1 and its flags 0; within 1.7 s it held the flags 1 and the AI's state 4.2 with the hero its target, and struck her;
+- two more goblins turned so for 3 s fought the hostile ones and each other while turned; after their effects ended both stood hostile with the flags 0 for the 27 s polled, one to ten cells from the hero, in the AI's state 0.0 but for the one that fought on against its target in 4.0, stepping and fidgeting, while two other goblins of the flags 1 beside them struck the hero; nothing reached `0x535AC0` for the two;
+- a soldier 279 of the level 26 that a sector's fill had made, of the flags 1, at 3103,2466 with the hero at 3100,2461, took the effect 14 for 3 s, went to `0x40000` and the AI's state 2.0, and at its effect's end (`0x58765E`) went to the flags 0; 117 ms and 7 frames later `0x5445D9` wrote it the flags 1, and within 0.5 s it took the AI's state 8.0 and shot at the hero;
+- after a teleport, `0x5445D9` wrote the flags `0x20` to 16 creatures of the sectors about the hero in one tick.
+
+The claims it bears: docs/re/ai.md, "Dormant and awake"; docs/re/ai.md, "The peaceful creatures' behaviours"; docs/re/ai.md, "Foes among the creatures".
+
+## Two pigs in one cell, the hero held
+
+**Seen** 2026-12-21 for #5552 under the driver of #448 (the Seraphim of a new game on bronze under the god mode, put by `cell` at 3245,2565 in 50,40; pigs 520 made peaceful by `spawn` 7 to 17 cells off her, two on one cell by two `spawn`s at the same cell, one alone; the hero held by `hold 1 on` for 40 s and later 60 s, so that her look woke nothing; probes at the crowded wake's store `0x5464B1` reading the creature's id, its type, its AI's sub-state, its action's sub-state and its flags word, at the parting's writes `0x545CD2` reading its id and its AI's state and sub-state, and at the farm animals' stroll `0x4F09AA` reading its id, its AI's state and sub-state and its action; `creatures` read every second):
+- before the holds the look woke the pigs every few ticks, and they stood and walked in the AI's state 2 between its wakes;
+- under the first hold the two of 3255,2560, dormant (the AI's state 0.0, the standing action's sub-state 1), reached `0x5464B1` in one tick; 32 frames later one of them reached `0x545CD2` from the AI's state 0.0, and the other reached `0x5464B1` again from 0.0 in the same tick;
+- the next reading found the one that parted in the AI's state 0.1 and the action 1.0, the other in 0.1; at the reading after, the first stood a cell off in 2.0 and the second on its cell in 0.0, and neither reached `0x5464B1` again in the 18 s read, each alone on its cell;
+- under the second hold the two made on 3262,2566 reached `0x5464B1` from 0.0 at the frames 11012 and 11018, one tick apart as their making was, and `0x4F09AA` in the AI's state 2.0 and the action 0 at the frames 11025 and 11031, each two ticks after its own wake;
+- the next reading found them on 3261,2566 and 3262,2566 in 0.0 and the action 1.1; they stood on 3260,2565 and 3263,2565 in 0.0 for the 10 s read after, reaching none of the probes;
+- a pig alone, and the pigs once alone, stood dormant through the holds and never reached `0x5464B1`; those that the look had left in the AI's state 2 walked off by their chance 4 to 16 s into the first hold and reached `0x4F09AA` 3 to 15 s into the second, each standing in 0.0 after.
+
+The claims it bears: docs/re/ai.md, "The peaceful creatures' behaviours", "The crowded wake".
+
+## The start's thieves: their group's alarm at deaths and blows
+
+**Seen** 2026-12-21 for #5553 under the driver of #448.
+The Seraphim's new game on bronze under the god mode, its world paused by the driver's `pause` while the hero was put by `cell` at 3253,2515 beside the thief 705 (the type 313) at 3256,2515.
+Its group 10 held the 313s 695 and 703, the 308s 697, 699 and 701 and the boss 267 707, each dormant in the AI's state 0 and 26 to 78 cells from 705.
+Probed:
+- the alarm's entry (`0x46AE70`: its return, the group, the distance and the raiser);
+- the death's call (`0x5337C9`: the struck creature, its AI's state, its action, `+0x104`, `+0x158`, its health and its group);
+- the tail's group test (`0x535DA6`) and its call past the roll (`0x535DC1`);
+- the alarm's three branches (`0x46B259`, `0x46B308`, `0x46B334`) with the member and the target, and the event `0x100`'s write of the target (`0x52FB25`);
+- the preset `strike`.
+
+What was seen:
+
+- **A death standing.** The driver's `kill` struck 705 dead at once, the world paused.
+  At the death's call it stood in the AI's state 9 and the action 0, its health 0 and its group 10.
+  The alarm returned to `0x5337D3` and took the third branch at each of the six other members, whose event `0x100` gave them the hero (the id 1) for their target.
+  Read still paused, each of the six stood in the AI's state 4.0 against the hero.
+  The hero was then put at 3245,2492 beside 703, the others 25 to 57 cells off, and the world let run.
+  At the first alarm after it, 0.4 s on, 695, 697, 699 and 707, 30 to 57 cells from the hero, stood idle on their cells again, the idle action's alarm reaching them; 701, 25 cells off, came at the hero, and 703 struck him.
+  697, 699 and 707 stayed on their cells through the run; 695 came at the hero after a later alarm.
+- **Blows that it lived through.** The world running, the hero struck 703 18 times by clicks, the driver healing it after each: 14 hits of 23 to 26 and 4 misses.
+  Each of the 18 reached the tail's group test: 16 in the AI's state 0 with its own strike at the hero playing (the action 3), 2 in the AI's state 4 and the action 0.
+  5 passed the roll, a miss among them, each raising the alarm from `0x535DD8`; no alarm came from the death's call.
+  At each of the 5 the raiser was in the AI's state 0 and the action 3, its `+0x104` and `+0x158` the hero, and the alarm took the first branch, the event `0x100` giving each idle member the hero.
+- **Three deaths in a frame.** Then the driver's `kill 3` struck 695, 701 and 703, each in its strike at the hero (the action 3), within one frame.
+  695's death, its `+0x158` the hero, sent the five idle members by the first branch at the hero.
+  701, so in the AI's state 4, was missed once, its tail passing the roll and its alarm reaching no one, and died at the next strike; the deaths' alarms of 701 and 703 reached no one.
+- Through the 44 s of the 18 blows the idle actions of 707 and 695 raised 166 alarms (returning to `0x54EB1E`), each waking the idle members (`0x46B334`).
+
+The claims it bears: docs/re/ai.md, "Groups", "The strikes' alarms", "Foes among the creatures".
+
+## Goblins parting beside a held, a standing and a walking hero
+
+**Seen** 2026-12-21 for #5829 under the driver of #448.
+The Seraphim of a new game on bronze under the god mode, raised to the level 30 by the driver's `level`, in the meadow of 52,41 about 3340,2665; the fills' goblins about killed by `kill`, those left failing the test of the levels against her.
+Goblin warriors 76 of the level 30 made hostile by `spawn`, the flags 1.
+Probed:
+- the parting's write `0x545CD2` (the creature, its AI's and action's states, its flags);
+- the awake gate's test of the flags `0x542CCA`, and past the far test `0x54302F` (the distance to the hero);
+- the held target `0x543E93` (the weighed one's `+0x200`), the test of 800 `0x543F43` (the distance), the dormant end `0x544418` and the attack `0x54427A` (the target);
+- the timer's wake `0x53949A` and the presets `wake`, `look` and `idle`, the last two in the standing and walking runs;
+- `creatures` read every 0.3 to 0.5 s.
+
+What was seen:
+
+- **The hero held** by the driver's `hold` for 60 s, so that she made no look: two goblins made 6 cells east, on 3346,2665 and 3345,2664.
+  Each parted in a tick of its own from the AI's state 0.0, and at the next tick, 6 and 7 frames on, reached `0x542CCA` in the sub-state 1 with the action 1.0, `0x54302F` at 273 and 322, `0x543E93` with the hero's `+0x200` `0xC8040`, and `0x544418`, its action 1 still.
+  The one of 3346,2665 walked on to 3348,2663 in 2 s in the AI's state 0.0 and the action 1.1, then stood; neither took a target.
+  Their timers' wakes, every 3.5 to 6 s, ended alike; after the hold's end the next wake of each took the hero, 442 and 273 off.
+- **The hero standing**, not held: two goblins made one after the other on 3357,2665, 17 cells east.
+  One of them parted twice, from 3357,2665 and from 3358,2664, the other beside it, and at each next tick reached `0x54302F` at 912 and 979, `0x543E93` with `0x80040`, `0x543F43` at 912 and 979, and `0x544418`, walking on.
+  The look gave both the idle action at each of its calls.
+- **The hero walking**, her action 1 at every look, by clicks from 3366,2650 to 3366,2663 and in the second run on to 3366,2676; two goblins made on 3356,2664 0.3 s into each walk.
+  Three partings came at 677, 776 and 711 off, each at its next tick reaching `0x54302F`, `0x543E93` with `0x80040`, `0x543F43` below 800 and `0x54427A`, the hero its target.
+  None of the three had a `wake` or a `0x53949A` since its making, and the looks of those ticks gave each the idle action.
+  The next readings found each in the AI's state 4.2, walking at the hero, and each struck her within about 2 s.
+  In the first run the other goblin, which did not part, was woken by the look as the hero stood at 3366,2663, 541 off, and came at her too.
+- In an earlier walk past 3350,2679 a goblin parted 635 off with the meadow's obstacles between them, reached `0x543F43` and took no target in that tick, reaching neither `0x544418` nor the attack; the end past them was not probed.
+- **A goblin of neither**: the hero held, a goblin made 6 cells east was turned by `effect 14 1 --whole 1 --seconds 10`, its timer's wake took its bit 0 (the flags `0x40000`, the AI's state 2.0), and it stood hostile with the flags 0 after the effect's end.
+  A second goblin was made on its cell, 3346,2665.
+  The first parted twice from 0.0, the flags 0, and at each next tick reached `0x542CCA` with the flags 0, the sub-state 1 and the action 1.0, and no probe past it; the readings found it in 0.0 walking, then standing at 3344,2666.
+  The second, of the flags 1, parted once and went as in the held hero's run above.
+- In the runs, goblins parted from a cell next to another goblin's, none sharing their own, five times: each of the pair on 3345,2664 and 3346,2665; one on 3358,2664 beside 3357,2665; and one on 3346,2665 and one on 3346,2666, each beside the other.
+
+The claims it bears: docs/re/ai.md, "Dormant and awake"; docs/re/ai.md, "The peaceful creatures' behaviours".
+
+## The pick-ups' lines
+
+**Seen** 2026-12-21 for #5837 in the running original (the driver of #448): a new game of the Seraphim on bronze under the god mode; the engine's fill of a line probed at `0x6190B5` for the event's colour `+0x8`, text `+0x14`, value `+0x18`, `n` `+0x1C` and point, `0x558080`'s calls traced, and reaches logged at its sites `0x55841A`, `0x55862B`, `0x558A09`, `0x558B27`, `0x558D18`, `0x559005`, `0x5591D4` and at `0x5592B0`; items made at her feet by the driver's `item` and clicked, or taken by the key A; the frames' text rows counted by colour at the zoom 1.
+
+- **In the start's chapel**, its floor 1, each pick-up sent its line from its branch's site within the call, in the frame of its take, `n` 1 each:
+  - a gold pile of 19: `0x55841A`, `0xFFFFFF80`, the text `0x3EC`, the value 19; the amount and the gold's word over her head;
+  - a ring 4864, her ring slots empty: `0x558A09`, `0xFFFFFF80`, a key of a composed name, the value 0;
+  - the weapon 1711 into the backpack: `0x559005`, `0xFFFFFF80`, its composed name's key; its made name alone in pale yellow;
+  - the armour 3080, which her class's variant refuses her, into the backpack: `0x559005`, `0xFFFF0000`, the text 3080, its type's own key; its type's name in red;
+  - the armour 3080 again with the inventory's items' page shown and the cursor empty: `0x558B27`, `0xFFFF0000`, onto the cursor;
+  - the key A beside two gold piles of 19 and 21 and the weapon 1711: three calls of `0x558080` and their three lines in one frame, in the order of the take (the 19, the weapon, the 21), each from her point; 0.85 s on the weapon's line stood lowest, the 19's top 20 pixels over its and the 21's 14 over the 19's.
+- **In the house of 52,39** (its floors' layers at 3328,2519), the hero put on its floor 1 at 3334,2533 by the driver's `cell` and walked onto its stairs at 3334,2530, which took her to its floor 2 at 3334,2528:
+  - on the floor 1, a gold pile of 18 sent `n` 1, and the driver's `experience +5` its experience line, `n` 0, 67 ms before it: the gold line's top 18 to 19 pixels over the experience line's, both over the hero's legs;
+  - on the floor 2, a gold pile of 20 sent `n` 2, the experience line 67 ms after it: the gold line's top 201 pixels over the experience line's, the gold's at her chest and the experience's over the floor far below her;
+  - the element stones 6008 and 6009: `0x5591D4`, `0xFFFF80FF`, the texts 6008 and 6009, their types' own keys, `n` 2; the stone's name in pink at her waist.
+- Neither `0x55862B`, `0x558D18` nor `0x5592B0` was reached.
+
+The claims it bears: docs/re/ai.md, "The lines over the creatures", "The lines' senders".
+
+## Named and unnamed members at their groups' steps about 47,39
+
+**Seen** 2026-12-22 for #5648 under the driver of #448.
+The Seraphim's new game on bronze under the god mode, her hero put by `cell` to 3052,2542 (sector 47,39) and later 3088,2571 (48,40), paused while setting probes, with `creatures` read every 3.5 s.
+Three off-screen fills' groups (each hostile, side 14, flags `0x1`):
+- group 7680 in 47,39 (27 cells west of 3052,2542): three named 267s of key 17557 (1549 at 3029,2555, 1551 at 3026,2553, 1552 at 3026,2552), an unnamed 308 (1548 at 3028,2554) and an unnamed 305 (1550 at 3026,2554);
+- group 9403 in 47,40 (35 cells south of 3052,2542): two named 269s of key 17557 (1521 at 3045,2578, 1526 at 3043,2577), two unnamed 314s (1519 at 3043,2578, 1525 at 3045,2580) and an unnamed 308 (1524 at 3042,2576);
+- group 7256 in 48,40 (24 cells east of 3088,2571): a named 267 of key 17557 (1483 at 3113,2571), two unnamed 307s (1485 at 3111,2571, 1488 at 3113,2572) and an unnamed 308 (1489 at 3112,2570).
+
+Probed:
+- the idle action's gate 5 (`0x54EACB`), rolls (`0x54EB23`), group step (`0x54F2AE`), member loop (`0x54F37E`) and event 4 send (`0x54F70A`, reading each member's key `+0x3C`, flags `+0x14` and home `+0x2BD`, `+0x2C1`);
+- the event 4 handler (`0x52EE60`), its take (`0x52F13D`) and its turn within 30 (`0x52F0B0`);
+- the AI's state 2 model test (`0x4EE05C`), its copy into the moving action (`0x4EE289`), its unloaded drop (`0x4EE2B6`) and its 2,000 drop (`0x4EE2AA`);
+- the moving action (`0x4F4793`), its path failure (`0x4F53A9`), its path take (`0x4F541D`) and its unloaded stop (`0x4F731F`);
+- in the second run, the standing action's unblended fidget (`0x544B84`) and the model loader `0x5559E0` with its caller and load flag.
+
+What was seen:
+
+- **Off-screen before drawing (hero at 3052,2542, 20 s).**
+  Every member started with `+0x14` `0x90400000` (bit `0x4000000` clear) and action `0.0`.
+  Group 7680 rolled 8 steps (3 by 1548, 5 by 1550), sending all 5 members 8 event 4s; group 9403 rolled 16 steps (2 by 1519, 10 by 1524, 4 by 1525), sending all 5 members 16 event 4s.
+  Every member took every send at `0x52F13D` (8 each in 7680, 16 each in 9403).
+  The three named 267s (1549, 1551, 1552) and two named 269s (1521, 1526) were refused at every idle action (59 to 73 looks), kept `+0x14` `0x90400000`, dropped every send at `0x4EE2B6` (8/8 and 16/16) and stood on their cells.
+  The unnamed members dropped their first sends at `0x4EE2B6` alike while unloaded (4 of 8 for 1548, 3 of 8 for 1550, 4 of 16 for 1519, 14 of 16 for 1524, 11 of 16 for 1525), then gained bit `0x4000000` (`0x944082xx`) and walked every later send (`0x4EE289`: 4, 5, 12, 2 and 5 times).
+- **Drawn while paused, then back off-screen (hero to 3028,2553 for 0.8 s paused, back to 3052,2542 for 20 s).**
+  At frame 17749, while paused at 3028,2553, `cCreature_render` (`0x59992C`, the call at `0x599929`) called `0x5559E0(1)` on 1549, 1551, 1552, 1521, 1526 and a lone named 269 (1527), loading their models.
+  Back at 3052,2542, group 7680 rolled 5 steps (2 by 1548, 3 by 1550) and group 9403 rolled 7 steps (2 by 1519, 3 by 1524, 2 by 1525), none of the loaded members dropping a send at `0x4EE2B6`.
+  1551 and 1552 walked all 5 steps (`0x4EE289`: 5 each, to 3032,2562 and 3030,2559) and 1549 walked 4 (to 3040,2578); 1549's third send (frame 18744, to 162852,137817 from 3034,2568) lay within 30 units while standing and set `+0x14` bit `0x400000` (`0x94008048` to `0x94408048`).
+  1521 and 1526 walked all 7 steps (`0x4EE289`: 7 each, to 3033,2574 and 3031,2571), some 35 cells (1,900 units) south of the hero, keeping bit `0x4000000` throughout.
+  The five named members kept their single first homes across all sends (162580,137142; 162419,137035; 162419,136981; 163438,138376; 163331,138323), while their unnamed fellows updated their homes on all 5 or 7 sends.
+  The lone named 269 (1527, group 0) switched from action `0.0` to `0.1` once loaded and stayed on 3050,2575 across 87 idle looks.
+- **Untouched off-screen group 7256 and fidget loads (hero at 3052,2542, then 3088,2571 for 18 s).**
+  While the hero still stood at 3052,2542, 1485's first fidget (frame 18409, slot 114) hit `0x544B84` and called `0x5559E0(1)` from `0x44A6DA` (the call at `0x44A6D7` in `0x44A6C0`); at the group's step that followed, 1485 walked while 1483, 1488 and 1489 dropped it at `0x4EE2B6`.
+  At 3088,2571, group 7256 rolled 10 steps (4 by 1485, 4 by 1488, 2 by 1489), sending all 4 members 10 event 4s, each taken at `0x52F13D`.
+  1485 walked all 10 (`0x4EE289`: 10, `0x4EE2B6`: 0).
+  1489 and 1488 dropped their first 5 sends each at `0x4EE2B6`, then hit `0x544B84` at their first fidgets (frame 19713, slot 84 for 1489; frame 19732, slot 114 for 1488), each calling `0x5559E0(1)` from `0x44A6DA`, and walked their next 5 sends (`0x4EE289`: 5 each, `0x4F541D`: 5 each).
+  The named 267 (1483) was refused at all 66 looks (`0x54EACB`), kept `+0x14` `0x90400000`, never hit `0x544B84` or `0x5559E0`, dropped all 10 sends at `0x4EE2B6`, stood on 3113,2571 and kept its home 167087,138001 while 1485, 1488 and 1489 updated theirs at all 10 sends.
+  In the same 18 s, loaded group 7680 rolled 2 more steps from 47,39 (about 55 cells west), and 1549, 1551 and 1552 walked both (`0x4EE289`: 2 each, keeping their first homes), while a creature in idle sector 49,38 (1443 at 3136,2490) had `0x5559E0(0)` called from `0x44BA1B` (`0x44B9D0`).
+
+The claims it bears: docs/re/ai.md, "The idle action"; docs/re/ai.md, "An order to walk: the event 4".
+
+## Quest 58's undead of the guards' mode woken in mid-strike
+
+**Seen** 2026-12-22 for #5654 in the running original (the driver of #448): the Seraphim's save `start-seraphim` on bronze, `god on`, `script Init58`, the hero set at 3385,2862; two hostile fill undead of the guards' mode (`0x4001`, side 5) fought her in melee, `1064` (type 34, mark `0x1000`, at 3383,2863) and `1025` (type 32, mark 0, walking up to 3386,2863).
+Probed:
+- `0x53949A` (the timer's wake: the creature, `+0xFC`, `+0xFE`, `+0x150`, `+0x152`, `+0x1F4`, `+0x25F`);
+- `0x54440F` (the idle handler's write of the AI's state 2: the same);
+- `0x4EF97D`, `0x4EFB31`, `0x4EFC4F` and `0x4EFCEC` (the guards' behaviour's entry, its attack within 500, its stroll and its walk home);
+- `0x52FB12` (the event `0x100`'s write of the AI's state: old `+0xFC`/`+0xFE`, new state, `+0x150`/`+0x152`, target);
+- `0x4E14EF` (the melee state's exit for an NPC in an action other than 0 or 1);
+- `0x4E81EB`, `0x4E7B74`, `0x4E8505`, `0x4E76AC` and `0x4E7CDF` (the strike's non-chaining ends and chains, reading `+0xFC` and `+0xFE` before their writes).
+
+What was seen:
+- **Marked zombie `1064`** (type 34, mark `0x1000`): its timer woke it 25 times in mid-strike (`0x53949A`: 7 in the action 3.1, 18 in 3.2), and in the same tick each reached `0x54440F` and took the AI's state 2.0.
+  At the next tick of all 25, the guards' behaviour ran while the action 3 still played (`0x4EF97D`: 3 in 3.1, 22 in 3.2), found the hero within 500 (`0x4EFB31`), and sent itself the event `0x100` (`0x52FB12`), writing the AI's state 4.0.
+  At each later tick of the strike, the melee state 4.0 ran (`0x4E14EF`: 36 ticks in 3.1, 139 in 3.2) and stayed in 4.0.
+  Four strikes chained at `0x4E7CDF` while in 4.0, keeping 4.0 through the chained strike; 24 of the 25 episodes ended at `0x4E81EB` (the 25th still swinging at quit), each finding 4.0 and overwriting it with 4.6 (alongside 42 unwoken ends finding 0.0 and 18 unwoken chains).
+- **Unmarked skeleton `1025`** (type 32, mark 0): its timer woke it 15 times in mid-strike (`0x53949A`: 12 in 3.1, 3 in 3.2), each reaching `0x54440F` in the same tick to take the AI's state 2.0.
+  In one of the 15 (frame 11049), its strike chained early at `0x4E76AC` in the wake's own tick while in 2.0, keeping 2.0 into the next tick.
+  At the next tick of all 15, the guards' behaviour ran in mid-strike (`0x4EF97D`: 11 in 3.1, 4 in 3.2), found the hero within 500 (`0x4EFB31`) and sent itself the event `0x100` (`0x52FB12`), writing 4.0.
+  56 early chains at `0x4E76AC` ran in 4.0 (551 ticks of `0x4E14EF`), keeping 4.0 across chains, and all 15 episodes ended at the unmarked early end `0x4E7B74` (100 early chains and 25 early ends in all, including 43 chains and 10 ends from 0.0; none reached `0x4E7CDF` or `0x4E81EB`).
+
+The claims it bears: docs/re/ai.md, "Dormant and awake", "The guards' mode on a hostile creature"; docs/re/fight.md, "Melee: the AI's state 4".

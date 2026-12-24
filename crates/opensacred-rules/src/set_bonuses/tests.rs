@@ -303,9 +303,12 @@ fn the_readers_of_the_counts_take_their_shares() {
     assert!(stats(&wearing(63, 4), Difficulty::Bronze, false).pierces());
     assert!(!stats(&wearing(63, 3), Difficulty::Bronze, false).pierces());
     assert!(told(63, &wearing(63, 4), Difficulty::Bronze, false).contains(&Told::Pierces));
-    // Six pieces of set 23 leave small fires at the steps, five do not.
+    // Six pieces of set 23 leave small fires at the steps, five do not; told in the set list
+    // (#6312).
     assert!(stats(&wearing(23, 6), Difficulty::Bronze, false).fiery_steps());
     assert!(!stats(&wearing(23, 5), Difficulty::Bronze, false).fiery_steps());
+    assert!(told(23, &wearing(23, 6), Difficulty::Bronze, false).contains(&Told::FierySteps));
+    assert!(!told(23, &wearing(23, 5), Difficulty::Bronze, false).contains(&Told::FierySteps));
     // Set 41's swooping flyers' terror at 4: ⌊20·D⌋ faces of 101, told as their share (M16,
     // #3597).
     let faces = |n, d| stats(&wearing(41, n), d, false).terror_faces();
@@ -860,4 +863,30 @@ fn set_55_keeps_the_daemons_1097_but_its_effect_60_keyed_and_marked_as_its_own()
     assert!(kept_form_mark(&marked(1097, KEPT_FORM_MARK)));
     assert!(!kept_form_mark(&marked(1097, 0)));
     assert!(!kept_form_mark(&marked(1098, KEPT_FORM_MARK)));
+}
+
+#[test]
+fn set_46_sends_away_a_common_creature_of_no_big_type() {
+    use crate::fight::Rank;
+    assert!(sends_away(false, Rank::Common));
+    assert!(sends_away(false, Rank::Levelled));
+    assert!(!sends_away(true, Rank::Common));
+    assert!(!sends_away(false, Rank::Boss));
+    assert!(!sends_away(false, Rank::Champion));
+}
+
+#[test]
+fn told_scales_reader_bonuses_by_difficulty_factor() {
+    let d = factor(Difficulty::Silver);
+    assert!(told(3, &wearing(3, 8), Difficulty::Silver, false).contains(&Told::Luck(0.2 * d)));
+    assert!(told(1, &wearing(1, 6), Difficulty::Silver, false).contains(&Told::Exorcism(0.3 * d)));
+    assert!(
+        told(28, &wearing(28, 4), Difficulty::Silver, false)
+            .contains(&Told::RangedDefence(0.5 * d))
+    );
+    assert!(told(4, &wearing(4, 4), Difficulty::Silver, false).contains(&Told::Critical(5.0 * d)));
+    assert!(told(26, &wearing(26, 6), Difficulty::Silver, false).contains(&Told::Wounds(0.1 * d)));
+    assert!(
+        told(61, &wearing(61, 4), Difficulty::Silver, false).contains(&Told::Exorcist(0.15 * d))
+    );
 }

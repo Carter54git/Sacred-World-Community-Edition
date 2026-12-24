@@ -22,6 +22,7 @@ use opensacred_rules::fight::{
 use opensacred_rules::kills::{self, Bonus, Earner, Gains, Killer};
 use opensacred_rules::potions;
 
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, FONT};
 use crate::hero::Body;
 use crate::npcs::Dies;
@@ -59,6 +60,10 @@ pub struct Hit {
     /// category 12: it plays no sound at its target and calls no line of the struck one
     /// (`0x5320D2`, `0x532745`; docs/re/sound.md, "The weapons", #3471).
     pub object: bool,
+    /// The weapon item type (`items.pak` slot) carried by a hurled weapon or an arrow from throw
+    /// or shot to impact (`0x56B32F`, `0x5BD2D0`), none for strikes using the striker's current
+    /// weapon in hand.
+    pub weapon: Option<u32>,
 }
 
 /// The kind of a hit's record (`+0x14`; docs/re/fight.md, "The strikes' kinds"), which the
@@ -222,7 +227,7 @@ impl Dice {
 const DWARF: u32 = 8;
 /// The sound of the hero's level-up (`LEVELUP01`).
 const LEVEL_UP_SOUND: u32 = 7002;
-/// The sound of a life leech, at the struck one (`SPELL_LASER`, `0x570BB7`).
+/// The sound of a life leech, at the struck one (`SPELL_LASER`, `0x570BC3`).
 const LEECH_SOUND: u32 = 2074;
 /// The magic lore (`MK…`), the skill by which a caster's level weighs against a magic defence.
 const MAGIC_LORE: u8 = 14;
@@ -238,9 +243,13 @@ pub struct Rules(pub opensacred_rules::fight::Rules);
 
 impl Rules {
     /// The rules of the balance `balance` on `difficulty` (#1086), the original's values where it
-    /// lacks them.
-    pub fn at(balance: Option<&Balance>, difficulty: opensacred_rules::drops::Difficulty) -> Self {
-        Self(opensacred_rules::fight::Rules::at(balance, difficulty))
+    /// lacks them, under the hero's table `hero` (`tables::Tables::hero`).
+    pub fn at(
+        balance: Option<&Balance>,
+        hero: &opensacred_rules::hero::Hero,
+        difficulty: opensacred_rules::drops::Difficulty,
+    ) -> Self {
+        Self(opensacred_rules::fight::Rules::at(balance, difficulty).with_hero(hero))
     }
 }
 
@@ -267,6 +276,12 @@ impl Base {
     pub fn of(creature: &Creature) -> Self {
         Self(opensacred_rules::fight::Base::of(creature))
     }
+
+    /// A new hero's of `creature` under the hero's table's `skills`
+    /// (`opensacred_rules::fight::Base::hero`).
+    pub fn hero(creature: &Creature, skills: &opensacred_rules::hero::Skills) -> Self {
+        Self(opensacred_rules::fight::Base::hero(creature, skills))
+    }
 }
 
 /// What the hero holds and wears, a component of the hero's, which its level-up takes: its
@@ -279,6 +294,29 @@ pub struct Holding(pub Holds);
 /// (`opensacred_rules::fight::Combat`).
 #[derive(Component, Clone, Copy, Debug, PartialEq, Deref)]
 pub struct Combat(pub opensacred_rules::fight::Combat);
+
+/// The hero's attack speed (`0x584FE0`), quickened by the Dwarf's frenzy and scaled by
+/// `Kampfdaemonbremse` on the Daemon while an effect keyed by 1097 holds.
+pub(crate) fn attack_speed(
+    combat: Option<&Combat>,
+    frenzy: Option<&Frenzy>,
+    (kind, effects, rules): (u32, Option<&crate::effects::Effects>, Option<&Rules>),
+) -> f32 {
+    let holds =
+        effects.is_some_and(|effects| effects.holds_any(&[opensacred_rules::arts::BATTLE_FORM]));
+    let brake = opensacred_rules::arts::daemon_brake(
+        kind,
+        holds,
+        rules.map_or(1.0, |rules| rules.daemon_brake()),
+    );
+    combat.map_or(100.0, |combat| {
+        opensacred_rules::arts::quickened(
+            combat.speed,
+            frenzy.map_or(0.0, |frenzy| frenzy.0),
+            brake,
+        )
+    })
+}
 
 /// The Dwarf's frenzy (the creature's float `+0x584`): with the effect of his 1082 his strikes
 /// raise it and it falls by the frame, and it quickens his attack (`opensacred_rules::arts::
@@ -478,13 +516,22 @@ pub struct Downed {
     pub thrown: f32,
 }
 
-/// A player's hero knocked back by a whirlwind's strike (the event of the kind 3, `0x531AF7`,
-/// #2901): the place of the whirlwind's caster, the event's sender (#3305), and how far it still
-/// slides (`+0x24D`), which each new knock sets anew (`knock_down::slide`).
+/// A player's hero knocked back by a whirlwind's strike or a dash (the event of the kind 3,
+/// `0x531AF7`): its sender (`+0x259`), from whose place of each step it slides, and how far it
+/// still slides (`+0x24D`), which each new knock sets anew (`knock_down::slide`).
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Pushed {
-    pub from: Vec3,
+    /// Its sender, from whose place it slides (`+0x259`).
+    #[serde(default = "placeholder_entity", with = "crate::names::required")]
+    pub by: Entity,
+    /// How far it has still to slide, in world units (`+0x24D`).
     pub left: f32,
+}
+
+/// Default sender for [`Pushed`] when loading a save of version 141 or earlier, whose fixed
+/// position carried no sender entity.
+fn placeholder_entity() -> Entity {
+    Entity::PLACEHOLDER
 }
 impl bevy::ecs::entity::MapEntities for Downed {
     fn map_entities<E: bevy::ecs::entity::EntityMapper>(&mut self, _: &mut E) {}
@@ -503,7 +550,9 @@ impl crate::doings::Saves for Downed {
 }
 
 impl bevy::ecs::entity::MapEntities for Pushed {
-    fn map_entities<E: bevy::ecs::entity::EntityMapper>(&mut self, _: &mut E) {}
+    fn map_entities<E: bevy::ecs::entity::EntityMapper>(&mut self, mapper: &mut E) {
+        self.by = mapper.get_mapped(self.by);
+    }
 }
 
 impl crate::doings::Saves for Pushed {
@@ -605,6 +654,10 @@ type StrikerData = (
         Option<&'static crate::npcs::Arms>,
         Option<&'static crate::riding::Seat>,
     ),
+    (
+        Option<&'static crate::making::Making>,
+        Option<&'static crate::creature_arts::Makes>,
+    ),
 );
 
 /// What the resolution reads and writes of a hit's target.
@@ -670,6 +723,9 @@ pub(crate) struct Around<'w, 's> {
             &'static crate::making::Playing,
         ),
     >,
+    /// The creatures making a weapon art, some of which hold `+0x200` bit `0x10`
+    /// (`creature_arts::Makes::bars_walks`).
+    makes: Query<'w, 's, &'static crate::creature_arts::Makes>,
     /// The heroes that talk, and what each talks with.
     talking: Query<'w, 's, (Entity, &'static crate::talk::Talking)>,
     /// The horses that the hero rides, which stand on their rider's side.
@@ -742,8 +798,6 @@ pub(crate) struct Signs<'w> {
 /// The player's statistics that the hero's and its followers' kills make.
 #[derive(SystemParam)]
 pub(crate) struct Statistics<'w> {
-    /// The statistics window's last foe.
-    last_foe: Option<ResMut<'w, crate::statistics::LastFoe>>,
     /// The kills' counter.
     tally: Option<ResMut<'w, crate::statistics::Tally>>,
     /// The kills' records.
@@ -777,6 +831,8 @@ struct Striker<'a> {
     level: u32,
     /// Whether it lives as its hit comes: not dying, its health above 0.
     alive: bool,
+    /// The art it makes: the hero's order's, a creature's of its fight's specials.
+    art: Option<u16>,
 }
 
 /// A hit's target as the resolution reads it, but its health, which the resolution takes down.
@@ -867,11 +923,12 @@ pub(crate) fn resolve(
     mut hits: MessageReader<Hit>,
     (mut kills, mut signs, mut statistics): (MessageWriter<Kill>, Signs, Statistics),
     around: Around,
-    (mut dice, mut experience, mut pack, sets): (
+    (mut dice, mut experience, mut pack, sets, followers): (
         ResMut<Dice>,
         ResMut<Experience>,
         Option<ResMut<crate::pickup::Pack>>,
         Option<Res<crate::sets::WeaponSets>>,
+        Option<Res<crate::followers::List>>,
     ),
     (mut lusts, guarding, quest_weapons): (
         Query<&mut Bloodlust>,
@@ -881,9 +938,16 @@ pub(crate) fn resolve(
     (attackers, mut targets): (Query<StrikerData>, Query<TargetData, Without<Dies>>),
 ) {
     for hit in hits.read() {
-        let (attacker_health, guards) = before_hit(hit, &targets, &guarding);
+        let (attacker_health, guards) = before_hit(hit, &targets, &guarding, followers.as_deref());
         let (
-            Ok((combat, hero, mind, from, (ranked, follower, holding, arms, saddle))),
+            Ok((
+                combat,
+                hero,
+                mind,
+                from,
+                (ranked, follower, holding, arms, saddle),
+                (making, makes),
+            )),
             Ok((
                 mut health,
                 defender,
@@ -927,6 +991,9 @@ pub(crate) fn resolve(
                 saddle,
                 level: mind.map_or(experience.level, |mind| mind.level),
                 alive: attacker_health.is_some_and(|(current, _)| current > 0),
+                art: making
+                    .map(|making| making.art)
+                    .or(makes.map(crate::creature_arts::Makes::art)),
             },
             struck: StruckOne {
                 combat: defender,
@@ -973,14 +1040,18 @@ pub(crate) fn resolve(
         let (attacker, defender, blow) =
             weigh(&strike, (striking, defending), &around, pack.as_deref());
         let undead_marked = mark_undead(&mut commands, &strike, around.hero_arts.as_deref());
-        let landed = land(
-            &strike,
-            (&attacker, &defender, blow),
-            &mut dice.0,
-            &mut signs.blows,
-        );
+        let landed = land(&strike, (&attacker, &defender, blow), &mut dice.0);
         let rolls = wound_rolls(&strike, attributes.1, &around);
         let Some(landed) = landed else {
+            if !hit.object {
+                signs.blows.write(crate::sfx::Blow::Target {
+                    striker: hit.attacker,
+                    target: hit.target,
+                    weapon: hit.weapon,
+                    landed: false,
+                    physical: false,
+                });
+            }
             debug!("fight: {} misses {}", hit.attacker, hit.target);
             signs.struck.write(Struck {
                 target: hit.target,
@@ -1017,6 +1088,7 @@ pub(crate) fn resolve(
             (&around, &mut lusts),
             &mut signs.remarks,
         );
+        let health_before = health.current;
         let rare = rare_of(&strike, attributes.0, &around);
         let damage = rare_effects(
             &mut commands,
@@ -1026,6 +1098,18 @@ pub(crate) fn resolve(
             (&around, &mut dice.0),
             (&mut signs.piles, &mut signs.sounds),
         );
+        // The weapon hit or parry sound at the target (`0x5320B2`) reflects the final damage after
+        // Shaddar's ward (`damage_of`) and knock-down immunity (`0x56E38D`, `rare_effects`);
+        // `0x56DF95` truncates the physical part via `floor(c_0)` before `0x5320E0` tests `> 0`.
+        if !hit.object {
+            signs.blows.write(crate::sfx::Blow::Target {
+                striker: hit.attacker,
+                target: hit.target,
+                weapon: hit.weapon,
+                landed: damage > 0,
+                physical: landed.through[0] >= 1.0,
+            });
+        }
         let damage = take_health(
             &mut commands,
             &strike,
@@ -1038,7 +1122,7 @@ pub(crate) fn resolve(
             &mut commands,
             &strike,
             (&landed, damage, rolls),
-            &health,
+            (&health, health_before),
             (&around, &mut dice.0),
             &mut signs,
         );
@@ -1067,6 +1151,7 @@ fn before_hit(
     hit: &Hit,
     targets: &Query<TargetData, Without<Dies>>,
     guarding: &Query<(Entity, &crate::followers::Follower, &crate::ai::Mind)>,
+    followers: Option<&crate::followers::List>,
 ) -> (Option<(u32, u32)>, Vec<(Entity, u32)>) {
     let attacker_health = targets
         .get(hit.attacker)
@@ -1081,7 +1166,7 @@ fn before_hit(
         })
         .filter_map(|(bat, ..)| Some((bat, targets.get(bat).ok()?.0.current)))
         .collect();
-    guards.sort_unstable();
+    guards.sort_unstable_by_key(|&(bat, _)| crate::followers::order(followers, bat));
     (attacker_health, guards)
 }
 
@@ -1408,8 +1493,9 @@ fn records(
 /// between the two ([`range_factor`], `0x56B449`), on its attack and on a dragon's or a flyer's
 /// damage share (`opensacred_rules::fight::share_at_range`); the survival's bonus, the weapons'
 /// factor of a creature's strike at the hero but a boss's or a champion's ([`weapons_factor`],
-/// `0x56A890`), the hero's sets', the struck hero's gold for its health and the stun's roll of
-/// the hero's weapon.
+/// `0x56A890`), the guns' fall-off of a shot or an art's strike with a gun
+/// (`opensacred_rules::fight::falls_off`), the hero's sets', the struck hero's gold for its
+/// health and the stun's roll of the hero's weapon.
 fn weigh(
     strike: &Strike,
     (striking, defending): (
@@ -1549,6 +1635,23 @@ fn weigh(
     if let Some(doom) = around.timed(hit.attacker, opensacred_rules::spells::DOOMED) {
         blow.doom = doom;
     }
+    // The guns' fall-off of a shot, or of a `Rundum`, a `Hardhit` or an `Attacke`, by the
+    // weapons in the attacker's hands (`Blow::falloff`).
+    if opensacred_rules::fight::falls_off(striker.art, hit.ranged)
+        && let Some(hands) = striker
+            .holding
+            .map(|holding| holding.0.hands)
+            .or_else(|| striker.arms.map(crate::npcs::Arms::hands))
+    {
+        let distance = (striker.from - struck.at).xz().length();
+        blow.falloff = rules.gun_falloff(&hands, distance);
+        if blow.falloff != [1.0; 2] {
+            debug!(
+                "fight: {} at {distance:.0} of {}, its sum times {:?} by its guns",
+                hit.attacker, hit.target, blow.falloff
+            );
+        }
+    }
     // The second big demon strikes with half its words (`0x56C386`).
     blow.words =
         opensacred_rules::fight::words_factor(striker.mind.map_or(0, |mind| mind.creature));
@@ -1683,26 +1786,16 @@ fn land(
         opensacred_rules::fight::Blow,
     ),
     dice: &mut Rng,
-    blows: &mut MessageWriter<crate::sfx::Blow>,
 ) -> Option<opensacred_rules::fight::Landed> {
     let hit = strike.hit;
-    let landed = match hit.landing() {
+    match hit.landing() {
         Landing::Sure => Some(sure_landed(attacker, defender, blow, dice)),
         Landing::Art(art) => art_landed(attacker, defender, blow, art, dice),
         Landing::Plain => strike_landed(attacker, defender, blow, dice),
     }
     // After its hit's roll, the struck one of a quest's weapon drops another's strike, the answer
     // 0 (`0x56C30A`–`0x56C4AE`).
-    .filter(|_| !strike.refused);
-    if !hit.object {
-        blows.write(crate::sfx::Blow::Target {
-            striker: hit.attacker,
-            target: hit.target,
-            landed: landed.is_some_and(|landed| landed.damage > 0),
-            physical: landed.is_some_and(|landed| landed.through[0] > 0.0),
-        });
-    }
-    landed
+    .filter(|_| !strike.refused)
 }
 
 /// Whether the struck one of the [`QuestWeapon`] `only` drops a strike of `hit`
@@ -1760,13 +1853,18 @@ fn wound_rolls(strike: &Strike, struck_attributes: [f32; 6], around: &Around) ->
     )
 }
 
-/// Whether the struck one of `strike` holds `+0x200` bit `0x10`, by an art that sets it or as a
-/// mind deaf to its foes, by which the event 5's handler returns before its extras (`0x534FB2`).
+/// Whether the struck one of `strike` holds `+0x200` bit `0x10`, by an art that sets it (a hero's
+/// or a creature's) or as a mind deaf to its foes, by which the event 5's handler returns before
+/// its extras (`0x534FB2`).
 fn spared(strike: &Strike, around: &Around) -> bool {
     around
         .spared
         .get(strike.hit.target)
         .is_ok_and(|(making, playing)| playing.holds_bit(making.art))
+        || around
+            .makes
+            .get(strike.hit.target)
+            .is_ok_and(crate::creature_arts::Makes::bars_walks)
         || strike.struck.mind.is_some_and(|mind| mind.thinks.deaf())
 }
 
@@ -1876,8 +1974,8 @@ fn damage_of(
         let was = lusts.get(hit.attacker).map_or(0.0, |lust| lust.0);
         let by_day = around
             .clock
-            .as_ref()
-            .is_some_and(|clock| clock.phase() == crate::daynight::Phase::Day);
+            .as_deref()
+            .is_some_and(crate::daynight::Clock::is_day);
         let place = strike.striker.from;
         let dungeon = around
             .dungeons
@@ -2220,8 +2318,9 @@ fn take_health(
     }
     // Her guarding bats take the damage that the resolution answered on themselves, in her
     // list's order, and her health rises by what they took, at most to its most, before her
-    // death is asked (`0x54E350` at `0x532727`; docs/re/arts.md, "The Vampiress's", #4103).
-    if damage > 0 && !guards.is_empty() && !struck.immortal && !unharmed {
+    // death is asked, under god mode too (`0x54E350` at `0x532727`; docs/re/arts.md, "The
+    // Vampiress's", #4103).
+    if damage > 0 && !guards.is_empty() && !unharmed {
         let mut healths: Vec<u32> = guards.iter().map(|&(_, health)| health).collect();
         let (passed, taken) = opensacred_rules::arts::guard(damage, &mut healths);
         for (&(bat, _), left) in guards.iter().zip(healths).take(passed) {
@@ -2247,13 +2346,14 @@ fn take_health(
 /// which leaves its swing or its walk and stands, held for half a second (`0x56D70A`–`0x56D750`),
 /// the burning light's sparks at its neck the while (816, `0x56D739`; #3081); the Dwarf's frenzy,
 /// which his landed strike raises while his 1082's effect holds (`0x56DC09`); the struck one's
-/// bar; its line, where the hit did damage, unless it falls (`0x532161`, #711) or the hit is an
-/// object's (`0x5320D2`, #3471); and the damage's number over it.
+/// bar; its line, where the hit did damage (even on a killing blow, using pre-hit health for
+/// `CRITICALHIT`, `0x532161`, #711), unless the hit is an object's (`0x5320D2`, #3471); and the
+/// damage's number over it.
 fn show(
     commands: &mut Commands,
     strike: &Strike,
     (landed, damage, rolls): (&opensacred_rules::fight::Landed, u32, WoundRolls),
-    health: &Health,
+    (health, health_before): (&Health, u32),
     (around, dice): (&Around, &mut Rng),
     signs: &mut Signs,
 ) {
@@ -2308,14 +2408,14 @@ fn show(
         shooter: shooter(hit),
         through: Some(landed.through),
     });
-    if damage > 0 && health.current > 0 && !hit.object {
+    if damage > 0 && !hit.object {
         signs.lines.write(crate::voices::Speak::hit(
             hit.target,
-            health.current,
+            health_before,
             health.most,
         ));
     }
-    let at = strike.struck.at + Vec3::Y * NUMBER_ABOVE;
+    let at = number_start(strike.struck.at);
     let number = |text: u32, color| {
         (
             Number {
@@ -2519,17 +2619,15 @@ fn death(
         heros_follower.map(|(combat, ..)| combat.0)
     };
     if let Some(hero_combat) = recorder {
-        let foe = crate::statistics::Foe::of(
-            struck.mind.map_or(0, |mind| mind.creature),
-            health,
-            &struck.combat.0,
-            rules.getters(rank_of),
-        );
-        if let Some(last_foe) = statistics.last_foe.as_deref_mut() {
-            last_foe.0 = Some(foe);
-        }
-        // The kills' records, the hero's chances of the kill's moment (#1612).
+        // The kills' records, which also supply the last foe, with the hero's chances of the
+        // kill's moment (#1612).
         if let Some(records) = statistics.records.as_deref_mut() {
+            let foe = crate::statistics::Foe::of(
+                struck.mind.map_or(0, |mind| mind.creature),
+                health,
+                &struck.combat.0,
+                rules.getters(rank_of),
+            );
             let chances = (
                 crate::statistics::chance(hero_combat.attack, foe.defence),
                 crate::statistics::chance(foe.attack, hero_combat.defence),
@@ -2552,7 +2650,7 @@ fn death(
                 .map_or(0.0, |holding| holding.0.sets.experience()),
         ),
         Bonus::Master => (
-            heros_follower.and_then(|(_, _, _, _, (_, _, holding, ..))| holding),
+            heros_follower.and_then(|(_, _, _, _, (_, _, holding, ..), _)| holding),
             heros_follower.map_or([0.0; 6], |(combat, ..)| combat.0.attributes),
             0.0,
         ),
@@ -2802,8 +2900,8 @@ fn refuses_poison(
 
 /// Takes each strike from nobody ([`Burn`], `0x56B130` for the attacker's id 0;
 /// `opensacred_rules::fight::nobodys_strike`): its damage, through the target's resistances, takes
-/// its health down, shows over it and makes it speak, its poison poisons it, and at 0 it dies at
-/// nobody's hands, no kill and no experience (`npcs::Dies::unkilled`); it makes no foe of anyone.
+/// its health down and shows over it, its poison poisons it, and at 0 it dies at nobody's hands,
+/// no kill and no experience (`npcs::Dies::unkilled`); it makes no foe of anyone.
 /// An immortal target takes none, and a player's hero held, by a knock-back or lying knocked down,
 /// takes 0 (`0x56E38D`, #4373).
 #[expect(
@@ -2899,7 +2997,7 @@ fn burn(
         // (`0x5320D2`, #3471).
         commands.spawn((
             Number {
-                at: at.translation() + Vec3::Y * NUMBER_ABOVE,
+                at: number_start(at.translation()),
                 left: NUMBER_SHOWS,
                 text: damage.to_string(),
                 color: number_color(hero_hit, follows),
@@ -3465,7 +3563,7 @@ pub(crate) fn level_up(
         ),
         (With<Body>, Without<Dies>),
     >,
-    mut sounds: MessageWriter<crate::sfx::Play>,
+    mut sounds: Option<MessageWriter<crate::sfx::Play>>,
     (mut pace, mut arts): (
         Option<ResMut<crate::hero::Hero>>,
         Option<ResMut<crate::arts::HeroArts>>,
@@ -3479,11 +3577,13 @@ pub(crate) fn level_up(
             continue;
         }
         if level > health.level {
-            sounds.write(crate::sfx::Play {
-                sound: crate::sfx::Of::Id(LEVEL_UP_SOUND),
-                at: None,
-                rate: (0.5, crate::sfx::Roll::None),
-            });
+            if let Some(sounds) = sounds.as_mut() {
+                sounds.write(crate::sfx::Play {
+                    sound: crate::sfx::Of::Id(LEVEL_UP_SOUND),
+                    at: None,
+                    rate: (0.5, crate::sfx::Roll::None),
+                });
+            }
             commands.entity(hero).insert(crate::level_sparks::Rises);
             // The followers it keeps rise with it (`0x564D60` at its end, #2896).
             commands.queue(move |world: &mut World| {
@@ -3516,10 +3616,10 @@ pub(crate) fn level_up(
         regenerates.value =
             opensacred_rules::fight::regeneration_with(base, level, &skills, &list, &rules);
         if let Some(pace) = pace.as_deref_mut() {
-            pace.pace = values.pace_factor();
+            pace.set_pace(values.pace_factor_for(base.id, &list, &rules));
         }
         if let Some(arts) = arts.as_deref_mut() {
-            arts.skills = skills;
+            arts.refit(base, level, &holds, &list);
         }
     }
 }
@@ -3559,14 +3659,15 @@ fn keep_health(
     }
 }
 
-/// How long a damage's number shows, in seconds: its alpha falls by 60 of its 255 a second from
-/// its start, and it is freed below 0 (`0x41E4D0`, `0x41E520`, #4255); how high over the
-/// target's feet it starts, in world units, and how fast it rises, in the interface's pixels a
-/// second, whatever the zoom (its velocity (0, −25)); its colour over a creature, over the hero
-/// and over a creature that follows the hero, a player (`0x5325BD`, the struck one's `+0x251` 1
-/// to 16).
-const NUMBER_SHOWS: f32 = 255.0 / 60.0;
-const NUMBER_ABOVE: f32 = 110.0;
+/// How long a damage's number shows, in seconds of the real time, a line's (`0x41E4D0`,
+/// `0x41E520`; docs/decisions/interface.md, "Lines over the creatures fade by the time"); how high
+/// over the target's feet it starts, in the original's pixels at the zoom 1, which the zoom scales
+/// with the world (`0x890B50`, [`number_start`]), and how fast it rises, in the interface's pixels
+/// a second, whatever the zoom (its velocity (0, −25)); its colour over a creature, over the hero
+/// and over a creature that follows the hero, a player (`0x5325BD`, the struck one's `+0x251` 1 to
+/// 16).
+const NUMBER_SHOWS: f32 = crate::lines::SHOWS;
+const NUMBER_ABOVE: f32 = 120.0;
 const NUMBER_RISES: f32 = 25.0;
 const NUMBER_COLOR: Color = Color::srgb(1.0, 1.0, 0.0);
 const HERO_HIT: Color = Color::srgb(1.0, 0.0, 0.0);
@@ -3612,13 +3713,19 @@ fn number_color(hero: bool, follows: bool) -> Color {
     }
 }
 
+/// Where a damage's number over one at `at` starts: [`NUMBER_ABOVE`] over it, at its own height
+/// (docs/decisions/fight.md, "A damage's number over its struck one's height").
+fn number_start(at: Vec3) -> Vec3 {
+    at + Vec3::Y * crate::iso::height(NUMBER_ABOVE)
+}
+
 /// A number of `value` over `at`, the place of one whose health something other than a strike
 /// takes, in a strike's colours ([`number_color`], the `hero`'s red): the sun's burn of the
 /// Vampiress's night form (the engine's event 6, `0x560BC4`–`0x560C8A`).
 pub(crate) fn number_over(commands: &mut Commands, at: Vec3, value: u32, hero: bool) {
     commands.spawn((
         Number {
-            at: at + Vec3::Y * NUMBER_ABOVE,
+            at: number_start(at),
             left: NUMBER_SHOWS,
             text: value.to_string(),
             color: number_color(hero, false),
@@ -3659,19 +3766,34 @@ type NumberLabels<'w, 's> = Query<
     ),
 >;
 
-/// Shows each damage's number over its place, rising and fading, and takes it away when its
-/// time is out. The numbers are laid out anew at each frame, older first, by the labels' search
-/// (`0x60E8A0`, `cLabelLayout`, #4240): a number where one before it stands moves to the search's
-/// first free place, the second of two at one place 14 pixels up, and one of no free place is
-/// not drawn.
+/// Takes each frame's real time from each damage's number, the world paused or not, as the
+/// original's render thread steps them by its own frame's time (`0x41E520`, `0x60E611`–`0x60E62F`),
+/// and takes away one whose time is out, with its label.
+fn age(mut commands: Commands, time: Res<Time<Real>>, mut numbers: Query<(Entity, &mut Number)>) {
+    for (entity, mut number) in &mut numbers {
+        number.left -= time.delta_secs();
+        if number.left <= 0.0 {
+            if let Some(label) = number.label {
+                commands.entity(label).try_despawn();
+            }
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+/// Shows each damage's number over its place, rising and fading ([`age`] takes its time), and
+/// gathers its desired box into [`crate::lines::Floating`] so [`crate::lines::lay_out`] lays
+/// damage numbers and creature lines out together, older first, by the labels' search (`0x60E8A0`,
+/// `cLabelLayout`, #4240, #5838): a label where one before it stands moves to the search's first
+/// free place, and one of no free place is not drawn.
 fn rise(
     mut commands: Commands,
-    time: Res<Time>,
     assets: Res<AssetServer>,
     cameras: Query<(&Camera, &GlobalTransform, &Projection), crate::iso::Eye>,
     ui_scale: Res<UiScale>,
-    mut numbers: Query<(Entity, &mut Number)>,
+    mut numbers: Query<&mut Number>,
     mut labels: NumberLabels,
+    mut floating: Option<ResMut<crate::lines::Floating>>,
 ) {
     let Some((camera, view, projection)) = cameras.iter().next() else {
         return;
@@ -3683,15 +3805,7 @@ fn rise(
     // Each measured number's time left, its label and its box wanted: its text's width and the
     // capitals' height, 2 pixels larger each way, centred right of its place and risen.
     let mut wanted: Vec<(f32, Entity, Rect)> = Vec::new();
-    for (entity, mut number) in &mut numbers {
-        number.left -= time.delta_secs();
-        if number.left <= 0.0 {
-            if let Some(label) = number.label {
-                commands.entity(label).despawn();
-            }
-            commands.entity(entity).despawn();
-            continue;
-        }
+    for mut number in &mut numbers {
         let (risen, strength) = shown(number.left);
         let color = number.color.with_alpha(strength);
         let Some((label, (_, mut text, mut visibility, computed))) = number
@@ -3707,7 +3821,7 @@ fn rise(
                     },
                     Text::new(format!(" {} ", number.text)),
                     TextFont {
-                        font: assets.load(FONT).into(),
+                        font: assets.load_tracked(FONT).into(),
                         font_size: FontSize::Px(NUMBER_SIZE),
                         ..default()
                     },
@@ -3738,28 +3852,27 @@ fn rise(
             Rect::from_corners(corner, corner + size),
         ));
     }
-    // Older first, as the engine's texts take their slots in turn (**hypothesis** where a newer
-    // one takes a slot an older one freed).
-    wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let corners: Vec<Vec2> = wanted.iter().map(|(_, _, rect)| rect.min).collect();
-    let sizes: Vec<Vec2> = wanted.iter().map(|(_, _, rect)| rect.size()).collect();
-    let order: Vec<usize> = (0..wanted.len()).collect();
-    let laid = crate::labels::lay_out_in(&order, &corners, &sizes);
-    for ((_, label, _), laid) in wanted.iter().zip(laid) {
-        let Ok((mut node, _, mut visibility, _)) = labels.get_mut(*label) else {
-            continue;
-        };
-        match laid {
-            Some(rect) => {
-                // The text within its box's margin of a pixel.
-                node.left = Val::Px(rect.min.x + 1.0);
-                node.top = Val::Px(rect.min.y);
-                visibility.set_if_neq(Visibility::Inherited);
-            }
-            None => {
-                visibility.set_if_neq(Visibility::Hidden);
-            }
+    if let Some(floating) = floating.as_deref_mut() {
+        for (left, label, rect) in wanted {
+            floating.push(left, label, rect);
         }
+    } else {
+        crate::lines::place_labels(&mut wanted, |label, laid| {
+            let Ok((mut node, _, mut visibility, _)) = labels.get_mut(label) else {
+                return;
+            };
+            match laid {
+                Some(rect) => {
+                    // The text within its box's margin of a pixel.
+                    node.left = Val::Px(rect.min.x + 1.0);
+                    node.top = Val::Px(rect.min.y);
+                    visibility.set_if_neq(Visibility::Inherited);
+                }
+                None => {
+                    visibility.set_if_neq(Visibility::Hidden);
+                }
+            }
+        });
     }
 }
 
@@ -3978,7 +4091,11 @@ impl Plugin for FightPlugin {
             .init_resource::<Rules>()
             .add_systems(
                 OnEnter(AppState::InGame),
-                |mut experience: ResMut<Experience>| *experience = Experience::default(),
+                |rules: Res<Rules>, mut experience: ResMut<Experience>| {
+                    *experience = Experience(opensacred_rules::fight::Experience::starting(
+                        rules.skills(),
+                    ));
+                },
             )
             .add_systems(
                 Update,
@@ -3990,7 +4107,8 @@ impl Plugin for FightPlugin {
                     die_suddenly,
                     level_up,
                     keep_health,
-                    rise,
+                    age,
+                    rise.before(crate::lines::lay_out),
                 )
                     .chain(),
             )

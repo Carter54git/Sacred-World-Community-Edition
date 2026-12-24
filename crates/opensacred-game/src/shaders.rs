@@ -14,6 +14,10 @@ pub const STANDARD: &str = "embedded://opensacred_game/standard.wesl";
 pub struct ShaderLibrary;
 
 impl Plugin for ShaderLibrary {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "embedded shader libraries load synchronously at plugin build"
+    )]
     fn build(&self, app: &mut App) {
         bevy::shader::load_shader_library!(app, "post.wesl");
         bevy::shader::load_shader_library!(app, "order.wesl");

@@ -155,20 +155,22 @@ pub(crate) fn first_art(arts: &HeroArts) -> Option<u16> {
         .map(|e| e.art)
 }
 
-/// Whether the hero may make `art` now: it holds it, it is ready, its action is read, no effect
-/// that refuses it holds on its target or on the hero (`locks`, [`lock_holder`],
-/// `arts::refused_while`), the Vampiress's form is the art's (`arts::in_form`), and it wears the
-/// cannon that its art wants (`pack`'s slot 14, `arts::wants_cannon`; `0x51D840`); riding
-/// (`riding`, with a bow or a crossbow in hand or not), an art that may be made on horseback alone
-/// (`HeroArts::on_horseback`; the others go to the horse, whose trample they start, `trample`).
-/// `effects` are the hero's own.
+/// What the hero wears, its pack, and the class of what it holds (`motions::class`,
+/// `0x546F80(0)`), which the launch test asks ([`refused_before_cases`]).
+pub type Gear<'a> = (Option<&'a crate::pickup::Pack>, u8);
+
+/// Whether the hero may make `art` now: it holds it, it is ready, its action is read, the launch
+/// test's refusals before its cases pass ([`refused_before_cases`], `held` what it wears and
+/// the class of what it holds); riding (`riding`, with a bow or a crossbow in hand or not), an
+/// art that may be made on horseback alone (`HeroArts::on_horseback`; the others go to the horse,
+/// whose trample they start, `trample`). `effects` are the hero's own.
 pub fn may_make(
     arts: &HeroArts,
     art: u16,
-    (effects, locks, pack, riding): (
+    (effects, locks, held, riding): (
         Option<&crate::effects::Effects>,
         Option<&crate::effects::Effects>,
-        Option<&crate::pickup::Pack>,
+        Gear<'_>,
         Option<bool>,
     ),
     standing: Option<(bool, bool)>,
@@ -182,6 +184,33 @@ pub fn may_make(
     if arts::style(art).is_none() {
         return Err(format!("{art}'s action is not read yet"));
     }
+    refused_before_cases(arts, art, (effects, locks, held), standing)?;
+    if let Some(bow) = riding
+        && !arts.on_horseback(art, bow)
+    {
+        return Err(format!("{art} is not made on horseback"));
+    }
+    Ok(())
+}
+
+/// The launch test's refusals of `art` before its cases (`0x51D840`; docs/re/arts.md, "A step's
+/// ends"), which a combo's step asks too: an effect that refuses it on its target or on the hero
+/// (`locks`, [`lock_holder`], `arts::refused_while`), the Vampiress's form not the art's
+/// (`arts::in_form`), the Daemon's 1094 or her forms where she stands (`standing`, [`standing`];
+/// `arts::refused_where`), the cannon that its art wants not worn (`pack`'s slot 14,
+/// `arts::wants_cannon`), and the two-handed weapon that it wants not held, the hero holding
+/// what is of the class `class` (`motions::class`, `HeroArts::refused_one_handed`). `effects`
+/// are the hero's own.
+pub fn refused_before_cases(
+    arts: &HeroArts,
+    art: u16,
+    (effects, locks, (pack, class)): (
+        Option<&crate::effects::Effects>,
+        Option<&crate::effects::Effects>,
+        Gear<'_>,
+    ),
+    standing: Option<(bool, bool)>,
+) -> Result<(), String> {
     if locks.is_some_and(|effects| effects.holds_any(arts::refused_while(art))) {
         return Err(format!("{art}'s effects still hold"));
     }
@@ -199,10 +228,8 @@ pub fn may_make(
     if arts::wants_cannon(art) && !cannon {
         return Err(format!("{art} wants a cannon worn"));
     }
-    if let Some(bow) = riding
-        && !arts.on_horseback(art, bow)
-    {
-        return Err(format!("{art} is not made on horseback"));
+    if arts.refused_one_handed(art, class) {
+        return Err(format!("{art} wants a two-handed weapon held"));
     }
     Ok(())
 }
@@ -237,5 +264,5 @@ pub fn standing(
         && heights
             .flags(cell)
             .is_some_and(|flags| flags & crate::buildings::BUILDING_CELL != 0);
-    (town, heights.walkable_at(cell, level))
+    (town, heights.walkable_on(cell, level))
 }

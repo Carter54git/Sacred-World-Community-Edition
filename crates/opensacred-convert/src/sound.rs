@@ -162,7 +162,8 @@ fn opus_args<'a>(input: &[&'a str], bitrate: &'a str) -> Vec<&'a str> {
 /// a quarter of which overshoot), which the game's sound then clips at the highest volume
 /// (#4004): such a sound is encoded again from its master's samples [`lowered`] whole by the
 /// overshoot, until the game's decoder gives it within full scale ([`opus_peak`]), at the highest
-/// gain found so, its waveform the master's (#4007).
+/// gain found so, its waveform the master's (#4007; docs/decisions/sound.md, "Sounds kept within
+/// full scale").
 pub fn encode_opus(flac: &[u8], music: bool, what: &str) -> Result<Vec<u8>> {
     let [mono, stereo] = if music {
         MUSIC_BITRATES

@@ -56,6 +56,7 @@ use opensacred_data::tables::Item;
 use opensacred_data::world::{Sector, StaticObject, World};
 
 use crate::blended::{self, Layer};
+use crate::fixed_step::LoadTracked as _;
 
 /// The shader of [`Night`], embedded in the binary.
 pub const SHADER: &str = "embedded://opensacred_game/night.wesl";
@@ -132,6 +133,12 @@ impl Clock {
 
     pub fn phase(&self) -> Phase {
         phase(self.minutes())
+    }
+
+    /// Whether the clock stands in the day (`0x41BA60`: strictly between [`DAY`] and [`DUSK`] in
+    /// whole minutes).
+    pub fn is_day(&self) -> bool {
+        self.phase() == Phase::Day
     }
 
     /// The clock after a frame's time of `seconds`.
@@ -546,6 +553,11 @@ fn radius(item: &Item) -> u16 {
 pub struct Dungeons(HashSet<(u32, u32)>);
 
 impl Dungeons {
+    #[cfg(test)]
+    pub(crate) fn with_sectors(sectors: impl IntoIterator<Item = (u32, u32)>) -> Self {
+        Self(sectors.into_iter().collect())
+    }
+
     pub fn of(world: &World) -> Self {
         Self(
             world
@@ -575,8 +587,9 @@ impl Dungeons {
             .is_some_and(|at| self.sector(at))
     }
 
-    /// Whether sector `at` is hidden (`0x6238C0`, `opensacred_rules::explored::hidden`): a
-    /// dungeon's outside the two blocks of them that are not.
+    /// Whether sector `at` is hidden (`0x6238C0`, `opensacred_rules::explored::hidden`;
+    /// docs/decisions/interface.md, "Compass points at the way out of a dungeon"): a dungeon's
+    /// outside the two blocks of them that are not; a missing sector counts as outside.
     pub fn hides(&self, (x, y): (i32, i32)) -> bool {
         let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
             return false;
@@ -604,7 +617,7 @@ pub fn make_glow(
     };
     let material = StandardMaterial {
         base_color: Color::NONE,
-        base_color_texture: Some(assets.load(texture.0.clone())),
+        base_color_texture: Some(assets.load_tracked(texture.0.clone())),
         unlit: true,
         alpha_mode: AlphaMode::Blend,
         cull_mode: None,

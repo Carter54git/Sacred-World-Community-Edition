@@ -33,6 +33,7 @@ use crate::backpack;
 use crate::bar::{self, UiImages};
 use crate::choice::Layer;
 use crate::drops::Tables;
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, FONT};
 use crate::hud::Pointer;
 use crate::inventory::{Shown, screen_point};
@@ -255,7 +256,7 @@ fn show(
             .unwrap_or(key)
             .to_owned()
     };
-    let font: Handle<Font> = assets.load(FONT);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let root = commands
         .spawn((
             Root,
@@ -344,7 +345,7 @@ fn lay_out(
     (tables, images, assets): backpack::Looks,
     mut models: Query<(Entity, &Model, &mut Transform)>,
     added: Query<(), Added<Tint>>,
-    icons: Query<(Entity, &backpack::Icons)>,
+    mut icons: Query<(Entity, &mut backpack::Icons)>,
 ) {
     if merchant.is_none() || !(wares.is_changed() || showing.is_changed() || !added.is_empty()) {
         return;
@@ -368,7 +369,7 @@ fn lay_out(
         &mut commands,
         (&tables, &images, &assets),
         (&shelf.items, &shelf.grid),
-        (&icons, ITEMS),
+        (&mut icons, ITEMS),
     );
 }
 
@@ -407,7 +408,7 @@ pub(crate) fn trader(
 /// costs more than the hero's gold.
 #[expect(
     clippy::type_complexity,
-    reason = "a Bevy system takes its resources and queries as arguments, grouped"
+    reason = "a Bevy system takes its resources, queries and locals as arguments, grouped"
 )]
 fn tint(
     (merchant, showing, wares, pack): (Option<Res<Merchant>>, Res<Showing>, Res<Wares>, Res<Pack>),
@@ -418,12 +419,36 @@ fn tint(
         Option<Res<Tables>>,
         Option<Res<crate::arts::HeroArts>>,
     ),
-    combats: Query<&crate::fight::Combat, With<crate::hero::Body>>,
+    (combats, changed_combats, added): (
+        Query<&crate::fight::Combat, With<crate::hero::Body>>,
+        Query<(), (With<crate::hero::Body>, Changed<crate::fight::Combat>)>,
+        Query<(), Added<Tint>>,
+    ),
     mut tints: Query<(&Tint, &mut BackgroundColor)>,
+    (mut last_gold, mut item_tints): (
+        Local<Option<u32>>,
+        Local<std::collections::HashMap<u32, Color>>,
+    ),
 ) {
-    if merchant.is_none() {
+    let Some(merchant) = merchant else {
+        *last_gold = None;
+        return;
+    };
+    let dirty = last_gold.is_none()
+        || *last_gold != Some(pack.gold)
+        || merchant.is_changed()
+        || showing.is_changed()
+        || wares.is_changed()
+        || rules.is_changed()
+        || experience.is_changed()
+        || hero.as_ref().is_some_and(|hero| hero.is_changed())
+        || arts.as_ref().is_some_and(|arts| arts.is_changed())
+        || !changed_combats.is_empty()
+        || !added.is_empty();
+    if !dirty {
         return;
     }
+    *last_gold = Some(pack.gold);
     let shelf = shelf(&wares, showing.0);
     let buyer = trader(&experience, arts.as_deref(), combats.iter().next());
     let wearer = hero.as_deref().map(|hero| {
@@ -434,23 +459,26 @@ fn tint(
             arts.as_deref(),
         )
     });
+    item_tints.clear();
+    for (key, dropped) in &shelf.items {
+        let tint = if backpack::refuses(wearer.as_ref(), (&rules, tables.as_deref()), dropped) {
+            backpack::REFUSED_TINT
+        } else if tables
+            .as_deref()
+            .is_some_and(|t| cost(t, dropped, buyer) > i64::from(pack.gold))
+        {
+            DEAR_TINT
+        } else {
+            backpack::ITEM_TINT
+        };
+        item_tints.insert(*key, tint);
+    }
     for (tint, mut colour) in &mut tints {
         let wanted = shelf
             .grid
             .at(tint.0)
-            .and_then(|placed| shelf.items.iter().find(|(k, _)| *k == placed.key))
-            .map_or(Color::NONE, |(_, dropped)| {
-                if backpack::refuses(wearer.as_ref(), (&rules, tables.as_deref()), dropped) {
-                    backpack::REFUSED_TINT
-                } else if tables
-                    .as_deref()
-                    .is_some_and(|t| cost(t, dropped, buyer) > i64::from(pack.gold))
-                {
-                    DEAR_TINT
-                } else {
-                    backpack::ITEM_TINT
-                }
-            });
+            .and_then(|placed| item_tints.get(&placed.key).copied())
+            .unwrap_or(Color::NONE);
         colour.set_if_neq(BackgroundColor(wanted));
     }
 }

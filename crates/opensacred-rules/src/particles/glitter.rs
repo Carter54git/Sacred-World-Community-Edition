@@ -213,6 +213,10 @@ pub fn blaze_bones(dice: &mut impl Dice) -> Vec<usize> {
     (0..BLAZE_BONES).filter(|_| dice.below(3) == 0).collect()
 }
 
+/// The parts of a second by which a blaze's bones count their burn's delay (the float 10 at
+/// `0x89076C`).
+const BLAZE_TENTHS: f32 = 10.0;
+
 /// A burning bone, `cParticleSystem_burningBone` (`FX_BURNING_BONE`, 788, its start `0x775750`
 /// and its run `0x7754B0`), which keeps to its creature's bone (the FX event `0x14`, the bone 20,
 /// `Bip01 Head`): from `−0.1·delay` until 0.5 s on its clock a flame of `PARTICLE_FIRE01` every
@@ -258,14 +262,15 @@ impl BurningBone {
     }
 
     /// A bone of a blaze of the burn's `seconds` (`0x584F60`, #4098): of the `+0x34` 100, flames
-    /// of the size 12 in the grey 135, from its clock's `−⌊10·seconds⌋ / 10` on.
+    /// of the size 12 in the grey 135, from its clock's whole tenths of `seconds` back
+    /// ([`BLAZE_TENTHS`]) on.
     pub fn blaze(seconds: f32) -> Self {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "tenths of a burn's seconds, whole as `__ftol` makes them"
         )]
-        let delay = (seconds * 10.0) as u32;
+        let delay = (seconds * BLAZE_TENTHS) as u32;
         Self::new(BLAZE_SIZE, delay)
     }
 

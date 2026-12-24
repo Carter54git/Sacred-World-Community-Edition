@@ -1,6 +1,6 @@
 # The sources of our own FFmpeg for the release archive (#1499): pinned with their SHA-256, built by
 # .github/workflows/ffmpeg.yml with tools/ffmpeg/build.sh, and followed by the daily dependency
-# update, which runs tools/ffmpeg/outdated.py (CLAUDE.md, "Work order").
+# update, which runs tools/ffmpeg/outdated.py (AGENTS.md, "Work order").
 
 [ffmpeg]
 version = "9.1"

@@ -44,6 +44,15 @@ impl Drawn {
     pub fn ready(&self) -> bool {
         self.frames >= FRAMES || self.gave_up
     }
+
+    /// Drawn as the frames' count gives up, for the tests of what waits for it.
+    #[cfg(test)]
+    pub(crate) fn given_up() -> Self {
+        Self {
+            gave_up: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Tells the main world whether a render pipeline still waits to be made.

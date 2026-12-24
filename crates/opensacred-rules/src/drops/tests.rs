@@ -1406,6 +1406,27 @@ fn a_part_thrown_off_flies_faster_and_spins_more() {
 }
 
 #[test]
+fn a_followers_given_item_is_thrown_from_its_feet_slower_than_a_drop() {
+    // docs/re/ai.md, "A hireling's own items" (`0x5563D0`).
+    let thrown = Flight::put_back(4.0, 5.0, &mut script(&[50, 0, 30, 15, 0]));
+    assert_eq!(thrown.at, [4.0, 5.0, 0.0]);
+    assert_eq!(thrown.velocity, [25.0, -25.0, PUT_BACK_RISES]);
+    assert_eq!(thrown.spin, [15.0, 0.0, -15.0]);
+    assert!(thrown.turns && !thrown.resting && thrown.arc.is_none());
+    // It rises and falls in place, as a drop does, and sooner.
+    let mut thrown = thrown;
+    let mut t = 0.0;
+    while !thrown.resting && t < 5.0 {
+        thrown.step(1.0 / 60.0, |_, _| 0.0);
+        t += 1.0 / 60.0;
+    }
+    let off = (thrown.at[0] - 4.0).hypot(thrown.at[1] - 5.0);
+    assert!(off < 2.0, "{off}");
+    let (_, dropped) = flown(|_, _| 0.0);
+    assert!(t < dropped, "{t} {dropped}");
+}
+
+#[test]
 fn a_drop_lies_on_ground_higher_than_its_first_step_at_once() {
     // Its first step at 60 frames a second takes it to about 3.2: on ground of 2 it flies and
     // lands on it, on ground of 10 it lies there at once, as the original's (#4087).
@@ -1617,6 +1638,93 @@ fn a_scripts_item_is_made_at_its_level_of_a_key_of_ten_at_most() {
     for item in [GOLD[2], 5171, 5400, 9999] {
         assert_eq!(make(item, false, &[]), None, "{item}");
     }
+}
+
+#[test]
+fn a_scripts_raised_item_and_derived_unique_are_raised_from_catalogue() {
+    const OWN_UNIQUE: u32 = 1750;
+    const DERIVED_UNIQUE: u32 = 2100;
+    const DERIVED_PLAIN: u32 = 2101;
+    let rules = Rules::default();
+    let mut unique_template = dagger_template();
+    unique_template.words[0] = OWN_UNIQUE;
+    unique_template.words[40] = 15;
+    let items = [slot(DAGGER, 5), slot(OWN_UNIQUE, 5)];
+    let weapon_with_damage = |id, parent| {
+        let mut w = weapon(id, parent);
+        w.words_84[0] = u16::try_from(ANY & 0xFFFF).unwrap();
+        w.words_84[1] = u16::try_from(ANY >> 16).unwrap();
+        // Physical damage least/most (`words_84[12..=13]`): gives `ItemValues::of_record` real
+        // stats to scale when raised.
+        w.words_84[12] = 10;
+        w.words_84[13] = 14;
+        w
+    };
+    let weapons = [
+        weapon_with_damage(DAGGER, 0),
+        weapon_with_damage(OWN_UNIQUE, 0),
+        weapon_with_damage(DERIVED_UNIQUE, OWN_UNIQUE),
+        weapon_with_damage(DERIVED_PLAIN, DAGGER),
+    ];
+    let templates = Templates::new(&[dagger_template(), unique_template], &weapons);
+    let catalogue = Catalogue::new(&items, &weapons, &[], &templates);
+    assert!(!catalogue.unique(DAGGER));
+    assert!(!catalogue.unique(OWN_UNIQUE));
+    assert!(!catalogue.unique(DERIVED_UNIQUE));
+    assert!(!catalogue.unique(DERIVED_PLAIN));
+    assert_eq!(templates.word_40(DERIVED_UNIQUE), None);
+
+    // Non-unique `0x9E` (`raised_only = true`) and non-unique with own template `word_40 == 15`
+    // are raised from `Catalogue::owned` without rolling dice.
+    for (item, raised_only) in [(DAGGER, true), (OWN_UNIQUE, false)] {
+        let mut dice = script(&[]);
+        let drop = scripted(
+            (&catalogue, &templates),
+            (&rules, Difficulty::Bronze),
+            (item, 10, raised_only),
+            &mut dice,
+        )
+        .unwrap();
+        assert_eq!((drop.quality, drop.named), (0, None), "{item}");
+        assert!(drop.values.is_some(), "{item} should have raised values");
+        assert!(drop.level > 0, "{item} should have a raised level");
+    }
+
+    // Derived item in `2001..=2998` (`catalogue.unique == false`, no own template) whose parent
+    // template has `word_40 == 15` (`0x42CA70` one-parent lookup via `Templates::looked_up`):
+    // treated as unique (raised-only, no dice rolled; `0x5C2210` takes no parent so its record
+    // stays unscaled).
+    let mut dice = script(&[]);
+    let derived_unique = scripted(
+        (&catalogue, &templates),
+        (&rules, Difficulty::Bronze),
+        (DERIVED_UNIQUE, 10, false),
+        &mut dice,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            derived_unique.quality,
+            derived_unique.named,
+            derived_unique.values,
+            derived_unique.level,
+        ),
+        (0, None, None, 0)
+    );
+
+    // Derived item whose parent template has `word_40 != 15` is NOT treated as unique: it goes
+    // through the item maker and consumes its dice rolls.
+    let mut dice = script(&[9999, 0, 0, 0, 0, 0, 0, 0, 999, 0]);
+    let made = scripted(
+        (&catalogue, &templates),
+        (&rules, Difficulty::Bronze),
+        (DERIVED_PLAIN, 7, false),
+        &mut dice,
+    )
+    .unwrap();
+    assert!(dice.0.is_empty(), "{:?} left", dice.0);
+    assert_eq!((made.level, made.key, made.quality), (7, 16, 0));
+    assert!(made.values.is_some());
 }
 
 #[test]
@@ -2319,4 +2427,78 @@ fn a_dropped_item_read_without_its_amount_and_sockets_is_one_with_none() {
     assert_eq!(read.amount, 1);
     assert!(read.socketed.is_empty());
     assert_eq!(read.item, gold_pile(7).item);
+}
+
+#[test]
+fn forced_setdrop_runes_report_zero_random_runes_while_random_runes_count() {
+    const RUNE: u32 = 5400;
+    let rules = Rules::default();
+    let templates = Templates::default();
+    let mut catalogue = unlisted();
+    catalogue.records.insert(
+        RUNE,
+        Record {
+            limits: None,
+            ..record(0, [1, 1], [0, 0, 0])
+        },
+    );
+    catalogue.categories.insert(RUNE, RUNE_CATEGORY);
+    catalogue.runes.push(RUNE);
+    catalogue.readable.insert(RUNE);
+
+    // 1. HEROES class drops nothing and reports 0 random runes.
+    let hero_death = death(dead(HEROES, 5, Rank::Common), 5);
+    assert_eq!(
+        drops_with_random_runes(
+            &hero_death,
+            (&rules, &catalogue, &templates),
+            &[],
+            &mut LastJewel::default(),
+            &mut Rng::of(1, 2, 3),
+        ),
+        (Vec::new(), 0)
+    );
+
+    // 2. Forced SetDrop category-28 rune drops Kind::Rune with `random_runes == 0`.
+    let normal_death = death(dead(3, 5, Rank::Common), 5);
+    let (forced_made, forced_random) = drops_with_random_runes(
+        &normal_death,
+        (&rules, &catalogue, &templates),
+        &[(RUNE, 100)],
+        &mut LastJewel::default(),
+        &mut Rng::of(1, 2, 3),
+    );
+    assert!(
+        forced_made
+            .iter()
+            .any(|d| d.kind == Kind::Rune && d.item == RUNE)
+    );
+    assert_eq!(forced_random, 0);
+
+    // 3. Random rune roll counts in `random_runes`, while random non-rune drops report 0.
+    let mut saw_random_rune = false;
+    let mut saw_non_rune = false;
+    let mut rng = Rng::of(7, 13, 29);
+    for id in 1..=2000_u64 {
+        let mut d = death(dead(3, 5, Rank::Common), 5);
+        d.dead.id = id;
+        let (made, random_runes) = drops_with_random_runes(
+            &d,
+            (&rules, &catalogue, &templates),
+            &[],
+            &mut LastJewel::default(),
+            &mut rng,
+        );
+        let rune_count = made.iter().filter(|drop| drop.kind == Kind::Rune).count();
+        assert_eq!(random_runes, rune_count);
+        if rune_count > 0 {
+            saw_random_rune = true;
+        } else if !made.is_empty() {
+            saw_non_rune = true;
+        }
+        if saw_random_rune && saw_non_rune {
+            break;
+        }
+    }
+    assert!(saw_random_rune && saw_non_rune);
 }

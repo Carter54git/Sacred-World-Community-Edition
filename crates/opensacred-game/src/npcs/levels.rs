@@ -503,6 +503,7 @@ pub(super) fn set_values(world: &mut bevy::prelude::World, values: &[(String, us
         let mut creatures = world.query_filtered::<(
             Entity,
             &ScriptName,
+            &Transform,
             (&mut ai::Mind, &mut fight::Health, &mut fight::Combat),
             (&mut Arms, &mut Npc),
             (&fight::Ranked, Option<&crate::effects::Effects>),
@@ -511,6 +512,7 @@ pub(super) fn set_values(world: &mut bevy::prelude::World, values: &[(String, us
         for (
             entity,
             named,
+            transform,
             (mut mind, mut health, mut combat),
             (mut arms, mut npc),
             (ranked, effects),
@@ -527,8 +529,17 @@ pub(super) fn set_values(world: &mut bevy::prelude::World, values: &[(String, us
                 continue;
             }
             let (current, most) = (health.current, health.most);
+            let horse = mind.class == opensacred_rules::horses::CLASS;
+            let grade = if horse {
+                opensacred_rules::fight::held_level(health.level, None, mind.creature, true, rules)
+            } else {
+                let values = npcs.values.get(&sector_of(transform.translation));
+                ranked
+                    .0
+                    .held(health.level, values, mind.creature, mind.big, rules)
+            };
             let regenerates = relevel(
-                health.level,
+                grade,
                 ranked.0,
                 (&mut mind, &mut health, &mut combat, &mut npc),
                 &arms,
@@ -580,16 +591,29 @@ pub(crate) fn state_level(world: &mut bevy::prelude::World, entity: Entity, tag:
         let rules = &npcs.fight;
         let mut creatures = world.query::<(
             &Transform,
-            (&mut ai::Mind, &mut fight::Health, &mut fight::Combat),
+            (
+                Option<&mut ai::Mind>,
+                Option<&mut Stashed>,
+                Option<&mut Corpse>,
+                Has<Dies>,
+            ),
+            (&mut fight::Health, &mut fight::Combat),
             (&Arms, &mut Npc),
             (&mut fight::Ranked, Option<&crate::effects::Effects>),
         )>();
         let Ok((
             transform,
-            (mut mind, mut health, mut combat),
+            (mind, stashed, corpse, dead),
+            (mut health, mut combat),
             (arms, mut npc),
             (mut ranked, effects),
         )) = creatures.get_mut(world, entity)
+        else {
+            return;
+        };
+        let Some(mind) = mind
+            .map(bevy::prelude::Mut::into_inner)
+            .or_else(|| stashed.map(|s| &mut s.into_inner().mind))
         else {
             return;
         };
@@ -626,13 +650,19 @@ pub(crate) fn state_level(world: &mut bevy::prelude::World, entity: Entity, tag:
         let regenerates = relevel(
             grade,
             rank,
-            (&mut *mind, &mut *health, &mut *combat, &mut *npc),
+            (mind, &mut *health, &mut *combat, &mut *npc),
             arms,
             rules,
             &effects
                 .map(crate::effects::Effects::list)
                 .unwrap_or_default(),
         );
+        if dead {
+            health.current = 0;
+            if let Some(mut corpse) = corpse {
+                corpse.flags = mind.flags;
+            }
+        }
         let (creature, big) = (mind.creature, mind.big);
         let mut made = world.entity_mut(entity);
         made.insert(regenerates);
@@ -684,28 +714,32 @@ pub(super) fn relevel(
     fight::Regenerates::new(refit(arms, grade, rules, effects, (mind, combat, npc)))
 }
 
-/// Gives an NPC the pace `pace`, its walk, run and flight speeds by it, as the gait's speed follows
-/// the stats' pace at each update (docs/re/movement.md, "The speed"): scaled by the new pace over
-/// the old; a pace of 0 keeps the speeds before it, from which a pace again makes them, so that a
-/// creature that the effect 58 stilled walks again as it ends (#4113).
-pub(crate) fn repace(mind: &mut ai::Mind, npc: &mut Npc, pace: f32) {
+/// Gives an NPC the pace `pace` and effect 15 time factor `time`, scaling its walk, run and flight
+/// speeds by `pace * time` (`0x4F75F0`, `0x537160`; docs/re/movement.md, "The speed"): a zero
+/// effective scale keeps the speeds before it, from which a non-zero scale makes them anew
+/// (#4113). `npc.pace` keeps `pace` alone so gait clips scaled by `npc.pace` are slowed only once
+/// by `npc_time::slow` (#6120).
+pub(crate) fn repace(mind: &mut ai::Mind, npc: &mut Npc, pace: f32, time: f32) {
+    let old = npc.pace * npc.time;
+    let new = pace * time;
     let (before, speeds) = match npc.stilled {
-        Some(stilled) if npc.pace <= f32::EPSILON => stilled,
-        _ => (npc.pace, [mind.speed, mind.run, mind.fly]),
+        Some(stilled) if old <= f32::EPSILON => stilled,
+        _ => (old, [mind.speed, mind.run, mind.fly]),
     };
-    if pace <= f32::EPSILON {
+    if new <= f32::EPSILON {
         npc.stilled = Some((before, speeds));
         [mind.speed, mind.run, mind.fly] = [0.0; 3];
     } else {
         npc.stilled = None;
-        let ratio = pace / before.max(f32::EPSILON);
+        let ratio = new / before.max(f32::EPSILON);
         [mind.speed, mind.run, mind.fly] = speeds.map(|speed| speed * ratio);
     }
     npc.pace = pace;
+    npc.time = time;
 }
 
 /// Makes an NPC's attack, defence, damage, resistances and pace anew at its level `grade` with
-/// its effects `effects` (#763), its walk and run by its new pace, as
+/// its effects `effects` (#763), its walk and run by its new pace and time factor, as
 /// [`rearm`] makes them with its weapons, and its hits' share; returns its regeneration's value
 /// with them.
 pub(crate) fn refit(
@@ -716,11 +750,51 @@ pub(crate) fn refit(
     (mind, combat, npc): (&mut ai::Mind, &mut fight::Combat, &mut Npc),
 ) -> f32 {
     let (values, hits) = arms.fight_with(grade, rules, effects);
-    // Its pace times its time's factor, the effect 15's (`0x537160`).
-    let pace = values.0.pace_factor() * opensacred_rules::fight::time_factor(effects);
-    repace(mind, npc, pace);
+    // Keep pure pace (preserving horse-class pace, #6143) separate from effect 15's time factor
+    // (`0x537160`) so `npc_time::slow` does not double-scale gait clips (#6120).
+    let pace = arms.pace_of(&values);
+    let time = opensacred_rules::fight::time_factor(effects);
+    repace(mind, npc, pace, time);
     npc.hits = hits;
     *combat = values;
     let skills = fight::skills(&arms.base, grade, arms.plain);
     opensacred_rules::fight::regeneration_with(&arms.base, grade, &skills, effects, rules)
+}
+
+/// Recomputes `entity`'s fight values, pace and regeneration at its current level (`0x5796A0` at
+/// `0x462BA3` after a `SetNPCState` without a level tag).
+pub(crate) fn refit_entity(world: &mut bevy::prelude::World, entity: Entity) {
+    if !world.contains_resource::<Npcs>() {
+        return;
+    }
+    let regeneration = world.resource_scope(|world, npcs: bevy::prelude::Mut<Npcs>| {
+        let mut creatures = world.query::<(
+            &fight::Health,
+            &mut ai::Mind,
+            &mut fight::Combat,
+            &Arms,
+            &mut Npc,
+            Option<&crate::effects::Effects>,
+        )>();
+        let Ok((health, mut mind, mut combat, arms, mut npc, effects)) =
+            creatures.get_mut(world, entity)
+        else {
+            return None;
+        };
+        let list = effects
+            .map(crate::effects::Effects::list)
+            .unwrap_or_default();
+        Some(refit(
+            arms,
+            health.level,
+            &npcs.fight,
+            &list,
+            (&mut *mind, &mut *combat, &mut *npc),
+        ))
+    });
+    if let Some(regeneration) = regeneration
+        && let Ok(mut creature) = world.get_entity_mut(entity)
+    {
+        creature.insert(fight::Regenerates::new(regeneration));
+    }
 }

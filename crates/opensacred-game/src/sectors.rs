@@ -44,6 +44,10 @@ const CELLS_RADIUS: i64 = KEEP_RADIUS + 1;
 const GRID: i64 = 100;
 /// Sectors built at once: Bevy compiles its pipelines on the same pool of threads.
 const BUILDING_AT_ONCE: usize = 2;
+/// Screen-pixel margin added to the camera view when pre-warming [`KEEP_RADIUS`] sectors in the
+/// background at wide zoom (`zoom > 1.0`), so crossing a sector boundary finds approaching sectors
+/// already built and staged without a synchronous [`Streamer::complete`] stall.
+const WARM_MARGIN: Vec2 = Vec2::new(2_048.0, 1_024.0);
 /// How far what a sector draws reaches past its cells' diamonds on the original's screen at zoom
 /// 1, up, down, left and right, where the world's index does not tell (`SectorEntry::reach`,
 /// written before #1656): the most of the 6,050 sectors.
@@ -53,7 +57,11 @@ const MOST_REACH: [u16; 4] = [2_034, 841, 1_139, 1_080];
 /// hold yet and its sprites' pages. An overworld sector brought 30 to 110 MB of its ground's
 /// atlas, which the pool's sheets stand for since #2484, and its sprites' pages, which made the
 /// frame it came in some 40 to 70 ms when they all went at once (#1651).
-const UPLOAD_PER_FRAME: usize = if cfg!(target_arch = "wasm32") { 2 << 20 } else { 8 << 20 };
+const UPLOAD_PER_FRAME: usize = if cfg!(target_arch = "wasm32") {
+    2 << 20
+} else {
+    8 << 20
+};
 
 /// What every build reads: the asset directory, the world index, the sprite table and the
 /// shadow atlas, relative to the asset directory, if the converted textures have it; and the
@@ -86,6 +94,13 @@ impl Built {
             return true;
         }
         stage(self.statics.staged(), images, taken.then_some(bytes))
+    }
+
+    /// Gives back to `pool` any tile sheets this sector already staged before it was discarded.
+    fn release(&self, pool: &mut SheetPool) {
+        for &sheet in self.ground.taken() {
+            pool.release(sheet);
+        }
     }
 }
 
@@ -327,6 +342,9 @@ impl Streamer {
     fn web_step(&mut self, at: (u32, u32), urgent: bool) -> Result<()> {
         let shared = &self.shared;
         if self.job.is_none() {
+            if !urgent && !terrain::sector_ready(&shared.assets, &shared.world, at) {
+                return Ok(());
+            }
             if let Some(sector) = terrain::read_sector(&shared.assets, &shared.world, at)? {
                 self.job = Some(WebJob {
                     at,
@@ -343,9 +361,17 @@ impl Streamer {
         let job = self.job.as_mut().unwrap();
         let dir = shared.assets.join("world");
         if job.ground.is_none() {
+            if !urgent && !self.decoded.ready(&dir, &shared.world, &job.tiles) {
+                return Ok(());
+            }
             if self.decoded.warm(&dir, &shared.world, &mut job.tiles)? {
-                job.ground = Some(terrain::build(&shared.assets, &shared.world, &job.sector,
-                    Spread::Alone, &self.decoded)?);
+                job.ground = Some(terrain::build(
+                    &shared.assets,
+                    &shared.world,
+                    &job.sector,
+                    Spread::Alone,
+                    &self.decoded,
+                )?);
             }
             return Ok(());
         }
@@ -354,12 +380,15 @@ impl Streamer {
         }
         let job = self.job.take().unwrap();
         let statics = job.sprites.finish(shared, &job.sector)?;
-        self.ready.push((at, Built {
-            ground: job.ground.unwrap(),
-            liquids: liquids::build(&job.sector),
-            sector: job.sector,
-            statics,
-        }));
+        self.ready.push((
+            at,
+            Built {
+                ground: job.ground.unwrap(),
+                liquids: liquids::build(&job.sector),
+                sector: job.sector,
+                statics,
+            },
+        ));
         Ok(())
     }
 
@@ -370,6 +399,18 @@ impl Streamer {
             build(&shared, at, Spread::Alone, &decoded)
         });
         self.building.insert(at, task);
+    }
+
+    /// Drops ready sectors outside `near` and releases any tile sheets they already staged in
+    /// `pool`.
+    fn drop_far(&mut self, near: &HashSet<(u32, u32)>, pool: &mut SheetPool) {
+        self.ready.retain(|(at, built)| {
+            let keep = near.contains(at);
+            if !keep {
+                built.release(pool);
+            }
+            keep
+        });
     }
 
     /// Takes sector `at` built: ready to spawn, or missing where the grid has none or its build
@@ -428,8 +469,11 @@ impl Streamer {
         }
         let new: Vec<_> = wanted
             .iter()
-            .filter(|at| !self.building.contains_key(at) && !self.holds(**at)
-                && !self.ready.iter().any(|(ready, _)| ready == *at))
+            .filter(|at| {
+                !self.building.contains_key(at)
+                    && !self.holds(**at)
+                    && !self.ready.iter().any(|(ready, _)| ready == *at)
+            })
             .copied()
             .collect();
         let shared = &*self.shared;
@@ -498,9 +542,7 @@ pub fn leave(
     }
     if let (Some(streamer), Some(mut pool)) = (streamer, pool) {
         for (_, built) in &streamer.ready {
-            for &sheet in built.ground.taken() {
-                pool.release(sheet);
-            }
+            built.release(&mut pool);
         }
     }
 }
@@ -513,6 +555,23 @@ pub fn leave(
 fn sector_of(p: Vec3) -> (i64, i64) {
     let size = iso::CELL * SIDE as f32;
     ((p.x / size).floor() as i64, (p.z / size).floor() as i64)
+}
+
+/// The first place of the grid, by its rows, with no sector of the world index `world` within
+/// [`KEEP_RADIUS`] of it and that whole square on the grid: where no sector streams in, the
+/// stand's (`stage`); none where every place has a sector near.
+pub fn free_place(world: &World) -> Option<(u32, u32)> {
+    let held: HashSet<(u32, u32)> = world
+        .sectors
+        .iter()
+        .map(|entry| (entry.x, entry.y))
+        .collect();
+    let inside = KEEP_RADIUS..GRID - KEEP_RADIUS;
+    inside
+        .clone()
+        .flat_map(|y| inside.clone().map(move |x| (x, y)))
+        .find(|&at| around(at, KEEP_RADIUS).all(|near| !held.contains(&near)))
+        .and_then(|(x, y)| Some((u32::try_from(x).ok()?, u32::try_from(y).ok()?)))
 }
 
 /// Whether the world point `at` lies in the sectors that a load brings in about the hero at
@@ -551,6 +610,24 @@ fn around((x, y): (i64, i64), radius: i64) -> impl Iterator<Item = (u32, u32)> {
         .flat_map(move |dy| (-radius..=radius).map(move |dx| (x + dx, y + dy)))
         .filter(|&(x, y)| (0..GRID).contains(&x) && (0..GRID).contains(&y))
         .filter_map(|(x, y)| Some((u32::try_from(x).ok()?, u32::try_from(y).ok()?)))
+}
+
+/// The sectors within `radius` of `here`, ordered nearest to `point` on the ground first
+/// (breaking ties by grid coordinates) so background warming builds the sectors the hero is
+/// closest to before the far corners.
+fn nearest_around(point: Vec3, here: (i64, i64), radius: i64) -> Vec<(u32, u32)> {
+    let side = SIDE as f32;
+    let distance_sq = |at: (u32, u32)| {
+        let centre = iso::ground((at.0 as f32 + 0.5) * side, (at.1 as f32 + 0.5) * side);
+        (centre - point).xz().length_squared()
+    };
+    let mut sectors: Vec<(u32, u32)> = around(here, radius).collect();
+    sectors.sort_by(|&a, &b| {
+        distance_sq(a)
+            .total_cmp(&distance_sq(b))
+            .then_with(|| a.cmp(&b))
+    });
+    sectors
 }
 
 /// What the world's camera shows about the point it looks at: half its width and half its
@@ -613,6 +690,32 @@ fn meets(at: (u32, u32), reach: [u16; 4], centre: Vec2, view: View) -> bool {
             let (seen_low, seen_high) = span(&rectangle, axis);
             low + wide_low <= seen_high && seen_low <= high + wide_high
         })
+}
+
+/// Background-warming candidates about `point` (in sector `here`): always the active 3 × 3
+/// ([`LOAD_RADIUS`]) nearest first, followed at wide zoom (`zoom > 1.0`, outside `--fixed-step`)
+/// by approaching [`KEEP_RADIUS`] sectors whose widened view meets the camera.
+fn warm_candidates(
+    point: Vec3,
+    here: (i64, i64),
+    view: View,
+    zoom: Option<f32>,
+    fixed: bool,
+    reach: impl Fn((u32, u32)) -> [u16; 4],
+) -> Vec<(u32, u32)> {
+    let mut candidates = nearest_around(point, here, LOAD_RADIUS);
+    if !fixed && zoom.is_some_and(|z| z > 1.0) {
+        let centre = on_screen(point);
+        let widened = View(view.0 + WARM_MARGIN);
+        for at in nearest_around(point, here, KEEP_RADIUS) {
+            if !near_hero(here, (i64::from(at.0), i64::from(at.1)))
+                && meets(at, reach(at), centre, widened)
+            {
+                candidates.push(at);
+            }
+        }
+    }
+    candidates
 }
 
 /// The sectors of the 3 × 3 about world point `p` that a view of `view` about it shows, by how
@@ -698,17 +801,8 @@ pub fn stream(
     };
     let here = sector_of(point);
     let near: HashSet<(u32, u32)> = around(here, KEEP_RADIUS).collect();
-    // Built for a place the hero has left.
-    streamer.ready.retain(|(at, built)| {
-        if near.contains(at) {
-            return true;
-        }
-        // A teleport can discard a sector midway through staged uploads.
-        for &sheet in built.ground.taken() {
-            pool.release(sheet);
-        }
-        false
-    });
+    // Built for a place the hero has left: give back any staged tile sheets too (#5899).
+    streamer.drop_far(&near, &mut pool);
     // A hero that arrives somewhere sees its place whole in its frame, as the original's (#1650),
     // and a walk never shows a sector missing.
     let at_once = streamer.at_once(point, view, fixed.is_some());
@@ -820,7 +914,11 @@ pub fn stream(
 
     #[cfg(target_arch = "wasm32")]
     if fixed.is_none() {
-        if streamer.job.as_ref().is_some_and(|j| streamer.holds(j.at) || !near.contains(&j.at)) {
+        if streamer
+            .job
+            .as_ref()
+            .is_some_and(|j| streamer.holds(j.at) || !near.contains(&j.at))
+        {
             streamer.job = None;
         }
         let next = streamer.job.as_ref().map(|j| j.at).or_else(|| {
@@ -829,8 +927,7 @@ pub fn stream(
             let side = iso::CELL * SIDE as f32;
             let position = Vec2::new(point.x, point.z) / side;
             around(here, LOAD_RADIUS)
-                .filter(|&at| !streamer.holds(at)
-                    && !streamer.ready.iter().any(|(p, _)| *p == at))
+                .filter(|&at| !streamer.holds(at) && !streamer.ready.iter().any(|(p, _)| *p == at))
                 .min_by_key(|&(x, y)| {
                     let corner = Vec2::new(x as f32, y as f32);
                     let closest = position.clamp(corner, corner + Vec2::ONE);
@@ -839,12 +936,17 @@ pub fn stream(
         });
         // Nearest landings wait for settled() (all nine sectors). Once the
         // visible set is ready, keep streaming even if the hero is still landing.
-        if !missing_visible && let Some(at) = next && let Err(e) = streamer.web_step(at, false) {
+        if !missing_visible
+            && let Some(at) = next
+            && let Err(e) = streamer.web_step(at, false)
+        {
             streamer.job = None;
             streamer.finish(at, Err(e));
         }
     }
-    for at in around(here, LOAD_RADIUS) {
+    for at in warm_candidates(point, here, view, zoom, fixed.is_some(), |at| {
+        streamer.reach(at)
+    }) {
         if cfg!(target_arch = "wasm32") && fixed.is_none() {
             break;
         }
@@ -936,13 +1038,22 @@ pub fn end_idle(
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct OffTimer;
 
+/// A creature that took itself off the timer past [`opensacred_rules::timers::RUNS_TO`]
+/// (`0x53793C`) and was unlinked from its cell's chain (`0x5FC8B0`; docs/re/movement.md, "The
+/// active sectors"): omitted by [`crate::crowd::gather`] until its first active update after
+/// [`OffTimer`] is removed re-links it (`0x44BA20`–`0x44BBA9`, [`relink`]). Sector-leave
+/// (`0x6262A0`) and newly made idle creatures keep their cell chain link.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Unlinked;
+
 /// Takes each creature off the timer ([`OffTimer`]) or puts it back on, the hero's place taken
 /// as [`stream`] takes it, by `opensacred_rules::timers::stands`: whether its sector lies within
 /// [`LOAD_RADIUS`] of the hero's, whether the hero's move took its sector out of them, whether it
 /// was made outside them (which takes the rest of its sector off with it), and how far it is from
-/// the hero. No follower stands, nor a creature whose teleport is under way
-/// (`script_attacks::Phase`): docs/decisions/spawning.md, "Followers and teleports run on outside
-/// the 3 × 3".
+/// the hero. A creature taking itself off the timer past `RUNS_TO` (neither `left` nor `made`) is
+/// also marked [`Unlinked`] (`0x5FC8B0`) until its first active update ([`relink`]). No follower
+/// stands, nor a creature whose teleport is under way (`script_attacks::Phase`):
+/// docs/decisions/spawning.md, "Followers and teleports run on outside the 3 × 3".
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its queries with their filters"
@@ -970,7 +1081,7 @@ pub fn off_timer(
     let before = last.replace(here).filter(|&before| before != here);
     let made: HashSet<(i64, i64)> = creatures
         .iter()
-        .filter(|&(_, _, ref npc, _, follows, phases)| npc.is_added() && !follows && !phases)
+        .filter(|(_, _, npc, ..)| npc.is_added())
         .map(|(_, at, ..)| sector_of(at.translation))
         .filter(|&sector| !near_hero(here, sector))
         .collect();
@@ -978,12 +1089,16 @@ pub fn off_timer(
         let sector = sector_of(at.translation);
         let near = follows || phases || near_hero(here, sector);
         let left = before.is_some_and(|before| near_hero(before, sector));
+        let made_here = made.contains(&sector);
         let offset = (at.translation.x - point.x, at.translation.z - point.z);
-        let stands =
-            opensacred_rules::timers::stands(off, near, left, made.contains(&sector), offset);
+        let stands = opensacred_rules::timers::stands(off, near, left, made_here, offset);
         if stands && !off {
             debug!("sectors: {entity} stands off the timer");
-            commands.entity(entity).insert(OffTimer);
+            if !left && !made_here {
+                commands.entity(entity).insert((OffTimer, Unlinked));
+            } else {
+                commands.entity(entity).insert(OffTimer);
+            }
         } else if off && !stands {
             debug!("sectors: {entity} runs on the timer again");
             commands.entity(entity).remove::<OffTimer>();
@@ -991,12 +1106,25 @@ pub fn off_timer(
     }
 }
 
-/// Reads into [`Heights`] on the spot the cells of each sector that the window of a walking
-/// creature's way's search meets ([`reached`]) and that it does not hold, for the walkers in the
-/// active sectors, which step: the original's ways read any sector's cells through its sector
-/// cache, from the sector's file where they are not in memory (`0x634340`; docs/re/movement.md,
-/// "The way's reach and its sectors"), so that a creature that walks out of the 3 × 3 finds its
-/// way onto the first cell of the idle sector beyond, where it stops (`npcs::walk`).
+/// Re-links creatures that returned to an active sector (`OffTimer` removed) on their first
+/// active update (`0x44BA20`–`0x44BBA9`; docs/re/movement.md, "The active sectors").
+pub fn relink(
+    mut commands: Commands,
+    unlinked: Query<Entity, (With<Unlinked>, Without<OffTimer>)>,
+) {
+    for entity in &unlinked {
+        debug!("sectors: {entity} linked back into its cell chain on first active update");
+        commands.entity(entity).remove::<Unlinked>();
+    }
+}
+
+/// Reads into [`Heights`] on the spot the cells of each sector that the window of a ticking
+/// creature's way search or straight-way query meets ([`reached`]) and that it does not hold,
+/// re-applying recorded `TriggerPatch` flags (`npcs::apply_trigger_patches`, `0x637AF0`,
+/// `0x493440`): the original's ways and pre-walk queries read any sector's cells through its
+/// sector cache, from the sector's file where they are not in memory (`0x634340`;
+/// docs/re/movement.md, "The way's reach and its sectors"), so that a creature in the 3 × 3 (or
+/// a follower/phasing creature beyond it) finds its way and straight lines into idle sectors.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its queries with their filters"
@@ -1004,10 +1132,25 @@ pub fn off_timer(
 pub fn walkers_cells(
     mut streamer: ResMut<Streamer>,
     mut heights: ResMut<Heights>,
+    npcs: Option<Res<crate::npcs::Npcs>>,
     (bodies, hero): (Query<&Transform, With<Body>>, Option<Res<Hero>>),
     walkers: Query<
-        (&Transform, Option<&crate::ai::Mind>),
-        (With<crate::npcs::Walk>, Without<OffTimer>, Without<Body>),
+        (
+            &Transform,
+            Option<&crate::ai::Mind>,
+            Has<crate::followers::Follower>,
+            Has<crate::script_attacks::Phase>,
+        ),
+        (
+            Or<(
+                With<crate::npcs::Walk>,
+                With<crate::ai::Mind>,
+                With<crate::followers::Follower>,
+                With<crate::script_attacks::Phase>,
+            )>,
+            Without<OffTimer>,
+            Without<Body>,
+        ),
     >,
 ) {
     let Some(point) = hero_point(bodies.iter().map(|at| at.translation), hero.as_deref()) else {
@@ -1015,8 +1158,8 @@ pub fn walkers_cells(
     };
     let wanted: HashSet<(u32, u32)> = walkers
         .iter()
-        .filter(|(at, _)| active(point, at.translation))
-        .flat_map(|(at, mind)| {
+        .filter(|(at, _, follows, phases)| *follows || *phases || active(point, at.translation))
+        .flat_map(|(at, mind, ..)| {
             let radius = mind.map_or(0, |mind| opensacred_rules::ways::radius(mind.creature));
             reached(at.translation, radius)
         })
@@ -1027,6 +1170,9 @@ pub fn walkers_cells(
             Ok(Some(sector)) => {
                 debug!("sectors: {},{}: its cells read for a walker", at.0, at.1);
                 heights.add(&sector);
+                if let Some(npcs) = npcs.as_deref() {
+                    crate::npcs::apply_trigger_patches(npcs, &mut heights, at);
+                }
             }
             Ok(None) => {
                 streamer.missing.insert(at);
@@ -1069,18 +1215,41 @@ fn first_cell((x, y): (u32, u32)) -> (i32, i32) {
 /// that comes back brings its cells again. The original reads the sectors' cells through a cache
 /// of 96 sectors, which frees the others (`0x634340`; docs/re/movement.md, "Which cells may be
 /// walked on").
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their filters"
+)]
 pub fn forget_cells(
     mut heights: ResMut<Heights>,
     (bodies, hero): (Query<&Transform, With<Body>>, Option<Res<Hero>>),
+    far_walkers: Query<
+        (&Transform, Option<&crate::ai::Mind>),
+        (
+            Or<(
+                With<crate::followers::Follower>,
+                With<crate::script_attacks::Phase>,
+            )>,
+            Without<OffTimer>,
+            Without<Body>,
+        ),
+    >,
 ) {
     let Some(point) = hero_point(bodies.iter().map(|at| at.translation), hero.as_deref()) else {
         return;
     };
     let (hx, hy) = sector_of(point);
+    let kept_by_walkers: HashSet<(u32, u32)> = far_walkers
+        .iter()
+        .flat_map(|(at, mind)| {
+            let radius = mind.map_or(0, |mind| opensacred_rules::ways::radius(mind.creature));
+            reached(at.translation, radius)
+        })
+        .collect();
     let far: Vec<(u32, u32)> = heights
         .sectors()
-        .filter(|&(x, y)| {
-            (i64::from(x) - hx).abs() > CELLS_RADIUS || (i64::from(y) - hy).abs() > CELLS_RADIUS
+        .filter(|&at @ (x, y)| {
+            ((i64::from(x) - hx).abs() > CELLS_RADIUS || (i64::from(y) - hy).abs() > CELLS_RADIUS)
+                && !kept_by_walkers.contains(&at)
         })
         .collect();
     for at in far {
@@ -1097,7 +1266,8 @@ impl Plugin for SectorsPlugin {
         app.add_systems(
             Update,
             (
-                stream,
+                // It takes in the sectors built, and starts their builds as the hero moves.
+                stream.in_set(crate::fixed_step::Builds),
                 end_idle.after(stream),
                 off_timer.after(stream),
                 walkers_cells.after(stream),
@@ -1105,6 +1275,7 @@ impl Plugin for SectorsPlugin {
             )
                 .in_set(Step::Sectors),
         )
+        .add_systems(Update, relink.in_set(Step::Npcs))
         .add_systems(OnExit(AppState::InGame), leave)
         .add_observer(forget)
         .hold_assets("sectors building", |streamer: Option<Res<Streamer>>| {
@@ -1134,6 +1305,40 @@ mod tests {
             tables: Tables::new(&PathBuf::new()),
             shadows: None,
         })
+    }
+
+    #[test]
+    fn a_free_place_has_no_sector_within_the_kept_square_and_none_is_free_on_a_full_grid() {
+        let entry = |x, y| opensacred_data::world::SectorEntry {
+            x,
+            y,
+            id: 0,
+            file: String::new(),
+            music: 0,
+            area: 0,
+            dungeon: false,
+            weather: Vec::new(),
+            nature: 0,
+            reach: None,
+        };
+        let world = |sectors| World {
+            sectors,
+            sheets: Vec::new(),
+            atlases: Vec::new(),
+            assembled_from: Vec::new(),
+        };
+        // An empty grid's first place is the first whose square lies on the grid whole.
+        assert_eq!(free_place(&world(Vec::new())), Some((2, 2)));
+        // A sector takes each place within two of it on both axes.
+        assert_eq!(free_place(&world(vec![entry(4, 2)])), Some((7, 2)));
+        assert_eq!(free_place(&world(vec![entry(2, 4)])), Some((5, 2)));
+        assert_eq!(free_place(&world(vec![entry(3, 3)])), Some((6, 2)));
+        // A sector in every fifth place of every fifth row leaves no square of five free.
+        let every = (0..100)
+            .step_by(5)
+            .flat_map(|y| (0..100).step_by(5).map(move |x| entry(x, y)))
+            .collect();
+        assert_eq!(free_place(&world(every)), None);
     }
 
     #[test]
@@ -1539,5 +1744,234 @@ mod tests {
         let handle = handle.clone();
         assert_eq!(first.handle(&mut images), handle);
         assert_eq!(images.len(), 4);
+    }
+
+    #[test]
+    fn discarding_a_far_ready_sector_releases_its_staged_sheets() {
+        let mut images = Assets::<Image>::default();
+        let mut pool = SheetPool::new(&mut images);
+        let sheet = || {
+            Arc::new(terrain::Rgba {
+                width: crate::sheet_pool::SHEET,
+                height: crate::sheet_pool::SHEET,
+                pixels: vec![0; 4 * crate::sheet_pool::SHEET * crate::sheet_pool::SHEET],
+            })
+        };
+        let sector = |x, y| Sector {
+            x,
+            y,
+            id: x + 100 * y,
+            liquids: [0; 2],
+            cells: Vec::new(),
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        };
+        let make = |at: (u32, u32),
+                    ids: &[u32],
+                    images: &mut Assets<Image>,
+                    pool: &mut SheetPool| {
+            let s = sector(at.0, at.1);
+            let mut built = Built {
+                liquids: liquids::build(&s),
+                sector: s,
+                ground: terrain::Ground::with_sheets(ids.iter().map(|&id| (id, sheet())).collect()),
+                statics: statics::Statics::default(),
+            };
+            built.stage(images, pool);
+            built
+        };
+        let far = make((10, 10), &[100, 101], &mut images, &mut pool);
+        let kept = make((50, 50), &[101, 102], &mut images, &mut pool);
+        assert_eq!(pool.held(), 3);
+        let mut streamer = Streamer::empty(shared());
+        streamer.ready.push(((10, 10), far));
+        streamer.ready.push(((50, 50), kept));
+        let near: HashSet<(u32, u32)> = around((50, 50), KEEP_RADIUS).collect();
+        streamer.drop_far(&near, &mut pool);
+        assert_eq!(streamer.ready.len(), 1);
+        assert_eq!(streamer.ready[0].0, (50, 50));
+        // Sheet 100 was only held by the discarded sector and is freed; 101 and 102 stay held by
+        // the kept sector.
+        assert_eq!(pool.held(), 2);
+        assert!(pool.layer(100).is_none());
+        assert!(pool.layer(101).is_some() && pool.layer(102).is_some());
+        // Teleporting away from the remaining sector frees its sheets too.
+        streamer.drop_far(&HashSet::new(), &mut pool);
+        assert!(streamer.ready.is_empty());
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn warming_orders_sectors_nearest_to_the_hero_first() {
+        let side = SIDE as f32;
+        // Standing near the east edge of sector (50, 50), its own sector comes first and the
+        // eastern neighbour (51, 50) next, before the northwest corner (49, 49).
+        let point = iso::ground(50.9 * side, 50.5 * side);
+        let ordered = nearest_around(point, (50, 50), LOAD_RADIUS);
+        assert_eq!(ordered.len(), 9);
+        assert_eq!(ordered[0], (50, 50));
+        assert_eq!(ordered[1], (51, 50));
+        assert_ne!(ordered[ordered.len() - 1], (51, 50));
+    }
+
+    #[test]
+    fn zoomed_out_warming_includes_approaching_keep_radius_sectors() {
+        let side = SIDE as f32;
+        let none = |_| [0; 4];
+        // Approaching the west edge of sector (53, 39) at zoom = 2.0 on 16:9.
+        let point = iso::ground(53.05 * side, 39.5 * side);
+        let here = sector_of(point);
+        let wide = View::of(2.0, 16.0 / 9.0);
+        // At zoom = 1.0 or under --fixed-step, only LOAD_RADIUS (3 × 3) sectors warm.
+        assert_eq!(
+            warm_candidates(
+                point,
+                here,
+                View::of(1.0, 16.0 / 9.0),
+                Some(1.0),
+                false,
+                none
+            )
+            .len(),
+            9
+        );
+        assert_eq!(
+            warm_candidates(point, here, wide, Some(2.0), true, none).len(),
+            9
+        );
+        // At zoom = 2.0 without --fixed-step, the 3 × 3 come first and the approaching radius-2
+        // western neighbour (51, 39) is queued behind them.
+        let warmed = warm_candidates(point, here, wide, Some(2.0), false, none);
+        assert!(warmed.len() > 9);
+        assert!(
+            warmed[..9]
+                .iter()
+                .all(|&(x, y)| { near_hero(here, (i64::from(x), i64::from(y))) })
+        );
+        assert!(warmed[9..].contains(&(51, 39)));
+    }
+
+    #[test]
+    fn spawning_follower_or_phase_in_idle_sector_takes_other_npcs_off_timer() {
+        // #6146: `0x5FBB8A` puts the whole idle sector off the timer whenever any creature is
+        // created there; `0x54D6E0` keeps only the follower or phasing creature itself running.
+        let side = SIDE as f32;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_systems(Update, off_timer);
+        let hero_pos = iso::ground(10.9 * side, 10.5 * side);
+        let idle_a = iso::ground(12.1 * side, 10.5 * side);
+        let idle_b = iso::ground(12.1 * side, 11.1 * side);
+        assert!((idle_a - hero_pos).xz().length() < f32::from(opensacred_rules::timers::RUNS_TO));
+        assert!((idle_b - hero_pos).xz().length() < f32::from(opensacred_rules::timers::RUNS_TO));
+        let hero = app
+            .world_mut()
+            .spawn((Transform::from_translation(hero_pos), Body::standing()))
+            .id();
+        let npc_a = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(idle_a),
+                crate::npcs::Npc::with_player(Entity::PLACEHOLDER),
+            ))
+            .id();
+        let npc_b = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(idle_b),
+                crate::npcs::Npc::with_player(Entity::PLACEHOLDER),
+            ))
+            .id();
+        // Tick 1 consumes `is_added()` for the two existing NPCs; then put them back on the timer
+        // as ticking creatures that walked into their idle sectors.
+        app.update();
+        app.world_mut().entity_mut(npc_a).remove::<OffTimer>();
+        app.world_mut().entity_mut(npc_b).remove::<OffTimer>();
+        app.update();
+        assert!(app.world().get::<OffTimer>(npc_a).is_none());
+        assert!(app.world().get::<OffTimer>(npc_b).is_none());
+        // Spawning a Follower in idle_a and a Phase creature in idle_b must take npc_a and npc_b
+        // off the timer while leaving the Follower and Phase creatures themselves on the timer.
+        let follower = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(idle_a),
+                crate::npcs::Npc::with_player(Entity::PLACEHOLDER),
+                crate::followers::Follower::of(hero),
+            ))
+            .id();
+        let phaser = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(idle_b),
+                crate::npcs::Npc::with_player(Entity::PLACEHOLDER),
+                crate::script_attacks::Phase::to(idle_b, None),
+            ))
+            .id();
+        app.update();
+        assert!(app.world().get::<OffTimer>(npc_a).is_some());
+        assert!(app.world().get::<OffTimer>(npc_b).is_some());
+        assert!(app.world().get::<OffTimer>(follower).is_none());
+        assert!(app.world().get::<OffTimer>(phaser).is_none());
+    }
+
+    #[test]
+    fn self_off_timer_past_6900_unlinks_until_first_active_update_while_sector_leave_does_not() {
+        let side = SIDE as f32;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_systems(Update, (off_timer, relink).chain());
+        let hero_start = iso::ground(10.5 * side, 10.5 * side);
+        let far_idle = iso::ground(13.0 * side, 10.5 * side);
+        let leaving_sector = iso::ground(11.5 * side, 10.5 * side);
+        assert!(
+            (far_idle - hero_start).xz().length() > f32::from(opensacred_rules::timers::RUNS_TO)
+        );
+        let hero = app
+            .world_mut()
+            .spawn((Transform::from_translation(hero_start), Body::standing()))
+            .id();
+        let far_npc = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(far_idle),
+                crate::npcs::Npc::with_player(Entity::PLACEHOLDER),
+            ))
+            .id();
+        let leave_npc = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(leaving_sector),
+                crate::npcs::Npc::with_player(Entity::PLACEHOLDER),
+            ))
+            .id();
+        // Tick 1: `far_npc` is newly added outside 3x3 (`made_here`), so OffTimer without Unlinked.
+        app.update();
+        assert!(app.world().get::<OffTimer>(far_npc).is_some());
+        assert!(app.world().get::<Unlinked>(far_npc).is_none());
+        // Simulate `far_npc` ticking in an idle sector past 6,900 (not newly made, not sector leave).
+        app.world_mut().entity_mut(far_npc).remove::<OffTimer>();
+        app.update();
+        assert!(app.world().get::<OffTimer>(far_npc).is_some());
+        assert!(app.world().get::<Unlinked>(far_npc).is_some());
+        // Move hero west by 1 sector so `leave_npc`'s sector leaves the 3x3 (`0x6262A0`): OffTimer
+        // set without Unlinked.
+        app.world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = iso::ground(9.5 * side, 10.5 * side);
+        app.update();
+        assert!(app.world().get::<OffTimer>(leave_npc).is_some());
+        assert!(app.world().get::<Unlinked>(leave_npc).is_none());
+        // Bring hero into `far_npc`'s sector: `off_timer` removes `OffTimer`, then `relink` clears
+        // `Unlinked` on its first active update.
+        app.world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = far_idle;
+        app.update();
+        assert!(app.world().get::<OffTimer>(far_npc).is_none());
+        assert!(app.world().get::<Unlinked>(far_npc).is_none());
     }
 }

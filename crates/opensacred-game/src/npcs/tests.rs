@@ -8,10 +8,23 @@ use opensacred_data::netscript::{Function, Operand};
 use super::*;
 
 mod arming;
+mod clips_triggers;
+mod cpos;
+mod health;
+mod horses;
 mod hunting;
+mod pace;
 mod posing;
+mod preload;
+mod queue_wait_attack;
+mod queues_and_morph;
+mod region_and_state;
 mod regrouping;
+mod restating;
+mod saves;
+mod spawns_and_orders;
 mod standing;
+mod teleport_morph;
 mod walking;
 
 #[test]
@@ -28,17 +41,26 @@ fn a_left_hands_weapon_of_no_ranged_kind_moves_right_where_its_model_lacks_the_s
 }
 
 #[test]
-fn a_states_butterflies_are_its_last_0x7f_above_0() {
+fn a_states_butterflies_and_releases_share_one_word_with_last_tag_winning() {
     use opensacred_data::netscript::Operand;
     let op = |tag, value| Operand { tag, value };
-    assert_eq!(butterflies(&[op(0x7F, Value::I32(20))]), Some(20));
     assert_eq!(
-        butterflies(&[op(0x7F, Value::U16(5)), op(0x7F, Value::U8(3))]),
+        State::of(&[op(0x7F, Value::I32(20))], &[]).butterflies,
+        Some(20)
+    );
+    assert_eq!(
+        State::of(&[op(0x7F, Value::U16(5)), op(0x7F, Value::U8(3))], &[]).butterflies,
         Some(3)
     );
-    assert_eq!(butterflies(&[op(0x7F, Value::I32(0))]), None);
-    assert_eq!(butterflies(&[op(0x7F, Value::I32(-4))]), None);
-    assert_eq!(butterflies(&[op(0x80, Value::I32(20))]), None);
+    assert_eq!(State::of(&[op(0x7F, Value::I32(0))], &[]).butterflies, None);
+    assert_eq!(
+        State::of(&[op(0x7F, Value::I32(-4))], &[]).butterflies,
+        None
+    );
+    let released = State::of(&[op(0x7F, Value::I32(20)), op(0x80, Value::Marker)], &[]);
+    assert!(released.releases && released.butterflies.is_none());
+    let overruled = State::of(&[op(0x80, Value::Marker), op(0x7F, Value::I32(20))], &[]);
+    assert!(!overruled.releases && overruled.butterflies == Some(20));
 }
 
 #[test]
@@ -105,7 +127,7 @@ fn a_death_beside_a_soulcatcher_on_its_level_puts_its_stamp_back() {
     effects.add(
         opensacred_rules::fight::Effect {
             art: 1044,
-            ..opensacred_rules::fight::Effect::new(opensacred_rules::arts::SOULCATCHER, 1.0)
+            ..opensacred_rules::fight::Effect::new(opensacred_rules::spells::BORNE, 1.0)
         },
         40.0,
     );
@@ -128,6 +150,7 @@ fn a_death_beside_a_soulcatcher_on_its_level_puts_its_stamp_back() {
                         share: 1.0,
                     },
                     pace: 1.0,
+                    time: 1.0,
                     stilled: None,
                 },
                 Dies::default(),
@@ -334,7 +357,7 @@ fn a_stargate_and_an_element_stone_stand_at_their_records_height_not_on_the_grou
             &heights,
             &buildings::Buildings::default(),
             &assets,
-            (1, &rules, &templates),
+            (1, &rules, &templates, &[]),
         );
         state.apply(world);
         let at = world.get::<Transform>(made).map(|t| t.translation);
@@ -833,10 +856,14 @@ fn a_boss_or_a_champion_not_hostile_to_the_hero_is_made_at_the_marker_level() {
 #[test]
 fn a_goto_or_a_teleport_sends_its_creature_to_a_cell_a_place_or_a_creature() {
     let op = |tag, value| Operand { tag, value };
-    let named = HashMap::from([(
-        "novizin1".to_owned(),
-        quests::Place::of(&[3237, 2514]).unwrap(),
-    )]);
+    let named = positions(&[Record {
+        kind: DEF_POS,
+        body: Body::Operands(vec![
+            op(0x01, Value::Str("Novizin1".into())),
+            op(0x0B, Value::I32(3237)),
+            op(0x0B, Value::I32(2514)),
+        ]),
+    }]);
     assert_eq!(
         whither(&[op(0x04, Value::I32x3([3237, 2519, 1]))], 0x04, &named),
         Some(Whither::Cell((3237, 2519, 1)))
@@ -889,9 +916,9 @@ fn a_set_npc_state_turns_the_creature_groups_it_and_stocks_a_horse() {
     assert_eq!(placement.heading, 45.0);
     assert_eq!(placement.group, Some(SCRIPT_GROUP | 2404));
     assert!(!placement.dialogue);
-    // Its level alone restates nothing of a creature made before.
+    // Its level (`0x1F`) restates a creature made before (`0x461540` at `0x46213D`).
     let level = State::of(&[op(LEVEL, Value::I32(7))], &[]);
-    assert!(!level.restates());
+    assert!(level.restates());
     // Its hostility does (#1841): quest 1703's noble turned hostile, his side as his
     // placement's would be.
     let hostile = State::of(
@@ -1212,20 +1239,26 @@ fn an_equip_npc_takes_a_two_handed_or_ranged_weapon_out_of_the_hands_first() {
             makers.kinds.insert(slot, kind);
         }
     }
+    // A derived fist weapon (2865 to 2894): kind 0, parent among 4067 to 4072 (#5799).
+    makers.parents.insert(2865, 4067);
+    makers.kinds.insert(2865, 0);
     // `0x481D80`: before each item, a weapon in a hand of the kinds 2, 3, 4, 7 or 12, or of
-    // the types 4067 to 4072, is taken out (`0x5CECD0`, #2756); the item goes after the others.
+    // the types 4067 to 4072 (directly or by parent), is taken out (`0x5CECD0`, #2756, #5799);
+    // the item goes after the others.
     assert_eq!(makers.equipped(&[1726], &[1729]), [1729]);
     assert_eq!(makers.equipped(&[1733], &[1729]), [1729]);
     assert_eq!(makers.equipped(&[4067], &[1729]), [1729]);
+    assert_eq!(makers.equipped(&[2865], &[1729]), [1729]);
     // A one-handed weapon, a shield and an armour stay.
     assert_eq!(makers.equipped(&[1729], &[1200]), [1729, 1200]);
     assert_eq!(makers.equipped(&[3852, 1726], &[1729]), [3852, 1729]);
     // Each item in turn: the bow given first goes as the shield comes, and as the sword does.
     assert_eq!(makers.equipped(&[1729], &[1733, 1200]), [1729, 1200]);
     assert_eq!(makers.equipped(&[], &[1733, 1729]), [1729]);
-    assert!(!taken_out(1729, WEAPON, Some(1)) && !taken_out(1200, SHIELD, None));
-    assert!(taken_out(4072, WEAPON, None) && !taken_out(4073, WEAPON, None));
-    assert!(taken_out(1, WEAPON, Some(12)) && !taken_out(1, WEAPON, Some(5)));
+    assert!(!taken_out(1729, 0, WEAPON, Some(1)) && !taken_out(1200, 0, SHIELD, None));
+    assert!(taken_out(4072, 0, WEAPON, None) && !taken_out(4073, 0, WEAPON, None));
+    assert!(taken_out(2865, 4067, WEAPON, Some(0)) && !taken_out(2865, 0, WEAPON, Some(0)));
+    assert!(taken_out(1, 0, WEAPON, Some(12)) && !taken_out(1, 0, WEAPON, Some(5)));
 }
 
 #[test]
@@ -1283,7 +1316,7 @@ fn a_create_obj_of_a_quest_item_lays_it_to_be_picked_up() {
                 &record,
                 &ops,
                 Origin::default(),
-                (&HashMap::new(), &HashMap::new()),
+                (&Places::default(), &HashMap::new()),
                 &mut slots,
             )
             .expect("made")
@@ -1356,10 +1389,9 @@ fn a_create_npc_of_a_turned_area_makes_the_lists_type() {
                 &ops,
                 Origin {
                     enter: true,
-                    started: false,
-                    region: None,
+                    ..Origin::default()
                 },
-                (&HashMap::new(), &HashMap::new()),
+                (&Places::default(), &HashMap::new()),
                 &mut slots.clone(),
             )
             .expect("made")
@@ -1459,7 +1491,7 @@ fn a_region_change_makes_its_areas_soldier_hostile_of_the_new_type_with_its_item
             &record,
             &ops,
             Origin::default(),
-            (&HashMap::new(), &HashMap::new()),
+            (&Places::default(), &HashMap::new()),
             &mut slots,
         )
         .expect("made")
@@ -1769,8 +1801,8 @@ fn def_pos_records_name_global_cells() {
         },
     ];
     let named = positions(&records);
-    assert_eq!(named.len(), 3);
-    assert_eq!(named["hauptmann3"].cell, (3349, 2534));
+    assert_eq!(named.places().count(), 3);
+    assert_eq!(named.place("hauptmann3").unwrap().cell, (3349, 2534));
     // A name is on its fourth number's level, about it the radius of its third (#2442); a
     // cell carries its layer.
     let at = |value| position(&[op(0x02, Value::I32(5207)), op(0x04, value)], &named);
@@ -2040,6 +2072,7 @@ fn a_save_keeps_the_creatures_of_the_sectors_in_the_world_as_they_would_go() {
         onto: None,
         orders: 1,
         noted: Vec3::ZERO,
+        strolls: false,
     };
     let waits = Queued::Wait {
         other: None,
@@ -2160,6 +2193,7 @@ fn a_save_keeps_a_follower_lying_to_rise_with_the_time_it_has_lain() {
             holding: Vec::new(),
             worn: Vec::new(),
             mounted: false,
+            horse_pace: None,
         };
         let at = Transform::from_xyz(1_000.0, 0.0, 1_000.0);
         let entity = world
@@ -2201,74 +2235,6 @@ fn a_save_keeps_a_follower_lying_to_rise_with_the_time_it_has_lain() {
     // A load lays it down again with the time it had lain.
     assert!((Dies::lying(7.5).lain - 7.5).abs() < f32::EPSILON);
     assert!(Dies::lying(7.5).fallen && !Dies::lying(7.5).killed);
-}
-
-#[test]
-fn a_saved_follower_holds_again_what_it_held() {
-    let values = fight::ItemValues::default();
-    let bow = InHand {
-        item: 1732,
-        category: WEAPON,
-        kind: Some(BOW),
-        hand: Hand::Left,
-    };
-    // Holding what it was made with, it changes nothing.
-    let hands = [(1732, Hand::Left, Some(values))];
-    assert_eq!(rearms_for(&hands, &[bow]), None);
-    // A sword given into its right hand: that hand takes it, with its values.
-    let given = [(1732, Hand::Left, None), (1753, Hand::Right, Some(values))];
-    let rearms = rearms_for(&given, &[bow]).unwrap();
-    assert_eq!(rearms.away, [Hand::Right]);
-    assert_eq!(rearms.takes, [(1753, Hand::Right, Some(values))]);
-    // Its bow taken back: the left hand emptied.
-    let rearms = rearms_for(&[], &[bow]).unwrap();
-    assert_eq!((rearms.away, rearms.takes), (vec![Hand::Left], Vec::new()));
-    // Its save reads back as written.
-    let following = Following {
-        made: Made::Filled(
-            (51, 39),
-            Box::new(Placement {
-                model: "thief".to_owned(),
-                holding: vec![bow],
-                ..Placement::default()
-            }),
-        ),
-        stood: Stood {
-            marked: false,
-            cell: (3300, 2518),
-            layer: 1,
-            heading: 0.0,
-            health: fight::Health {
-                current: 30,
-                most: 50,
-                level: 4,
-            },
-        },
-        flags: minds::FOLLOWS,
-        side: 3,
-        stands: ways::InTheWay {
-            stops: true,
-            hostile: false,
-            creature: true,
-        },
-        escorted: true,
-        listed: true,
-        hands: given.to_vec(),
-        given: Some(crate::mercenaries::Given::default()),
-        effects: None,
-        rises: true,
-        lain: Some(7.5),
-        queue: SavedQueue(vec![Queued::Sound(7), Queued::Call("sprich_15".into())]),
-    };
-    let text = crate::saves::text_of(&following).unwrap();
-    assert_eq!(ron::from_str::<Following>(&text).unwrap(), following);
-    let summoned = Made::Roams {
-        creature: 1026,
-        rank: fight::Rank::Common,
-        born: Some(41),
-    };
-    let text = crate::saves::text_of(&summoned).unwrap();
-    assert_eq!(ron::from_str::<Made>(&text).unwrap(), summoned);
 }
 
 #[test]
@@ -2335,6 +2301,7 @@ fn a_save_keeps_a_body_as_it_lies_but_a_dialogues_held_one_and_a_followers() {
         level: None,
         hostile: true,
         flags: 1,
+        spell: 0,
     };
     let health = fight::Health {
         current: 0,
@@ -2537,8 +2504,15 @@ fn a_play_anim_names_its_creature_and_slot_and_the_others_take_their_turns() {
         (twice.name.as_str(), twice.act),
         ("malorka", Act::Clip { slot: 89, loops: 2 })
     );
-    // None for the hero, the smith's window or no slot.
-    assert!(played(PLAY_ANIM, &[name("HERO"), slot(53)], true, 0.0).is_none());
+    // `HERO` is accepted (`0x4A2550`); none for the smith's window or no slot.
+    assert_eq!(
+        played(PLAY_ANIM, &[name("HERO"), slot(53)], true, 0.0),
+        Some(Moved {
+            name: "hero".into(),
+            act: Act::Clip { slot: 53, loops: 1 },
+            queued: true,
+        })
+    );
     assert!(played(PLAY_ANIM, &[name("schmiede"), slot(53)], true, 0.0).is_none());
     assert!(played(PLAY_ANIM, &[name("res:17532"), slot(0)], true, 0.0).is_none());
     // `nimm_vilya_1`'s 255 under the mode carries its second name (#3959); its 79 plays the
@@ -2608,7 +2582,10 @@ fn a_play_anim_names_its_creature_and_slot_and_the_others_take_their_turns() {
     );
     assert_eq!(
         wait.map(|wait| (wait.name, wait.act)),
-        Some(("res:17273".into(), Act::Wait(None, Until::Busy)))
+        Some((
+            "res:17273".into(),
+            Act::Wait(Some("hero".into()), Until::Busy)
+        ))
     );
     assert!(played(90, &[name("res:17273"), name("HERO"), until], false, 0.0).is_none());
     let seconds = played(
@@ -2619,7 +2596,7 @@ fn a_play_anim_names_its_creature_and_slot_and_the_others_take_their_turns() {
     );
     assert_eq!(
         seconds.map(|wait| wait.act),
-        Some(Act::Wait(None, Until::Time(15.0)))
+        Some(Act::Wait(None, Until::Time(16.0)))
     );
 }
 
@@ -2747,10 +2724,8 @@ fn a_creatures_sound_and_object_wait_its_turn_under_the_anim_mode() {
 #[test]
 fn an_attack_of_ecs_teleport_teleports_its_creature_to_its_place() {
     let op = |tag, value| Operand { tag, value };
-    let places = HashMap::from([(
-        "pos_teleport15031".to_owned(),
-        quests::Place::of(&[3100, 2200]).unwrap(),
-    )]);
+    let mut places = Places::default();
+    places.define("pos_teleport15031", &[3100, 2200]);
     let teleport = |place: Value| {
         vec![
             op(0x01, Value::Str("Res:17019".into())),
@@ -2786,10 +2761,8 @@ fn an_attack_of_a_spells_art_orders_its_creatures_cast_at_its_target() {
     let name = |n: &str| op(0x01, Value::Str(n.into()));
     let art = |a: &str| op(ART, Value::Str(a.into()));
     // At the hero, named or not; at a creature.
-    let places = HashMap::from([(
-        "pos_trigarea_eck1_10252".to_owned(),
-        quests::Place::of(&[1509, 1216]).unwrap(),
-    )]);
+    let mut places = Places::default();
+    places.define("pos_trigarea_eck1_10252", &[1509, 1216]);
     let cast = |ops: &[Operand]| cast_by(ops, &places);
     assert_eq!(
         cast(&[name("Res:1"), name("HERO"), art("ECS_METEOR")]),
@@ -3306,10 +3279,11 @@ fn a_clip_outside_the_mode_moves_shaddar_alone() {
     assert!(!clip_outside_the_mode(183));
 }
 
-/// Anducar dead, his queue of `QIS_OnEnter56` (#2477): the dead one's walk goes nowhere, its
-/// `PlayAnim` lifts it out of its death and plays, and its queue runs on.
+/// Anducar dead, his queue of `QIS_OnEnter56` (#2477, #6022): the dead one's walk goes nowhere
+/// and clears its stashed mind's fighting state (`0x59F2AA`), its `PlayAnim` plays its clip while
+/// keeping it dead (`Dies`/`Stashed` kept until `SetHP` lifts it), and its queue runs on.
 #[test]
-fn a_dead_creatures_queued_clip_lifts_it_and_its_queue_runs_on() {
+fn a_dead_creatures_queued_clip_plays_while_staying_dead_and_its_queue_runs_on() {
     let mut tick = WorldTick::default();
     tick.gather(0.2);
     let mut app = App::new();
@@ -3318,14 +3292,9 @@ fn a_dead_creatures_queued_clip_lifts_it_and_its_queue_runs_on() {
         .insert_resource(Heights::house())
         .add_message::<sfx::Play>()
         .add_systems(Update, take_steps);
-    let mind = ai::Mind::new(
-        Vec3::ZERO,
-        0x1,
-        (false, false),
-        None,
-        [70.0, 140.0],
-        (76, 2),
-    );
+    let mut mind = ai::Mind::new(Vec3::ZERO, 0x1, (true, false), None, [70.0, 140.0], (76, 2));
+    assert!(mind.sent_at());
+    assert!(mind.fighting());
     let stashed = Stashed {
         mind,
         way: crowd::InTheWay::of(0, 0, None),
@@ -3336,6 +3305,7 @@ fn a_dead_creatures_queued_clip_lifts_it_and_its_queue_runs_on() {
         onto: None,
         orders: 0,
         noted: Vec3::ZERO,
+        strolls: false,
     };
     let steps = [walk, Queued::Clip { slot: 144 }, Queued::Sound(7)];
     let anducar = app
@@ -3347,99 +3317,25 @@ fn a_dead_creatures_queued_clip_lifts_it_and_its_queue_runs_on() {
             stashed,
         ))
         .id();
-    // Its walk is dropped where it lies.
+    // Its walk counts `QUEUED_ORDERS` (5) ticks without moving and drops on the sixth order
+    // (`0x59A885`), where `0x59F2AA` clears its stashed mind's fighting state while keeping
+    // `Dies`.
+    for _ in 0..6 {
+        app.update();
+        assert!(app.world().get::<Walk>(anducar).is_none());
+        assert!(app.world().get::<Dies>(anducar).is_some());
+    }
+    assert!(!app.world().get::<Stashed>(anducar).unwrap().mind.fighting());
+    // Its clip plays while keeping it dead (no `lift` into living `Without<Dies>` systems).
     app.update();
-    assert!(app.world().get::<Walk>(anducar).is_none());
     assert!(app.world().get::<Dies>(anducar).is_some());
-    // Its clip lifts it.
-    app.update();
-    assert!(app.world().get::<Dies>(anducar).is_none());
-    assert!(app.world().get::<Stashed>(anducar).is_none());
-    assert!(app.world().get::<ai::Mind>(anducar).is_some());
-    assert!(app.world().get::<crowd::InTheWay>(anducar).is_some());
+    assert!(app.world().get::<Stashed>(anducar).is_some());
+    assert!(app.world().get::<ai::Mind>(anducar).is_none());
+    assert!(app.world().get::<crowd::InTheWay>(anducar).is_none());
     assert!(app.world().get::<ScriptClip>(anducar).is_some());
-    // The rest runs on as a living one's does.
+    // The rest runs on while the clip plays.
     app.update();
     assert!(app.world().get::<ScriptQueue>(anducar).is_none());
-    // One that kept nothing to stand with stays dead, its queue running on.
-    let body = app
-        .world_mut()
-        .spawn((
-            Transform::default(),
-            ScriptQueue([Queued::Clip { slot: 144 }, Queued::Sound(7)].into()),
-            Dies::default(),
-        ))
-        .id();
-    app.update();
-    assert!(app.world().get::<Dies>(body).is_some());
-    assert!(app.world().get::<ScriptClip>(body).is_none());
-    app.update();
-    assert!(app.world().get::<ScriptQueue>(body).is_none());
-}
-
-/// `refresh_a`'s `SetHP` 100 on Anducar dead (#2477): a share above 0 lifts a dead creature
-/// of the name at that health, one below 2 leaves it dead, and 0 leaves it as it is; one lifted
-/// dies again at a later 0 of the same run.
-#[test]
-fn a_set_hp_above_0_raises_a_dead_creature_of_its_name() {
-    let mut app = App::new();
-    app.add_plugins(bevy::prelude::MinimalPlugins)
-        .init_resource::<crate::scripts::Healths>()
-        .add_systems(Update, script_healths);
-    let mind = ai::Mind::new(
-        Vec3::ZERO,
-        0x1,
-        (false, false),
-        None,
-        [70.0, 140.0],
-        (76, 2),
-    );
-    let dead = |app: &mut App, name: &str, most: u32| {
-        app.world_mut()
-            .spawn((
-                ScriptName(name.into()),
-                fight::Health {
-                    current: 0,
-                    most,
-                    level: 40,
-                },
-                Dies::default(),
-                Stashed {
-                    mind: mind.clone(),
-                    way: crowd::InTheWay::of(0, 0, None),
-                    lain: 0.0,
-                },
-            ))
-            .id()
-    };
-    let anducar = dead(&mut app, "res:17810", 900);
-    let faint = dead(&mut app, "faint", 100);
-    let kept = dead(&mut app, "kept", 100);
-    let set = |name: &str, share| crate::scripts::SetHealth {
-        name: Some(name.into()),
-        share,
-    };
-    let vilya = dead(&mut app, "res:17790", 3524);
-    app.world_mut().resource_mut::<crate::scripts::Healths>().0 = vec![
-        set("res:17810", 100),
-        set("faint", 1),
-        set("kept", 0),
-        set("res:17790", 1),
-        set("res:17790", 0),
-    ];
-    app.update();
-    let health = |app: &App, entity| app.world().get::<fight::Health>(entity).unwrap().current;
-    assert_eq!(health(&app, anducar), 900);
-    assert!(app.world().get::<Dies>(anducar).is_none());
-    assert!(app.world().get::<ai::Mind>(anducar).is_some());
-    assert_eq!(health(&app, faint), 1);
-    assert!(app.world().get::<Dies>(faint).is_some());
-    assert_eq!(health(&app, kept), 0);
-    assert!(app.world().get::<Dies>(kept).is_some());
-    // Lifted and laid down again by one run, as `the_end_of_uw` does to Vilya.
-    assert_eq!(health(&app, vilya), 0);
-    assert!(app.world().get::<Dies>(vilya).is_some());
-    assert!(app.world().get::<ai::Mind>(vilya).is_some());
 }
 
 #[test]
@@ -3473,21 +3369,22 @@ fn a_queued_walk_runs_at_its_first_order_and_one_of_the_tag_0x66_walks() {
         .insert_resource(Heights::house())
         .add_message::<sfx::Play>()
         .add_systems(Update, take_steps);
-    let walker = |app: &mut App, orders| {
+    let walker = |app: &mut App, orders, strolls| {
         let mind = ai::Mind::new(Vec3::ZERO, 0x1, (true, false), None, [70.0, 140.0], (76, 2));
         let walk = Queued::Walk {
             to: Vec3::new(2000.0, 0.0, 0.0),
             onto: None,
             orders,
             noted: Vec3::ZERO,
+            strolls,
         };
         app.world_mut()
             .spawn((Transform::default(), mind, ScriptQueue([walk].into())))
             .id()
     };
-    let runs = walker(&mut app, 0);
-    // `NPC_Goto`'s of the tag `0x66` counts its orders from 1 (#1892).
-    let strolls = walker(&mut app, 1);
+    let runs = walker(&mut app, 0, false);
+    // `NPC_Goto`'s of the tag `0x66` walks on every order (#1892, #6026).
+    let strolls = walker(&mut app, 0, true);
     app.update();
     let walk = |entity| app.world().get::<Walk>(entity).unwrap();
     assert!(walk(runs).runs());
@@ -3578,11 +3475,14 @@ fn a_wait_holds_while_its_condition_holds() {
     assert!(Until::Fights.holds(Some((true, false)), 0.0));
     assert!(Until::Lives.holds(Some((false, true)), 0.0));
     assert!(!Until::Lives.holds(None, 0.0));
-    // A time: three seconds from the record's whole second; hundredths where negative.
-    let time = Until::of(0x5F, 3, 12.7).unwrap();
-    assert!(time.holds(None, 14.9) && !time.holds(None, 15.0));
-    let hundredths = Until::of(0x5F, -50, 12.731).unwrap();
-    assert!(hundredths.holds(None, 13.22) && !hundredths.holds(None, 13.23));
+    // A time (`0x4A222D`, `0x59CE42`/`0x59CDEF`, #6075): ends strictly past
+    // `floor(start) + n` (`floor(start) + n + 1`), and hundredths where negative.
+    let zero = Until::of(0x5F, 0, 10.3).unwrap();
+    assert!(zero.holds(None, 10.99) && !zero.holds(None, 11.0));
+    let time = Until::of(0x5F, 2, 10.3).unwrap();
+    assert!(time.holds(None, 12.99) && !time.holds(None, 13.0));
+    let hundredths = Until::of(0x5F, -50, 10.304).unwrap();
+    assert!(hundredths.holds(None, 10.809) && !hundredths.holds(None, 10.81));
     // The mode, which no span keeps past its run, and the variables' bits hold nothing.
     assert!(!Until::Mode.holds(None, 0.0));
     assert!(!Until::Bit.holds(None, 0.0));
@@ -3609,6 +3509,7 @@ fn a_disarmed_creature_throws_down_its_right_hands_weapon_first() {
         holding: vec![held(3001, Hand::Left), held(3002, Hand::Right)],
         worn: Vec::new(),
         mounted: false,
+        horse_pace: None,
     };
     let mut world = bevy::prelude::World::new();
     let living = world.spawn((arms(), GlobalTransform::default())).id();
@@ -3665,6 +3566,7 @@ fn a_skeleton_warrior_lets_its_lost_arms_item_go_and_keeps_the_others() {
                 holding: vec![held(3001, Hand::Left), held(3002, Hand::Right)],
                 worn: Vec::new(),
                 mounted: false,
+                horse_pace: None,
             },
             GlobalTransform::default(),
             Dies::default(),
@@ -3711,6 +3613,7 @@ fn an_undead_made_again_wears_what_it_wore_and_none_of_its_types() {
         holding: Vec::new(),
         worn,
         mounted: false,
+        horse_pace: None,
     };
     let mut world = bevy::prelude::World::new();
     let old = world
@@ -3825,9 +3728,12 @@ fn an_archer_that_rearms_holds_its_new_weapon_in_the_other_hand() {
     assert_eq!(bow.takes, [(1732, Hand::Left, None)]);
     // A hireling's sword for its bow: the bow off the left hand, the sword into the right.
     let values = fight::ItemValues::default();
-    let handing = Rearms::handing(&[12], Some((1753, 13, values)));
+    let handing = Rearms::handing(&[12], &[(1753, 13, Some(values))]);
     assert_eq!(handing.away, [Hand::Left, Hand::Right]);
     assert_eq!(handing.takes, [(1753, Hand::Right, Some(values))]);
+    // A put-back of the own sword and shield.
+    let back = Rearms::handing(&[13], &[(1711, 13, None), (4000, 12, None)]);
+    assert_eq!(back.away, [Hand::Right, Hand::Left]);
     let sword = InHand::of([(1753, WEAPON, Some(1))]);
     assert_eq!(class_of(&sword), 1);
     assert!(!ranged_of(&sword));
@@ -3903,6 +3809,7 @@ fn a_search_sets_the_standing_clip_in_play_to_its_pace_once_its_blend_is_over() 
                 share: 1.0,
             },
             pace: 1.3,
+            time: 1.0,
             stilled: None,
         })
         .id();
@@ -3949,6 +3856,7 @@ fn a_creature_stilled_by_a_pace_of_0_walks_again_as_its_pace_comes_back() {
             share: 1.0,
         },
         pace: 1.0,
+        time: 1.0,
         stilled: None,
     };
     let near = |mind: &ai::Mind, want: [f32; 3]| {
@@ -3957,15 +3865,15 @@ fn a_creature_stilled_by_a_pace_of_0_walks_again_as_its_pace_comes_back() {
             .zip(want)
             .all(|(speed, want)| (speed - want).abs() < 1e-3)
     };
-    repace(&mut mind, &mut npc, 1.3);
+    repace(&mut mind, &mut npc, 1.3, 1.0);
     assert!(near(&mind, [91.0, 234.0, 117.0]));
     // The effect 58's pace of 0, given again at each refit while it lasts (#4113).
-    repace(&mut mind, &mut npc, 0.0);
-    repace(&mut mind, &mut npc, 0.0);
+    repace(&mut mind, &mut npc, 0.0, 1.0);
+    repace(&mut mind, &mut npc, 0.0, 1.0);
     assert!(near(&mind, [0.0; 3]));
-    repace(&mut mind, &mut npc, 1.3);
+    repace(&mut mind, &mut npc, 1.3, 1.0);
     assert!(near(&mind, [91.0, 234.0, 117.0]));
-    repace(&mut mind, &mut npc, 1.0);
+    repace(&mut mind, &mut npc, 1.0, 1.0);
     assert!(near(&mind, [70.0, 180.0, 90.0]));
 }
 
@@ -4057,7 +3965,7 @@ fn the_start_places_the_npcs_of_the_quests_sections_it_ran() {
     let named = positions(records.iter().copied());
     assert_eq!(position(ops, &named), Some(((3370, 2524, 0), 0)));
     let targets = goto_targets(&records);
-    assert_eq!(targets["res:17095"], (3237, 2514, 0));
+    assert_eq!(targets["res:17095"], ((3237, 2514, 0), false));
     // A record of two names sends the creature of its last (`0x49E210`, #3240).
     let twice = Record {
         kind: NPC_GOTO,
@@ -4079,7 +3987,7 @@ fn the_start_places_the_npcs_of_the_quests_sections_it_ran() {
     let targets = goto_targets(&[&twice]);
     assert_eq!(
         (targets.get("anducar"), targets.get("hero")),
-        (Some(&(10, 20, 0)), None)
+        (Some(&((10, 20, 0), false)), None)
     );
 }
 
@@ -4193,7 +4101,7 @@ fn a_set_cv_of_the_play_sets_the_placements_made_before() {
     };
     placement.base.0.attributes = [10, 10, 10, 10, 10, 10];
     let mut placements = vec![placement, Placement::default()];
-    let values = revalued(&records, &mut placements);
+    let values = revalued(&records, &[], &mut placements);
     assert_eq!(values, [("res:18204".to_owned(), 3, 50)]);
     assert_eq!(placements[0].base.0.attributes, [10, 10, 10, 50, 10, 10]);
     assert_eq!(placements[1].base.0.attributes, [0; 6]);
@@ -4363,9 +4271,15 @@ fn a_trigger_that_a_run_makes_closes_its_cells_and_a_later_run_patches_it() {
         patch("unknown", [1, 1, 0]),
     ];
     let (mut triggers, mut closed, mut locked) = (HashMap::new(), HashMap::new(), HashSet::new());
+    let loaded = HashMap::new();
     let mut take = |records: &[Record]| {
         let records: Vec<&Record> = records.iter().collect();
-        take_triggers(&records, 64, (&mut triggers, &mut closed, &mut locked))
+        take_triggers(
+            &records,
+            64,
+            &loaded,
+            (&mut triggers, &mut closed, &mut locked),
+        )
     };
     assert_eq!(take(&first), [("trigger2_10".to_owned(), false)]);
     // A later run's patch of it counts, a cell patched twice once; a barred one is barred.
@@ -4856,6 +4770,7 @@ fn an_art_on_the_dead_is_refused_at_a_corpse_on_another_level() {
         level: floor,
         hostile: true,
         flags: 0,
+        spell: 0,
     };
     // Its place in the way gone at its death, a corpse lies on the level it fell on.
     let lies_on = level_of(None, None, Some(&corpse));
@@ -4872,10 +4787,13 @@ pub(super) fn bare_npcs() -> Npcs {
         by_sector: HashMap::new(),
         closed: HashMap::new(),
         triggers: HashMap::new(),
+        loaded_patches: HashMap::new(),
         opened: HashSet::new(),
         marked: HashSet::new(),
         locked: HashSet::new(),
+        registered: HashSet::new(),
         named: HashMap::new(),
+        pending_obj_states: HashMap::new(),
         makers: Makers {
             assets: std::path::PathBuf::new(),
             switches: Vec::new(),
@@ -4891,7 +4809,7 @@ pub(super) fn bare_npcs() -> Npcs {
             shadowless: HashSet::new(),
         },
         horses: Vec::new(),
-        places: HashMap::new(),
+        places: Places::default(),
         pending: Vec::new(),
         played: HashSet::new(),
         near: HashMap::new(),
@@ -4912,9 +4830,13 @@ pub(super) fn bare_npcs() -> Npcs {
             },
         )]),
         fills: HashMap::new(),
+        region_fills: HashMap::new(),
+        region_filled: HashSet::new(),
+        pending_fills: Vec::new(),
         templates: HashMap::new(),
         types: HashMap::new(),
         classes: HashMap::new(),
+        type_names: HashMap::new(),
         factors: factors(None),
         respawns: respawns(None),
         fight: fight::Rules::default(),
@@ -4994,6 +4916,7 @@ fn ranked(world: &mut bevy::prelude::World, rank: fight::Rank, unfought: Option<
             holding: Vec::new(),
             worn: Vec::new(),
             mounted: false,
+            horse_pace: None,
         },
         Npc {
             gltf: Handle::default(),
@@ -5008,6 +4931,7 @@ fn ranked(world: &mut bevy::prelude::World, rank: fight::Rank, unfought: Option<
                 share: 1.0,
             },
             pace: 1.0,
+            time: 1.0,
             stilled: None,
         },
         fight::Points(5),
@@ -5031,6 +4955,7 @@ fn hit(attacker: Entity, target: Entity) -> fight::Hit {
         word: fight::Word::None,
         ward: false,
         object: false,
+        weapon: None,
     }
 }
 

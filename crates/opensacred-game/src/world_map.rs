@@ -29,8 +29,9 @@
 //! pointer and show their tooltips, and the screen's edges their arrows (#2933, `cursors`).
 //!
 //! Under the hero and the quests (#1567): the people's icons of `bin/merc.bin` in the areas
-//! initialised by the sectors seen (`explored::initialised`), the portals of the sectors visited,
-//! the frontier of the land walked, red dots toward the sectors entered, and the pacified areas.
+//! initialised by the sectors seen (`explored::initialised`; docs/decisions/interface.md, "No map
+//! icon for a trader that a script makes"), the portals of the sectors visited, the frontier of
+//! the land walked, red dots toward the sectors entered, and the pacified areas.
 //!
 //! Under them all, the places' names (#1577, `place_names`): each name of the start scripts'
 //! `SetMapIcon`s whose sector has been seen, written on its arc in the ink of
@@ -46,6 +47,7 @@ use bevy::text::FontSize;
 use opensacred_rules::quests::{Entry, Standing};
 
 use crate::bar::{self, UiImages};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::HoldsControl;
 use crate::game::AppState;
 use crate::hud::Pointer;
@@ -202,10 +204,11 @@ const PORTALS: [(i32, i32); 13] = [
 ];
 const PORTAL: u32 = 125;
 const ICON: f32 = 32.0;
-/// The people's icons (`0x49A350`, `bin/merc.bin`'s places, `0x46F9B0`): by the kind the trader's,
-/// the smith's, the combat master's and the horse trader's cursor pictures, each whole in a quad
-/// of 32 × 32 about its cell's pixel (the picture, the texture's top left quarter, at half its
-/// size), shown once its area is initialised.
+/// The people's icons (`0x49A350`, `bin/merc.bin`'s places, `0x46F9B0`;
+/// docs/decisions/interface.md, "No map icon for a trader that a script makes"): by the kind the
+/// trader's, the smith's, the combat master's and the horse trader's cursor pictures, each whole
+/// in a quad of 32 × 32 about its cell's pixel (the picture, the texture's top left quarter, at
+/// half its size), shown once its area is initialised.
 pub(crate) const PEOPLE: [&str; 4] = [
     "mouse_trader",
     "mouse_blacksmith",
@@ -284,8 +287,9 @@ fn cell_pixel(cell: (i32, i32)) -> Vec2 {
 }
 
 /// The places' names written, by their text, cell and arc and the scale of their images: the box
-/// on the map and the image, kept from one show of the map to the next.
-#[derive(Default)]
+/// on the map and the image, kept from one show of the map to the next and cleared when leaving a
+/// game.
+#[derive(Resource, Default)]
 struct Names {
     written: Vec<(crate::place_names::Key, Rect, Handle<Image>)>,
     font: Option<Vec<u8>>,
@@ -317,7 +321,7 @@ fn show_layers(
     data: Option<Res<crate::game::Data>>,
     scrolled: Query<Entity, Added<Scrolled>>,
     (texts, mut pictures, ui_scale, windows): Writing,
-    mut names: Local<Names>,
+    mut names: ResMut<Names>,
 ) {
     let Ok(container) = scrolled.single() else {
         return;
@@ -804,29 +808,48 @@ fn place_within(cell: (i32, i32), point: Vec2) -> bool {
     within(cell.0, x) && within(cell.1, y)
 }
 
-/// The places of `SetMapIcon` in the lens about the iso plane's point `point` (`0x6CCBD0`, #2932):
-/// each whose cell the hero has explored (`0x638E60`), its kind's image at its own size about the
-/// cell's middle, in its colour; then the pin, its picture 64 × 64 about its world point, explored
-/// or not.
-pub(crate) fn places_in_lens(
+/// One explored script place as [`places_in_lens`] draws it: its cell and its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LensPlace {
+    /// The place's cell.
+    cell: (i32, i32),
+    /// The `SetMapIcon` kind (1 to 4).
+    kind: u8,
+}
+
+/// The explored places of `places` that [`places_in_lens`] draws about `point`.
+pub(crate) fn visible_places(
+    places: &[opensacred_rules::quests::MapPlace],
+    land: &crate::explored::Land,
+    point: Vec2,
+) -> Vec<LensPlace> {
+    places
+        .iter()
+        .filter(|place| {
+            place_image(place.kind).is_some()
+                && place_within(place.cell, point)
+                && land.0.explored(place.cell)
+        })
+        .map(|place| LensPlace {
+            cell: place.cell,
+            kind: place.kind,
+        })
+        .collect()
+}
+
+/// Spawns the already-filtered `visible` places and optional `pin` into `plane` about `point`.
+pub(crate) fn spawn_places_in_lens(
     commands: &mut Commands,
     plane: Entity,
     (images, assets): (&UiImages, &AssetServer),
-    (places, land, pin): (
-        &[opensacred_rules::quests::MapPlace],
-        &crate::explored::Land,
-        Option<Vec2>,
-    ),
+    (visible, pin): (&[LensPlace], Option<Vec2>),
     point: Vec2,
 ) {
     let screen_of = |world: Vec2| (crate::minimap::iso(world) - point) / 12.0 + bar::SCREEN / 2.0;
-    for place in places {
+    for &place in visible {
         let Some((image, colour)) = place_image(place.kind) else {
             continue;
         };
-        if !place_within(place.cell, point) || !land.0.explored(place.cell) {
-            continue;
-        }
         let screen = screen_of(crate::paths::centre(place.cell));
         let size = images.size(image);
         let (mut picture, node) =
@@ -849,33 +872,53 @@ pub(crate) fn places_in_lens(
     commands.entity(plane).add_child(mark);
 }
 
-/// The quests' icons and titles in the lens about the iso plane's point `point`, at their
-/// compasses' cells (`0x497620`): the log's entries whose cell lies in one of the lens's sectors,
-/// sector by sector in the order of their list and each sector's in the log's order (**hypothesis**
-/// for the list's order, `minimap::ground`'s); their icons' boxes laid out not to overlap by the
-/// labels' layout, an icon of no free place left out with its title ([`QUEST_BOX`], #3107); each
-/// icon at its own size from its laid box's top left in its colour, its title beside the box in
-/// the font 2 over grey, white for a quest that runs and grey for one ended, free to overlap; none
-/// in a hidden sector where `hides` names the dungeons whose hidden sectors the lens strikes from
-/// its list (the world map's, #3479).
-pub(crate) fn quests_in_lens(
+/// The places of `SetMapIcon` in the lens about the iso plane's point `point` (`0x6CCBD0`, #2932):
+/// each whose cell the hero has explored (`0x638E60`), its kind's image at its own size about the
+/// cell's middle, in its colour; then the pin, its picture 64 × 64 about its world point, explored
+/// or not.
+pub(crate) fn places_in_lens(
     commands: &mut Commands,
     plane: Entity,
-    (images, assets, texts): (&UiImages, &AssetServer, Option<&Texts>),
-    (live, seek, hides): (
-        &crate::scripts::Live,
-        &crate::compass::Seek,
-        Option<&crate::daynight::Dungeons>,
+    (images, assets): (&UiImages, &AssetServer),
+    (places, land, pin): (
+        &[opensacred_rules::quests::MapPlace],
+        &crate::explored::Land,
+        Option<Vec2>,
     ),
     point: Vec2,
 ) {
+    let visible = visible_places(places, land, point);
+    spawn_places_in_lens(commands, plane, (images, assets), (&visible, pin), point);
+}
+
+/// One quest entry as [`quests_in_lens`] lays it out: whether it is a main quest, how it stands,
+/// its title text id and its compass's cell, in the lens's sectors' order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LensQuest {
+    /// Whether the entry is a main quest (`Entry::main`).
+    main: bool,
+    /// How the entry stands.
+    standing: Standing,
+    /// The entry's title text id, if any.
+    title: Option<u32>,
+    /// The cell where the quest's icon stands.
+    cell: (i32, i32),
+}
+
+/// The quests of the log whose compasses fall in the lens's sectors about `point`, ordered by
+/// their sector's place in the lens's list and then the log's order (`0x497620`).
+pub(crate) fn lens_quests(
+    live: &crate::scripts::Live,
+    seek: &crate::compass::Seek,
+    hides: Option<&crate::daynight::Dungeons>,
+    point: Vec2,
+) -> Vec<LensQuest> {
     let quests = live.quests();
     let sectors: Vec<(i32, i32)> = crate::minimap::ground(point)
         .into_iter()
         .map(|(sector, _)| sector)
         .collect();
-    // The listed entries, by their sector's place in the lens's list, each with its point.
-    let mut listed: Vec<(usize, &Entry, Vec2)> = Vec::new();
+    let mut listed: Vec<(usize, LensQuest)> = Vec::new();
     for entry in quests.book() {
         let Some(at) = quests
             .compass(entry.quest)
@@ -891,23 +934,44 @@ pub(crate) fn quests_in_lens(
         let Some(place) = sectors.iter().position(|&listed| listed == sector) else {
             continue;
         };
-        let middle = crate::paths::centre(cell);
-        let screen = (crate::minimap::iso(middle) - point) / 12.0 + bar::SCREEN / 2.0;
-        listed.push((place, entry, screen));
+        listed.push((
+            place,
+            LensQuest {
+                main: entry.main(),
+                standing: entry.standing,
+                title: entry.title,
+                cell,
+            },
+        ));
     }
-    listed.sort_by_key(|&(place, ..)| place);
+    listed.sort_by_key(|&(place, _)| place);
+    listed.into_iter().map(|(_, quest)| quest).collect()
+}
+
+/// Spawns the laid-out icons and titles for `listed` ([`lens_quests`]) into `plane` about `point`.
+pub(crate) fn spawn_quests_in_lens(
+    commands: &mut Commands,
+    plane: Entity,
+    (images, assets, texts): (&UiImages, &AssetServer, Option<&Texts>),
+    listed: &[LensQuest],
+    point: Vec2,
+) {
     let corners: Vec<Vec2> = listed
         .iter()
-        .map(|&(.., screen)| screen - Vec2::splat(QUEST_BOX / 2.0))
+        .map(|entry| {
+            let middle = crate::paths::centre(entry.cell);
+            let screen = (crate::minimap::iso(middle) - point) / 12.0 + bar::SCREEN / 2.0;
+            screen - Vec2::splat(QUEST_BOX / 2.0)
+        })
         .collect();
     let sizes = vec![Vec2::splat(QUEST_BOX); corners.len()];
     let order: Vec<usize> = (0..corners.len()).collect();
     let laid = crate::labels::lay_out_in(&order, &corners, &sizes);
-    for (&(_, entry, _), laid) in listed.iter().zip(laid) {
+    for (entry, laid) in listed.iter().zip(laid) {
         let Some(laid) = laid else {
             continue;
         };
-        let (image, colour) = icon(entry);
+        let (image, colour) = icon_for(entry.main, entry.standing);
         let (mut picture, node) = bar::piece(images, assets, image, laid.min, Vec2::ZERO);
         picture.color = argb(colour);
         let child = commands.spawn((picture, node, Pickable::IGNORE)).id();
@@ -943,7 +1007,7 @@ pub(crate) fn quests_in_lens(
             .with_child((
                 Text::new(title),
                 TextFont {
-                    font: assets.load(MENU_FONT).into(),
+                    font: assets.load_tracked(MENU_FONT).into(),
                     font_size: FontSize::Px(TIP_SIZE),
                     ..default()
                 },
@@ -953,6 +1017,30 @@ pub(crate) fn quests_in_lens(
             .id();
         commands.entity(plane).add_child(label);
     }
+}
+
+/// The quests' icons and titles in the lens about the iso plane's point `point`, at their
+/// compasses' cells ([`lens_quests`], [`spawn_quests_in_lens`]): the log's entries whose cell lies
+/// in one of the lens's sectors, sector by sector in the order of their list and each sector's in
+/// the log's order (**hypothesis** for the list's order, `minimap::ground`'s); their icons' boxes
+/// laid out not to overlap by the labels' layout, an icon of no free place left out with its title
+/// ([`QUEST_BOX`], #3107); each icon at its own size from its laid box's top left in its colour,
+/// its title beside the box in the font 2 over grey, white for a quest that runs and grey for one
+/// ended, free to overlap; none in a hidden sector where `hides` names the dungeons whose hidden
+/// sectors the lens strikes from its list (the world map's, #3479).
+pub(crate) fn quests_in_lens(
+    commands: &mut Commands,
+    plane: Entity,
+    (images, assets, texts): (&UiImages, &AssetServer, Option<&Texts>),
+    (live, seek, hides): (
+        &crate::scripts::Live,
+        &crate::compass::Seek,
+        Option<&crate::daynight::Dungeons>,
+    ),
+    point: Vec2,
+) {
+    let listed = lens_quests(live, seek, hides, point);
+    spawn_quests_in_lens(commands, plane, (images, assets, texts), &listed, point);
 }
 
 /// The map's container, its pictures' and its markers' that its scroll moves, the hero's cross,
@@ -1035,16 +1123,22 @@ fn edge_scroll(at: Vec2) -> Vec2 {
     Vec2::new(along(at.x, bar::SCREEN.x), along(at.y, bar::SCREEN.y))
 }
 
-/// A quest's icon and colour by its entry (`0x4974B0`, `0x4972E0`).
-fn icon(entry: &Entry) -> (u32, u32) {
-    let image = if entry.main() { MAIN_ICON } else { SIDE_ICON };
-    let colour = match (entry.standing, entry.main()) {
+/// A quest's icon and colour by whether it is a main quest and how it stands
+/// (`0x4974B0`, `0x4972E0`).
+fn icon_for(main: bool, standing: Standing) -> (u32, u32) {
+    let image = if main { MAIN_ICON } else { SIDE_ICON };
+    let colour = match (standing, main) {
         (Standing::Entered, true) => MAIN_RUNS,
         (Standing::Entered, false) => SIDE_RUNS,
         (Standing::Won, _) => WON,
         (Standing::Lost, _) => LOST,
     };
     (image, colour)
+}
+
+/// A quest's icon and colour by its entry ([`icon_for`]).
+fn icon(entry: &Entry) -> (u32, u32) {
+    icon_for(entry.main(), entry.standing)
 }
 
 /// The side of an icon's square, twice a third of its image's width (`0x6C9A60`).
@@ -1613,7 +1707,7 @@ fn tooltip(
         .with_child((
             Text::new(titles.join("\n")),
             TextFont {
-                font: assets.load(MENU_FONT).into(),
+                font: assets.load_tracked(MENU_FONT).into(),
                 font_size: FontSize::Px(TIP_SIZE),
                 ..default()
             },
@@ -1645,6 +1739,11 @@ fn reset(mut map: ResMut<Map>) {
     *map = Map::default();
 }
 
+/// Drops cached world-map place-name images on leaving a game.
+fn clear_names(mut names: ResMut<Names>) {
+    names.written.clear();
+}
+
 /// The world map.
 pub struct WorldMapPlugin;
 
@@ -1652,8 +1751,10 @@ impl Plugin for WorldMapPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Map>()
             .init_resource::<Lens>()
+            .init_resource::<Names>()
             .hold_control(hidden)
             .add_systems(OnEnter(AppState::InGame), reset)
+            .add_systems(OnExit(AppState::InGame), clear_names)
             .add_systems(
                 PreUpdate,
                 toggle

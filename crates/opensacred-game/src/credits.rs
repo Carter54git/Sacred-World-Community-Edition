@@ -11,6 +11,7 @@ use bevy::picking::pointer::PointerButton;
 use bevy::prelude::*;
 
 use crate::bar::{self, UiImages};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::FONT;
 use crate::lines::Texts;
 use crate::menu::{SCREEN, Screen};
@@ -127,7 +128,7 @@ fn show(
         count: lines.len(),
         top: START,
     });
-    let font: Handle<Font> = assets.load(FONT);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let text = |key: &str| {
         texts
             .as_deref()

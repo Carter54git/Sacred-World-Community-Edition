@@ -147,6 +147,22 @@ pub const HOMING_TURN: f32 = 5.0;
 pub const BLADE_STRIKES_EVERY: f32 = 0.5;
 pub const BLADE_NEXT_WITHIN: f32 = 316.227_77;
 
+/// The next target of a blade that struck `current` at `struck` (`0x600570`): the nearest of its
+/// shooter's foes `foes`, each at its point, other than it within [`BLADE_NEXT_WITHIN`] of that
+/// point, else `current`.
+pub fn blade_next<T: Copy + PartialEq>(
+    current: T,
+    struck: Spot,
+    foes: impl IntoIterator<Item = (T, Spot)>,
+) -> T {
+    foes.into_iter()
+        .filter(|&(foe, _)| foe != current)
+        .map(|(foe, at)| (foe, (at - struck).length()))
+        .filter(|&(_, distance)| distance < BLADE_NEXT_WITHIN)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(current, |(foe, _)| foe)
+}
+
 /// Whether the Wood Elf's club arrow 1007 at the level in play `level` knocks back the creature
 /// of the level `target` that it hits, shot by a hero of the level `hero` (`0x5BB010`): below
 /// `0.4·hero + 5·level`, and of a type that a kick may move (`arts::knockback_chance` above 0,
@@ -497,7 +513,7 @@ pub fn open(walkable: bool, flown_over: bool, height: f32, ground: Option<f32>) 
 }
 
 /// The distance in the plane of `point` from the part of a way from `from` to `to` (`0x6226B0`).
-fn from_way(from: Spot, to: Spot, point: Spot) -> f32 {
+pub(crate) fn from_way(from: Spot, to: Spot, point: Spot) -> f32 {
     let way = to - from;
     let length = way.x * way.x + way.y * way.y;
     let along = if length > 0.0 {
@@ -712,6 +728,20 @@ pub fn element_line(element: Element, share: f32) -> crate::particles::GlowLine 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blade_takes_the_nearest_other_foe_within_its_reach_else_keeps_its_target() {
+        let at = |x| Spot { x, y: 0.0 };
+        let foes = [
+            (1, at(0.0)),
+            (2, at(300.0)),
+            (3, at(-100.0)),
+            (4, at(316.3)),
+        ];
+        assert_eq!(blade_next(1, at(0.0), foes), 3);
+        assert_eq!(blade_next(1, at(0.0), [(1, at(0.0)), (4, at(316.3))]), 1);
+        assert_eq!(blade_next(1, at(0.0), [(2, at(316.2))]), 2);
+    }
 
     #[test]
     fn a_stuck_arrow_meets_the_nearest_triangle_and_stands_back_from_it() {
@@ -1303,5 +1333,17 @@ mod tests {
         assert!(burns_head(Some(Element::Fire)));
         assert!(!burns_head(Some(Element::Magic)));
         assert!(!burns_head(None));
+    }
+
+    #[test]
+    fn a_blades_next_is_found_about_the_point_it_struck_short_of_its_reach() {
+        let at = |x| Spot { x, y: 0.0 };
+        // Near the point it struck, far from the world's origin.
+        assert_eq!(
+            blade_next(1, at(1000.0), [(2, at(1100.0)), (3, at(0.0))]),
+            2
+        );
+        // One exactly at its reach is out of it.
+        assert_eq!(blade_next(1, at(0.0), [(2, at(BLADE_NEXT_WITHIN))]), 1);
     }
 }

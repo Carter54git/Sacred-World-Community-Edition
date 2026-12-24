@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use opensacred_rules::particles::{self, DwarfMine, MineSign};
 
 use crate::blended::Layer;
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::{Playing, Unpaused};
 use crate::fx::{Effect, Quads, empty, particle_material, particle_texture, texture_path};
 use crate::game::{AppState, Data};
@@ -66,7 +67,7 @@ impl Looks {
         }
         self.texture = texture_path(&shared.assets, particles::MINE_TEXTURE);
         self.flash = texture_path(&shared.assets, particles::MINE_FLASH_TEXTURE)
-            .map(|path| assets.load(path));
+            .map(|path| assets.load_tracked(path));
         let mut load = |name: &str, alpha: AlphaMode| {
             let image = particle_texture(&shared.assets, assets, name);
             if image.is_none() {

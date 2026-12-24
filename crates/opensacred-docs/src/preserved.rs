@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 /// The documents whose addresses and numbers are the original's, by the start of their paths.
 pub const KEPT: [&str; 3] = ["docs/re/", "docs/decisions/", "docs/02-data-formats.md"];
 
-/// The claims' status marks, as `CLAUDE.md`, "Documentation" lists them.
+/// The claims' status marks, as `AGENTS.md`, "Documentation" lists them.
 pub const MARKS: [&str; 6] = [
     "confirmed",
     "seen",

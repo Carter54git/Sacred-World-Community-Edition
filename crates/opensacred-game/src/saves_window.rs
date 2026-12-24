@@ -24,6 +24,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use crate::bar::{self, UiImages};
 use crate::busy_dialog::{self, word};
 use crate::choice::{self, Atlases};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::FONT;
 use crate::lines::Texts;
 use crate::menu::Screen;
@@ -416,11 +417,11 @@ fn open_in(world: &mut World, mode: Mode) {
 /// the scroll bar's arrows and the buttons; the rows apart ([`redraw`]).
 fn spawn(
     mut commands: Commands,
-    (images, ui, choices): (Res<Images>, Res<UiImages>, Res<choice::Images>),
+    (images, ui): (Res<Images>, Res<UiImages>),
     (assets, texts, listing): (Res<AssetServer>, Option<Res<Texts>>, Res<Listing>),
 ) {
-    let atlases = Atlases::load(&choices, &assets);
-    let font: Handle<Font> = assets.load(FONT);
+    let atlases = Atlases::load(&ui, &assets);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let texts = texts.as_deref();
     let mut root = commands.spawn((
         Root,
@@ -614,11 +615,12 @@ const WORDS_HEIGHT: f32 = 20.0;
 
 /// The node of a button's word over `rect`, the button's rectangle moved up by its window's rise,
 /// which the cursor lights it in (`cUI_Button2`'s draw, `0x72B700`; docs/re/menus.md, "The
-/// buttons' words (`cUI_Button2`)"): the word centred across it, the top of its line ⌊h/2⌋ − 10
-/// rows under the rectangle's top, where the original's word's rectangle starts. A line of
-/// [`WORDS`] pixels set from there stands its letters on the original's rows (measured: the
-/// capitals from 5 rows under that top, the feet on 18); centred on the button, it stood them two
-/// rows higher, over the saves' window's buttons' top edges (#3987).
+/// buttons' words (`cUI_Button2`)"; docs/decisions/interface.md, "Texts placed by Bevy's
+/// layout"): the word centred across it, the top of its line ⌊h/2⌋ − 10 rows under the
+/// rectangle's top, where the original's word's rectangle starts. A line of [`WORDS`] pixels set
+/// from there stands its letters on the original's rows (measured: the capitals from 5 rows under
+/// that top, the feet on 18); centred on the button, it stood them two rows higher, over the
+/// saves' window's buttons' top edges.
 pub(crate) fn word_node(rect: Rect) -> Node {
     let top = (rect.height() / 2.0).floor() - (WORDS_HEIGHT / 2.0).floor();
     Node {
@@ -701,7 +703,7 @@ fn redraw(
         return;
     }
     *last = Some(shown);
-    let font: Handle<Font> = assets.load(FONT);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let place = windows.single().map_or((0, 0), shown_place);
     commands
         .entity(rows)
@@ -988,7 +990,7 @@ fn pressed(
     In(button): In<Button>,
     mut commands: Commands,
     listing: Res<Listing>,
-    (choices, assets, texts): (Res<choice::Images>, Res<AssetServer>, Option<Res<Texts>>),
+    (ui, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
     questions: Query<(), With<Question>>,
     (mut screen, play): (ResMut<NextState<Screen>>, Option<ResMut<NextState<Play>>>),
 ) {
@@ -1006,7 +1008,14 @@ fn pressed(
     }
     let (line, yes, no) = match button {
         Button::Load => (
-            ("UI_BUSY_LOAD_SURE", "Load the game?"),
+            if listing
+                .save_of(listing.selected)
+                .is_some_and(|save| saves::is_newer_layout(save.header.version))
+            {
+                ("", "A newer version wrote this saved game. Load anyway?")
+            } else {
+                ("UI_BUSY_LOAD_SURE", "Load the game?")
+            },
             Answer::Load(true),
             Answer::Load(false),
         ),
@@ -1035,7 +1044,7 @@ fn pressed(
     };
     let buttons = busy_dialog::spawn(
         &mut commands,
-        (&choices, &assets, texts.as_deref()),
+        (&ui, &assets, texts.as_deref()),
         ((Question, DespawnOnExit(Screen::Load)), line),
         &[
             (yes, busy_dialog::OK_BESIDE, ("UI_NET_OK", "OK")),
@@ -1060,11 +1069,11 @@ fn pressed(
 /// its error in the log (#4095).
 fn unreadable(
     mut commands: Commands,
-    (choices, assets, texts): (Res<choice::Images>, Res<AssetServer>, Option<Res<Texts>>),
+    (ui, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
 ) {
     let buttons = busy_dialog::spawn(
         &mut commands,
-        (&choices, &assets, texts.as_deref()),
+        (&ui, &assets, texts.as_deref()),
         (
             (Question, DespawnOnExit(Screen::Load)),
             (
@@ -1498,5 +1507,64 @@ mod tests {
         assert!(!listing.enabled(Button::Load));
         listing.quick = Some(slot("GAME00"));
         assert!(listing.enabled(Button::Load));
+    }
+
+    #[test]
+    fn a_save_of_a_newer_layout_names_it_before_loading_while_an_older_asks_normally() {
+        use bevy::ecs::system::RunSystemOnce;
+        let prompt_for = |version: u32| {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                bevy::state::app::StatesPlugin,
+                AssetPlugin::default(),
+            ))
+            .init_asset::<Font>()
+            .init_asset::<Image>()
+            .init_state::<Screen>()
+            .init_resource::<UiImages>();
+            let mut save = slot("GAME01");
+            save.header.version = version;
+            app.insert_resource(Listing {
+                mode: Mode::Load,
+                quick: None,
+                saves: vec![save],
+                place: 0,
+                selected: 1,
+                pattern: "dd/MM/yyyy".to_owned(),
+                typed: None,
+            });
+            app.world_mut()
+                .run_system_once_with(pressed, Button::Load)
+                .unwrap();
+            app.update();
+            let texts: Vec<String> = app
+                .world_mut()
+                .query::<&Text>()
+                .iter(app.world())
+                .map(|t| t.0.clone())
+                .collect();
+            let answers: Vec<Answer> = app
+                .world_mut()
+                .query::<&Answer>()
+                .iter(app.world())
+                .copied()
+                .collect();
+            (texts, answers)
+        };
+        let (newer_texts, newer_answers) = prompt_for(saves::VERSION + 1);
+        assert!(
+            newer_texts.iter().any(|t| t.contains("newer version")),
+            "{newer_texts:?}"
+        );
+        assert!(newer_answers.contains(&Answer::Load(true)));
+        assert!(newer_answers.contains(&Answer::Load(false)));
+        let (older_texts, older_answers) = prompt_for(saves::VERSION - 1);
+        assert!(
+            older_texts.iter().any(|t| t == "Load the game?"),
+            "{older_texts:?}"
+        );
+        assert!(!older_texts.iter().any(|t| t.contains("newer version")));
+        assert!(older_answers.contains(&Answer::Load(true)));
     }
 }

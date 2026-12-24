@@ -167,6 +167,12 @@ fn malformed_records_are_errors() {
     assert!(error(&record(BLOCK, &[6, 0])).contains("`block` is 6"));
     assert!(error(&record(1, b"\x3aHERO\0\0")).contains("`second string length`"));
     assert!(error(&record(DIALOG, &[0xFF; 80])).contains("`dialog entry`"));
+    // Tag `0x92` accepts an empty second string; only `0x3A` forbids it (#6032).
+    let parsed = Script::parse(&record(1, b"\x92foo\0\0")).unwrap();
+    assert_eq!(
+        parsed.records[0].body,
+        Body::Operands(vec![op(0x92, Value::Strs(s("foo"), s("")))])
+    );
 }
 
 #[test]

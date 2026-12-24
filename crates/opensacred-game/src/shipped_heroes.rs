@@ -102,6 +102,7 @@ pub fn character(
     )]
     let survival = statistics.survival as f32;
     Ok(Character {
+        version: crate::saves::VERSION,
         name: saved.name.clone(),
         class,
         experience,
@@ -233,7 +234,7 @@ impl Shipped<'_> {
     }
 
     /// Its experience: its points at its level, the points and skills its file leaves it, and
-    /// the skills it holds counted as it learnt them.
+    /// the slots that hold its skills.
     fn experience(&self) -> opensacred_rules::fight::Experience {
         let s = &self.0.stats;
         let held = s.skills.iter().filter(|&&skill| skill != 0).count();
@@ -248,12 +249,15 @@ impl Shipped<'_> {
         )
     }
 
-    /// Its class's values `base` with its own skills, their bases and the attribute points it
-    /// spent.
+    /// Its class's values `base` with its own skills and their bases in its first slots, the
+    /// others empty, and the attribute points it spent.
     fn base(&self, base: &mut opensacred_rules::fight::Base) {
-        base.skills = self.0.stats.skills;
-        base.levels = self.0.stats.bases;
-        base.extras = self.0.stats.spent;
+        let stats = &self.0.stats;
+        base.skills = [0; opensacred_rules::fight::SLOTS];
+        base.skills[..stats.skills.len()].copy_from_slice(&stats.skills);
+        base.levels = [0; opensacred_rules::fight::SLOTS];
+        base.levels[..stats.bases.len()].copy_from_slice(&stats.bases);
+        base.extras = stats.spent;
     }
 }
 
@@ -394,13 +398,13 @@ mod tests {
             ),
             (1_800_000, 29, 9, 1)
         );
-        let mut base = opensacred_rules::fight::Base {
-            skills: [2, 10, 0, 0, 0, 0, 0, 0],
-            ..Default::default()
-        };
+        let mut base = opensacred_rules::fight::Base::default();
+        base.skills[8] = 3;
         shipped.base(&mut base);
-        assert_eq!(base.skills, hero.stats.skills);
-        assert_eq!(base.levels, hero.stats.bases);
+        assert_eq!(base.skills[..8], hero.stats.skills);
+        assert_eq!(base.levels[..8], hero.stats.bases);
+        assert_eq!(base.skills[8..], [0; 10]);
+        assert_eq!(base.levels[8..], [0; 10]);
         assert_eq!(base.extras, hero.stats.spent);
         let mut pack = Pack::default();
         shipped.pack(&mut pack, None);
@@ -477,8 +481,8 @@ mod tests {
             (1_800_000, 1)
         );
         assert_eq!(
-            (character.base.skills, character.base.levels),
-            (saved.hero.stats.skills, saved.hero.stats.bases)
+            (&character.base.skills[..8], &character.base.levels[..8]),
+            (&saved.hero.stats.skills[..], &saved.hero.stats.bases[..])
         );
         let arts: Vec<u16> = character.arts.entries.iter().map(|e| e.art).collect();
         assert_eq!(arts, [1080]);

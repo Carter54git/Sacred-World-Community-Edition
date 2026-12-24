@@ -8,7 +8,7 @@ Why this document exists in the new revision of the plan: the game is not rebuil
 The binary is needed as a source of rules and content semantics.
 The document describes what the binary contains, how much it costs to analyze, and what does not need to be analyzed.
 
-A claim's status is one of the words of `CLAUDE.md`, "Documentation"; **community-reported** here is a claim of sacred-bild, sacred-sdk or openheilig not checked on the file.
+A claim's status is one of the words of `AGENTS.md`, "Documentation"; **community-reported** here is a claim of sacred-bild, sacred-sdk or openheilig not checked on the file.
 
 ## Summary
 

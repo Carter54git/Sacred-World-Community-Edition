@@ -1,3 +1,6 @@
 staged/
 __pycache__/
 skin/
+# Made from the game's files (docs/08 §3).
+ancaria.png
+atlas/atlas-index.bin

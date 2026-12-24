@@ -46,12 +46,13 @@ impl ModelPoints<'_, '_> {
     /// entity's transform of `v`; the meshes of `meshes`. The primitives of one glTF mesh, the
     /// children of one node whose vertices are the same, count as one mesh, and its vertices are
     /// its Granny state's ([`in_state`]). The meshes come in the order of the nodes, depth first.
+    #[cfg(test)]
     pub(crate) fn of(&self, root: Entity, meshes: &Assets<Mesh>) -> Vec<Vec<Vec3>> {
         self.gathered(root, meshes, |entity| self.worn.contains(entity))
     }
 
-    /// The vertices of each mesh of the model at `root` alone, as [`Self::of`] gives them but
-    /// its held and shouldered items' left out as well: the model that a burst's start loads
+    /// The vertices of each mesh of the model at `root` alone, via [`Self::gathered`] with its
+    /// held and shouldered items left out as well: the model that a burst's start loads
     /// (`0x44FC30`), the Dwarf's body, head and skirt, where the original draws his warhammer as a
     /// model of its own (#4160; docs/re/effects.md, "The level-up's sparks").
     fn own(&self, root: Entity, meshes: &Assets<Mesh>) -> Vec<Vec<Vec3>> {
@@ -67,6 +68,28 @@ impl ModelPoints<'_, '_> {
         left_out: impl Fn(Entity) -> bool,
     ) -> Vec<Vec<Vec3>> {
         let mut found = Vec::new();
+        self.visit_meshes(
+            root,
+            meshes,
+            left_out,
+            |mesh, positions, skin, place, kept| {
+                if let Some(points) = self.posed_step(mesh, &positions[..kept], skin, place, 1) {
+                    found.push(points);
+                }
+            },
+        );
+        found
+    }
+
+    /// Visits each deduplicated mesh of the model at `root` and its descendants, in node depth-first
+    /// order, passing the mesh, its vertex positions, skin, transform, and Granny state vertex count.
+    fn visit_meshes(
+        &self,
+        root: Entity,
+        meshes: &Assets<Mesh>,
+        left_out: impl Fn(Entity) -> bool,
+        mut visit: impl FnMut(&Mesh, &[[f32; 3]], Option<&SkinnedMesh>, &GlobalTransform, usize),
+    ) {
         let mut taken: Vec<(Option<Entity>, &[[f32; 3]])> = Vec::new();
         let mut stack = vec![root];
         while let Some(entity) = stack.pop() {
@@ -84,17 +107,14 @@ impl ModelPoints<'_, '_> {
                     .any(|&(other, vertices)| other == node && vertices == positions.as_slice());
                 if !shared {
                     taken.push((node, positions));
-                    if let Some(points) = self.posed(mesh, positions, skin, place) {
-                        let kept = in_state(extras, points.len());
-                        found.push(points.into_iter().take(kept).collect());
-                    }
+                    let kept = in_state(extras, positions.len());
+                    visit(mesh, positions, skin, place, kept);
                 }
             }
             if let Ok(kids) = self.children.get(entity) {
                 stack.extend(kids.iter().rev());
             }
         }
-        found
     }
 
     /// The triangles of each mesh of the model at `root` and its descendants as last posed, in the
@@ -148,25 +168,30 @@ impl ModelPoints<'_, '_> {
         skin: Option<&SkinnedMesh>,
         place: &GlobalTransform,
     ) -> Option<Vec<Vec3>> {
+        self.posed_step(mesh, positions, skin, place, 1)
+    }
+
+    /// Every `step`-th vertex of `positions` in the world, skinned by `skin` where it is skinned,
+    /// else transformed by `place`.
+    fn posed_step(
+        &self,
+        mesh: &Mesh,
+        positions: &[[f32; 3]],
+        skin: Option<&SkinnedMesh>,
+        place: &GlobalTransform,
+        step: usize,
+    ) -> Option<Vec<Vec3>> {
+        let step = step.max(1);
         let Some(skin) = skin else {
             return Some(
                 positions
                     .iter()
+                    .step_by(step)
                     .map(|&p| place.transform_point(Vec3::from_array(p)))
                     .collect(),
             );
         };
         let poses = self.poses.get(&skin.inverse_bindposes)?;
-        let matrices: Vec<Mat4> = skin
-            .joints
-            .iter()
-            .zip(poses.iter())
-            .map(|(joint, pose)| {
-                self.places
-                    .get(*joint)
-                    .map_or(Mat4::IDENTITY, |joint| joint.to_matrix() * *pose)
-            })
-            .collect();
         let Some(VertexAttributeValues::Uint16x4(indices)) =
             mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
         else {
@@ -177,10 +202,21 @@ impl ModelPoints<'_, '_> {
         else {
             return None;
         };
+        let matrices: Vec<Mat4> = skin
+            .joints
+            .iter()
+            .zip(poses.iter())
+            .map(|(joint, pose)| {
+                self.places
+                    .get(*joint)
+                    .map_or(Mat4::IDENTITY, |joint| joint.to_matrix() * *pose)
+            })
+            .collect();
         Some(
             positions
                 .iter()
                 .zip(indices.iter().zip(weights))
+                .step_by(step)
                 .map(|(&p, (index, weight))| {
                     let local = Vec3::from_array(p);
                     index
@@ -200,14 +236,21 @@ impl ModelPoints<'_, '_> {
     /// The points of the model at `root` by which the original grows its bounds as it draws it
     /// (`0x405C90`, `0x40C790`; #1425): of each mesh of `n` vertices every one where `n` is below
     /// 12, every second below 23, every third below 33, else every `⌊n/11⌋`-th, posed in the world.
+    /// Skins only the sampled vertices rather than the full mesh (#6112).
     pub(crate) fn bounds_points(&self, root: Entity, meshes: &Assets<Mesh>) -> Vec<Vec3> {
-        self.of(root, meshes)
-            .into_iter()
-            .flat_map(|points| {
-                let step = bounds_step(points.len());
-                points.into_iter().step_by(step)
-            })
-            .collect()
+        let mut found = Vec::new();
+        self.visit_meshes(
+            root,
+            meshes,
+            |entity| self.worn.contains(entity),
+            |mesh, positions, skin, place, kept| {
+                let step = bounds_step(kept);
+                if let Some(points) = self.posed_step(mesh, &positions[..kept], skin, place, step) {
+                    found.extend(points);
+                }
+            },
+        );
+        found
     }
 
     /// The points of the model at `root` that a burst of at most 500 particles takes
@@ -404,5 +447,56 @@ mod tests {
             [5, 12, 22, 23, 32, 33, 1100].map(bounds_step),
             [1, 2, 2, 3, 3, 3, 100]
         );
+    }
+
+    #[test]
+    fn sparse_bounds_points_matches_full_of_stepped() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::ecs::system::SystemState;
+        use bevy::mesh::PrimitiveTopology;
+        let mut world = World::new();
+        let mut bindposes = Assets::<SkinnedMeshInverseBindposes>::default();
+        let inverse = bindposes.add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]));
+        world.insert_resource(bindposes);
+        let positions: Vec<[f32; 3]> = (0_u16..40).map(|i| [f32::from(i), 1.0, 0.0]).collect();
+        let indices = vec![[0_u16, 0, 0, 0]; 40];
+        let weights = vec![[1.0_f32, 0.0, 0.0, 0.0]; 40];
+        let mut meshes = Assets::<Mesh>::default();
+        let mesh = meshes.add(
+            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::all())
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+                .with_inserted_attribute(
+                    Mesh::ATTRIBUTE_JOINT_INDEX,
+                    VertexAttributeValues::Uint16x4(indices),
+                )
+                .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights),
+        );
+        world.insert_resource(meshes);
+        let root = world.spawn(GlobalTransform::IDENTITY).id();
+        let joint = world.spawn(GlobalTransform::from_xyz(10.0, 5.0, -2.0)).id();
+        let node = world.spawn((GlobalTransform::IDENTITY, ChildOf(root))).id();
+        world.spawn((
+            Mesh3d(mesh),
+            SkinnedMesh {
+                inverse_bindposes: inverse,
+                joints: vec![joint],
+            },
+            GlobalTransform::IDENTITY,
+            ChildOf(node),
+            GltfMeshExtras {
+                value: r#"{"state":35}"#.to_owned(),
+            },
+        ));
+        let mut state = SystemState::<(ModelPoints, Res<Assets<Mesh>>)>::new(&mut world);
+        let (points, meshes) = state.get(&world).expect("model points");
+        let expected: Vec<Vec3> = points
+            .of(root, &meshes)
+            .into_iter()
+            .flat_map(|pts| {
+                let step = bounds_step(pts.len());
+                pts.into_iter().step_by(step)
+            })
+            .collect();
+        assert_eq!(points.bounds_points(root, &meshes), expected);
     }
 }

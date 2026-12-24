@@ -2,7 +2,7 @@
 """The diff whose lines cargo-mutants' `--in-diff` tests (#5070): Git's diff of the arguments in the
 crates whose mutants are tested, its added lines that Git finds moved unchanged from elsewhere in
 them made context lines, so that code a change only moves is not tested again (docs/03 §3.4). The
-Mutants workflow and `CLAUDE.md`'s step 5 of "Before finishing a task" run it.
+Mutants workflow and `AGENTS.md`'s step 5 of "Before finishing a task" run it.
 
 Example
   uv run --no-project python -I tools/mutants/in_diff.py origin/main --out branch.diff

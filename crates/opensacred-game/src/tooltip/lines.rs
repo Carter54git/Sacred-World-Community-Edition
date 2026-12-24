@@ -54,8 +54,8 @@ const ARMOUR: [u8; 10] = [6, 17, 18, 19, 21, 22, 23, 24, 25, 33];
 /// The skills of the lores' names (`9399 +` the skill) and of the armour's pace.
 pub(super) const SKILL_NAMES: u32 = 9399;
 const ARMOUR_LORE: u8 = 11;
-/// The classes' bits of a record's word `+0x04` and their indices (`0x43C250`), the index the
-/// name's text, and each index's colour.
+/// The classes' bits of a record's word `+0x04` and their indices, the index the name's text
+/// (`crate::game::class_colour`).
 const CLASS_BITS: [(u32, u32); 8] = [
     (0, 1),
     (1, 2),
@@ -66,20 +66,8 @@ const CLASS_BITS: [(u32, u32); 8] = [
     (22, 8),
     (23, 9),
 ];
-const CLASS_COLOURS: [u32; 10] = [
-    0xFFEF_EFEF,
-    0xFF87_CEFA,
-    0xFFE3_8217,
-    0xFF6C_4CE5,
-    0xFFA0_20F0,
-    0xFF22_8B22,
-    0xFFB7_5555,
-    0xFFB7_5555,
-    0xFF00_FFFF,
-    0xFFFF_6C00,
-];
 /// The plain colour of a name and of every class.
-const PLAIN: u32 = 0xFFEF_EFEF;
+pub(crate) const PLAIN: u32 = 0xFFEF_EFEF;
 
 /// What a tooltip tells of an item: its type, its name, its category, its type's record, its
 /// price (its record's, a made item's worth) and whether the hero would buy it (a merchant's), its
@@ -405,7 +393,7 @@ fn name_lines(item: &Item, words: &Words) -> Vec<Line> {
     if let Some(index) = single_class(word) {
         lines.push(Line::of(
             words.of(&index.to_string()),
-            CLASS_COLOURS[usize::try_from(index).unwrap_or(0)],
+            crate::game::class_colour(index),
         ));
     }
     if item.category == WEAPON {
@@ -421,8 +409,11 @@ fn name_lines(item: &Item, words: &Words) -> Vec<Line> {
         if !lore.is_empty() {
             lines.push(Line::of(lore, WHITE));
         }
-        // The kinds held in both hands and the fist weapons (`0x5CECD0`).
-        if opensacred_rules::sets::two_handed(item.record.kind, item.item) {
+        // The kinds held in both hands, the muskets among them, and the fist weapons, a derived
+        // one's by its record's parent (`0x5CECD0`; docs/decisions/items.md, "Muskets held in
+        // both hands").
+        let grip = opensacred_rules::sets::grip_type(item.item, item.record.parent);
+        if opensacred_rules::sets::two_handed(item.record.kind, grip) {
             lines.push(Line::of(words.of("EWX_TWOHANDED"), WHITE));
         }
     }
@@ -467,9 +458,7 @@ fn class_colour(word: u32) -> u32 {
         .iter()
         .rev()
         .find(|&&(bit, _)| word & (1 << bit) != 0)
-        .map_or(PLAIN, |&(_, index)| {
-            CLASS_COLOURS[usize::try_from(index).unwrap_or(0)]
-        })
+        .map_or(PLAIN, |&(_, index)| crate::game::class_colour(index))
 }
 
 /// The index of a record's one class, none for a record of several or none (`0x5C14C0`).
@@ -706,11 +695,15 @@ fn bonus_line(bonus: &Bonus, leech: f32, words: &Words) -> Option<Line> {
                 words.of(KIND_TEXTS[kind(801)])
             )
         }
-        801..=804 => format!(
-            "{}: {v:+}% {}",
-            words.of(RESISTANCE_KEYS[kind(801)]),
-            attribute.unwrap_or_default()
-        ),
+        801..=804 => {
+            // Unscaled 801–804 adds flat resistance, not a percentage (`fight::combat`,
+            // `fight::items`; docs/decisions/interface.md, "Bonus lines of what the code applies").
+            let (sign, name) = attribute.as_deref().map_or(("", ""), |name| ("%", name));
+            format!(
+                "{}: {v:+}{sign} {name}",
+                words.of(RESISTANCE_KEYS[kind(801)])
+            )
+        }
         805..=808 if c & 0x8000 != 0 => {
             format!("{}: {v:+}%", words.of(RESISTANCE_KEYS[kind(805)]))
         }
@@ -778,7 +771,7 @@ fn bonus_line(bonus: &Bonus, leech: f32, words: &Words) -> Option<Line> {
         15 => pieces.push(Piece::Text(format!("{} ", words.of("1183")), WHITE)),
         class => pieces.push(Piece::Text(
             format!("{} ", words.of(&class.to_string())),
-            CLASS_COLOURS[usize::try_from(class).unwrap_or(0).min(9)],
+            crate::game::class_colour(class),
         )),
     }
     // The opponent by the condition's low byte: a class of creatures of the table at `0x8EB79C`
@@ -884,13 +877,14 @@ mod tests {
 
     #[test]
     fn a_two_handed_weapon_and_a_fist_weapon_say_so() {
-        let weapon = |item, kind| Item {
+        let weapon = |item, kind, parent| Item {
             item,
             name: "Weapon",
             category: WEAPON,
             record: Record {
                 word: CLASSES,
                 kind,
+                parent,
                 ..Record::default()
             },
             price: 0,
@@ -904,18 +898,23 @@ mod tests {
             takers: None,
             set: None,
         };
-        let two_handed = |item, kind| {
-            name_lines(&weapon(item, kind), &words())
+        let two_handed = |item, kind, parent| {
+            name_lines(&weapon(item, kind, parent), &words())
                 .iter()
                 .any(|line| texts(line) == "<EWX_TWOHANDED>")
         };
         // A sword's kind is held in one hand, a staff's in both, and the fist weapons 4067 to
-        // 4072 in both whatever their kind.
-        assert!(!two_handed(4000, 0));
-        assert!(two_handed(4000, 2));
-        assert!(two_handed(4067, 0));
-        assert!(two_handed(4072, 0));
-        assert!(!two_handed(4073, 0));
+        // 4072 in both whatever their kind, a derived one by its record's parent.
+        assert!(!two_handed(4000, 0, 0));
+        assert!(two_handed(4000, 2, 0));
+        assert!(two_handed(4067, 0, 0));
+        assert!(two_handed(4072, 0, 0));
+        assert!(!two_handed(4073, 0, 0));
+        assert!(two_handed(2885, 0, 4067));
+        assert!(!two_handed(2804, 0, 1210));
+        // A musket in both hands, a pistol in one.
+        assert!(two_handed(1853, 14, 0));
+        assert!(!two_handed(1855, 13, 0));
     }
 
     #[test]
@@ -1012,6 +1011,26 @@ mod tests {
             ..hero(&[])
         };
         assert_eq!(shown(&ring(&[(841, 5)]), &gold), ["<1125>: +3.5%"]);
+        // Unscaled 801–804 with `0x8000` adds flat resistance (no `%`), while attribute-scaled
+        // adds a percentage of that attribute.
+        let mut flat_res = ring(&[]);
+        flat_res.values.bonuses[0] = Bonus {
+            condition: 0x8000,
+            effect: 801,
+            value: 12,
+        };
+        flat_res.values.bonuses[1] = Bonus {
+            condition: 0x8000,
+            effect: 801 | (1 << 16),
+            value: 12,
+        };
+        assert_eq!(
+            shown(&flat_res, &hero(&[])),
+            [
+                "<INVENTAR_RES_PHYSICAL>: +12 ",
+                "<INVENTAR_RES_PHYSICAL>: +12% <1090>"
+            ]
+        );
     }
 
     fn hero(skills: &[(u8, u32)]) -> Hero<'_> {

@@ -18,13 +18,14 @@ pub(crate) fn script_records(
     mut commands: Commands,
     records: Option<ResMut<crate::scripts::WorldRecords>>,
     mut npcs: ResMut<Npcs>,
-    (mut heights, heroes, mut bodies, streamer, mut changes, crowd): (
+    (mut heights, heroes, mut bodies, streamer, mut changes, crowd, passes): (
         ResMut<Heights>,
         Query<&Transform, With<hero::Body>>,
         Query<(Entity, &mut hero::Body)>,
         Res<Streamer>,
         ResMut<AreaChanges>,
         Option<Res<crowd::Crowd>>,
+        hero::HeroPasses,
     ),
     mut creatures: Query<
         (
@@ -37,9 +38,13 @@ pub(crate) fn script_records(
             Option<&mut fight::Health>,
             Option<&Talk>,
             Option<&mut buildings::Layered>,
-            Option<&Called>,
+            (
+                Option<&Called>,
+                Has<crate::riding::OwnHorse>,
+                Option<&crate::followers::Follower>,
+            ),
         ),
-        (Without<Dies>, Without<hero::Body>),
+        (Without<Dies>, Without<hero::Body>, Without<ObjectName>),
     >,
     (mut queues, real, sounds, mut lines, mut states, mut morphed, mut attacks, mut pending): (
         Query<&mut ScriptQueue>,
@@ -51,22 +56,30 @@ pub(crate) fn script_records(
         ResMut<ScriptAttacks>,
         ResMut<crate::creature_casts::PendingCasts>,
     ),
-    (dying, mut particles, traders, objects, indexed, giving, buried): (
+    (mut dying, mut particles, traders, objects, indexed, giving): (
         Query<
             (
                 Entity,
-                &ScriptName,
+                Option<&ScriptName>,
                 &Transform,
-                Option<&crowd::InTheWay>,
-                Option<&Talk>,
-                Option<&Corpse>,
-                Option<&Stashed>,
+                Option<&mut OnDeath>,
+                Option<&mut ai::Mind>,
+                Option<&mut crowd::InTheWay>,
+                Option<&mut Stashed>,
+                Option<&mut Corpse>,
+                (Option<&Talk>, Option<&Called>),
             ),
-            With<Dies>,
+            (With<Dies>, Without<hero::Body>, Without<ObjectName>),
         >,
         Particles,
         Query<&Trades>,
-        Query<(Entity, &ObjectName)>,
+        Query<(
+            Entity,
+            &ObjectName,
+            Option<&Transform>,
+            Option<&Object>,
+            Option<&crate::buildings::Layered>,
+        )>,
         Query<(Entity, &PlacementIndex), Without<Dies>>,
         (
             Res<fight::Experience>,
@@ -75,7 +88,6 @@ pub(crate) fn script_records(
             Option<ResMut<crate::pickup::Pack>>,
             MessageWriter<crate::pickup::Taken>,
         ),
-        Query<(Entity, &Stashed), With<Dies>>,
     ),
 ) {
     let (experience, difficulty, items, mut pack, mut taken) = giving;
@@ -99,7 +111,7 @@ pub(crate) fn script_records(
     // living's do (`0x59A840`, #2477): Anducar's of `QIS_OnEnter56`, whose `PlayAnim` lifts him.
     let dead: Vec<(Entity, String)> = dying
         .iter()
-        .map(|(entity, named, ..)| (entity, named.0.clone()))
+        .filter_map(|(entity, named, ..)| Some((entity, named?.0.clone())))
         .collect();
     let dead_of = |name: &str| {
         dead.iter()
@@ -108,12 +120,33 @@ pub(crate) fn script_records(
             .collect::<Vec<_>>()
     };
     // The `CreateObj`s that wait their turns in the queues of the creatures they name, under the
-    // anim mode, which the moves below queue (#1826): the others made at once.
+    // anim mode, which the moves below queue (#1826): living and dead creatures alike (`0x486CB2`),
+    // the others made at once.
     let present: HashSet<&str> = creatures
         .iter()
         .filter_map(|(_, named, ..)| named.map(|named| named.0.as_str()))
+        .chain(dead.iter().map(|(_, name)| name.as_str()))
         .collect();
     let deferred = deferred_objects(&records, |name| present.contains(name));
+    // Under anim mode, `scripts` defers `0x79` sparks on any `CreateObj` with a second `_01`:
+    // emit them now when that creature is absent and the object is created immediately.
+    {
+        let mut anim = false;
+        for (index, record) in records.iter().enumerate() {
+            match record.kind {
+                SET_ANIM_MODE | SET_CINEMA_MODE => anim = true,
+                SET_PLAY_MODE => anim = false,
+                _ => {}
+            }
+            if anim
+                && !deferred.contains(&index)
+                && maker(record).is_some()
+                && let Some((at, numbers)) = made_partikel(record, &npcs.places)
+            {
+                partikel_turn((&at, None, &numbers), &mut particles);
+            }
+        }
+    }
     let all = (!deferred.is_empty()).then(|| records.clone());
     if !deferred.is_empty() {
         let mut index = 0;
@@ -134,6 +167,19 @@ pub(crate) fn script_records(
         let (x, y) = crate::paths::cell_of(at.x, at.z);
         (x, y, floor)
     };
+    let object_at = |name: &str| {
+        objects
+            .iter()
+            .find(|(_, named, ..)| named.0 == name)
+            .and_then(|(_, _, at, object, layered)| {
+                let pos = at
+                    .map(|at| at.translation)
+                    .or_else(|| object.map(|object| object.at))?;
+                let level = object.and_then(|object| object.level);
+                let layer = layered.map(|layered| layered.layer);
+                Some((pos, level, layer))
+            })
+    };
     locate(&mut records, |name| match name {
         None => heroes.iter().next().map(|at| {
             let (hero, level) = bodies
@@ -143,14 +189,15 @@ pub(crate) fn script_records(
                     (hero, body.level())
                 });
             let ((x, y), floor) = crate::paths::about_hero(
-                (hero, at.translation, level),
+                (passes.of(hero), at.translation, level),
                 (&heights, crowd.as_deref()),
                 true,
             );
             (x, y, floor)
         }),
         // A dying creature still stands where it fell, as its death's function runs while its
-        // object lives on (#1295): quest 204's guard lays its book there.
+        // object lives on (#1295): quest 204's guard lays its book there; non-creature objects
+        // (`ObjectName`) resolve too (`0x474222`, `0x474295`).
         Some(name) => creatures
             .iter()
             .find(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
@@ -160,13 +207,29 @@ pub(crate) fn script_records(
             .or_else(|| {
                 dying
                     .iter()
-                    .find(|(_, named, ..)| named.0 == name)
-                    .map(|(_, _, at, way, ..)| {
-                        cell_at(at.translation, way.map_or(0, |way| floor_of(way.level)))
+                    .find(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
+                    .map(|(_, _, at, _, _, way, stashed, ..)| {
+                        let level = way
+                            .and_then(|way| way.level)
+                            .or_else(|| stashed.and_then(|stashed| stashed.way.level));
+                        cell_at(at.translation, floor_of(level))
                     })
+            })
+            .or_else(|| {
+                object_at(name).map(|(pos, level, layer)| {
+                    cell_at(pos, layer.unwrap_or_else(|| floor_of(level)))
+                })
             }),
     });
-    let (born, equipped, into_pack) = match npcs.add(&records, |at| streamer.area(at)) {
+    let living: HashMap<String, Option<u32>> = creatures
+        .iter()
+        .filter_map(|(_, named, _, _, mind, ..)| {
+            Some((named?.0.clone(), mind.as_ref().and_then(|m| m.group)))
+        })
+        .collect();
+    let mut gone: HashSet<Entity> = HashSet::new();
+    let (born, equipped, into_pack) = match npcs.add_with(&records, |at| streamer.area(at), &living)
+    {
         Ok(added) => {
             if added.placed > 0 {
                 bevy::log::info!(
@@ -179,6 +242,32 @@ pub(crate) fn script_records(
             for (name, open) in &added.triggers {
                 bevy::log::info!("npcs: the scripts make the trigger {name}, open {open}");
                 open_trigger(&mut npcs, &mut heights, name, *open);
+            }
+            // Existing living creatures teleported by a duplicate-name `CreateNPC` (`0x4830E4`).
+            for (name, (x, y), layer) in &added.teleported {
+                let floor = usize::try_from(*layer).ok().filter(|&f| f > 0);
+                let level = floor.and_then(|floor| {
+                    let cell = (i32::try_from(*x).ok()?, i32::try_from(*y).ok()?);
+                    let building = heights.building_on_floor(cell, floor)?;
+                    heights.floor_level(building, floor)
+                });
+                let mut at = iso::ground(*x as f32 + 0.5, *y as f32 + 0.5);
+                if let Some(h) = heights.standing(at.x, at.z, level) {
+                    at.y = h;
+                }
+                for (entity, _, _, mut transform, _, way, _, _, layered, _) in creatures
+                    .iter_mut()
+                    .filter(|(_, named, ..)| named.is_some_and(|named| &named.0 == name))
+                {
+                    transform.translation = at;
+                    if let Some(mut way) = way {
+                        way.level = level;
+                    }
+                    if let Some(mut layered) = layered {
+                        *layered = buildings::Layered::at(&heights, at.x, at.z, level);
+                    }
+                    commands.entity(entity).remove::<Walk>().insert(JustPlaced);
+                }
             }
             (added.born, added.equipped, added.into_pack)
         }
@@ -242,23 +331,42 @@ pub(crate) fn script_records(
             .map(|&(item, _)| item)
             .collect();
         let arming = npcs.makers.arming(&after, creature);
+        let stripped = after.is_empty()
+            || worn
+                .iter()
+                .any(|item| !arming.worn.iter().any(|&(kept, _)| kept == *item));
         for (entity, _) in indexed.iter().filter(|(_, at)| at.0 == index) {
             bevy::log::info!("npcs: the scripts equip {entity} with {after:?}");
-            commands
-                .entity(entity)
-                .insert(Rearms::equipping(&arming, &worn));
+            if stripped {
+                let rearm = (!after.is_empty()).then(|| Rearms::equipping(&arming, &[]));
+                commands.queue(move |world: &mut bevy::prelude::World| {
+                    strip(world, entity);
+                    if let Some(rearm) = rearm
+                        && let Ok(mut target) = world.get_entity_mut(entity)
+                    {
+                        target.insert(rearm);
+                    }
+                });
+            } else {
+                commands
+                    .entity(entity)
+                    .insert(Rearms::equipping(&arming, &worn));
+            }
         }
     }
     reicon(&npcs.dialogues, &mut npcs.icons, icons);
-    let values = npcs.revalue(&records);
+    let values = npcs.revalue(&records, &born);
     if !values.is_empty() {
         commands.queue(move |world: &mut bevy::prelude::World| set_values(world, &values));
     }
-    for (name, state) in npcs.restate(&records) {
+    for (name, state) in npcs.restate(&records, &born) {
         // A dead creature takes its dialogue too, which holds its body to be spoken to (the dying
         // action's hold, `0x53ECA0`; #2444): Wilbur's of quest 45, given by his death's function.
         if state.talk.is_some() {
-            for (entity, .., talk, _, _) in dying.iter().filter(|(_, named, ..)| named.0 == name) {
+            for (entity, .., (talk, _)) in dying
+                .iter()
+                .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
+            {
                 let talk = state.talk_of(talk.map(|talk| talk.0.clone()));
                 talk_to(&mut commands, entity, talk);
                 bevy::log::info!("npcs: the scripts set {name}'s dialogue as it lies dead");
@@ -267,7 +375,10 @@ pub(crate) fn script_records(
         // A dead creature's body let go (`0x80`, `0x46224D`–`0x4622B6`, #3445): its hold cleared,
         // its talk taken away and its stamp put back, so that it vanishes a second later.
         if state.releases {
-            for (entity, ..) in dying.iter().filter(|(_, named, ..)| named.0 == name) {
+            for (entity, ..) in dying
+                .iter()
+                .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
+            {
                 talk_to(&mut commands, entity, None);
                 commands.entity(entity).insert(crate::bodies::Released);
                 bevy::log::info!("npcs: the scripts let {name}'s body go");
@@ -278,7 +389,7 @@ pub(crate) fn script_records(
         if let Some(seconds) = state.butterflies {
             let named: Vec<Entity> = dying
                 .iter()
-                .filter(|(_, named, ..)| named.0 == name)
+                .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
                 .map(|(entity, ..)| entity)
                 .chain(
                     creatures
@@ -296,15 +407,17 @@ pub(crate) fn script_records(
         if state.vision {
             for (entity, corpse) in dying
                 .iter()
-                .filter(|(_, named, ..)| named.0 == name)
+                .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
                 .filter_map(|(entity, .., corpse, _)| Some((entity, corpse?)))
             {
                 envision(commands.entity(entity), corpse.creature);
             }
         }
-        for (entity, _, on_death, mut transform, mut mind, way, _, talk, ..) in creatures
-            .iter_mut()
-            .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
+        let mut follower_sides: Vec<(Entity, bool)> = Vec::new();
+        for (entity, _, on_death, mut transform, mut mind, way, _, talk, _, (_, own_horse, _)) in
+            creatures
+                .iter_mut()
+                .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
         {
             if let Some(hire) = state.hire {
                 commands
@@ -348,15 +461,6 @@ pub(crate) fn script_records(
                     fight_as_vision(world, entity);
                 });
             }
-            // Its body let go before its death (`0x80`, #3445): no hold of the flags word, no
-            // talk, its body then going at its time after its death.
-            if state.releases {
-                if let Some(mind) = mind.as_mut() {
-                    mind.flags &= !opensacred_rules::undead::LIES_ON;
-                    mind.dialogue = false;
-                }
-                talk_to(&mut commands, entity, None);
-            }
             match on_death {
                 Some(mut on_death) => state.restate(&mut on_death.0),
                 None if state.deaths.is_empty() => {}
@@ -370,6 +474,10 @@ pub(crate) fn script_records(
                 transform.rotation = hero::facing(heading(degrees));
             }
             if let Some(mut mind) = mind {
+                if let Some((hx, hy, _)) = state.home {
+                    let home = iso::ground(hx as f32 + 0.5, hy as f32 + 0.5);
+                    mind.home = minds::Spot::new(home.x, home.z);
+                }
                 if state.group.is_some() {
                     mind.group = state.group;
                     commands.trigger(crate::groups::Joins(entity));
@@ -377,7 +485,9 @@ pub(crate) fn script_records(
                 if state.stocked {
                     mind.dialogue = false;
                 }
-                if let Some(trader) = &state.stock {
+                if let Some(trader) = &state.stock
+                    && !own_horse
+                {
                     commands.entity(entity).insert(crate::stables::Stabled {
                         trader: trader.clone(),
                     });
@@ -388,15 +498,48 @@ pub(crate) fn script_records(
                 let trades = traders.get(entity).map_or(0, |trades| trades.0);
                 let (flags, stated, untrades) = state.flags_of(mind.flags, trades);
                 mind.flags = flags;
-                // A word of the bit 0 written wakes it (`0x461DE6`, #3149).
+                // Its body let go before its death (`0x80`, #3445): applied after `flags_of` so
+                // `0x45 + 0x80` leaves `LIES_ON` and dialogue clear.
+                if state.releases {
+                    mind.flags &= !opensacred_rules::undead::LIES_ON;
+                    mind.dialogue = false;
+                }
+                // A word of the bit 0 written wakes it (`0x461DE6`, `sdk_WAKE` `0x59F5AC`–
+                // `0x59F5CF`, #3149).
                 if stated & 0x1 != 0 {
+                    mind.wake();
                     commands.entity(entity).insert(crate::ai::Woken);
                 }
-                if untrades {
+                let new_trades = (if untrades { 0 } else { trades }) | state.trades;
+                if new_trades != 0 && (state.trades != 0 || untrades) {
+                    commands.entity(entity).insert(Trades(new_trades));
+                } else if untrades {
                     commands.entity(entity).remove::<Trades>();
+                }
+                if state.trades != 0 || untrades {
+                    mind.trader = new_trades != 0;
+                }
+                if state.stamped && !state.stocked {
+                    mind.dialogue = true;
                 }
                 if let Some(mut way) = way {
                     way.stands.hostile = ways::stops_the_hero(mind.flags);
+                }
+                // `0x85` sets side 2 before `0x08`/`0x0E` (`0x46176A`; docs/re/netscript.md,
+                // "`SetNPCState`"), so a same-record `0x0E` can turn it peaceful again.
+                if stated & crate::followers::RAISED != 0 {
+                    mind.side = RAISED_SIDE;
+                }
+                // Its spell (`0x67`, `0x461F23`–`0x461F83`).
+                match state.spell {
+                    Some(Given::Unmarked) => {
+                        mind.unmark();
+                        mind.spell = 0;
+                    }
+                    Some(Given::Spell(spell)) => {
+                        mind.spell = spell;
+                    }
+                    None => {}
                 }
                 // Its side by the record's hostility, as its placement's (`0x461540`, #1841); a
                 // side changed flashes, its figure taken as it was.
@@ -408,14 +551,42 @@ pub(crate) fn script_records(
                         });
                     }
                     mind.side = side;
+                    follower_sides.push((entity, hostile));
                 }
+            }
+            if state.releases {
+                talk_to(&mut commands, entity, None);
+            }
+            // Post-state stat recomputation (`0x5796A0` at `0x462BA3`; `state.level > 0` already
+            // runs `state_level` -> `relevel` -> `refit`).
+            if state.level == 0 {
+                commands.queue(move |world: &mut bevy::prelude::World| {
+                    levels::refit_entity(world, entity);
+                });
             }
             bevy::log::info!("npcs: the scripts set {name}'s state");
         }
+        // Followers' side updates (`0x461BCC`–`0x461CD5`): `0x08` always sets side `2`, `0x0E`
+        // sets `7` when `(flags & 0x4000) != 0 || side == 7` else `3`, with no recursion or flash.
+        for (leader, hostile) in follower_sides {
+            for (_, _, _, _, mind, _, _, _, _, (_, _, follower)) in &mut creatures {
+                if let (Some(follower), Some(mut mind)) = (follower, mind)
+                    && follower.master == leader
+                {
+                    mind.side = if hostile {
+                        2
+                    } else if mind.flags & 0x4000 != 0 || mind.side == 7 {
+                        7
+                    } else {
+                        3
+                    };
+                }
+            }
+        }
     }
-    // The creatures and the objects that this run's changes have removed already: a name or a
-    // group removed again finds nothing more, as the original's second `DelNPC` does (#4030).
-    let mut gone: HashSet<Entity> = HashSet::new();
+    // The creatures and the objects that this run's changes have removed already (`gone` above):
+    // a name or a group removed again finds nothing more, as the original's second `DelNPC` does
+    // (#4030).
     for change in npcs.regroup(&records, &born) {
         // A `DelNPC` takes an item of its name out of the hero's slots too (`0x497F80`, #3147).
         if let Regrouped::Removed { name, .. } = &change {
@@ -424,7 +595,8 @@ pub(crate) fn script_records(
                 crate::pickup::take_named(world, &name);
             });
         }
-        for (entity, named, on_death, transform, mind, way, health, _, _, called) in &mut creatures
+        for (entity, named, on_death, transform, mind, way, health, _, _, (called, _, _)) in
+            &mut creatures
         {
             let member = match &change {
                 Regrouped::Group(state) => {
@@ -449,9 +621,10 @@ pub(crate) fn script_records(
                     let mut functions = on_death.as_ref().map(|d| d.0.clone()).unwrap_or_default();
                     state.apply_to(&mut mind, way.map(|way| way.into_inner()), &mut functions);
                     talk_to(&mut commands, entity, state.talk.clone());
-                    // Its key where it bears no name of its own, and its rising again
-                    // (`0x49F0F7`, `0x6B`; #3148).
+                    // Its key where it bears no name of its own (skipping type 7, whose
+                    // `items.pak +0x20` is 6), and its rising again (`0x49F0F7`, `0x6B`; #3148).
                     if let Some(key) = state.key
+                        && mind.creature != 7
                         && named.is_none()
                         && called.is_none()
                     {
@@ -510,17 +683,77 @@ pub(crate) fn script_records(
                 }
             }
         }
-        // A member dead already rises in the soul's sparks of its figure too, its body kept
-        // (`0x49ED51`, #3148): its group its mind's, kept aside as it died.
+        // Dead members in the world take `SetGroupState` outside `0x51` like living ones
+        // (`0x49E760`), and under `0x51` rise in the soul's sparks while keeping their bodies
+        // (`0x49ED51`, #3148).
         if let Regrouped::Group(state) = &change
-            && state.removes
             && state.group.is_some()
         {
-            for (dead, stashed) in &buried {
-                if stashed.mind.group == state.group && gone.insert(dead) {
+            for (entity, named, _, on_death, mind, way, stashed, corpse, (_, called)) in &mut dying
+            {
+                let (mind, way) = match (mind, stashed) {
+                    (Some(mind), _) => (mind.into_inner(), way.map(bevy::prelude::Mut::into_inner)),
+                    (None, Some(stashed)) => {
+                        let stashed = stashed.into_inner();
+                        (&mut stashed.mind, Some(&mut stashed.way))
+                    }
+                    (None, None) => continue,
+                };
+                if mind.group != state.group || gone.contains(&entity) {
+                    continue;
+                }
+                if state.removes {
+                    if gone.insert(entity) {
+                        commands.queue(move |world: &mut bevy::prelude::World| {
+                            crate::group_looks::vanish(world, entity);
+                        });
+                    }
+                    continue;
+                }
+                if let Some(colour) = state
+                    .hostile
+                    .and_then(|hostile| minds::grouped_flash(mind.side, mind.creature, hostile))
+                {
                     commands.queue(move |world: &mut bevy::prelude::World| {
-                        crate::group_looks::vanish(world, dead);
+                        crate::group_looks::flash(world, entity, colour);
                     });
+                }
+                let mut functions = on_death.as_ref().map(|d| d.0.clone()).unwrap_or_default();
+                state.apply_to(mind, way, &mut functions);
+                if let Some(mut corpse) = corpse {
+                    corpse.dialogue = mind.dialogue;
+                    corpse.hostile = mind.hostile();
+                    corpse.flags = mind.flags;
+                }
+                talk_to(&mut commands, entity, state.talk.clone());
+                if let Some(key) = state.key
+                    && mind.creature != 7
+                    && named.is_none()
+                    && called.is_none()
+                {
+                    commands.entity(entity).insert(Called(key));
+                }
+                match state.rises {
+                    Some(true) => {
+                        commands.entity(entity).insert(RisesAgain);
+                    }
+                    Some(false) => {
+                        commands.entity(entity).remove::<RisesAgain>();
+                    }
+                    None => {}
+                }
+                if state.level > 0 {
+                    let tag = state.level;
+                    commands.queue(move |world: &mut bevy::prelude::World| {
+                        state_level(world, entity, tag);
+                    });
+                }
+                match on_death {
+                    Some(mut on_death) => on_death.0 = functions,
+                    None if functions.is_empty() => {}
+                    None => {
+                        commands.entity(entity).insert(OnDeath(functions));
+                    }
                 }
             }
         }
@@ -531,8 +764,31 @@ pub(crate) fn script_records(
                 state.group.map_or(0, |group| group & !SCRIPT_GROUP)
             ),
             Regrouped::Removed { name, bursts } => {
+                // Dead creatures of the name in the world too (`0x497F80`, `0x49809C`).
+                for (entity, _, transform, _, _, way, stashed, corpse, _) in dying
+                    .iter()
+                    .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == *name))
+                {
+                    if !gone.insert(entity) {
+                        continue;
+                    }
+                    if bursts {
+                        let at = transform.translation;
+                        let creature = corpse
+                            .map(|corpse| corpse.creature)
+                            .or_else(|| stashed.map(|stashed| stashed.mind.creature))
+                            .unwrap_or(0);
+                        let level = way
+                            .and_then(|way| way.level)
+                            .or_else(|| stashed.and_then(|stashed| stashed.way.level));
+                        commands.queue(move |world: &mut bevy::prelude::World| {
+                            crate::undead::burst_living(world, at, creature, level);
+                        });
+                    }
+                    commands.entity(entity).despawn();
+                }
                 // The objects of the name too (`0x497F80`, #2758).
-                for (object, _) in objects.iter().filter(|(_, named)| named.0 == *name) {
+                for (object, ..) in objects.iter().filter(|(_, named, ..)| named.0 == *name) {
                     if gone.insert(object) {
                         commands.entity(object).despawn();
                     }
@@ -544,24 +800,51 @@ pub(crate) fn script_records(
             }
         }
     }
+    // A `Morph` throws any rider off a ridden horse at once, anim mode on or off (`0x4A15A0`;
+    // docs/re/netscript.md, "`Morph`").
+    for record in &records {
+        if record.kind != MORPH {
+            continue;
+        }
+        let Body::Operands(ops) = &record.body else {
+            continue;
+        };
+        if ops.iter().any(|o| o.tag == QUEUED_MORPH) {
+            continue;
+        }
+        let (Some(name), Some(_)) = (name_of(ops).filter(|name| name != HERO), morphed_type(ops))
+        else {
+            continue;
+        };
+        for (entity, ..) in creatures
+            .iter()
+            .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
+        {
+            commands.queue(move |world: &mut bevy::prelude::World| {
+                dismount_ridden(world, entity);
+            });
+        }
+    }
     morphed.0.extend(morphs(&records));
     attacks.0.extend(script_attacks(&records));
     // The steps queued in this run, for the creatures without a queue yet.
     let mut queued: HashMap<Entity, Vec<Queued>> = HashMap::new();
     for moved in npcs.moves(all.as_deref().unwrap_or(&records), real.elapsed_secs_f64()) {
-        let (whither, (walks, strolls)) = match moved.act {
+        let (whither, (walks, strolls, turn)) = match moved.act {
             Act::Go {
                 whither,
                 walks,
                 strolls,
-            } => (whither, (walks, strolls)),
-            // The hero stopped where its queue is empty (#1280).
+                heading: turn,
+            } => (whither, (walks, strolls, turn)),
+            // The hero stopped where its queue is empty (#1280, `0x47740E`, `0x54E6D0`).
             Act::Halt => {
                 if let Ok((entity, mut body)) = bodies.single_mut()
                     && queues.get(entity).is_err()
                     && !queued.contains_key(&entity)
                 {
                     body.halt();
+                    commands.entity(entity).remove::<crate::attack::Attack>();
                     bevy::log::info!("npcs: the scripts' cinema mode stops the hero");
                 }
                 continue;
@@ -570,8 +853,8 @@ pub(crate) fn script_records(
                 if !moved.queued {
                     // Outside the mode, the event `0x108`, which the creature's receive takes
                     // for the type 700 alone, Shaddar, dead or alive: the clip and its loops
-                    // (`0x52E8AB`, #3252); a dead one is lifted to play it, as a queued clip
-                    // lifts it.
+                    // (`0x52E8AB`, #3252); a dead one plays it while staying dead (`Dies` kept,
+                    // body end stopped so it holds the clip without re-entering combat).
                     for (entity, ..) in creatures.iter().filter(|(_, named, _, _, mind, ..)| {
                         named.is_some_and(|named| named.0 == moved.name)
                             && mind
@@ -583,28 +866,38 @@ pub(crate) fn script_records(
                             .remove::<Walk>()
                             .insert(ScriptClip::played(slot, loops));
                     }
-                    for (entity, stashed) in
-                        dying.iter().filter_map(|(entity, named, .., stashed)| {
-                            let stashed = stashed?;
-                            (named.0 == moved.name
-                                && clip_outside_the_mode(stashed.mind.thinks.creature))
-                            .then_some((entity, stashed))
-                        })
+                    for (entity, ..) in
+                        dying
+                            .iter()
+                            .filter(|(_, named, _, _, mind, _, stashed, corpse, _)| {
+                                named.is_some_and(|named| named.0 == moved.name)
+                                    && corpse
+                                        .map(|corpse| corpse.creature)
+                                        .or_else(|| mind.map(|mind| mind.thinks.creature))
+                                        .or_else(|| {
+                                            stashed.map(|stashed| stashed.mind.thinks.creature)
+                                        })
+                                        .is_some_and(clip_outside_the_mode)
+                            })
                     {
-                        lift(&mut commands, entity, stashed);
-                        commands
-                            .entity(entity)
+                        let mut dead = commands.entity(entity);
+                        crate::bodies::stands_again(&mut dead);
+                        dead.remove::<Walk>()
                             .insert(ScriptClip::played(slot, loops));
                     }
                     bevy::log::info!("npcs: the scripts play the slot {slot} of {}", moved.name);
                     continue;
                 }
-                let mut bearers: Vec<Entity> = creatures
-                    .iter()
-                    .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == moved.name))
-                    .map(|(entity, ..)| entity)
-                    .collect();
-                bearers.extend(dead_of(&moved.name));
+                let bearers: Vec<Entity> = if moved.name == HERO {
+                    bodies.iter().map(|(entity, _)| entity).collect()
+                } else {
+                    creatures
+                        .iter()
+                        .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == moved.name))
+                        .map(|(entity, ..)| entity)
+                        .chain(dead_of(&moved.name))
+                        .collect()
+                };
                 for entity in bearers {
                     let step = Queued::Clip { slot };
                     match queues.get_mut(entity) {
@@ -619,13 +912,16 @@ pub(crate) fn script_records(
                 );
                 continue;
             }
-            // The carry of the slot 255 waits its turn in the queue of each creature of the name
-            // (#3959).
+            // The carry of the slot 255 waits its turn in the queue of each creature of the name,
+            // living or dead (`0x4A2550`, `0x59A840`, #3959).
             Act::Carry { other } => {
-                for (entity, ..) in creatures
+                let bearers: Vec<Entity> = creatures
                     .iter()
                     .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == moved.name))
-                {
+                    .map(|(entity, ..)| entity)
+                    .chain(dead_of(&moved.name))
+                    .collect();
+                for entity in bearers {
                     let step = Queued::Carry {
                         other: other.clone(),
                     };
@@ -754,6 +1050,21 @@ pub(crate) fn script_records(
                                 at.translation,
                                 way.and_then(|way| way.level),
                             )
+                        })
+                        .or_else(|| {
+                            dying
+                                .iter()
+                                .find(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
+                                .map(|(_, _, at, _, _, way, stashed, ..)| {
+                                    let level = way
+                                        .and_then(|way| way.level)
+                                        .or_else(|| stashed.and_then(|stashed| stashed.way.level));
+                                    crate::script_attacks::Phase::to(at.translation, level)
+                                })
+                        })
+                        .or_else(|| {
+                            object_at(&name)
+                                .map(|(pos, level, _)| crate::script_attacks::Phase::to(pos, level))
                         }),
                 };
                 let Some(phase) = to else {
@@ -784,6 +1095,17 @@ pub(crate) fn script_records(
                         moved.name,
                         if moved.queued { " in its turn" } else { "" }
                     );
+                } else if let Some(entity) = dead_of(&moved.name).first().copied() {
+                    if moved.queued {
+                        let step = Queued::Phase {
+                            phase,
+                            begun: false,
+                        };
+                        match queues.get_mut(entity) {
+                            Ok(mut queue) => queue.0.push_back(step),
+                            Err(_) => queued.entry(entity).or_default().push(step),
+                        }
+                    }
                 } else if let Some((x, y, layer)) = cell {
                     // One away from the world goes there all the same, which its sector places
                     // as it comes in, as a `Teleport` puts it (#2448, #2470): the Underworld's
@@ -791,7 +1113,7 @@ pub(crate) fn script_records(
                     // negative numbers is the cell `|c| − 1`, on the ground (`0x522742`).
                     let unsigned = |c: i32| if c < 0 { -c - 1 } else { c };
                     let layer = if x < 0 || y < 0 { 0 } else { layer };
-                    if npcs.put_away(&moved.name, (unsigned(x), unsigned(y)), layer) {
+                    if npcs.put_away(&moved.name, (unsigned(x), unsigned(y)), layer, None) {
                         bevy::log::info!(
                             "npcs: the scripts teleport {} to {},{}, away from the world",
                             moved.name,
@@ -833,16 +1155,35 @@ pub(crate) fn script_records(
                         let height = heights.standing(centre.x, centre.y, None).unwrap_or(0.0);
                         Some((Entity::PLACEHOLDER, Vec3::new(centre.x, height, centre.y)))
                     }
-                    CastAt::Place(Whither::Creature(None)) => hero(),
-                    CastAt::Place(Whither::Creature(Some(name))) => named(name),
+                    CastAt::Place(Whither::Creature(None)) => {
+                        hero().map(|(_, point)| (Entity::PLACEHOLDER, point))
+                    }
+                    CastAt::Place(Whither::Creature(Some(name))) => named(name)
+                        .map(|(_, point)| (Entity::PLACEHOLDER, point))
+                        .or_else(|| {
+                            dying
+                                .iter()
+                                .find(|(_, named, ..)| named.is_some_and(|named| named.0 == *name))
+                                .map(|(_, _, at, ..)| (Entity::PLACEHOLDER, at.translation))
+                        })
+                        .or_else(|| object_at(name).map(|(pos, ..)| (Entity::PLACEHOLDER, pos))),
                 };
                 let Some((target, point)) = target else {
                     continue;
                 };
                 let cast = crate::creature_casts::ScriptCast::new(spell, target, point);
-                // A caster that the run makes comes in a later frame: its cast waits for it.
+                // A caster that the run makes comes in a later frame: its cast waits for it;
+                // under anim mode a dead creature queues the step too (`0x5375C0`, `0x59A840`).
                 let Some((caster, _)) = named(&moved.name) else {
-                    if !moved.queued {
+                    if moved.queued {
+                        if let Some(caster) = dead_of(&moved.name).first().copied() {
+                            let step = Queued::Cast { cast, begun: false };
+                            match queues.get_mut(caster) {
+                                Ok(mut queue) => queue.0.push_back(step),
+                                Err(_) => queued.entry(caster).or_default().push(step),
+                            }
+                        }
+                    } else {
                         pending.wait(moved.name.clone(), cast);
                     }
                     continue;
@@ -898,22 +1239,46 @@ pub(crate) fn script_records(
                     .map(|(entity, ..)| entity)
                     .or_else(|| dead_of(&moved.name).first().copied())
                 {
+                    let sparks = made_partikel(&record, &npcs.places);
                     let step = Queued::Make(record);
                     match queues.get_mut(entity) {
-                        Ok(mut queue) => queue.0.push_back(step),
-                        Err(_) => queued.entry(entity).or_default().push(step),
+                        Ok(mut queue) => {
+                            queue.0.push_back(step);
+                            if let Some((at, numbers)) = sparks {
+                                queue.0.push_back(Queued::Partikel {
+                                    at,
+                                    caster: None,
+                                    numbers,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            let steps = queued.entry(entity).or_default();
+                            steps.push(step);
+                            if let Some((at, numbers)) = sparks {
+                                steps.push(Queued::Partikel {
+                                    at,
+                                    caster: None,
+                                    numbers,
+                                });
+                            }
+                        }
                     }
                     bevy::log::info!("npcs: the scripts make an object at {}'s turn", moved.name);
                 }
                 continue;
             }
             act @ (Act::Other(_) | Act::Call(_) | Act::Wait(..)) => {
-                let bearers: Vec<Entity> = creatures
-                    .iter()
-                    .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == moved.name))
-                    .map(|(entity, ..)| entity)
-                    .chain(dead_of(&moved.name))
-                    .collect();
+                let bearers: Vec<Entity> = if moved.name == HERO {
+                    bodies.iter().map(|(entity, _)| entity).collect()
+                } else {
+                    creatures
+                        .iter()
+                        .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == moved.name))
+                        .map(|(entity, ..)| entity)
+                        .chain(dead_of(&moved.name))
+                        .collect()
+                };
                 for entity in bearers {
                     let step = match &act {
                         Act::Call(function) => Queued::Call(function.clone()),
@@ -946,9 +1311,19 @@ pub(crate) fn script_records(
             Whither::Creature(Some(name)) => creatures
                 .iter()
                 .find(|(_, named, ..)| named.is_some_and(|named| &named.0 == name))
-                .map(|(_, _, _, at, _, way, ..)| {
-                    (at.translation, way.and_then(|way| way.level), 1)
-                }),
+                .map(|(_, _, _, at, _, way, ..)| (at.translation, way.and_then(|way| way.level), 1))
+                .or_else(|| {
+                    dying
+                        .iter()
+                        .find(|(_, named, ..)| named.is_some_and(|named| &named.0 == name))
+                        .map(|(_, _, at, _, _, way, stashed, ..)| {
+                            let level = way
+                                .and_then(|way| way.level)
+                                .or_else(|| stashed.and_then(|stashed| stashed.way.level));
+                            (at.translation, level, 1)
+                        })
+                })
+                .or_else(|| object_at(name).map(|(pos, level, _)| (pos, level, 1))),
         };
         let Some((to, level, layer)) = spot else {
             continue;
@@ -965,15 +1340,20 @@ pub(crate) fn script_records(
                     Queued::Walk {
                         to,
                         onto: (layer > 0).then_some(level),
-                        orders: u8::from(strolls),
+                        orders: 0,
                         noted: heroes.iter().next().map_or(to, |at| at.translation),
+                        strolls,
                     }
                 } else {
                     let arrival = match &whither {
                         Whither::Cell(_) => hero::Arrival::On(u8::try_from(layer).ok()),
                         Whither::Creature(_) => hero::Arrival::Nearest,
                     };
-                    Queued::Land { to, arrival }
+                    Queued::Land {
+                        to,
+                        arrival,
+                        heading: turn,
+                    }
                 };
                 match queues.get_mut(entity) {
                     Ok(mut queue) => queue.0.push_back(step),
@@ -1000,18 +1380,23 @@ pub(crate) fn script_records(
         {
             in_world = true;
             // Under the anim mode, a step of its queue, in its turn (#1220): a walk to a cell
-            // of no floor onto the creature's own level (`0x49E210`), a teleport's floor 0 the
-            // ground.
+            // of no floor onto the creature's own level (`0x49E210`; docs/decisions/netscript.md,
+            // "Queue's walk onto the level it sets out on"), a teleport's floor 0 the ground.
             if moved.queued {
                 let step = if walks {
                     Queued::Walk {
                         to,
                         onto: (layer > 0).then_some(level),
-                        orders: u8::from(strolls),
+                        orders: 0,
                         noted: transform.translation,
+                        strolls,
                     }
                 } else {
-                    Queued::Put { to, level }
+                    Queued::Put {
+                        to,
+                        level,
+                        heading: turn,
+                    }
                 };
                 match queues.get_mut(entity) {
                     Ok(mut queue) => queue.0.push_back(step),
@@ -1026,20 +1411,27 @@ pub(crate) fn script_records(
                 continue;
             }
             if walks {
-                // At its walk speed, as the start's `NPC_Goto`s walk theirs (#132); to a cell of
-                // the floor 0 onto its own level as the record runs (`0x49E210`, #2481).
-                let speed = mind.as_ref().map_or(0.0, |mind| mind.speed);
+                // Runs by default and walks only with tag `0x66` (`strolls`, `0x49E210`), to a
+                // cell of the floor 0 onto its own level as the record runs (#2481).
                 let from = way.as_ref().and_then(|way| way.level);
                 let onto = if layer > 0 { level } else { from };
-                commands
-                    .entity(entity)
-                    .insert(Walk::to(to, from, speed).onto(onto).idle());
+                let walk = if strolls {
+                    Walk::to(to, from, mind.as_ref().map_or(0.0, |mind| mind.speed))
+                } else {
+                    Walk::run(to, from, mind.as_ref().map_or(0.0, |mind| mind.run))
+                };
+                commands.entity(entity).insert(walk.onto(onto).idle());
             } else {
+                // Lands directly on the cell (docs/decisions/netscript.md, "Creatures' script
+                // teleports land on their cell").
                 let mut at = to;
                 if let Some(y) = heights.standing(at.x, at.z, level) {
                     at.y = y;
                 }
                 transform.translation = at;
+                if let Some(degrees) = turn {
+                    transform.rotation = hero::facing(heading(f32::from(degrees)));
+                }
                 if let Some(mut way) = way {
                     way.level = level;
                 }
@@ -1050,10 +1442,40 @@ pub(crate) fn script_records(
                 commands.entity(entity).remove::<Walk>().insert(JustPlaced);
             }
         }
+        // Under anim mode a dead creature queues `NPC_Goto` and `Teleport` too (`0x5375C0`,
+        // `0x59A840`).
+        if moved.queued {
+            for (entity, _, transform, ..) in dying
+                .iter()
+                .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == moved.name))
+            {
+                in_world = true;
+                let step = if walks {
+                    Queued::Walk {
+                        to,
+                        onto: (layer > 0).then_some(level),
+                        orders: 0,
+                        noted: transform.translation,
+                        strolls,
+                    }
+                } else {
+                    Queued::Put {
+                        to,
+                        level,
+                        heading: turn,
+                    }
+                };
+                match queues.get_mut(entity) {
+                    Ok(mut queue) => queue.0.push_back(step),
+                    Err(_) => queued.entry(entity).or_default().push(step),
+                }
+            }
+        }
         // A teleport of one away from the world puts it there all the same, which its sector
         // places as it comes in (#2448): Prince Valor into Tyr-Fasul's fortress, quest 54.
-        let away =
-            !in_world && !walks && npcs.put_away(&moved.name, paths::cell_of(to.x, to.z), layer);
+        let away = !in_world
+            && !walks
+            && npcs.put_away(&moved.name, paths::cell_of(to.x, to.z), layer, turn);
         bevy::log::info!(
             "npcs: the scripts {} {} to {:?}{}{}",
             if walks { "send" } else { "put" },
@@ -1074,6 +1496,10 @@ pub(crate) fn script_records(
 /// with its sector, and the next object made under that name takes it
 /// (docs/decisions/netscript.md, "Object states kept for a gone object's name"). A state of
 /// the tag `0x3C` signals the FX objects of the name (`0x48B8C4`; `forge_elements`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system takes its resources, queries and message writers as arguments"
+)]
 pub(super) fn script_states(
     mut commands: Commands,
     states: Option<ResMut<crate::scripts::ObjStates>>,
@@ -1081,6 +1507,14 @@ pub(super) fn script_states(
     mut npcs: ResMut<Npcs>,
     mut heights: ResMut<Heights>,
     doors: Query<(Entity, &Door)>,
+    containers: Query<(Entity, &crate::containers::Container)>,
+    mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+    speed: Option<Res<hero::GameSpeed>>,
+    (mut sounds, settings, mut dice): (
+        MessageWriter<sfx::Play>,
+        Option<Res<crate::settings::Settings>>,
+        bevy::prelude::Local<Option<crate::spawning::Rng>>,
+    ),
 ) {
     let Some(mut states) = states else {
         return;
@@ -1092,17 +1526,35 @@ pub(super) fn script_states(
         if state.barred.is_none() && state.open.is_none() {
             continue;
         }
-        // A `SetTriggerState` names the trigger itself (#2450), a `SetObjState` its object.
+        // A `SetTriggerState` names a registered trigger (`+0x765C`, `0x4968A0`, #2450), a
+        // `SetObjState` its object.
         let trigger = if state.trigger {
-            Some(state.name.clone())
+            npcs.registered
+                .contains(&state.name)
+                .then(|| state.name.clone())
         } else {
             npcs.named.get(&state.name).cloned()
         };
         let Some(trigger) = trigger else {
-            bevy::log::debug!(
-                "npcs: SetObjState of {}, which names no object with a trigger",
-                state.name
-            );
+            if !state.trigger {
+                // Keep the first pending state for an object not yet registered (`0x48AE90`,
+                // `this+0x7520`; docs/decisions/netscript.md, "Object states kept for a gone
+                // object's name").
+                npcs.pending_obj_states
+                    .entry(state.name.clone())
+                    .or_insert((state.barred, state.open));
+                bevy::log::debug!(
+                    "npcs: kept pending SetObjState of {} (barred {:?}, open {:?})",
+                    state.name,
+                    state.barred,
+                    state.open
+                );
+            } else {
+                bevy::log::debug!(
+                    "npcs: SetTriggerState of {}, which names no trigger",
+                    state.name
+                );
+            }
             continue;
         };
         bevy::log::info!(
@@ -1131,6 +1583,33 @@ pub(super) fn script_states(
             }
         }
         if !turned {
+            // Scripted `SetObjState` / `SetTriggerState` on a container plays its open or close
+            // clip and `0x695800` sound (`0x48AE90`, `0x48B278`, `0x4968A0`).
+            let quiet = crate::settings::low_sound(settings.as_deref());
+            let play_speed = speed.as_deref().map_or(1.0, |speed| speed.0);
+            let rng = dice.get_or_insert_with(|| crate::seed::dice(0x6958));
+            for (entity, container) in &containers {
+                if container.trigger() != Some(trigger.as_str()) {
+                    continue;
+                }
+                if let Some((clip, player)) = container.clip(open)
+                    && let Ok((mut player, mut transitions)) = players.get_mut(player)
+                {
+                    transitions
+                        .play(&mut player, clip, Duration::ZERO)
+                        .set_speed(play_speed);
+                }
+                if !quiet
+                    && let Some(sound) =
+                        crate::containers::sound(container.kind(), open, rng.below(2) == 0)
+                {
+                    sounds.write(sfx::Play {
+                        sound,
+                        at: Some(entity),
+                        rate: (0.45, sfx::Roll::Tenths),
+                    });
+                }
+            }
             open_trigger(&mut npcs, &mut heights, &trigger, open);
         }
     }

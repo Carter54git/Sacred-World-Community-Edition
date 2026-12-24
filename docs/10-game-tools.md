@@ -3,13 +3,13 @@
 ## Summary
 
 * **Why:** before this work everything the game could be told was a command line option, read before Bevy started; the hero's class was fixed for the process, and a change meant a restart.
-  The tools let the maintainer test the game as a game, and let Claude Code drive a running game by itself.
+  The tools let the maintainer test the game as a game, and let agent sessions drive a running game by themselves.
 * **Settings:** `settings.toml` in the user's directory; borderless full screen by default, F11 for a window, both kept.
 * **Menu:** a main menu and the choice of the hero, the original's since #1118 and #1119, which need the game to start and end inside one process: states, and a loading in the background.
   Esc in the game, or the taskbar's Options button, pauses it under the original's Esc menu (#1410).
 * **On the screen:** the first HUD's portrait, health bar and gait went (#168), the original's bar and portrait in their place since #1087; F7 shows a debug overlay (the frame rate and times, the hero's place), F12 the log, which a file keeps too.
 * **Commands:** one set of commands, which the command line's scripts, the console on `~` and the remote protocol run alike; the command line's options become commands.
-* **Remote control:** Bevy's Remote Protocol (JSON-RPC over HTTP, loopback only, off by default) with the game's own methods: run a command, read the state, send the player's input, take a screenshot, read the log; a client in `tools/game/` and the project skill `game` for Claude Code, no MCP server.
+* **Remote control:** Bevy's Remote Protocol (JSON-RPC over HTTP, loopback only, off by default) with the game's own methods: run a command, read the state, send the player's input, take a screenshot, read the log; a client in `tools/game/` and the project skill `game` for agent sessions, no MCP server.
 * **Saves by hand:** a save is a ZIP of RON parts, which a player can edit and trim: the fields whose absence is plainly harmless read as nothing of them (§10, #4100).
 * **Work:** the issue #165 and its sub-issues #166–#181 and #189, in M2, then #196, #198 and #202; done 2026-10-19 and 2026-10-20.
 
@@ -18,7 +18,7 @@
 1. The maintainer starts the game as a player would: full screen, a menu, a hero to choose.
 2. The maintainer sees what the game is doing without a debugger: the frame rate and times, the hero's place, the log.
 3. What the command line can set now, the console can change while the game runs, without a restart.
-4. Claude Code starts the game, plays it as a player does (the menu, the clicks, the keys), reads its state and log, takes screenshots, and repeats a run from a script, without the maintainer.
+4. Agent sessions start the game, play it as a player does (the menu, the clicks, the keys), read its state and log, take screenshots, and repeat a run from a script, without the maintainer.
 
 None of this changes the game's rules or look; the first menu and HUD were stopgaps until the interface of M5, whose menus (#1118, #1119) and bar (#1087) took their place.
 
@@ -33,7 +33,7 @@ settings.toml ◄──► settings: the display mode, the window's size, the ov
 tracing ──► the log's ring ──► F12, the console, opensacred/logs, the log file
 ```
 
-Each part is a module of `opensacred-game` with its own plugin (CLAUDE.md, "Code conventions").
+Each part is a module of `opensacred-game` with its own plugin (AGENTS.md, "Code conventions").
 The commands are the one way in: the console, the scripts and the remote protocol add no behavior of their own.
 
 ## 3. Settings (#167)
@@ -54,7 +54,7 @@ The commands are the one way in: the console, the scripts and the remote protoco
 * No file means the defaults, and the file is written the first time a setting changes.
   A file that does not parse is reported and left alone, never overwritten; an unknown key is reported.
 * Writing changes only the keys it sets and keeps the user's comments (`toml_edit`).
-* The command line overrides the file for one run without writing it: `--settings FILE` (another file, for the tests and Claude Code's runs), `--windowed` or `--borderless`, `--width` and `--height`, and `--hidden`, a window that is never shown, for the runs driven from afar (#556).
+* The command line overrides the file for one run without writing it: `--settings FILE` (another file, for the tests and agent runs), `--windowed` or `--borderless`, `--width` and `--height`, and `--hidden`, a window that is never shown, for the runs driven from afar (#556).
 * `--mute` silences the run whatever the settings' sound says (#3412): every channel's track at no volume from the start, the movies' too, so that a game driven in the background is not heard; the game plays on as a player's does, its music chosen, its sounds started and its volumes kept, and a recording's sound track is silent.
 * `--screenshot`, `--record` and `--benchmark` run in a window of the given size, as now, so that their frames do not depend on the monitor.
 * The hidden window takes the size that `--width` and `--height` ask, larger than the monitor too, so that its frames, its screenshots and its recordings are of any size and shape, the interface and the visible area laid out by it as by any window (#5323).
@@ -67,6 +67,8 @@ The commands are the one way in: the console, the scripts and the remote protoco
   A run with `--remote`, `--exec`, `--script`, `--screenshot`, `--record` or `--benchmark` plays none by itself whatever `show` says, as a logo or the intro would stand in its way; `movies on|off` sets it for the run.
 * `[gameplay] autosave` (off by default, as the original writes its `AUTOSAVE`) lets the scripts' autosaves save the game as the main quests are done, each into a slot of its own, `saves/GAME01.sav` and on (#1989).
 * `[graphics] screen_quake` (on by default, as the installation's `SCREEN_QUAKE`) lets the screen quake and jolt, with the earthquake's sound; the options window has no control of it, as the original's has none (#1096).
+* `[graphics] gpu` (empty by default for automatic selection) names a preferred GPU adapter substring (`--gpu NAME` overrides it for one run, and `WGPU_ADAPTER_NAME` takes precedence over both).
+  On multi-GPU Windows systems automatic selection prefers the primary display GPU, and startup logs every enumerated adapter alongside the chosen one.
 * `[gameplay] violence` (off by default, as the installation's `VIOLENCE`) lets the creatures bleed as they die: the blood fountains of docs/re/effects.md (#1964) and the puddles under their bodies (#2516).
 * The options window (#2340, docs/re/menus.md) writes its fifteen keys at its OK, each the original's key of `Settings.cfg`, its default the GOG installation's: `[graphics] detail` (`DETAILLEVEL`, 0 low to 2 high, 2) and `fsaa_filter` (`FSAA_FILTER`, on); `[interface] map_alpha` (`MINIMAP_ALPHA`, the overview map's transparency, 0 to 254, 127), `explore_map` (`EXPLOREMAP`, on) and `follow_foe` (`AUTOTRACKENEMY`, on); `[sound] on` (`SOUND`, on), `quality` (`SOUNDQUALITY`, 0 to 2, 1), `effects`, `speech` and `music` (`SFXVOLUME`, `VOICEVOLUME`, `MUSICVOLUME`, 0 to 125, 64); `[gameplay] autosave`, `violence`, `pickup_animation` (`PICKUPANIM`, on) and `collect` (`PICKUPAUTO`: `"all"`, `"valuables"` or `"gold"`, `"all"`); `[network] speed` (`NETWORK_SPEEDSETTINGS`: `"fast"` or `"slow"`, `"fast"`).
   The volumes and the sound's switch act since #2341 (docs/re/sound.md, "The volumes"), the detail since #2342, and the map's transparency, the explored map, the pick-up's clip, the collect modes and the cursor that follows the foe since #2343 (docs/re/menus.md); the FSAA filter and the data flow change nothing (docs/decisions/interface.md).
@@ -137,11 +139,18 @@ The commands are the one way in: the console, the scripts and the remote protoco
 * **The fixed step** (#5320, `fixed_step`): `--fixed-step MS` advances the clocks, the real one and the game's, by MS every frame whatever the wall clock, so that one script with one `--seed` renders the same frames on one machine.
   A frame that ends with something made in the background not in yet holds the next, its clocks standing: a sector building or waiting to spawn, a model not drawn, an asset loading and two frames after its load, a render pipeline compiling, a game or the drops' tables loading.
   A hold that lasts 10 s by the wall clock is given up, the log naming what held it.
+  A held frame is the background's alone (#5778): of `Update` only the world's building runs (`fixed_step::Builds`, through Bevy's stepping), which takes in, or makes drawable, what the background made, so that what holds the steps, and for how many frames, changes nothing of the play; the script, sent input, screenshots and recordings wait for a step.
+  A system joins the building only if it changes nothing on a frame that brings it nothing, draws no dice that the play draws and reads no clock; a hold's test is true only while the building's systems alone can make it false.
+  The player's own keys and clicks in a held frame are lost to the play.
+  A line that the play waits on (a voice, an idle noise, a breath, a remark, a voice-over) ends by the game's clock under the flag, its sample's length over its rate after it began (`sounding`, #5784); the loops, the music and the footsteps still end by the audio thread's, which steers nothing of the play.
+  With `RUST_LOG=info,opensacred_game::fixed_step=debug` the log names each hold and the step it follows.
   The world takes the background's work in one order whichever thread ends first: the sectors built are taken together once the last ends, by their places, and the asset server hands over what loaded only while no load and no sector is under way.
   Every schedule of the world runs its systems one at a time, in one order: those that the schedules leave unordered would run in whichever order the threads take them, and two runs part ways (#5343).
   Three runs of one script, two of them side by side, gave the same 13 frames to the byte over 600 steps of a walk across a sector's border.
   The script's lines and waits, `--screenshot`'s frames and a recording's run on the steps alone, so `wait frames` counts steps; a recording has no sound under it, its frames' times no longer the mix's.
   Remote control's calls come when they come, so a repeatable run is a script's.
+  Its frames come as fast as the machine makes them, as a benchmark's do (`unpaced` in `main.rs`, #5769): without vsync, and without the focus too, which remote control opens the window without and Bevy otherwise paces at 60 Hz.
+  2,500 steps of a fight, hidden at 1,920 × 1,080, took 12.8 s by the wall clock unpaced, and 43 s at 60 Hz.
   `step N` runs a paused game's time for N steps, each rendered, and `wait steps N` waits for N frames on which the game's time ran.
 
 ## 6. Commands and scripts (#173)
@@ -157,7 +166,7 @@ The command line's options, the commands' among them: §1 there.
   `--screenshot`, `--record`, `--benchmark` and `--target` stay as shortcuts.
 * `--assets` and `--settings` stay the command line's alone.
 * The build that the releases ship is the feature `packaged` (#1495, #1494): on Windows it opens no console window (the Windows subsystem `windows`), and its `--assets` is `assets` in the user's data directory, `%LOCALAPPDATA%\OpenSacred\assets` (`$XDG_DATA_HOME/OpenSacred/assets` elsewhere), where the converter writes the player's assets, not `assets` in the working directory.
-  A native Linux build from source takes the same feature (README.md, "Playing on Linux"; #3854).
+  A native Linux build from source takes the same feature (docs/14 §4; #3854).
   The error it ends with, the command line's too (its usage, its help, its version), goes to `logs/opensacred-error.log` beside the log, as it may have no console to print it: Windows' never has one, and a Linux one started from a desktop's launcher shows none.
 * Its first start makes those assets (`first_start`, #1498): when they have no mark `converted.ron`, or the mark of another version (the game was updated), a window of its own runs the converter beside the game, `locate --json` and then `install --json` (docs/03 §1), and shows its stages, a bar that moves on within a stage by the run's pace (the development machine's before a fifth of the run is behind) and the time left; with no installation found, or one refused, a button opens a folder dialog for the player to pick it (`rfd`: the Windows shell's, modal; the desktop portal's on Linux, on a thread of its own so that the window keeps answering, #3854, #3876); a failure says what failed, Quit or Esc ends it and stops the converter.
   The assets made, the game starts again with the same arguments, as one process makes one window's event loop alone.
@@ -194,23 +203,52 @@ The command line's options, the commands' among them: §1 there.
 
 ## 8. Remote control (#175, #176)
 
-* `--remote [PORT]` turns on Bevy's Remote Protocol: JSON-RPC 2.0 over HTTP on `127.0.0.1:15702` by default, on the loopback only, off by default and never from the settings.
-  Under a Claude Code session, `--remote` without a port takes a port of the session's own, which the client finds (docs/03 §3.7, #1397).
+* `--remote [PORT]` turns on Bevy's Remote Protocol: JSON-RPC 2.0 over HTTP on `127.0.0.1`, off by default and never from the settings.
+  Without a port, `--remote` picks a free loopback port, records it with the game's pid and worktree root under `%LOCALAPPDATA%\OpenSacred\remote\`, and the client finds it for that worktree (docs/03 §3.7, #1397, #5873); an explicit port listens on that port directly.
   The build that the releases ship keeps the protocol, off unless `--remote` is on its command line: its feature `packaged` (§6) leaves `bevy_remote` in, and a Cargo feature of its own could leave it out of a player's build.
 * The game's own methods:
 
   | Method | What it does |
   |---|---|
-  | `opensacred/exec {line}` | runs a command (§6) and returns its output or its error |
+  | `opensacred/exec {line, format}` | runs a command (§6) and returns its output or its error: its lines, or with the format `json` its JSON |
   | `opensacred/state` | the overlay's values (§5) and whether the scene is ready |
   | `opensacred/input {…}` | a key, text typed, the cursor's move to a pixel, a mouse button or the wheel, sent into the window as if from the system, so that the menu, the clicks on the ground and the keys run through their own code |
   | `opensacred/screenshot {path}` | schedules a capture; the client waits for the file |
   | `opensacred/logs {after}` | the log's records numbered `after` and later |
   | `opensacred/events {after, kinds, limit}` | the number of the last event, and the events numbered `after` and later of the kinds named, all by default, at most `limit`, the oldest first |
 
+* `opensacred/exec` with the format `json` (#5743) answers a command's output as one JSON value, whose fields the command's help names (docs/12 §2), made from the structure its lines are made from, so that the two cannot part.
+  A command without a JSON output of its own answers its lines there, as an array of strings, so that no call fails for the format alone; a format other than `text` and `json` is refused.
+  `creatures`, `stats`, `arts`, `skills`, `combos`, `wear`, `cell-info`, `saves`, `doings` and `stashes` have their JSON (#5744 to #5746); `tools/game/compare.py`, `conformance.py` and `arts.py` read the game's side of `creatures` and `stats` from it.
 * `opensacred/events` reads the channel of the game's events (`events`, #5321): the last 10,000, each numbered from 1, at the game's time in seconds, of a kind and a name with its fields.
-  Its kinds: `fight` (`hit`, `strike`, `death`, `experience`, named as the original's driver's traces of its group `fight`, docs/03 §3.8), `quest` (`set-up`, `triggered`, `won`, `lost`, `finished`), `clip` (`begun`, `ended`) and `streaming` (`spawned`, `dropped`); each system's doc in `events` gives its fields.
-  Remote control takes `fight`, `quest` and `streaming` as it starts, `clip` on the command `events on clip` alone; a kind tells of what changes after it is turned on, and nothing of it runs while it is off.
+  Its kinds, and the names of their events; each system's doc in `events` gives its fields, `stage::missing` the stand's:
+  - `fight`: `hit`, `strike`, `death`, `experience`, named as the original's driver's traces of its group `fight` (docs/03 §3.8);
+  - `quest`: `set-up`, `triggered`, `won`, `lost`, `finished`; a new game that the kind saw begin tells those of its load too (#5761);
+  - `clip`: `begun`, with the type of the creature that plays it, none for the hero and the objects (#5760), `ended`, and the stand's `missing`, a clip that `stage TYPE --clip` or `stage hero` asked and the model has not (#5764, #5751);
+  - `streaming`: `spawned`, `dropped`;
+  - `command`: `ran`, `failed`;
+  - `art`: `made`; `effect`: `given`; `item`: `picked`, `worn`, `used` (#5758);
+  - `window`: `shown`, `hidden`, a window by its name in `ui` (#5759);
+  - `script`: `loaded`, the functions that the load ran, in one record, and `ran`, each function of the play by its name as it begins (#5759);
+  - `sound`: `played`, a sample by its file under the assets (`sound/samples/…`, `sound/music/…`), whichever channel plays it, each play noted as it is made (`events::Played`, #5820).
+  A `command` event is a line that a script or remote control's `exec` ran (`command::record`): `ran` with its `line` and its `output`, the command's JSON where it makes one, else its lines; or `failed` with its `line` and its `error`.
+  Remote control takes `fight`, `quest` and `streaming` as it starts, the others on the command `events on` alone; a kind tells of what changes after it is turned on, and nothing of it runs while it is off.
+* The command `coverage` (`coverage`, #5756) counts the content run: `coverage on` takes the channel's kinds `fight`, `streaming`, `art`, `effect`, `item`, `window`, `script`, `clip`, `quest` and `sound` and from then on reads its events, and `coverage` reports each category's ids run of all that the assets' tables name and the ids not run.
+  Its categories, and what each counts of what:
+  - `creatures`: the creature types killed, of `tables/creatures.ron`;
+  - `sectors`: the sectors spawned, of the world's index;
+  - `arts`: the arts and the spells made, of `tables/arts.ron`;
+  - `effects`: the effects given to the creatures, of the ids that the original's content gives (`opensacred_rules::fight::effects::GIVEN`, docs/re/arts.md, "Who gives each effect"; #5818);
+  - `kinds`: the items' kinds that the hero picked up, wore or used, of the categories of the items' table's equipment and upgrades (`coverage::ITEM_TYPES`, #5758);
+  - `slots`: the equipment's slots worn (#5758);
+  - `windows`: the windows shown, of `ui_tree::WINDOWS`, the windows that the interface names (#5759);
+  - `functions`: the scripts' functions run, of the tree played, but those the runner refuses (#5759);
+  - `clips`: the clips that each creature type began, `TYPE,CLIP`, of its model's, as `stage list TYPE` lists them, read at the first report (#5760);
+  - `quests`: the quests' stages reached, `QUEST,STAGE`, of the tree played: each quest whose file `quests/<n>.luau` holds its trigger set up, triggered and won, and lost where it has its `OnLose` (#5761);
+  - `sounds`: the sounds' files played, of the sound index's samples and music (`sound/sound.ron`) that the assets hold, the dead ones left out by `build` (#2649, #5820).
+
+  A content that cannot be reached is excluded with its reason in `crates/opensacred-game/coverage-exclusions.ron`, which the report counts apart, as `.cargo/mutants.toml` excludes a mutant.
+  `--coverage FILE` (`coverage::Kept`, #5757) keeps the counts across runs: the counting is on from the start, `coverage` reports the ids that FILE held with the run's, and the run's are merged into FILE as the game ends, a union by category, the categories this game does not know kept as they are.
 * The command `ui` (`ui_tree`, #5322) lists the interface's windows and controls shown, as the original's driver's `ui` lists the original's (docs/03 §3.8): each under the one it stands within, with what it draws and its rectangle in the original's screen's pixels, named as the original's control is where it has a name, so that the two lists compare line by line.
   The driver's list holds too the controls that a window of the original keeps apart from its children (the main menu's items, the inventory's tabs and its selected page alone, the equipment's slots; docs/re/window.md, "The interface's controls"), which the game's list holds under the original's names.
   `ui press WINDOW CONTROL` clicks the middle of a control through the same queue as `opensacred/input`, from a script too.
@@ -233,19 +271,38 @@ The command line's options, the commands' among them: §1 there.
   A reference is approved only by `--approve`, which makes the first frames of the runs under `--out` the scenes' references, the game not started; a run under a mark with no references compares nothing and says so, and the references of another mark are set aside, never compared.
   `report.html` under `--out` shows each frame beside its reference and, where `--original` holds `<scene>.png`, the original's frame of the scene, for the review alone: the original draws at 1,024 × 768 (docs/05 §1, "Resolution").
   The full matrix runs by hand; the store and the report are pictures of the converted assets and stay on the machine (docs/08 §3).
+* `tools/game/scenario.py` (#5474) reads scenarios: TOML files, or JSON for generators, of the game's script lines and of expectations, in the format its header gives.
+  A scenario's steps run as one script within the game, under the fixed step and one seed, so that a run repeats; the n-th `command` event of the run is the n-th line of the script, which a step's label names.
+  `run` starts the game hidden for each case, on a free port of remote control, with the case's seed, step, size and a settings' directory of its own, reads the events' channel until the script's last line, ends the game and checks the run.
+  A run's directory, `<out>/<case>`, holds its `manifest.json` (the commit and whether the tree was clean, the version, the assets' mark, the seeds, the GPU and its driver, the size, the times), the case, the script, the events, the game's log and its frames.
+  `--twice` runs each case again: its frames must agree to the byte and its events, the commands' own aside, to the field, which the fixed step promises.
+  A failed case prints the line that runs it again.
+  `check` reads a run's directory after the run (`scenario.json`, `events.jsonl`) and writes its `findings.json`, PASS, FAIL or NONE a check.
+  Its expectations bear on the channel's events, on the labelled steps' JSON, on the run's frames (one the same as or other than another by the share of `sizes.py`'s blocks that differ), and on another run's same measure within a tolerance: an absolute value, a share of the value expected, or the two sides' spread.
+  A frame that `matches = "reference"` is compared with its case's reference by the same blocks (#5770): a store of its own, `references/scenarios` in the game's data directory by default (`--store`), holds a frame a file under the run's assets' mark, the case, the size and the frame's name (`tools/game/references.py`).
+  Only `--approve` makes a run's frames its case's references, in place of its earlier ones; a frame with no reference under the run's mark is NONE, and one that differs is written beside it with its blocks that differ marked.
+  The run's `report.html` shows each such frame beside its reference; the store and the report stay on the machine (docs/08 §3).
+  `scenario.replay` plays a case's script live on a game that remote control drives without a script of its own, the original's driver, into a run's directory that `check` reads alike: the waits slept, the outputs and events made the game's by an adapter, each record stamped with the adapter's clock.
+  The scenarios written by hand live in `tools/game/scenarios/`, which the runner's tests read and compile; `strikes.toml` is `conformance.py strikes`, the original's side replayed (#5775).
+* `tools/game/clips.py` (#5750) checks every creature type's clips by their structure, with no frame: it lists the types (`stage list`), shows each clip of each type's listing on the stand and reads its poses (`stage poses --frames N`), a pose a time from the clip's start to its end.
+  Its rules: the clip plays on the stand; its animation's length is the listing's; a clip of a looping slot (standing, the fight stance, walking, running) ends in the pose it began with; an item held keeps one distance from the bone of the hand or the back that holds it.
+  A bone closes within twice its largest step between two poses in a row: most converted loops end about a step's motion from their start.
+  Where the original's `PAK/models*.pak` is available (`--game-dir`), a bone whose original GRN first and last keys jump at the wrap passes while our clip's wrap stays within tolerance of the original's own wrap.
+  A pose is set and applied within the command (Bevy's `animate_targets`), so that it needs no frame and no clock, and it places each node in the creature's model, its own placement left out.
+  A type whose model and items held are an earlier type's is checked as that one; a failure prints its type, its clip and its rule with the line that checks the type again.
 * Bevy's own methods (`rpc.discover`, `world.query`, `world.get_resources`, `world.mutate_resources`, …) see what is registered for reflection, which is none of the game's types yet.
 * `world.mutate_components` of `bevy_remote` 0.20 panics on an entity that is gone (`World::entity_mut`), so that a call on an object of a sector that has unloaded ended the game (#456, 2026-10-21).
   The game registers its own method under that name after Bevy's, which takes its place: it looks the entity up and answers `ENTITY_NOT_FOUND` (-23401) for one that is gone, as Bevy's other methods on an entity do, and hands the rest to Bevy's.
   Bevy fixed it in bevyengine/bevy#26438, which 0.20.1 does not carry; a test of `remote` fails once the Bevy in use does, and the game's method goes then (#4843).
-* The client, `tools/game/remote.py`, uses the standard library alone: `exec "zoom 1.5"`, `state`, `wait-state`, `wait-ready`, `key F11`, `type`, `click X Y`, `move`, `wheel`, `screenshot FILE`, `logs`, `wait-log PATTERN`, `events`, `wait-event KIND NAME [FIELD=VALUE…]`, `call METHOD`, `shell`, and `--port`; `state --json` gives the state as the method returns it.
-  `shell` (#550) reads lines until `:quit`, for driving a game by hand: a line is a command of the game, one starting with `:` a call of the client with the same arguments (`:state`, `:key Escape`, `:screenshot FILE`), and `:logs` goes on from the last record shown; `:follow on` prints the new records after each line.
-* Claude Code runs the game so that it neither covers the maintainer's screen nor touches the maintainer's settings: `--remote --hidden --mute --settings <scratch>/settings.toml --log-file <scratch>/game.log`, the window hidden (#556).
+* The client, `tools/game/remote.py`, uses the standard library alone: `exec "zoom 1.5"`, `state`, `wait-state`, `wait-ready`, `key F11`, `type`, `click X Y`, `move`, `wheel`, `screenshot FILE`, `logs`, `wait-log PATTERN`, `events`, `wait-event KIND NAME [FIELD=VALUE…]`, `call METHOD`, `shell`, and `--port`; `state --json` gives the state as the method returns it, `exec --json` the command's JSON.
+  `shell` (#550) reads lines until `:quit`, for driving a game by hand: a line is a command of the game, one starting with `:` a call of the client with the same arguments (`:state`, `:key Escape`, `:screenshot FILE`), and `:logs` goes on from the last record shown; `:follow on` prints the new records after each line, `:json on` the commands' JSON.
+* Agent sessions run the game so that it neither covers the maintainer's screen nor touches the maintainer's settings: `--remote --hidden --mute --settings <scratch>/settings.toml --log-file <scratch>/game.log`, the window hidden (#556).
 * Screenshots and logs taken this way are pictures of the converted assets: they stay local, but for the frames and recordings of a problem, which its issue or pull request carries as attachments (`gh … --attach`; docs/08 §3, #1222, #3654).
 * Done 2026-10-19 (#175), in a module `remote`, with the client `tools/game/remote.py` and the recipe in docs/03 §3.7.
   The input waits in a queue that sends each message in its frame before Bevy reads the input: a key's release `hold` frames after its press (1 by default, #1409), a click's press a frame after the cursor's move and its release `hold` frames later (2 by default), so that the game's systems see the key and the button held.
   The cursor the game steers by is now the one its input saw last (`hud::Pointer`), the system's moves and the protocol's alike, so that a click sent from afar moves the hero and the system's cursor stays where it is.
   Bevy's own methods see no type of the game for reflection yet: `opensacred/state` and the commands cover what the plan named.
-* Done 2026-10-19 (#176): the project skill `game` (`.claude/skills/game/SKILL.md`), which says when to take a script and when the remote protocol, how to start the game without covering the desktop or touching the maintainer's settings, what the client does, the commands and the keys, and the rules for screenshots; CLAUDE.md's commands name it.
+* Done 2026-10-19 (#176): the project skill `game` (`.agents/skills/game/SKILL.md`), which says when to take a script and when the remote protocol, how to start the game without covering the desktop or touching the maintainer's settings, what the client does, the commands and the keys, and the rules for screenshots; AGENTS.md's commands name it.
   No MCP server: the skill and `remote.py` need nothing installed, where the MCP server `bevy_brp_mcp` (0.23 for Bevy 0.20), whose tools are discoverable but generic, has to be installed and to follow Bevy's releases; it stays the option if the skill falls short.
 * `bevy_brp_extras` 0.23 has ready methods for screenshots and keys; the game's own methods are a few small systems that do not wait for its releases after Bevy's.
 

@@ -118,8 +118,8 @@ impl Dies {
 
 /// What a dead NPC was, which the Vampiress's awakening (1034) and a black magician's raising
 /// (#1856) raise: its type, its `Creature.pak` class, whether it had a dialogue, the level it lies
-/// on, whether it was hostile to the hero, and its flags word, whose `0x2000` holds it lying
-/// (`opensacred_rules::undead::LIES_ON`, `bodies`).
+/// on, whether it was hostile to the hero, its flags word, whose `0x2000` holds it lying
+/// (`opensacred_rules::undead::LIES_ON`, `bodies`), and its script's spell (`+0x2B6`, 0 for none).
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Corpse {
     pub creature: u32,
@@ -128,6 +128,8 @@ pub struct Corpse {
     pub level: Level,
     pub hostile: bool,
     pub flags: u32,
+    #[serde(default)]
+    pub spell: u8,
 }
 
 /// A creature whose `+0x2B7` bit 8 a script's `0x6B` above 0 set ([`RISES`]): a follower of the
@@ -263,6 +265,7 @@ pub(crate) fn die(
                 level: way.level,
                 hostile: mind.hostile(),
                 flags: mind.flags,
+                spell: mind.spell,
             });
             // Beside a soulcatcher's object 869 on its level, as its death is stamped
             // (`0x53E889`–`0x53E8F0`, #3387): every time counted from its death comes sooner.

@@ -20,13 +20,13 @@
 //! product of their colour where they lie behind that place
 //! ([`Veiled`](crate::blended::Veiled), `VEILED`, #3889).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::asset::{RenderAssetUsages, embedded_asset};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget, ScalingMode};
 use bevy::core_pipeline::FullscreenShader;
-use bevy::core_pipeline::core_3d::main_transparent_pass_3d;
+use bevy::core_pipeline::core_3d::{main_opaque_pass_3d, main_transparent_pass_3d};
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::pbr::MeshPipelineKey;
@@ -40,7 +40,7 @@ use bevy::render::render_resource::{
     BlendFactor, BlendOperation, BlendState, CachedRenderPipelineId, ColorTargetState, ColorWrites,
     Extent3d, FragmentState, LoadOp, Operations, PipelineCache, RenderPassColorAttachment,
     RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, StoreOp, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, VertexState,
+    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureViewId, VertexState,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::texture::{CachedTexture, GpuImage, TextureCache};
@@ -48,6 +48,7 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
 
+use crate::fixed_step::LoadTracked as _;
 use crate::iso;
 
 /// The render layer of the veil, which [`VeilCamera`] alone draws.
@@ -199,13 +200,27 @@ fn follow(
             continue;
         };
         let scale = eye.scale.max(f32::EPSILON);
-        *projection = Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::Fixed {
-                width: eye.area.width() / scale,
-                height: eye.area.height() / scale,
-            },
-            ..eye.clone()
-        });
+        let width = eye.area.width() / scale;
+        let height = eye.area.height() / scale;
+        let same = matches!(
+            &*projection,
+            Projection::Orthographic(current)
+                if current.near == eye.near
+                    && current.far == eye.far
+                    && current.viewport_origin == eye.viewport_origin
+                    && matches!(
+                        current.scaling_mode,
+                        ScalingMode::Fixed { width: w, height: h } if w == width && h == height
+                    )
+                    && current.scale == eye.scale
+                    && current.area == eye.area
+        );
+        if !same {
+            *projection = Projection::Orthographic(OrthographicProjection {
+                scaling_mode: ScalingMode::Fixed { width, height },
+                ..eye.clone()
+            });
+        }
     }
 }
 
@@ -220,8 +235,11 @@ fn activate(
     if fades != *faded {
         debug!("veil: {}", if fades { "drawn" } else { "cleared" });
     }
+    let active = fades || *faded;
     for mut camera in &mut cameras {
-        camera.is_active = fades || *faded;
+        if camera.is_active != active {
+            camera.is_active = active;
+        }
     }
     *faded = fades;
 }
@@ -251,14 +269,15 @@ fn behind(
 const LAY_BACK: &str = "embedded://opensacred_game/veil_back.wesl";
 
 /// The pass that lays the frame's copy back ([`lay_back`]), in the render world: its bind
-/// group's layout, the kept frame's and the veil's, its stages, and its pipelines by the frame's
-/// format.
+/// group's layout, the kept frame's and the veil's, its stages, its pipelines by the frame's
+/// format, and its cached bind groups by `(frame_view, veil_view)` (#6113).
 #[derive(Resource)]
 struct LayBack {
     layout: BindGroupLayoutDescriptor,
     vertex: VertexState,
     shader: Handle<Shader>,
     pipelines: HashMap<TextureFormat, CachedRenderPipelineId>,
+    groups: HashMap<(TextureViewId, TextureViewId), BindGroup>,
 }
 
 /// Makes [`LayBack`].
@@ -276,8 +295,9 @@ fn init(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<Fullsc
     commands.insert_resource(LayBack {
         layout,
         vertex: fullscreen.to_vertex_state(),
-        shader: assets.load(LAY_BACK),
+        shader: assets.load_tracked(LAY_BACK),
         pipelines: HashMap::new(),
+        groups: HashMap::new(),
     });
 }
 
@@ -335,6 +355,7 @@ fn prepare(
     ),
     views: Query<(Entity, &ViewTarget, Has<Behind>)>,
 ) {
+    let mut used_groups = HashSet::new();
     for (view, target, behind) in &views {
         let format = target.main_texture_format();
         let pipeline = match lay.pipelines.get(&format) {
@@ -365,21 +386,31 @@ fn prepare(
                 view_formats: &[],
             },
         );
-        let group = device.create_bind_group(
-            "veil_back",
-            &pipelines.get_bind_group_layout(&lay.layout),
-            &BindGroupEntries::sequential((&frame.default_view, &veil.texture_view)),
-        );
+        let key = (frame.default_view.id(), veil.texture_view.id());
+        used_groups.insert(key);
+        let lay = &mut *lay;
+        let group = lay
+            .groups
+            .entry(key)
+            .or_insert_with(|| {
+                device.create_bind_group(
+                    "veil_back",
+                    &pipelines.get_bind_group_layout(&lay.layout),
+                    &BindGroupEntries::sequential((&frame.default_view, &veil.texture_view)),
+                )
+            })
+            .clone();
         commands.entity(view).insert(Kept {
             frame,
             pipeline,
             group,
         });
     }
+    lay.groups.retain(|key, _| used_groups.contains(key));
 }
 
 /// Copies the frame, as the world camera and its night's pass left it, into the [`Behind`] view's
-/// [`Kept`] texture before the view draws.
+/// [`Kept`] texture after any pre-main-pass writeback and before the view draws.
 fn keep(view: ViewQuery<(&ViewTarget, &Kept), With<Behind>>, mut ctx: RenderContext) {
     let (target, kept) = view.into_inner();
     let main = target.main_texture();
@@ -423,6 +454,22 @@ fn lay_back(
     pass.draw(0..3, 0..1);
 }
 
+/// Adds [`keep`] and [`lay_back`] to `Core3d` on `render_app`.
+fn add_core_3d(render_app: &mut SubApp) {
+    render_app.add_systems(
+        Core3d,
+        (
+            // Inside `MainPass`, after `msaa_writeback` (which runs `.before(MainPass)` and
+            // flips the view target), and before the view's own opaque and transparent draws.
+            keep.in_set(Core3dSystems::MainPass)
+                .before(main_opaque_pass_3d),
+            lay_back
+                .after(main_transparent_pass_3d)
+                .before(Core3dSystems::PostProcess),
+        ),
+    );
+}
+
 /// The veil over the effects.
 pub struct VeilPlugin;
 
@@ -443,16 +490,8 @@ impl Plugin for VeilPlugin {
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .add_systems(RenderStartup, init)
-                .add_systems(Render, prepare.in_set(RenderSystems::PrepareBindGroups))
-                .add_systems(
-                    Core3d,
-                    (
-                        keep.before(Core3dSystems::MainPass),
-                        lay_back
-                            .after(main_transparent_pass_3d)
-                            .before(Core3dSystems::PostProcess),
-                    ),
-                );
+                .add_systems(Render, prepare.in_set(RenderSystems::PrepareBindGroups));
+            add_core_3d(render_app);
         }
     }
 }
@@ -548,5 +587,139 @@ mod tests {
             image.data.as_ref().map(|data| data[..8].to_vec()),
             Some(vec![0x00, 0xF8, 0x00, 0xF8, 0x00, 0xF8, 0x00, 0x3C])
         );
+    }
+
+    #[test]
+    fn keep_runs_after_pre_main_pass_writeback_and_before_the_main_pass() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        use bevy::ecs::schedule::{NodeId, SystemKey};
+
+        fn writeback() {}
+
+        let mut render_app = SubApp::new();
+        render_app.init_schedule(Core3d);
+        render_app.add_systems(
+            Core3d,
+            (
+                writeback.before(Core3dSystems::MainPass),
+                (main_opaque_pass_3d, main_transparent_pass_3d)
+                    .chain()
+                    .in_set(Core3dSystems::MainPass),
+            ),
+        );
+        add_core_3d(&mut render_app);
+        render_app
+            .world_mut()
+            .schedule_scope(Core3d, |world, schedule| {
+                schedule.initialize(world).unwrap();
+                let find = |needle: &str| -> SystemKey {
+                    schedule
+                        .systems()
+                        .unwrap()
+                        .find_map(|(key, system)| {
+                            system.name().as_string().contains(needle).then_some(key)
+                        })
+                        .unwrap_or_else(|| panic!("no system matching {needle}"))
+                };
+                let graph = schedule.graph();
+                let members = |root: NodeId| -> Vec<SystemKey> {
+                    let mut out = Vec::new();
+                    let mut seen = HashSet::from([root]);
+                    let mut queue = VecDeque::from([root]);
+                    while let Some(node) = queue.pop_front() {
+                        match node {
+                            NodeId::System(key) => out.push(key),
+                            NodeId::Set(_) => {
+                                for child in graph.hierarchy().neighbors(node) {
+                                    if seen.insert(child) {
+                                        queue.push_back(child);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+                let mut edges: HashMap<SystemKey, Vec<SystemKey>> = HashMap::new();
+                for (from, to) in graph.dependency().all_edges() {
+                    let targets = members(to);
+                    for src in members(from) {
+                        edges.entry(src).or_default().extend(&targets);
+                    }
+                }
+                let reaches = |from: SystemKey, target: SystemKey| -> bool {
+                    let mut seen = HashSet::from([from]);
+                    let mut queue = VecDeque::from([from]);
+                    while let Some(node) = queue.pop_front() {
+                        if node == target {
+                            return true;
+                        }
+                        if let Some(nexts) = edges.get(&node) {
+                            for &next in nexts {
+                                if seen.insert(next) {
+                                    queue.push_back(next);
+                                }
+                            }
+                        }
+                    }
+                    false
+                };
+                let writeback_id = find("writeback");
+                let keep_id = find("veil::keep");
+                let opaque_id = find("main_opaque_pass_3d");
+                let transparent_id = find("main_transparent_pass_3d");
+                let lay_back_id = find("veil::lay_back");
+                assert!(reaches(writeback_id, keep_id));
+                assert!(reaches(keep_id, opaque_id));
+                assert!(reaches(transparent_id, lay_back_id));
+            });
+    }
+
+    #[test]
+    fn follow_does_not_dirty_projection_when_unchanged() {
+        let mut app = App::new();
+        app.add_systems(Update, follow);
+        let eye_proj = OrthographicProjection {
+            area: Rect::new(-100.0, -50.0, 100.0, 50.0),
+            scale: 2.0,
+            ..OrthographicProjection::default_3d()
+        };
+        let eye = app
+            .world_mut()
+            .spawn((Camera3d::default(), Projection::Orthographic(eye_proj)))
+            .id();
+        let veil = app
+            .world_mut()
+            .spawn((
+                VeilCamera,
+                ChildOf(eye),
+                Projection::Orthographic(OrthographicProjection::default_3d()),
+            ))
+            .id();
+
+        let changed_tick = |world: &mut World| {
+            let mut query = world.query::<Ref<Projection>>();
+            query.get(world, veil).unwrap().last_changed()
+        };
+
+        // First update syncs `ScalingMode::Fixed` and marks `Projection` changed.
+        let before_first = changed_tick(app.world_mut());
+        app.update();
+        let after_first = changed_tick(app.world_mut());
+        assert_ne!(after_first, before_first);
+        // Second update with identical eye projection leaves `Projection` untouched.
+        app.update();
+        let after_second = changed_tick(app.world_mut());
+        assert_eq!(after_second, after_first);
+        // Changing the eye's zoom marks `VeilCamera`'s `Projection` changed again.
+        if let Projection::Orthographic(ortho) =
+            &mut *app.world_mut().get_mut::<Projection>(eye).unwrap()
+        {
+            ortho.scale = 1.0;
+        }
+        app.update();
+        let after_zoom = changed_tick(app.world_mut());
+        assert_ne!(after_zoom, after_second);
     }
 }

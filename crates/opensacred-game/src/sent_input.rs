@@ -92,7 +92,12 @@ pub struct SentInputPlugin;
 impl Plugin for SentInputPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Pending>()
-            .add_systems(PreUpdate, send.before(InputSystems));
+            // A press sent into a held frame of the fixed step would be cleared before the
+            // play read it.
+            .add_systems(
+                PreUpdate,
+                send.before(InputSystems).run_if(crate::fixed_step::on_step),
+            );
     }
 }
 

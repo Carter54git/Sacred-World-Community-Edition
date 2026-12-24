@@ -9,7 +9,9 @@
 //! made (seen). The hero alone: the original runs it for the local player's creature.
 
 use bevy::prelude::*;
-use opensacred_rules::arts::{GLANCE, GLANCE_EVERY, glance_due, glance_reach};
+use opensacred_rules::arts::{
+    GLANCE, GLANCE_EVERY, glance_damages, glance_due, glance_reach, glance_target,
+};
 
 use crate::crowd::Nearest;
 use crate::effects::Effects;
@@ -103,20 +105,10 @@ fn strike(
             if !glance_due(count, seconds, !nearest.hostiles.is_empty()) {
                 continue;
             }
-            // The first within the reach, each later one in its place by one in three.
-            let mut target = None;
-            for &(creature, distance) in &hostile {
-                if distance < reach && (target.is_none() || dice.0.below(3) == 0) {
-                    target = Some(creature);
-                }
-            }
-            let Some(target) = target else {
+            let Some(target) = glance_target(&hostile, reach, &mut dice.0) else {
                 continue;
             };
-            let mut damages = [0.0; 4];
-            let kind = usize::try_from(dice.0.below(4)).unwrap_or(0);
-            let whole = u16::try_from(whole.clamp(0, 65_534)).unwrap_or(0);
-            damages[kind] = f32::from(whole);
+            let damages = glance_damages(whole, &mut dice.0);
             debug!("glance: {hero}'s glance strikes {target} for {damages:?}");
             burns.write(fight::Burn { target, damages });
         }

@@ -1,7 +1,7 @@
 # The combat arts
 
 Status: **confirmed** by code where it gives an address; the fields' meanings are **hypotheses** where marked.
-Implemented in `opensacred-convert` (`heroes`), `opensacred-data` (`heroes`, `tables`), `opensacred-formats` (`amh`, `amh/game_tests`, `arts`, `arts/game_tests`), `opensacred-game` (`arrows`, `arsenal`, `arts`, `attack`, `backbreaker`, `blast`, `bolt_hands`, `bolts`, `breath`, `burning_bones`, `burns`, `combos`, `combos_page`, `command`, `creature_arts`, `creature_casts`, `daemon`, `effects`, `fight`, `followers`, `forms`, `fx`, `glance`, `guns`, `hero`, `hero_held`, `hit_sparks`, `hurled`, `knock_down`, `knockouts`, `making`, `making/aiming`, `making/blade_strikes`, `making/boons`, `making/flights`, `making/guns`, `making/kicks`, `making/leaps`, `making/magic`, `making/order`, `making/strikes`, `making/styles`, `making/vampiress`, `master`, `npc_time`, `npcs/levels`, `npcs/tests/standing`, `riding`, `script_attacks`, `souls`, `spells`, `spells/acting`, `spells/auras`, `spells/blasts`, `spells/changelings`, `spells/disks`, `spells/shields`, `spells/thorns`, `spells/zones`, `spells_page`, `tooltip/art`, `undead`) and `opensacred-rules` (`arts`, `arts/attacke`, `arts/bolts`, `breath`, `casts`, `combos`, `exchange`, `fight`, `minds`, `particles/hits`, `spells`) (generated from the code's citations of this note).
+Implemented in `opensacred-convert` (`heroes`), `opensacred-data` (`heroes`, `tables`), `opensacred-formats` (`amh`, `amh/game_tests`, `arts`, `arts/game_tests`), `opensacred-game` (`ai`, `arrows`, `arsenal`, `arts`, `attack`, `backbreaker`, `blast`, `bolt_hands`, `bolts`, `breath`, `burning_bones`, `burns`, `combos`, `combos_page`, `command`, `creature_arts`, `creature_casts`, `creature_casts/auras`, `creature_casts/balls`, `creature_casts/flames`, `creature_casts/homing`, `creature_casts/lasers`, `daemon`, `demon_forms`, `effects`, `fight`, `followers`, `forms`, `fx`, `glance`, `guns`, `hero`, `hero_held`, `hit_sparks`, `hurled`, `knock_down`, `knockouts`, `making`, `making/aiming`, `making/blade_strikes`, `making/boons`, `making/choosing`, `making/flights`, `making/guns`, `making/kicks`, `making/leaps`, `making/magic`, `making/order`, `making/strikes`, `making/styles`, `making/vampiress`, `master`, `npc_time`, `npcs/levels`, `npcs/tests/standing`, `riding`, `script_attacks`, `souls`, `spells`, `spells/acting`, `spells/auras`, `spells/blasts`, `spells/changelings`, `spells/disks`, `spells/shields`, `spells/skulls`, `spells/thorns`, `spells/zones`, `spells_page`, `talk`, `tooltip`, `tooltip/art`, `undead`) and `opensacred-rules` (`arts`, `arts/attacke`, `arts/bolts`, `arts/choices`, `arts/clips`, `arts/daemon`, `arts/dark_elf`, `arts/dwarf`, `arts/gladiator`, `arts/vampiress`, `arts/wood_elf`, `breath`, `casts`, `combos`, `exchange`, `fight`, `fight/adder`, `fight/combat`, `fight/items`, `fight/rules`, `fight/strikes`, `minds`, `particles/hits`, `spells`, `spells/daemon`, `spells/dwarf`, `spells/mage`, `spells/skins`, `spells/wood_elf`) (generated from the code's citations of this note).
 
 ## Two tables
 
@@ -178,8 +178,10 @@ A talk that opens the combat master's window readies the arts of both kinds: aft
 The hero's AI state 10 (`0x529C60`) does it on the hero's own stats (`0x52A81D`–`0x52A863`) where the talked-to creature has no dialogue (`0x549920` at most 0) and its `+0x200` has the bit `0x4000` (`0x52A587`), the path of a talk with a combat master (docs/re/netscript.md, "The talk's start").
 **Seen**: the Vampiress's talk with the master of the type 317 reached `0x52A83F` and the two calls of `0x562470` on her stats, not `0x52B6BB`, and every art of hers had 0 s to run as his window showed (docs/re/evidence/arts.md, "The combat master's talk readies the arts").
 The talked-to creature's own talk (`0x52AB70`, its `+0x200` bit `0x4000` tested at `0x52B408`) does the same on its own stats, the master's (`0x52B694`–`0x52B6DF`, `0x52B6BB` among them; not reached in that talk).
-`0x562470` with −1000 s takes every entry of the kind to 0, its seconds held within 0 and its time, or, with a combo running, sets the combos' times by the cocktails' rule (below).
-The statue's power-up (the effect 33 of the value 0, its row in "The effects" below) makes the same three calls on its bearer within the adder (`0x58420B`, `0x584235`).
+The statue's power-up (`statue_ok`, `0x4A954A`: the effect 33 of the value 0, its row in "The effects" below) makes the same three calls on its bearer within the adder (`0x58420B`, `0x584235`).
+`0x562470(−1000, 1|2, 0)` from either the combat master's talk (`0x52A83F`, `0x52A863`) or a power-up statue (`0x58420B`, `0x584235`) takes every entry of that kind to 0, its seconds held within 0 and its time, only while neither a combo runs (`+0x2B4`) nor its mark holds (the stats' `+0x59`, creature `+0x401`).
+While `+0x2B4` or `+0x401` is non-zero, `0x562470` (`0x56247C`–`0x56249A`, `0x5625CF`–`0x5626D2`) skips the arts' loop, zeroes the running combo's `+0x22` while keeping its number in `+0x59`, and fills every combo to full by the cocktails' rule (`DriversComboCocktail`), leaving single arts' regeneration untouched (**confirmed** by code).
+`+0x401` is cleared only by a non-player art order (`0x5301AC`) or in the AI's state 0 with the action 0 (`0x542C91`–`0x542CA5`), so it still holds when a left click takes the hero straight from a combo or a walk into a combat master's talk (`0x53B2C5`) or a power-up statue's `Popup` (`0x53BA29`, `0x54CBB0`) (**confirmed** by code).
 
 - `0x562470(time, kind, group)` takes the kind as a table's number, 1 the spells and 2 the weapon arts; with a combo running (the creature's `+0x2B4`, the stats' `+0x59`) or the kind 3 it runs the combos' instead.
   The combos': each entry of the list at `+0x10E` (38 bytes) has its float at `+0x22`, the combo running's set to 0 first and its number kept at `+0x59`; a time of 0 or more is taken off it, held within 0 and its float at `+0x1A`; a negative time, which the yellow potions' event 10 gives (−40 times 25, 50 or 100, docs/re/inventory.md, §7), sets it to `c·f/d` held at `f`, `f` the float at `+0x1A`, `d` the difficulty's `PotionDiv` (1 to 5) and `c` the balance's `DriversComboCocktail` (120) from −1999 up, `ComboCocktail` (200) from −3999 and `JumboComboCocktail` (300) below; `+0x1A` is the combo's time and `+0x22` its time regenerated, counting up ("A hero's combos" below), so that a use takes its time off what every combo has regenerated and a cocktail fills it.
@@ -623,7 +625,7 @@ A step's order runs as an order of its art ("An art in a strike", "The order's d
   Which stop it was is a **hypothesis**: one of the moving action's (`0x4F4770` at `0x4F5E0B`, `0x4F72C3` or `0x4F731F`).
   The order's sub-state 2, after the art's end, gives the hero the AI's state 0 (`0x4FD5D4`), so that a step whose art ends without the runner ends the combo at the next update.
 - The executors' first runs that end without the runner write the AI's state 0, so that the idle handler ends the combo at the next update, before the executor runs again:
-  - the way test of an art of the launch type 1 and a distance above 0: the Gladiator's `0x502348` and `0x502372`–`0x5023AA`, the Seraphim's `0x5059EF`–`0x505A32`, the Dwarf's `0x51852B`–`0x51856C`, and `0x4FCC80` called so at `0x50DFE3`, `0x512AD1` and `0x51B38A`;
+  - the way test of an art of the launch type 1 and a distance above 0: the Gladiator's `0x502348` and `0x502372`–`0x5023AA`, the Seraphim's `0x5059EF`–`0x505A32`, the Dwarf's `0x51852B`–`0x51856C`, and `0x4FCC80` called so at `0x50DFE3`, `0x51317C` and `0x51B38A`;
   - the backbreaker on a creature of another class (`0x502D37`, its action left at 8);
   - the Seraphim's 1013, 1020 and 1054 with a bow or a crossbow (`0x5061F1`, "A refused art's later runs" below).
 - Others set the sub-state 2 at their first run with no runner, so that the next run ends the art and the order's sub-state 2 gives the AI's state 0:
@@ -704,8 +706,13 @@ A step's order runs as an order of its art ("An art in a strike", "The order's d
   **Seen** (the Vampiress by day): with a combo on the frame and the night art 1030 in its first step, the pointer resting on the symbol and on the step showed no tooltip, as their texts are for an empty frame and an empty step alone.
 - Its flow: the master's show selects the inventory's combos page (the event `0x32` (1, 2)); a combo dropped on the frame is copied to `+0x778`, its texture shown, the cursor emptied, its steps loaded (`0x6D2130`) and the spells page selected (`0x32` (1, 1)); a press on the frame with a symbol gives it back and clears the steps; a left press on a step takes its art onto the cursor and puts the cursor's spell or weapon art into it, a right press empties it.
 - The input (`0x6D26D0`) tests the button only on a step (`0x6D2A9A`): a press of either button on the symbol's frame (`0x6D284B`) takes a combo on the cursor (the kind 4, `0x6D2860`), and else, with a combo on the frame, gives it back onto the cursor in place of what the cursor held, letting that go (`0x655580` at `0x6D2A16`, an item so lost), and clears the steps (`0x6D20A0(4)` at `0x6D2A3E`).
-  A press of either button on the button, where a step holds an art and the cost is the gold or less (`0x6D2C42`–`0x6D2C93`), goes to the combo's making (`0x6D22A0`, below).
+  A left press on a step (`0x6D2A88`–`0x6D2BF0`) copies and clears the step's art first (`0x6D2AA3`–`0x6D2B2D`), puts the cursor's entry into the step only where its kind is 2 or 3 (`0x6D2B36`–`0x6D2BC0`), and then puts the step's old art onto the cursor (`0x655580` at `0x6D2BEB`).
+  So with an item (kind 1) or a combo (kind 4) on the cursor, a left press on an empty step leaves the cursor alone, while one on a filled step empties the step and replaces the cursor with that step's art, letting the old entry go so that an item held is lost.
+  A right press on a step (`0x6D2A9D`–`0x6D2BF9`) empties it (`0x6D20A0`) without touching the cursor.
+  A press of either button on the button, where a step holds an art and the cost is the gold or less (`0x6D2C42`–`0x6D2C93`), goes to the combo's making (`0x6D22A0`, below) and then posts `0x32` (1, 2) to select the inventory's combos page even where `0x6D22A0` refused (`0x6D2CA4`–`0x6D2D78`).
   **Seen**: a right press on the frame gave its combo back onto the cursor, and one with the combo on the cursor dropped it there; a right press on the button made the combo, 300 gold taken (docs/re/evidence/arts.md, "The master's frame and button under the right button").
+  **Seen**: with sword 1154 or combo `0x201` on the cursor, a left press on an empty step kept it, while one on a filled step emptied the step and put its art (1073 or 1028) onto the cursor, losing sword 1154 (docs/re/evidence/arts.md, "The master's steps and exchange pressed with another thing on the cursor").
+  **Seen**: pressing the button with sword 1154 on the cursor made nothing, kept 10,000 gold and sword 1154, and switched the inventory to its combos page (docs/re/evidence/arts.md, "The master's steps and exchange pressed with another thing on the cursor").
 - The button lights while a step holds an art and the cost is the gold or less (`0x6D26D0`); its press makes the combo (`0x6D22A0`) only with the cursor empty and the gold above the cost, strictly: it finds the combo (`0x581AE0`), sets it (`0x5813D0`), takes the gold (`0x57FD80`), clears the page and selects the combos page (**seen**: 5,000 gold to 3,200 for a cost of 1,800; the gold equal to the cost lit the button and made nothing; 3,201 to 1).
 - The cost (`0x6D23E0`): the steps that hold an art times the sum, over the steps changed by their art or their level (`0x6D1F80`), of 100 times their level (`0x4D2770`; `0x4D1D20` for a weapon art), with no test of the hero's skills, level or class.
   The event `0x2F` (1, a value not 0) makes the combo too (`0x6D274D`); its sender is not read.
@@ -728,9 +735,15 @@ The controls play no sound of their own; the spells page's click comes as the pa
 - No control of the page plays a sound of its own: its slots, arrows, result's slot and button are statics (`cUI_Static2`, `0x6D3C80`), and its input calls no sound (**seen**: four runes put into the slots and the arrows pressed four times, all silent; the tab's 7110 and 7112 above).
 - The price (`0xAD4B2C`'s word by the count of runes in the slots): 0 for none and one, the balance's `lotto2` (100), `lotto3` (500) and `lotto4` (2,000) for two to four; drawn, where it is not 0, as the text 1082 and the price under it, centred left of the button (**measured**: their letters from 229 and 248, about 346 along), `0xFFFFFF80`, or `0xFFFF0020` where the gold falls short.
 - The button lights (`0x6D4610`) where no rune is made, two runes or more wait and the gold pays the price; its press (`0x6D4520`) takes the price through the gold's handler (`0x57FD80`, its 7100 **seen**, also for 0 below two runes), and by the count makes a rune: two, one drawn of every class's list (`0x6D4400`: `rand()` times the list's length); three, one drawn of the hero's class's list; four, the one that the arrows chose; the slots' runes destroyed, the rune made (`sdk_OBJ_CREATE_NPOS`) waiting in the result's slot.
+  The button's branch (`0x6D5A6E`–`0x6D5AED`, and `0x6D4520`) tests neither the cursor (`0x655550`) nor the mouse button, so a press of either button with an art, a combo or an item on the cursor makes the rune and leaves the cursor holding what it held.
+  **Seen**: with weapon art 1022 on the cursor and four runes in the slots, a left press on the button took 2,000 gold, emptied the slots, made the chosen rune 5558 in the result's slot and kept 1022 on the cursor (docs/re/evidence/arts.md, "The master's steps and exchange pressed with another thing on the cursor").
 - The lists (`0x6D4160`): the types `0x14FF` to `0x1696` (5375 to 5782) in their order whose rune names an art (`0x43AF10`), every class's, or for a class those whose art is one of the class's weapon arts (`0x4D1B20`, the record's `+0x70`) or else of its spells (`0x4D24C0`, `+0x8C`), the type the list's argument; an empty list's pick gives 5767.
 - The arrows (`0x6D4250`): an index into the hero's class's list kept in a global (`0x17EA250`), which the right arrow raises and the left lowers, each round the list's ends; the preview of the rune chosen sits in the result's slot (**seen**: `doLottoSelect` from 5553 to 5554 and 5555 and back to 5554 in the game's log, the arrows' order).
+  The arrows' branches (`0x6D5AEF`–`0x6D5B5B`, and `0x6D4250`) test neither the cursor (`0x655550`) nor the mouse button, so a press of either button with an art, a combo or an item on the cursor turns the preview and leaves the cursor holding what it held.
+  **Seen**: with weapon art 1022 on the cursor, a left press on the right arrow stepped the preview from 5557 to 5558 and one on the left arrow back to 5557, each keeping 1022 on the cursor (docs/re/evidence/arts.md, "The master's steps and exchange pressed with another thing on the cursor").
 - A press on the result's slot with the cursor empty: the left button takes the rune made onto the cursor, the right puts it into the backpack (`0x5DABA0`, `0x5D9F00`; **seen**).
+  Its branch (`0x6D5863`–`0x6D587C`) tests the cursor first (`0x655550`) and does nothing for either button while the cursor holds anything (an item, an art or a combo).
+  **Seen**: with weapon art 1022 on the cursor, both a left press and a right press on the result's slot kept 1022 on the cursor and left the made rune 5558 in the slot, and dropping 1022 let a left press take it onto the cursor (docs/re/evidence/arts.md, "The master's steps and exchange pressed with another thing on the cursor").
 - As the window hides, the slots' runes and the rune made go back into the backpack (**seen**).
 - The hints, of the style `0x209`: an empty slot's 9974, the button's 9975 and the empty result's slot's 9976 (**seen**: each centred 256 along and 108 below its control's corner, kept within the screen); a slot's rune's and the result's tooltip are the item's of the flags `0x5F`, at the slot's corner and 92 along, 16 down.
 - **Seen**: two runes made the Dark Elf's rune of 1003 for 100, four the Gladiator's rune chosen for 2,000; the gold taken exactly.
@@ -761,10 +774,16 @@ No direct writer of `0x182EE3C` sets the bit `0x20`: the start's at `0x81602F`, 
   Its clip then plays on to its end, and the art ends a tick or two after it, as every art does (**seen** for 1058, "The art's end and the stance after it" below).
 
 - An executor sends a strike with the byte 15 as its kind and the factor `L·[+0x54] + [+0x50]`, `L` the level in play (`0x580A10`); `0x4EA3F0` makes it the hit's kind 1 with that factor, and a plain strike its kind with the factor 1, and halves the factor where the creature holds a weapon of kind 8, or an item in each hand, the one of `+0x1D4` not of the shields' category 13 (`0x427CD0`): 0.5 for a factor of 0 or below.
-- `Attacke`, the Gladiator's and the Seraphim's alike: each time its executor runs, while its target lives (`0x549080`) within the two creatures' reach and 45 (`0x5370B0` against `0x4DBC60`), it waits for the clip's next hit point and strikes then, the first strike starting the regeneration (`+0x18C` counts the strikes).
-  It keeps its target while it is alive within the reach and 45, its hostility not asked.
+- `Attacke`, in all eight executors: at every post-blend run (`+0x241` 0) while the ending flag (`+0x16C`) is clear, the case runs its target test before fetching the clip's next hit point (`0x4135D0`) or testing whether it is due (**confirmed** by code).
+  It looks up the target (`0x5FE000`), tests that it lives (`0x549080`) within the two creatures' reach and 45 (`0x5370B0` against `0x4DBC60`), and where it is lost searches for a replacement or ends (`0x4FF471`–`0x4FF5C8`, `0x503CFD`–`0x503E2D`, `0x506B6D`–`0x506CB9`, `0x50AFDA`–`0x50B114`, `0x50D084`–`0x50D1AD`, `0x50EA84`–`0x50EBB6`, `0x514B33`–`0x514CA8`, `0x519687`–`0x5197B5`).
+  While the target lives within the reach and 45, its hostility not asked, it waits for the next hit point and strikes then, the first strike starting the regeneration (`+0x18C` counts the strikes, so ending before the first hit point starts none).
   Its target lost (no longer alive, or beyond the reach and 45), it takes the first of the local hero's list of hostiles (`0xAD3CE0`, nearest first; "A combo's run" above) other than its target that is alive and hostile to the maker (`0x548F60`) within the reach and 45, writes it as its target (`0x4FF592`), and with none plays the standing slot and ends (`0x4FF7EB`) (**confirmed** by code).
-  With no target at all it ends at once (`0x4FF827`); the search is the Gladiator's `0x4FF471`–`0x4FF5A0` and the Seraphim's `0x503D57`–`0x503DEA`.
+  Every `Attacke` executor turns the maker directly toward that replacement target via `0x44DD90` as it writes `+0x154` (**confirmed** by code):
+  - Gladiator 1059 (`0x4FF57E`–`0x4FF5BE`), Seraphim 1071 (`0x503DEA`–`0x503E23`), Dark Elf 1067 (`0x506C72`–`0x506CAF`) and Wood Elf 1063 (`0x50B0CD`–`0x50B10A`);
+  - generic 1002 (`0x50D166`–`0x50D1A3`), Vampiress 1040 and 1075 (`0x50EB72`–`0x50EBAC`), Dwarf 1080 (`0x514C40`–`0x514C79`) and Daemon 1092 (`0x519771`–`0x5197AB`).
+  The Dwarf's 1080 additionally turns to its target, or to the order's point when the id names no object, at every hit point (`0x514D02`–`0x514D64`).
+  With no target object at all, the Gladiator's (`0x4FF827`) and the Daemon's (`0x5199E4`) end at once, the Dwarf's (`0x514B5C`–`0x514CA8`) goes on to its hit points, and the other five return without acting ("Which arts end at their act" below); the search is the Gladiator's `0x4FF471`–`0x4FF5A0` and the Seraphim's `0x503D57`–`0x503DEA`.
+  Once `+0x16C` is set (immediately on the run of the last strike, or on the first post-blend run of a clip with no hit point), every executor's sub-state 1 head branches out before the art switch (`0x4FF2E3`, `0x503B82`, `0x5069EA`, `0x50AE6C`, `0x50CF19`, `0x50E916`, `0x5149A3`, `0x5194FB`), so the target test never runs after the last strike (**confirmed** by code).
   A creature's `Attacke` searches the local hero's list too, which holds the creatures hostile to the hero, so that it takes another only among those hostile to it as well: never the hero nor his followers.
   The same test of the reach and 45 stands in the Wood Elf's 1063, the Vampiress's 1040 and 1075, the Dwarf's 1080 and the Daemon's 1092, and in `0x50CD10` for 1000 to 1002.
 - `Rundum`: its executor's first run starts the regeneration, the Gladiator's its first run below 0.7 of its clip left ("Four that start late"); each run from 0.3 of its clip (the Gladiator's) it takes a point of a bone of a weapon or a hand, twice (`0x44CA30`, `0x623AD0`), and finds the creature nearest it (`0x5FEAF0`'s, but itself), within 1,000 and the radius, `[+0x60] + [+0x64]·L` per cent of the reach both times; that creature, unless it is the one struck last (`+0x190`) or it may not be struck (`0x549000`), takes a strike and becomes the last, so that a creature is struck again after another.
@@ -1922,7 +1941,7 @@ Then 1085, 1086 and 1087 turn him again in their cases to the target else the po
   - **Seen**: with a pistol or a musket his clip was the slot 248; the gathering took the two goblins of the hero's list beside the target and left the third word 0; the shots 0 to 2 struck the target and those two in turn, and the shots 3 and 4 found no object and made the flash alone, each at the first world tick after its hit point but one (docs/re/evidence/arts.md, "The Dwarf's gun Rundum 1078 among four goblins").
   - Without a gun his `Rundum` does nothing while 0.6 of its clip or more is left: its case (`0x515515`), after the test of the gun, compares what is left of the clip over its length with the double 0.6 (`0x515536`, `0x890F48`) and at 0.6 or more ends the run there (`0x518425`); below it, it starts its regeneration once (`+0x18C`, `0x51554F` to `0x515578`) and from that run on strikes by his bones ("A `Rundum`'s run" above), so that his first strike comes at the first world tick after 0.4 of the clip has played (**confirmed** by code).
     With the slot 220 (`MGEG_1H`, 2.18 s, his clip for a weapon of a class other than 0, 2, 3, 13 and 14) at the rate 1.0 and `GameSpeed` 1.25 that is 0.70 s into the clip and the tick after it, which fits the strike seen at about 0.85 to 0.9 s after the order (**estimate**: the class of his starting hammer 7909, the order's own tick and the tick's phase not checked).
-  - His `Attacke` with a gun, by contrast, fires all its hit points at its one target, alive or not and at any distance, where without one it takes the next hostile within the reach and 45 (`0x514B62` to `0x514CA8`).
+  - His `Attacke` with a gun, by contrast, fires all its hit points at its one target, alive or not and at any distance, where `0x546F80(1)` of 13 or 14 bypasses the replacement search and standing-slot end (`0x514B8D`–`0x514BA7` jumping to `0x514CA8`), whereas without a gun it takes the next hostile within the reach and 45 (`0x514B62` to `0x514CA8`).
 - **1082 (`gui_moves_abschlag`, the launch type 5)**, once `left` is below 0.9: on himself the effect 47 for `[+0x50] + [+0x54]·L` seconds (39 + L) keyed by 1082, of the whole value `⌊28 + 2L⌋` and the value `[+0x60]`, 5 (below), and an object of type 1019 (`FX_KRIEGSRAUSCH`) at him with the art's factor and the effect `0x98`; then it ends.
   The executor (`0x51604A`) gives the effect 47 the whole value `⌊28 + 2L⌋`, the value 5 and the list word `[+0x68]·L + [+0x64]` (3L + 27); each strike that lands raises his frenzy (`+0x584`) by a third of its gap to the whole value (`0x56DC09`, the rise at `0x56DC31` to `0x56DC74`), the update lowers it by the value a second (×0.2 while he fights, `0x537E57`), and the attack speed's getter adds it, at most 220 (`0x584FFC`); the strike's resolution (`0x56E165`–`0x56E35E`) adds the word to the per cent `p` of the wounds, the bonus 867, with the sets 26 and 62 (docs/re/fight.md, "The rare effects"), and his damage becomes `⌊D·(1 + p/100·(1 − H/M)·TollwutFactor)⌋` (`TollwutFactor` 1.0) by his health `H` of its most `M`: so the berserk's per cent counts by the share of health he has lost, and its attack speed is a ceiling the frenzy climbs toward.
   **Seen**: at the level 4 the effect 47 of the whole value 36 and the value 5 for 43 s keyed by 1082, his attack speed `+0x3C` staying 140 (docs/re/evidence/arts.md, "The Dwarf's 1082 at the level 4").
@@ -1955,7 +1974,14 @@ Then 1085, 1086 and 1087 turn him again in their cases to the target else the po
   - The gun's factor `g` (`0x4D21C0`): 1.0 for a creature not of the type 8, for the Dwarf `1 + h/BalanceGeschick + v(s₂)/100`, `h` his `+0x3BC`, the stats' `+0x14` (**hypothesis**: `a2`), and `v(s₂)` the skill 2's curve (`0x582450(2)`, `0x565D70` with `WKoff` to `WK_w`).
   - A kind's damage is `⌊⌊(base + step·L)·(m + m′)⌋·g⌋`, `m` the stats' multiplier of the kind (`+0x96`, `+0x9A`) and `m′` the second array's (`+0xA6`, `+0xAA`); the guns' events carry fixed damages, so `0x56B130` rolls no chance for them (it rolls only where an event's four damages sum to 0, `0x56B939`): they land, through the resistances.
   - **1085, the flamethrower**: once `+0x18C` is 0 and `left` below `1 − h` (`h` its clip's first hit point), the object 1016, `+0x200` bit `0x10`, its regeneration started; then at every run while `left` is below 0.65 (`0x516D45`), the line from his place 300 along the x axis of his bone `canon_fx01` on the ground (`0x44CDF0`), and each creature of its two end sectors on his layer nearer the line than the two sizes (`0x5FFC70`, `0x6226B0`, `0x428CE0`), alive, hostile (`0x548F60`) and reached by a straight way (`0x4FCC80`), burns: his own stats take the effect 62 (below) of the whole value its id, the value 1.0, the seconds `max(2, ⌊([+0x60] + [+0x64]·L)/([+0x68] + [+0x6C]·L)⌋)` (3 at the level 1) and the fire damage `D` of `[+0x58] + [+0x5C]·L` (12 + 12·L) in the kind 1; below 0.2 it ends, the bit cleared.
-  - **1086, the mortar**: once `left` is below `1 − h`, the target's place, else the action's point, pushed out to 200 from him where nearer (along the line, or a random one within 20 or on himself), gets the object 1018 with the physical `P` of `[+0x50] + [+0x54]·L` (9 + 13.5·L) and the fire `F` of `[+0x58] + [+0x5C]·L` (9 + 13.5·L); the art ends and its regeneration starts; the grenade's system raises its action 1 at 0.775 s, which makes the impact 1020 at the point (the FX event `0x97`), and that, once, within 0.3 s of its start, at the first update with targets (`0x5B05E3`), sends the event 5 from the Dwarf of `P` and `F` to each creature within 150 and its size (`0x5AB490`), alive and hostile, that `0x561860` does not turn aside: no flight in play, the blow 0.775 s after the throw whatever the distance.
+  - **1086, the mortar**: once `left` is below `1 − h`, he takes the target's place (`+0x18`, `0x5168E8`–`0x5168FD`), else the action's point (`+0x15C`, `+0x160`, floor `+0x168`, `0x5168FF`–`0x516913`), pushing its `x` and `y` out to 200 from him where nearer (along the line, or a random one within 20 or on himself, `0x516952`–`0x516A36`) and keeping its floor byte.
+    He makes the object 1018 at his place (`0x516A4F`) and sends it the FX event `0x96` carrying that point and the physical `P` of `[+0x50] + [+0x54]·L` (`9 + 13.5·L`) and the fire `F` of `[+0x58] + [+0x5C]·L` (`9 + 13.5·L`), then ends the art and starts its regeneration (`0x516BBA`–`0x516BF4`).
+    The grenade's system keeps the point and its floor byte (`+0x32D0`, `0x7B5146`–`0x7B515B`) and at 0.775 s raises its action 1 with them (`0x7B5026`–`0x7B5069`), which makes the impact 1020 at that point and floor by `sdk_CREATE` and sends it the FX event `0x97` (`0x5B40C4`–`0x5B41FD`): no flight in play, the blow 0.775 s after the throw whatever the distance.
+    `sdk_CREATE` (`0x5FBAB9`–`0x5FBB5A`) and `0x5FCCB0` (`0x5FCEAE`–`0x5FCFE6`, `0x5FDE26`–`0x5FDE32`) settle 1020's layer (`+0x2C`) and floor byte (`+0x24`) at that point (docs/re/movement.md, "Changing layers").
+    A floor above 0 drops to the ground (`0`) off any building or where the building has fewer floors, whereas a ground impact (`0`) on a building's mass (`1` or `2`) whose floor 1 is walkable (`0x636890`) takes floor 1 (`0x5FCEFA`–`0x5FCF5C`, 1020 lying above `0x39C`).
+    The impact's start (`0x7B70A0`) sets only the system flag `0x400`, without `0x1000000`, so its update (`0x5A8571`–`0x5A85A8`) gathers targets through `0x5AB490` and `0x5FF7C0` (`0x5AB5BA`–`0x5AB6CD`), taking only creatures whose floor byte (`+0x24`) equals 1020's (`0x5FF951`–`0x5FF95B`) within 150 and their size, alive (`0x549080`) and hostile (`0x548F30`).
+    `0x5FF7C0` tests no building layer (`+0x2C`), so a creature on another floor number (the ground against an inside floor, or another floor of the building) is never struck, whereas one on the same floor number of a neighbouring building within reach is.
+    Once, within 0.3 s of its start (`0x5B05C1`–`0x5B05DD`), at the first update with targets (`0x5B05E3`), it sends the event 5 from the Dwarf of `P` and `F` to each gathered creature that `0x561860` does not turn aside.
     Its times from the order (**estimate** from the code's parts): the first run, which turns him and starts the slot 145 (`DWAR_ATTACK_SPECIAL02`, 1.94 s, its first hit point 0.454) at the rate 1.2 and `GameSpeed` 1.25, 1.29 s, comes at the first world tick after the order; the executor sees its hit point, 0.59 s into the clip, at the first tick after it and makes the burst 1018 then; the burst's 0.775 s run on the effects' own clock, the real time, with no rate; so the impact 1020 starts 1.36 s after the order at the soonest and about 1.6 s at the latest, two ticks of 0.10 to 0.12 s later, and its flash, gone about 0.6 s after it (docs/re/effects.md, "The mortar's impact"), shows until about 2.0 to 2.2 s.
     **Seen**: the slot 145 started 0.085 s after the order, the burst 1018 at 0.717 s, the first tick after its hit point, and the impact 1020 at 1.485 s, 0.768 s after the burst (docs/re/evidence/arts.md, "The mortar 1086's shell and impact timed").
     So the estimate's chain holds, the impact within its span.
@@ -2188,7 +2214,7 @@ The byte table gives a case of its own to the ids 1 to 12, 28, 30, 33, 40, 42, 5
     the take-off runs in the creatures' update `0x5941A0` only while an effect 50 lies in her list, whatever its key and seconds (the scan at `0x5948CA` to `0x5948ED`, the entries of 32 bytes from `+0x11A` of the stats at `+0x3A8`, the id `0x32`), for the type 9 (`+0x10`, `0x594C42`) and her action not 15 (`+0x150`, `0x594C48`), her arts' executor `0x5192E0` by the actions' table at `0x539E20`;
     so a town ends 1094's rage alone: her forms 1097 to 1100 take off every effect keyed by 1094 at their first run and give no effect 50, so that a form, its effects keyed by `0x4321` among them, outlasts a town, and she loses the rage in a town while she casts a spell (the action 4) too;
     **Seen**: made on a street (`+0x1E` 2), the form ended as she was put on a cell of `+0x1E` 3, her own idle taking her form's stance's place within the same second (docs/re/evidence/arts.md, "The Daemon's form ended on a building's footprint").
-  - in its last 5.5 s each whole second sends the engine's event 6 at her with `⌊s + 0.5⌋` (`0x5635BB`), yellow `0xFFF2FF00` where her cell may be walked on, else orange turning red to `0xFFFF0000` at 1 s (**hypothesis**: a number over her, as the townsfolk's lines);
+  - in its last 5.5 s each whole second sends the engine's event 6 at her with `⌊s + 0.5⌋` (`0x5635BB`), yellow `0xFFF2FF00` where her cell may be walked on, else orange turning red to `0xFFFF0000` at 1 s, of the text −1 (`0x5636AD`), so a number alone over her, 80 pixels higher than the other lines at the zoom 1 (docs/re/ai.md, "The lines over the creatures");
     a second is crossed where the seconds before the update, truncated, exceed those after it (`0x5635C5`), below 5.5 (`0x89126C`); the orange is `(0xFFF2FF + ⌊−255/s⌋ − 256·⌊−13/s⌋) · 256`, its red `0xF2 + ⌊13/s⌋` and its green `0xFF − ⌊255/s⌋` (the floats at `0x891268` and `0x891264`), red from 1 s (`0x89066C`);
   - its taker (`0x5881A0` to `0x5884B7`): on a cell that may be walked on it goes; else she is put on a cell at random of the first ring 1 to 5 cells about her that holds one (`0x636C10`, `0x5FC8B0`), and it goes; with none, below the value 1 it holds 1 s more and gives her, unless one holds, the effect 55 of the whole value `health/10 + 1` for 5 s keyed by `0x4321`, which strikes her from herself every 0.5 s for its whole value while its word is 0, the hit's kind `0x11` (drowning); the 55's taker ends it where its word is 1, gives it 5 s more while she lives, and at her death ends the 50 too;
     a ring `k` is the border of the square of `2k + 1` cells about her cell, walked row by row: along its first and last rows the step is one cell, along the rows between `2k`, so their two ends alone (`0x58813B`–`0x588223`, the step at `0x5881E4`–`0x5881F9`);
@@ -2214,6 +2240,126 @@ The attack speed's getter (`0x584FE0`, which the fight and the clips read) has t
 **Seen**: the effects 1, 2, 3, 7, 12, 28, 42, 52, 30 and 59 given the Seraphim at her start for 4 s, and 1, 2, 4, 8 and 52 given a goblin warrior of level 5, each wore off within 5 s (docs/re/evidence/arts.md, "The effects given beside the game's").
 
 The other ids up to 59 do nothing there; among them the effect `0x22` (34), which `0x539E70` gives keyed by an art ("The first table: the spells" above), and which no code reads by its id (**confirmed** by code: this switch's case 34 does nothing, and the code holds no comparison of an effect's id with 34 and no other giver than `0x539E70` and one add of the spells' executor at `0x526CA0`), so that it acts by its key alone, as every effect keyed by the art does where `0x582B00` asks for one: the order's refusals of 1005, 1015, 1016, 1031, 1042, 1044 to 1048, 1082, 1089, 1018 and 1019 ("The special weapon arts" below) and the spells' lock ("The spells' lock and their objects' tables" below), which it so prolongs only where it outlasts the art's own effects, 1044's alone of the arts, and then only for a combo's step, which waits for no regeneration (`0x52FE70`), the art's own wait outlasting 0.8 of it (not seen), and the effects `0x15` and `0x19` of the shots (docs/re/fight.md).
+
+### Who gives each effect
+
+**Confirmed** by code unless marked otherwise: every call of the adder and every other write of the effects' list.
+The adder `0x582D50` has 124 calls, and nothing else in the code names it: no address of it is stored and no jump goes to it.
+Its append (`0x591050`) has one caller, the adder itself (`0x584F71`).
+The list's other writers give no id of their own:
+- The stats' load (`0x585260`, at `0x585601`) fills the list of a creature read from a save, after its records of `0x26` bytes (docs/02-data-formats.md §9), so that it gives back only what an adder gave before the save.
+- The 8 heroes' templates and the 2 heroes' saves of the installation hold no effect (**confirmed** on the data).
+- The network's handler (`0x7DE14F`) adds, with the network's flag 0, each effect that the event `0x125` of another machine brings ("The effects" above): in a network game alone, and only what an adder gave on that machine.
+- Eight writes of the list's end take entries out (`0x519E4B`, `0x51CE0D`, `0x53087C`, `0x55D705`, `0x55D8A4`, `0x55E23F`, `0x562E5F`, `0x582CB8`).
+
+The id at each call is a constant pushed before it, but at the forms' resistance (`0x51A7A2`, the id that the forms' switch stores) and at the network's handler.
+Five sites serve two pushes each, the second pushed on a branch that jumps to the call: `0x51A779` (1 or 53), `0x597C7F` and `0x59FE25` (13 or 15), `0x52ECE6` (30 of the art 100 or `v`) and `0x57B085` (40 of 1.5 s or 0 s).
+Whether a call of the objects' actions runs is the object's data (below, "The actions by their data").
+
+| Effect | Its givers |
+|---|---|
+| 1 | the Gladiator's 1015 (`0x4FFFC3`); the Dark Elf's 1047 (`0x508063`); the Dwarf's 1089 (`0x5162D4`, `0x5165AB`, `0x516701`); the form 1097 (`0x51A779`); set 55's form (`0x563E5E`); the hits of 905 and 1012 (`0x5AF266`, `0x5AFE15`); the dwarven steel's 1022 (`0x7BA34D`); the action 6 (`0x5B5887`) |
+| 2 | 1015 (`0x500006`); 1048 (`0x508309`); 1089 (`0x5162F0`, `0x5165C7`, `0x516726`); the Daemon's 1094, keyed by `0x4321` (`0x519B21`); the hits of 905 and 1012 (`0x5AF225`, `0x5AFE7D`); the dwarven steel's 1022, of the value 0 (`0x7BA393`); the action 6 (`0x5B58ED`) |
+| 3 | the form 1097 (`0x51A734`); set 55's form (`0x563E1B`); a terror sprinter's 1167 (`0x7C145C`) |
+| 4 | the force of hell's 1173 (`0x7C4191`) |
+| 5 | none |
+| 6 | 1047 (`0x5080A2`) |
+| 7 to 10 | the forms 1097 to 1100: 7, 8, 10 and 9 by the form (`0x51A7A2`); set 55's form: 7 (`0x563E95`); the action 6 (`0x5B594D`, `0x5B59AD`, `0x5B5A0D`, `0x5B5A6D`) |
+| 11 | the action 6 (`0x5B5B3F`) |
+| 12 | 1048 (`0x508348`); the action 6 (`0x5B5BA9`) |
+| 13 | the Vampiress's 1024 (`0x5124BC`); the hits of 871, the Dark Elf's 1051's confusion (`0x5ADA26`); his fog 1053's zone of the kind 4 at its cast and at each step (`0x59FE25`, `0x597C7F`); the action 7 (`0x5B5F92`) |
+| 14 | the Vampiress's 1031 (`0x50FF48`); the hits of 871 (`0x5AD9EA`); the action 7 (`0x5B5F35`) |
+| 15 | the Vampiress's 1030 (`0x51021B`); the ring of frost's zone of the kind 3, pushed at `0x59FC0D` and `0x597C0F` for the calls at `0x59FE25` and `0x597C7F`; the action 7 (`0x5B5D4C`, `0x5B5E2C`); the action 9 (`0x5B61F9`, `0x5B62E0`) |
+| 16 | the Seraphim's 1018 (`0x504A7D`) |
+| 17 | the Seraphim's 1019 (`0x504ADE`) |
+| 18 | the Gladiator's 1016 (`0x50028B`) |
+| 19 | a stolen horse's thief, for 25 s (`0x6BE658`; docs/re/horses.md, "The horse window") |
+| 20 | the changeling 36's object 845 (`0x7960E4`) |
+| 21 | the Wood Elf's 1005 (`0x50C5D4`) |
+| 22 | the Vampiress's 1022 (`0x512915`) |
+| 23 | the scripts' tag `0x84` (`0x461D1F`; docs/re/netscript.md, "`SetNPCState`"); a struck creature's own items' 857 (`0x53514A`; docs/re/items.md, "Defects the community reports"); M15's two blocks (`0x53525C`, `0x535338`; docs/re/sets.md §4); the hits of 905 (`0x5AF2A7`) |
+| 24 | a black rider's charge, on the rider and on its horse, for 10 s (`0x4E33EE`, `0x4E343D`; docs/re/horses.md, "How they fight"); a player's horse's trample (`0x53012A`; docs/re/horses.md, "Fighting from horseback") |
+| 25 | the Dark Elf's 1045 (`0x508708`, `0x508886`); the starts of 819, 821, 826 and 834, the spells 22, 24, 28 and 30 (`0x785EB8`, `0x78BEE7`, `0x788E52`, `0x78B0E0`) |
+| 26 | the Dark Elf's 1046 (`0x508A75`, `0x508BF3`); the shield wall's 834 (`0x78B108`) |
+| 27 | none |
+| 28 | the action 6 (`0x5B5AD9`) |
+| 29 | the Vampiress's 1034 (`0x51136A`); the spiders of the Wood Elf's 1006 (`0x5BC2FC`) |
+| 30 | a strike's poison (`0x56E082`; docs/re/fight.md, "The poison"); cures, which add no entry: the combat master's talk (`0x52A854`, `0x52B6D0`), the creature event 6 of the kinds 3 and 8 (`0x52ECE6`, the kind 8 by `0x52EDD2`), a statue's power-up (`0x584225`) |
+| 31 | the scripts' tag `0x8C` (`0x46217B`); the beers 6081 and 6094 (`0x5CB8A4`; docs/re/inventory.md §7) |
+| 32 | the hits of 921, Shaddar's slaves (`0x5AF4EA`; docs/re/effects.md, "Shaddar's slaves") |
+| 33 | the statues' `Partikel`, its whole value the script's (`0x4A954A`); the creature event 6 of the kinds 6 and 7, the whole values 4 and 5 (`0x52ED84`, `0x52EDB9`; docs/re/inventory.md §7) |
+| 34 | `0x539E70` (`0x539F53`; "The first table: the spells"); the spells' executor, keyed by 41 (`0x526CA0`) |
+| 35 | the nine of "The effects" above (`0x508D3D`, `0x508F9E`, `0x527EF6`, `0x5A5848`, `0x76AAC4`, `0x784D82`, `0x785184`, `0x7B7BDD`, `0x7C14E1`) |
+| 36 | none |
+| 37 | the stats' recomputation, in a network game alone (`0x579DF1`; docs/re/effects.md, "The effect 33's auras") |
+| 38 | a strike's resolution, for sets 27 and 31 (`0x56E158`; docs/re/sets.md §5) |
+| 39 | none |
+| 40 | set 32's spring (`0x57AF53`; `0x57AFCC` of 0 s, an end); set 43's 1015 (`0x57B085`, of 1.5 s, or of 0 s from `0x57B058`, an end; docs/re/sets.md §5) |
+| 41 | the tentacles' 1013 (`0x7B1AAA`) |
+| 42 | the greed's 1155 (`0x7BB99B`) |
+| 43 to 45 | none |
+| 46 | the call of death 62 (`0x527D9F`) |
+| 47 | the Dwarf's 1082 (`0x516095`) |
+| 48 | the Dwarf's 1083, on the creature thrown (`0x518327`) and on those that it strikes in its flight (`0x44F1BB`) |
+| 49 | none |
+| 50 | the Daemon's 1094, its act and its first run (`0x519AEA`, `0x51BC2E`) |
+| 51 | none |
+| 52 | the Daemon's 1094 (`0x519B66`) |
+| 53 | the forms 1098 to 1100 (`0x51A779`, from `0x51A636`, `0x51A682` and `0x51A6C4`) |
+| 54 | the scripts' `CreateNPC` tag `0x9D` (`0x485A1A`; docs/re/fight.md, "A strike's resolution") |
+| 55 | the effect 50's taker (`0x5882B0`) |
+| 56 | the dwarven steel's 1022 (`0x7BA307`) |
+| 57 | the brain-footers' beam (`0x4DA24D`, three branches to one call; docs/re/ai.md, "The other marks") |
+| 58 | the burrowing's 1152 (`0x7B9D1D`) |
+| 59 | the force of hell's 1173 (`0x7C41C2`) |
+| 60 | the forms 1097 to 1100 (`0x51A7BC`) |
+| 61 | none |
+| 62 | the Dwarf's 1085 (`0x517136`); the hits of 1006 to 1008, the Daemon's 1101 and 1102 (`0x5AFB45`, `0x5AFC2A`, `0x5AFD0B`) |
+| 63 | M9, a Dark Elf in set 26 (`0x539767`; docs/re/sets.md §4) |
+
+The givers are named by the art, or by the object whose start or hits call the adder (the object's number, "The objects' hits" above); the classes' arts are in "The special weapon arts" above.
+
+#### The actions by their data
+
+The action 6 gives an effect for each pair 4 to 12 of the object's record that is not 0 ("The objects' actions" above), and these systems set it, the store's address beside (**confirmed** by code and on the data, `arts.ron`'s spells):
+
+| Record | Its object | The store | The effects |
+|---|---|---|---|
+| 2 `STEINHAUT` | 769 | `0x770ED7` | 2, 7, 10 |
+| 21 `GLAUBENSSTAERKE` | 818 | `0x785428` | 1 |
+| 24 `FLAMMENHAUT` | 821 | `0x78BFA9` | 2, 8 |
+| 27 `KATARAKT` | 825 | `0x7883FC` | 1, 28 |
+| 30 `SCHILDWALL` | 834 | `0x78ABD5` | 7 to 10 |
+| 31 `AUE` | 835, the spring's and set 32's | `0x78B546` | 11 |
+| 32 `REIKI` | 836 | `0x78B9A7` | 12 |
+| 37 `SPEED` | 846 (**hypothesis**: the store in 846's start, `0x79AB70`) | `0x79AF46` | 1, 28 |
+| 57, the burrowing | 1152 | `0x7B9D28` | 2, 7 to 10 |
+| 58, the dwarven armour | 1021 | `0x7B7BF5` | 8, 10 |
+| 63, the force of hell | 1173 | `0x7C428C` | 1 |
+| 72, the terror sprinters' aura | 1167, a sprinter's | `0x7C1435` | 1, 2, 7 to 10 |
+
+`WASSERFORM` (4)'s 783 sets the action 6 too (`0x773AE0`), but its record's pairs 4 to 12 are 0, so that it gives nothing.
+The records 28, 55, 59, 61 and 67 hold such pairs, but no system of theirs sets the action 6, so that those pairs give no effect by it.
+The action 6 has no call of the ids 3 to 6.
+The action 7 gives the id that its data names, which these systems set: 13 by 816 (`IRRITATION`, `0x77FAD7`), 14 by 806 (`BEKEHRUNG`, `0x782F4D`), 15 by 822 (`FLEISCHSTEIN`, `0x7861B7`) and by 849 (`PLANTCAGE`, `0x799DFD`).
+The action 9 gives the effect 15 alone (`0x5B617C`), set by 1011, the choir 66's (`0x7B0336`), and by 1004 `FX_TRANSDIM`, the spell 61's (`0x7AD881`, in its start `0x7AD810`).
+**Hypothesis**: no other system runs the action 6, 7 or 9; the stores counted are those of a constant at the system's `+0x80`, not of a register.
+
+#### The ids that none gives
+
+- The effects 5, 27, 39 and 61 have cases, 5 in the recomputation and 27, 39 and 61 in the adder (27, 39 also in the taker), but no giver: in play none of them is ever held.
+- The effects 36, 43, 44, 45, 49 and 51 have neither a case in the adder, the taker or the recomputation nor a giver; no id above 63 has a giver.
+- So the ids given are 1 to 4, 6 to 26, 28 to 35, 37, 38, 40 to 42, 46 to 48, 50, 52 to 60, 62 and 63: 53 ids.
+- The check: the id pushed at each of the 124 calls; the branches that jump in among the pushes before a call; the ids that data chooses (the forms' 7 to 10, the action 6's pairs, the action 7's 13 to 15); and the network's handler, which only repeats another machine's adders.
+
+#### The givers off a game of one player
+
+- The effect 37 and the network's handler come only in a network game (`0x182EBEC`); in a game of one player 52 ids are given.
+- The effect 15 of 1004 comes from a spell that no class holds and no creature casts: the spell 61's record names no class (**confirmed** on the data), and no creature casts 61 (docs/re/ai.md, "The creatures' spells"; **hypothesis**: nothing else makes an object 1004).
+  The effect 15 itself has other givers.
+- The effect 23 of the items' 857 (`0x53514A`) comes only to a struck creature that wears items of the effect 857 and is struck by the local player's hero (docs/re/items.md, "Defects the community reports"; **hypothesis**: in a game of one player no such creature is struck).
+- The effect 33 of the whole value 0, the physical damage's, comes from `statue_ok` alone with `statue_powerup` at 0, which `Powerup0` alone sets, and no statue calls `Powerup0` or `PowerupUW0` (**confirmed** on the data; docs/re/netscript.md, "The other kinds, the waits and the cinema").
+  The whole values 1 to 5 of 33 come from the statues and 4 and 5 from the potions too.
 
 ## The spells' executor
 
@@ -2406,7 +2552,9 @@ Neither is a beam: each is a bolt that flies straight and hits by a circle about
   **Seen** at 60 frames a second, 146 bolts of 73 shots at a goblin: 73 hit it in their first update, from her hand, and 73 after 1 to 27 draws; one of these hit it at a tick and again in that frame's draw, 17 each, and every other once (docs/re/evidence/arts.md, "The railgun's strikes counted").
   The share of bolts that hit twice falls as the frames come faster (**estimate**: about the share of the frames that hold a tick times the target's share of the closing between bolt and target in a frame).
   The hit is the event of kind 5 from the shooter (`cEvent_creature`) with four damages and the factor 1.0, sent to a target that does not turn it aside (`0x561860`), as the other objects' hits; it is not the shooter's weapon's strike.
-- **Its damages**: of the first table's record 51 for 801 and 8 for 875 (`0x4D2310`, the table at `0x952A38`), each kind's `base + step·L` (801: 5 + 3·L physical and 6 + 4·L magic; 875: 30 + 20·L physical), `L` the whole value of the shooter's effect 17 or 16, else its art's level, times the shooter's multiplier of the kind (the sum of the stats' `+0x96` and `+0xB6` for 801 and of `+0x96` and `+0xA6` for 875, and so on by fours, the arrays that the recomputation fills from the items' bonuses of the condition bits `0x2000` and `0x4000`), times the shooter's spell factor (`0x56A800`, 1.0 for a hero), truncated and held at 65,534.
+- **Its damages**: of the first table's record 51 for 801 and 8 for 875 (`0x4D2310`, the table at `0x952A38`), each kind's `base + step·L` (801: `5 + 3·L` physical and `6 + 4·L` magic; 875: `30 + 20·L` physical).
+  For 801, `L` is the shooter's level in play of 1019 (`0x580A10(1019)` at `0x4DDE67`, 1 where a hero holds none, and `⌊level/5⌋ + 1` for a creature); for 875, `L` is the whole value of its effect 16 where at least 2, else its level in play of 1018 (`0x4DE2B0`–`0x4DE2FE`).
+  Each damage is multiplied by the shooter's multiplier of the kind (the sum of the stats' `+0x96` and `+0xB6` for 801 and of `+0x96` and `+0xA6` for 875, and so on by fours, filled from the items' bonuses of the condition bits `0x2000` and `0x4000`) and by the shooter's spell factor (`0x56A800`, 1.0 for a hero), truncated and held at 65,534.
   The last two arrays are those that 1019's object 844 is given ("The Seraphim's" above).
 - How a target takes the event is the event 5's, read where the fight reads it (docs/re/fight.md), but for its chance: **seen**, the Seraphim of level 1 with 1019's effect shooting a thief, each bolt's hit called `0x43EEE0` only for the four kinds' damages through the resistances, never for a hit's chance, and every hit landed, as the Gladiator's 1016's strikes do ("The Gladiator's" above).
 
@@ -2609,6 +2757,9 @@ The effect 35 is a marker ("The effects" above) and the event `0x109` the model'
   **Seen**: the Seraphim held by the effect 15 played her idle clip on, her head and arms moving; a walk ordered under the hold was dropped; a strike under way when the hold came played on, its hit landing and her stance following, and no strike came after it (docs/re/evidence/arts.md, "The held hero's clips and strike under the effect 15").
   What keeps the held hero from a new strike is the bit's readers (six tests of `+0x1F4` bit `0x8000000` in the code: `0x4D527A`, `0x4D602D`, `0x4DA540`, `0x4F47E0`, `0x5454F2`, `0x54EACB`; **hypothesis**: those of `0x4F4770` and `0x545490` keep the hero's AI from its next order).
   `0x537160` writes the factor and, but for a dead creature (the AI's state 9), one in the action 6 or one whose `+0x4D8` is 0, sets the speeds of its clip in play (`+0x48`) and of a clip blending in (`+0x235`) by it (`0x413610`), a factor of 1 written over 1 doing nothing; the factor scales every clip it plays and its gait's speed (docs/re/motions.md, "The rate of the clip in play"; docs/re/movement.md, "The speed"), and neither its AI's timer nor its switch, so that the NPC keeps its AI's state, its action and its target, frozen in them, and goes on where it was as the remover sets 1.0 back (for an NPC only where no zone of the kind 3 holds its cell, the ring of frost's); the adder neither stops it nor holds it (`+0x200` bit `0x40000`).
+  When an NPC's effect 15 expires inside a zone of the kind 3 (`0x5876DE`–`0x587708`), `0x586D80` rewrites the entry's seconds to 1.0 and skips resetting `+0x2C9` (`0x587757`–`0x587769`) but leaves its return value 0 (`0x586DC0`) rather than 2 (unlike effect 13 in a zone of the kind 4 at `0x586E98`) (**confirmed** by code).
+  Its caller `0x562730` keeps an expired entry only on return 2 (`0x562DE6`–`0x562E68`), so it erases the effect 15 slot while leaving `+0x2C9` stuck at its frozen or slowed value (such as 1e-4 for flesh to stone, plant cage or 1030, or 0.3 to 0.8 for the ring of frost itself) until death (`0x53ED0C`) or another effect 15 ending outside every zone of the kind 3 (**confirmed** by code).
+  The moving action's reset of `+0x2C9` below 0.01 (`0x4F4A44`–`0x4F4A80`) is guarded by `+0x1EC` non-zero and `+0x14` bit 2 clear (`0x4F480F`–`0x4F4821`), so it runs only on a ridden horse and never on an unmounted NPC (**confirmed** by code).
   **Seen**: a goblin warrior given the effect 15 of 0 for 6 s as it struck the hero stood frozen in its strike for the 6 s, its blow never coming, and took the strike up where it was as the effect went (docs/re/evidence/arts.md, "A goblin frozen in its strike by the effect 15").
 
 #### The Mage's other spells
@@ -2852,6 +3003,8 @@ The casters are docs/re/ai.md's ("The creatures' spells").
   The 145 is made a boss before the hire, which clears the bit, so that no summoned 145 is a boss (docs/re/effects.md, "The goblin mages' ball"; docs/re/fight.md, "Bosses and champions").
   **Seen**: the Dwarf taught 53 cast it at the bare ground and a goblin warrior 76 of his level came at the point, his follower (docs/re/evidence/arts.md, "The Dwarf's 53 on bare ground").
   A creature caster's hire makes no follower but a creature of its side in its list, which its death dismisses (docs/re/ai.md, "Followers").
+  No per-mage summon cap and no global creature cap limit the goblin mages (127, 143, 144).
+  `0x4D31C0`'s follower-count gate (`1..99` at `0x4D3885`) applies only to spell 3, `0x5B2600` skips replacing existing followers because `cParticleSystem_goblinimpact` leaves `+0x88` at 0 (`0x5B42A0`), and both `sdk_CREATE` (`0x5FAFE0`) and `sdk_HIRE` (`0x54B200`, `0x5541D0`) grow their vectors without a fixed cap.
   Each gathered creature not hostile to the caster takes an object 784 (`FX_HEALING`) of the spell 7's record at the level ⌊caster's level / 4⌋, at least 1, which heals it once by that record's value 0 at that level, times the caster's magic lore's share (docs/re/effects.md, "The healing").
   A cell that may not be walked on breaks it before it lands (**hypothesis**: then it strikes nothing).
 - **69, the ring of flames** (Anducar's demon 183): launch type 1, 25 + 25·L fire and 25 + 25·L magic.
@@ -2917,3 +3070,5 @@ The hero's loader `0x585C60` reads every entry of a hero's file, a network hero'
 - What the caster's twenty slots `+0x263` do at a recast of the choir 66: whether a live choir's object 1011 (`0x527EFB` to `0x527F48`) moves onto the new creature ("The Daemon's spells", 66).
 - Whether a mounted Seraphim's bolts of 1019 at a point with no target fly along her mount's facing, some 85° off the point that she turns to (**hypothesis**; "The Seraphim's", "Her shots with 1018's and 1019's effects").
 - Whether anything reads the effect 13's whole value, which the domination makes the Vampiress's level (`0x5124A6`; "The Vampiress's", 1024).
+- Whether any path makes an object 1004 (`FX_TRANSDIM`), the spell 61's, whose action 9 gives the effect 15, or casts 61 ("Who gives each effect").
+- Whether a system stores the action 6, 7 or 9 at its `+0x80` from a register, which would add givers to "The actions by their data".

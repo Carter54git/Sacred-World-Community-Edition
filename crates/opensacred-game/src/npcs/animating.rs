@@ -9,6 +9,7 @@
 //! (`motions`; docs/re/motions.md).
 
 use super::*;
+use crate::fixed_step::LoadTracked as _;
 
 /// The clips an NPC plays, by name (`motions`): standing, walking where a script sends it,
 /// running where it flees, and its fight stance where its model has one
@@ -349,11 +350,17 @@ pub fn posed(
     }
 }
 
+/// Marks an [`AnimationPlayer`] whose owning glTF holds no animation clips so [`animate`] and
+/// [`door_clips`] do not walk its ancestor chain on later frames.
+#[derive(Component)]
+pub struct StaticPlayer;
+
 /// Gives each NPC's animation player its clips (`ClipNames`): the one it stands in, else its
 /// model's first, its walk and run clips, which play while the NPC walks or runs, and its
 /// flight, stance, talk, fun, attack and dying clips, each where its model has it (`Clips`).
 #[expect(
     clippy::too_many_arguments,
+    clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments"
 )]
 pub fn animate(
@@ -362,9 +369,12 @@ pub fn animate(
     mut npcs: Query<(&mut Npc, Option<&Walk>, Option<&Lay>)>,
     (gltfs, clip_assets): (Res<Assets<Gltf>>, Res<Assets<AnimationClip>>),
     mut graphs: ResMut<Assets<AnimationGraph>>,
-    mut players: Query<(Entity, &mut AnimationPlayer), Without<AnimationGraphHandle>>,
+    mut players: Query<
+        (Entity, &mut AnimationPlayer),
+        (Without<AnimationGraphHandle>, Without<StaticPlayer>),
+    >,
     parents: Query<&ChildOf>,
-    speed: Res<hero::GameSpeed>,
+    (speed, factors): (Res<hero::GameSpeed>, Option<Res<crate::motions::Factors>>),
 ) {
     for (entity, mut player) in &mut players {
         // The NPC this player belongs to: the nearest ancestor with `Npc`.
@@ -394,6 +404,7 @@ pub fn animate(
                 .or_else(|| gltf.animations.first())
                 .cloned()
             else {
+                commands.entity(entity).insert(StaticPlayer);
                 continue;
             };
             let mut graph = AnimationGraph::new();
@@ -460,8 +471,12 @@ pub fn animate(
             let moving = walk.and_then(|walk| clips.moving(walk));
             let node = moving.unwrap_or(clips.idle);
             // The clips change through transitions, which blend them (`stance`); a walk's and a
-            // run's play at its pace too (`0x413610`, #599).
+            // run's play at its pace too (`0x413610`, #599), scaled by the motion's own factor in
+            // `[0.8, 5)`.
             let rate = if moving.is_some() { npc.pace } else { 1.0 };
+            let factor = factors.as_deref().map_or(1.0, |factors| {
+                factors.of_node(Some(&graphs), &clips.graph, node)
+            });
             // A risen undead starts from the last pose of the dying clip it lay by ([`rise_from`]).
             let lying = lay.and_then(|Lay(slot)| {
                 let node = clips.dying.iter().find(|&&(s, _)| s == slot)?.1;
@@ -474,8 +489,8 @@ pub fn animate(
                 Some((node, length))
             });
             let transitions = match lying {
-                Some(lying) => rise_from(&mut player, lying, node, speed.0 * rate),
-                None => first_clip(&mut player, node, speed.0 * rate),
+                Some(lying) => rise_from(&mut player, lying, node, speed.0 * rate * factor),
+                None => first_clip(&mut player, node, speed.0 * rate * factor),
             };
             if lay.is_some() {
                 commands.entity(ancestor).remove::<Lay>();
@@ -544,7 +559,7 @@ pub(super) fn first_clip(
 /// hundredth (`0x584FE0`; 1.0 for a creature of none), looped its count of times; it ends at the
 /// clip's end, or 0.2 s before it for the slots 53 to 65 (`0x545204`), and the creature stands
 /// again (`stance`); one of the standing action, a script's, a parry, a fidget or an emerging
-/// creature's, starts and ends at the world's ticks alone ([`ScriptClip::turns`]). As the clip passes their shares, a cast's act is marked
+/// creature's, starts and ends at the world's ticks alone ([`ScriptClip::turns`]). As the clip passes their shares once its blend in has run (`0x51D472`), a cast's act is marked
 /// ([`ClipActs`]) and an art's hits are sent ([`ArtHit`]). A slot its model lacks plays nothing, a cast of one
 /// acting at once. Shaddar's clip of the slot 163 never ends: at each world's tick past its blend
 /// in where the share of its span left is below 0.35 or above 0.85 it leaps back to its half,
@@ -552,7 +567,9 @@ pub(super) fn first_clip(
 /// `opensacred_rules::shaddar::held_clip_leaps`, #3449), until another clip takes its place. A
 /// creature held or thrown keeps its clip's last pose once it has ended, until its hold ends or
 /// it lands, as the original's standing action waits for either (`0x544890` at `0x5448B7` and
-/// `0x5448CA`, #4075): the backbreaker's target lies where it fell through its hold.
+/// `0x5448CA`, #4075): the backbreaker's target lies where it fell through its hold. A lifted
+/// health-0 creature does not die again at the standing tail (docs/decisions/netscript.md, "Lifted
+/// health-0 creature does not die again at standing tail").
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's query carries its filters"
@@ -560,17 +577,14 @@ pub(super) fn first_clip(
 pub(super) fn script_clips(
     mut commands: Commands,
     (data, tick): (Res<Npcs>, Res<WorldTick>),
-    mut npcs: Query<
-        (
-            Entity,
-            &mut Npc,
-            &mut ScriptClip,
-            Option<&fight::Combat>,
-            Option<&ai::Mind>,
-            (Has<crate::backbreaker::Flung>, Has<crate::making::Knocked>),
-        ),
-        Without<Dies>,
-    >,
+    mut npcs: Query<(
+        Entity,
+        &mut Npc,
+        &mut ScriptClip,
+        Option<&fight::Combat>,
+        (Option<&ai::Mind>, Option<&Corpse>, Option<&Stashed>),
+        (Has<crate::backbreaker::Flung>, Has<crate::making::Knocked>),
+    )>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     (gltfs, clips): (Res<Assets<Gltf>>, Res<Assets<AnimationClip>>),
     mut graphs: ResMut<Assets<AnimationGraph>>,
@@ -580,50 +594,81 @@ pub(super) fn script_clips(
         MessageWriter<ArtHit>,
     ),
 ) {
-    for (entity, mut npc, mut clip, combat, mind, (flung, knocked)) in &mut npcs {
+    for (entity, mut npc, mut clip, combat, (mind, corpse, stashed), (flung, knocked)) in &mut npcs
+    {
         let Some(player_entity) = npc.player else {
             continue;
         };
         let Ok((mut player, mut transitions)) = players.get_mut(player_entity) else {
             continue;
         };
+        let is_shaddar = mind.is_some_and(|mind| mind.creature == SHADDAR)
+            || corpse.is_some_and(|corpse| corpse.creature == SHADDAR)
+            || stashed.is_some_and(|stashed| stashed.mind.creature == SHADDAR);
         if let Some((node, handle)) = clip.playing.clone() {
             let length = clips.get(&handle).map_or(0.0, AnimationClip::duration);
-            if clip.slot == opensacred_rules::shaddar::HELD_SLOT
-                && mind.is_some_and(|mind| mind.creature == SHADDAR)
-            {
+            if clip.slot == opensacred_rules::shaddar::HELD_SLOT && is_shaddar {
                 if transitions.get_main_animation() != Some(node) {
                     bevy::log::debug!("npcs: {entity}'s held clip gives way to another");
                     commands.entity(entity).remove::<ScriptClip>();
                 } else if tick.seconds.is_some()
                     && length > 0.0
                     && let Some(active) = player.animation_mut(node)
-                    && active.elapsed() >= CLIP_IN.as_secs_f32()
-                    && opensacred_rules::shaddar::held_clip_leaps(
-                        (length - active.seek_time()).max(0.0) / length,
-                    )
+                    && active.weight() >= 1.0
                 {
-                    if active.is_finished() {
-                        active.replay();
+                    let loops = f32::from(u16::try_from(clip.loops.max(1)).unwrap_or(u16::MAX));
+                    let span = length * loops;
+                    let completed =
+                        f32::from(u16::try_from(active.completions()).unwrap_or(u16::MAX));
+                    let total = completed * length + active.seek_time();
+                    let pos = total + clip.held_shift;
+                    let left = (span - pos).max(0.0) / span;
+                    if opensacred_rules::shaddar::held_clip_leaps(left) {
+                        if active.is_finished() {
+                            active.replay();
+                        }
+                        let half = span / 2.0;
+                        let seek = half % length;
+                        active.seek_to(seek);
+                        let after =
+                            f32::from(u16::try_from(active.completions()).unwrap_or(u16::MAX))
+                                * length
+                                + seek;
+                        clip.held_shift = half - after;
+                        bevy::log::debug!("npcs: {entity}'s held clip leaps back to its half");
                     }
-                    active.seek_to(length / 2.0);
-                    bevy::log::debug!("npcs: {entity}'s held clip leaps back to its half");
                 }
                 continue;
             }
-            // A cast's act at its share of the clip, or as it ends.
-            // Not followed (#5455): the original's creature's cast acts only after its clip's
-            // blend (`0x51D472`), as the hero's does.
+            // A cast's act at its share of the clip once its blend in has run (`0x51D472`), or
+            // as it ends.
             let acts = clip.acts_at.is_some_and(|share| {
                 player.animation(node).is_none_or(|active| {
-                    active.is_finished() || active.seek_time() >= length * share
+                    active.is_finished()
+                        || (active.elapsed() >= CLIP_IN.as_secs_f32()
+                            && active.seek_time() >= length * share)
                 })
             });
+            let defending = DEFENDING.contains(&clip.slot);
             let ended = player.animation(node).is_none_or(|active| {
+                let loops_left = clip.loops.saturating_sub(active.completions() + 1);
+                let clip_left = (length - active.seek_time()).max(0.0)
+                    + f32::from(u16::try_from(loops_left).unwrap_or(u16::MAX)) * length;
+                let time_left = if clip.played_rate > 0.0 {
+                    clip_left / clip.played_rate
+                } else {
+                    f32::INFINITY
+                };
+                let max_left = if defending {
+                    DEFENDING_MAX_LEFT
+                } else {
+                    CLIP_MAX_LEFT
+                };
                 active.is_finished()
-                    || (DEFENDING.contains(&clip.slot)
+                    || (clip.ticks && time_left > max_left)
+                    || (defending
                         && active.completions() + 1 >= clip.loops
-                        && active.seek_time() >= length - DEFENDING_BACK)
+                        && active.seek_time() >= length - DEFENDING_BACK * clip.played_rate)
             });
             if acts {
                 commands.entity(entity).insert(ClipActs);
@@ -649,9 +694,15 @@ pub(super) fn script_clips(
             }
             let kept = mind.is_some_and(|mind| mind.held()) || flung || knocked;
             if ended && !kept && clip.turns(&tick) {
-                commands.entity(entity).remove::<ScriptClip>();
+                let mut target = commands.entity(entity);
+                target.remove::<ScriptClip>();
+                // Non-defending standing clips blend back to standing over 0.05 s (`0x544F06`),
+                // while defending slots 53–65 blend over 0.15 s (`0x545204`).
+                if clip.ticks && !defending {
+                    target.insert(ClipEnded);
+                }
                 if clip.slot == EMERGING {
-                    commands.entity(entity).insert(Emerged);
+                    target.insert(Emerged);
                 }
             }
             continue;
@@ -691,16 +742,130 @@ pub(super) fn script_clips(
             commands.entity(entity).remove::<ScriptClip>();
             continue;
         };
-        // Times its motion's own factor (`0x413610`, #3567).
+        // Times its motion's own factor (`0x413610`, #3567), times 1.8 for slot 172 (`0x544B6A`,
+        // docs/re/netscript.md, "`PlayAnim`"); a standing-action clip with no prior clip starts
+        // unblended at 1.0, and carried slot 175 cuts in unblended (`0x5930B0`).
+        let no_prior = transitions.get_main_animation().is_none();
+        let unblended_standing = no_prior && clip.ticks && clip.rate.is_none() && !clip.unblended;
+        let slot_factor = if clip.slot == PICKUP_SLOT {
+            PICKUP_RATE
+        } else {
+            1.0
+        };
+        let rate = if unblended_standing {
+            1.0
+        } else {
+            clip.rate
+                .unwrap_or_else(|| combat.map_or(1.0, |combat| combat.0.speed / 100.0))
+                * slot_factor
+                * factors.of(&handle)
+        };
+        let blend = if clip.unblended || unblended_standing {
+            Duration::ZERO
+        } else {
+            CLIP_IN
+        };
+        let active = transitions.play(&mut player, node, blend);
+        active.replay();
+        let repeat = if clip.slot == opensacred_rules::shaddar::HELD_SLOT && is_shaddar {
+            bevy::animation::RepeatAnimation::Forever
+        } else {
+            bevy::animation::RepeatAnimation::Count(clip.loops)
+        };
+        active.set_repeat(repeat).set_speed(speed.0 * rate);
+        clip.played_rate = rate;
+        clip.held_shift = 0.0;
+        clip.playing = Some((node, handle));
+    }
+}
+
+/// Plays any queued script clip (`PlayAnim` naming `HERO`, `0x4A2550`, `0x544B6A`) on the hero's
+/// animation player, ending it once finished or when the hero's model lacks the slot.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
+pub(super) fn hero_script_clips(
+    mut commands: Commands,
+    (data, tick, hero, clips): (
+        Res<Npcs>,
+        Res<WorldTick>,
+        Option<Res<hero::Hero>>,
+        Option<ResMut<hero::Clips>>,
+    ),
+    mut heroes: Query<(Entity, &mut ScriptClip, Option<&fight::Combat>), With<hero::Body>>,
+    mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
+    (gltfs, animations): (Res<Assets<Gltf>>, Res<Assets<AnimationClip>>),
+    mut graphs: ResMut<Assets<AnimationGraph>>,
+    (speed, factors): (Res<hero::GameSpeed>, Res<crate::motions::Factors>),
+) {
+    let (Some(hero), Some(mut clips)) = (hero, clips) else {
+        return;
+    };
+    let Some(player_entity) = clips.player else {
+        return;
+    };
+    let Ok((mut player, mut transitions)) = players.get_mut(player_entity) else {
+        return;
+    };
+    for (entity, mut clip, combat) in &mut heroes {
+        if let Some((node, handle)) = clip.playing.clone() {
+            let length = animations.get(&handle).map_or(0.0, AnimationClip::duration);
+            let defending = DEFENDING.contains(&clip.slot);
+            let ended = transitions.get_main_animation() != Some(node)
+                || player.animation(node).is_none_or(|active| {
+                    let loops_left = clip.loops.saturating_sub(active.completions() + 1);
+                    let clip_left = (length - active.seek_time()).max(0.0)
+                        + f32::from(u16::try_from(loops_left).unwrap_or(u16::MAX)) * length;
+                    let time_left = if clip.played_rate > 0.0 {
+                        clip_left / clip.played_rate
+                    } else {
+                        f32::INFINITY
+                    };
+                    let max_left = if defending {
+                        DEFENDING_MAX_LEFT
+                    } else {
+                        CLIP_MAX_LEFT
+                    };
+                    active.is_finished()
+                        || (clip.ticks && time_left > max_left)
+                        || (defending
+                            && active.completions() + 1 >= clip.loops
+                            && active.seek_time() >= length - DEFENDING_BACK * clip.played_rate)
+                });
+            if ended && clip.turns(&tick) {
+                commands.entity(entity).remove::<ScriptClip>();
+            }
+            continue;
+        }
+        if !clip.turns(&tick) {
+            continue;
+        }
+        let Some(gltf) = hero.gltf() else {
+            continue;
+        };
+        let Some((node, handle)) =
+            clips.script_clip(clip.slot, &hero.model, gltf, &data, (&gltfs, &mut graphs))
+        else {
+            commands.entity(entity).remove::<ScriptClip>();
+            continue;
+        };
+        let slot_factor = if clip.slot == PICKUP_SLOT {
+            PICKUP_RATE
+        } else {
+            1.0
+        };
         let rate = clip
             .rate
             .unwrap_or_else(|| combat.map_or(1.0, |combat| combat.0.speed / 100.0))
+            * slot_factor
             * factors.of(&handle);
         let active = transitions.play(&mut player, node, CLIP_IN);
         active.replay();
         active
             .set_repeat(bevy::animation::RepeatAnimation::Count(clip.loops))
             .set_speed(speed.0 * rate);
+        clip.played_rate = rate;
         clip.playing = Some((node, handle));
     }
 }
@@ -874,7 +1039,7 @@ pub(super) fn instrument(
                 hand: Hand::Right,
                 mount: Mount::Hand,
             },
-            gltf: assets.load(model.clone()),
+            gltf: assets.load_tracked(model.clone()),
             texture: texture.as_ref().map(|t| load_texture(&assets, t)),
             ready: true,
             waits: 0,

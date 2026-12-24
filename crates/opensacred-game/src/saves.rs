@@ -6,7 +6,9 @@
 //! text that a player can read and edit;
 //! written into a file beside it and renamed over it once whole ([`write_parts`]). A load
 //! refuses a save only where a part does not read, naming the file, the part and RON's error,
-//! not for its version ([`VERSION`]). The saves lie in `saves/` beside the settings' file.
+//! not for its version ([`VERSION`]); a save or exported hero written by a layout newer than
+//! [`VERSION`] is named in a confirmation dialog before loading (`saves_window::pressed`,
+//! `choice::start`). The saves lie in `saves/` beside the settings' file.
 //!
 //! The saves of an older layout keep loading (#4097): a field added to a saved structure is an
 //! `Option`, or takes `#[serde(default)]` where its type's default is the state that an older save
@@ -46,28 +48,33 @@
 //! (#2888); the scripts' traps as they stand, the fields of pills and the fences of lightning
 //! (#3450); and the scripts' gold arrows (#3456).
 //!
-//! The quick save (#1988): F9 and Control+Z save the game as `QUICKSAVE` in the slot 0's file
-//! `GAME00` where the interface allows a save ([`allowed`]), F8 and Control+X load it. The
-//! scripts' autosave (#1989): an `AutoSave` saves the game into the first free slot, named by its
-//! number's text, where `[gameplay] autosave` is on ([`autosave`]). The console's `save NAME`
-//! saves as the window does (#4019): into the slot whose save is named NAME, else the first free
-//! one ([`save`]), and its `load NAME` loads that slot ([`load_named`]). Each takes the save's
-//! picture first and waits for it ([`waited`]).
+//! The quick save: F9 and Control+Z both save the game as `QUICKSAVE` in the slot 0's file
+//! `GAME00` where the interface allows a save ([`allowed`]; docs/decisions/interface.md, "Quick
+//! save named alike by both keys"), F8 and Control+X load it. The scripts' autosave: an `AutoSave`
+//! saves the game into the first free slot, named by its number's text, where `[gameplay]
+//! autosave` is on ([`autosave`]). The console's `save NAME` saves as the window does (#4019):
+//! into the slot whose save is named NAME, else the first free one ([`save`]), and its `load NAME`
+//! loads that slot ([`load_named`]). Each takes the save's picture first and waits for it
+//! ([`waited`]).
 //!
 //! The saves' window (#1990, `saves_window`) lists the slots' files with their pictures
 //! ([`slots`]) and erases one ([`erase`]). The character of a hero of the heroes' folder is put
 //! on the hero of a new game once it stands, at full health ([`Chosen`], #2552, #4192, #4193).
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::fs;
 #[cfg(target_arch = "wasm32")]
 use opensacred_data::archive::web as fs;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs;
 
 fn present(path: &Path) -> bool {
     #[cfg(target_arch = "wasm32")]
-    { fs::exists(path) }
+    {
+        fs::exists(path)
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    { path.exists() }
+    {
+        path.exists()
+    }
 }
 use std::path::{Path, PathBuf};
 use web_time::{SystemTime, UNIX_EPOCH};
@@ -212,8 +219,25 @@ use crate::{arts, drops, making};
 /// (#5273); the version 134 what the kept creatures away from the world did as they went (#5293);
 /// the version 135 whether a placement's spell cleared its creature's mark (#5543); the version 136
 /// whether a creature's last walk ran, which its follower takes, in place of a follower's own
-/// gait after its partner (#5513).
-pub const VERSION: u32 = 136;
+/// gait after its partner (#5513); the version 137 the skill slots of the rules' own count, each
+/// base's slots up to its last held, which an older save's eight read into (#5625); the version
+/// 138 the experience without its count of the skills learnt, which a load counts from the base
+/// (#5634); the version 139 whether a creature's walk steps off from its partner (#5660); the
+/// version 140 a follower's own items that came off it (#5557); the version 141 a follower's
+/// current dialogue (#5903); the version 142 a knocked hero's sender (#5369); the version 143 the
+/// scripts' unused dialogues' table (#5486) and a shoo's timer (#5514) left out; the version 144 a
+/// combo step's level in 16 bits (#5886); the version 145 a fire spiral flame's stop at a
+/// blocking cell (#5417); the version 146 a corpse's script spell (#5418) and a character's layout
+/// version (#5639); the version 147 queued teleport headings (#6013) and a creature's bloodlines
+/// mark (#6019); the version 148 an NPC's saved walk pace (#6119); the version 149 a teleporting
+/// hero's caster level (#6123); the version 150 an arrow's firing weapon (#6257).
+pub const VERSION: u32 = 150;
+
+/// Whether a save or exported hero written by layout `version` is newer than this game's
+/// ([`VERSION`]; docs/13 §4).
+pub fn is_newer_layout(version: u32) -> bool {
+    version > VERSION
+}
 /// The first version whose character keeps the hero's quest bits ([`Character::quest_bits`]).
 const QUEST_BITS_KEPT: u32 = 99;
 /// The saves' directory beside the settings' file, and their extension.
@@ -257,6 +281,9 @@ pub struct Header {
 /// carried into a new game stands at full health, as the original's loader makes it (`0x6058A0`).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Character {
+    /// The layout version that wrote this character ([`VERSION`]; 0 for older exports without it).
+    #[serde(default)]
+    pub version: u32,
     pub name: String,
     pub class: Class,
     pub experience: Experience,
@@ -401,12 +428,12 @@ pub struct Windows {
     pub inventory: bool,
 }
 
-/// Where the hero was going as a save keeps it (#3742): its target's point and, where a click
-/// chose the level it lies on, that level's floor, 0 the ground; as the original's creature's
-/// record keeps its moving action with its point and floor (`+0x150` to `+0x1A3`, `0x54B3D0`), so
-/// that a load walks on to the same target. Its way is found anew from where it stands, as the
-/// original's search for the player's way runs again every half a second (docs/re/movement.md,
-/// "Searching again (`0x4F4770`)").
+/// Where the hero was going as a save keeps it: its target's point and, where a click chose the
+/// level it lies on, that level's floor, 0 the ground; as the original's creature's record keeps
+/// its moving action with its point and floor (`+0x150` to `+0x1A3`, `0x54B3D0`), so that a load
+/// walks on to the same target. Its way is found anew from where it stands
+/// (docs/decisions/movement.md, "Way found anew at a load", "Loads drop backwards gait and NPC
+/// placement marks").
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Walk {
     pub to: (f32, f32, f32),
@@ -1193,6 +1220,7 @@ pub(crate) fn gather(
         .clone()
         .unwrap_or_else(|| class.name().to_owned());
     let character = Character {
+        version: VERSION,
         name: hero_name.clone(),
         class,
         experience: experience.0,
@@ -1558,6 +1586,12 @@ pub fn load(world: &mut bevy::prelude::World, stem: &str) -> Result<Header> {
         world: mut kept,
         live,
     } = read(&file(&dir, stem)?)?;
+    if is_newer_layout(header.version) {
+        warn!(
+            "saves: {stem} was written by a newer layout ({} > {VERSION})",
+            header.version
+        );
+    }
     let shows = world
         .get_resource::<crate::game::Shows>()
         .copied()
@@ -1608,6 +1642,18 @@ fn game_of(
     game
 }
 
+/// Takes every drowning (effect 55) off a loaded hero's effects where its Daemon form (effect 50)
+/// still holds for more than 1 s (`0x605C1C`).
+fn clean_loaded_effects(effects: &mut Effects) {
+    if effects
+        .timed()
+        .iter()
+        .any(|timed| timed.effect.id == opensacred_rules::arts::FORMED && timed.left > 1.0)
+    {
+        effects.remove(opensacred_rules::arts::DROWNS);
+    }
+}
+
 /// Puts a loaded save's hero back, once its hero stands in place and animates (`hero::Ready`),
 /// its values made at its spawn: its values, items, arts, combos, statistics and the calendar,
 /// after the resets of a game's start, and the hero where it stood; then its world
@@ -1622,10 +1668,9 @@ fn restore(world: &mut bevy::prelude::World) {
     };
     let (character, hero) = *saved;
     // Its effects' sources, the creatures that bear their names now (#3755).
-    // Not followed (#5412): a hero loaded with more than 1 s of the effect 50 loses every 55
-    // (`0x605C1C`).
     let (mut effects, lost) = loaded(world, &live.refs, hero.effects.clone());
     effects.forget_lost();
+    clean_loaded_effects(&mut effects);
     if lost > 0 {
         info!("saves: {lost} of the hero's effects' sources are not in the world");
     }
@@ -1689,8 +1734,8 @@ fn restore(world: &mut bevy::prelude::World) {
     });
 }
 
-/// Sends a loaded hero on to where it was going ([`Walk`], #3742), once it has landed where the
-/// load put it back.
+/// Sends a loaded hero on to where it was going ([`Walk`]; docs/decisions/movement.md, "Way found
+/// anew at a load"), once it has landed where the load put it back.
 fn walk_on(
     mut commands: Commands,
     walk: Res<WalkOn>,
@@ -1969,7 +2014,10 @@ fn put_character(
     }
     // The taskbar's "+" as the hero's points left it (`0x585260`, #1992).
     world.insert_resource(crate::points::Plus::loaded(&hero.experience));
-    world.insert_resource(crate::fight::Experience(hero.experience));
+    // Its skill slots counted from its base, which no save keeps apart from it.
+    world.insert_resource(crate::fight::Experience(
+        hero.experience.holding(&hero.base),
+    ));
     // Put back, not gained: no line of it over the hero.
     world.insert_resource(crate::rewards::Unearned(true));
     if let Some(mut arts) = world.get_resource_mut::<arts::HeroArts>() {
@@ -2222,8 +2270,8 @@ fn refit(
     }
 }
 
-/// The quick save's name and its file, the slot 0 (`cEngine_receiveEvent`, `0x618E3A`), which F8
-/// loads.
+/// The quick save's name and its file, the slot 0 (`cEngine_receiveEvent`, `0x618E3A`;
+/// docs/decisions/interface.md, "Quick save named alike by both keys"), which F8 loads.
 pub const QUICK_SAVE: &str = "QUICKSAVE";
 const QUICK_FILE: &str = "GAME00";
 
@@ -2242,9 +2290,10 @@ pub(crate) fn free_slot(dir: &Path) -> String {
 pub struct AutoSaves(pub Vec<u32>);
 
 /// Saves the game where the scripts ran an `AutoSave` and the autosave is on (`[gameplay]
-/// autosave`, the original's `AUTOSAVE`, `0x81B6F0`): into the first free slot, named by the text
-/// of its number (`cEngine::save`, `0x619BF0`), whatever windows show, as the record asks the
-/// engine without the autosave's test of the interface (`0x618FA0`).
+/// autosave`, the original's `AUTOSAVE`, `0x81B6F0`; docs/decisions/interface.md, "Autosave off
+/// from the first test"): into the first free slot, named by the text of its number
+/// (`cEngine::save`, `0x619BF0`), whatever windows show, as the record asks the engine without the
+/// autosave's test of the interface (`0x618FA0`).
 fn autosave(world: &mut bevy::prelude::World) {
     let numbers = std::mem::take(&mut world.resource_mut::<AutoSaves>().0);
     let Some(&number) = numbers.last() else {
@@ -2593,6 +2642,7 @@ pub(crate) mod tests {
 
     pub(crate) fn character() -> Character {
         Character {
+            version: VERSION,
             name: "Elda".to_owned(),
             class: Class::Seraphim,
             experience: Experience::default(),
@@ -2727,6 +2777,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_load_counts_the_heros_skill_slots_from_its_base() {
+        // A Dwarf of level 29 holding five skills, one to learn, as an older save read him: its
+        // count of the skills learnt passed over.
+        let mut base = opensacred_rules::fight::Base::default();
+        base.skills[..5].copy_from_slice(&[2, 10, 11, 5, 29]);
+        let text = ron::to_string(&Experience::carried((1_800_000, 29), (0, 9, 1), 5))
+            .unwrap()
+            .replace("to_learn:1)", "to_learn:1,learnt:3)");
+        let read: Experience = ron::from_str(&text).unwrap();
+        let saved = Character {
+            experience: read,
+            base,
+            ..character()
+        };
+        let mut world = bevy::prelude::World::new();
+        let entity = world.spawn_empty().id();
+        put_character(&mut world, entity, &saved, Some(99));
+        let rules = opensacred_rules::fight::Rules::default();
+        let mut loaded = world.resource::<crate::fight::Experience>().0;
+        let mut carried = Experience::carried((1_800_000, 29), (0, 9, 1), 5);
+        let to_30 = opensacred_rules::fight::level_end(29) - 1_800_000;
+        assert!(loaded.add(to_30, &rules) && carried.add(to_30, &rules));
+        // Level 30 counts his five slots, the one to learn and the one it opens.
+        assert_eq!((loaded.skill_points, carried.skill_points), (13, 13));
+    }
+
+    #[test]
     fn an_import_starts_with_no_kills_by_type_and_no_levels_records_which_a_load_puts_back() {
         let mut kills = Kills::default();
         kills.record(
@@ -2753,8 +2830,15 @@ pub(crate) mod tests {
                 world.resource::<History>().clone(),
             )
         };
-        assert_eq!(put(Some(99)), (kills, history));
+        assert_eq!(put(Some(99)), (kills.clone(), history));
         assert_eq!(put(None), (Kills::default(), History::default()));
+        // Loading a character with no kills replaces a prior character's kills and last foe.
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(kills);
+        assert!(world.resource::<Kills>().last_foe().is_some());
+        let entity = world.spawn_empty().id();
+        put_character(&mut world, entity, &character(), Some(99));
+        assert_eq!(world.resource::<Kills>().last_foe(), None);
     }
 
     #[test]
@@ -3302,6 +3386,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_characters_skill_slots_are_written_to_the_last_held_and_read_from_the_originals_eight() {
+        let mut character = character();
+        character.base.skills[..3].copy_from_slice(&[12, 25, 4]);
+        character.base.levels[..3].copy_from_slice(&[3, 0, 1]);
+        let text = ron::to_string(&character).unwrap();
+        assert!(text.contains("skills:(12,25,4)"), "{text}");
+        assert_eq!(
+            ron::from_str::<Character>(&text).unwrap().base,
+            character.base
+        );
+        // A slot past the original's eight reads back.
+        let mut more = character.clone();
+        more.base.skills[14] = 9;
+        more.base.levels[14] = 2;
+        let text = ron::to_string(&more).unwrap();
+        assert_eq!(ron::from_str::<Character>(&text).unwrap().base, more.base);
+        // The version 136's character, its eight slots each.
+        let older = ron::to_string(&character)
+            .unwrap()
+            .replace("skills:(12,25,4)", "skills:(12,25,4,0,0,0,0,7)")
+            .replace("levels:(3,0,1)", "levels:(3,0,1,0,0,0,0,0)");
+        let read = ron::from_str::<Character>(&older).unwrap();
+        assert_eq!(read.base.skills[..8], [12, 25, 4, 0, 0, 0, 0, 7]);
+        assert_eq!(read.base.levels, character.base.levels);
+    }
+
+    #[test]
     fn a_save_of_the_version_92_reads_its_character_from_its_hero() {
         let dir = scratch("older");
         let path = file(&dir, "older").unwrap();
@@ -3396,5 +3507,24 @@ pub(crate) mod tests {
             assert_eq!(bits, wanted, "{version}");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hero_loaded_with_over_a_second_of_form_50_loses_every_drowning_55() {
+        use opensacred_rules::arts::{DROWNS, FORMED};
+        use opensacred_rules::fight::Effect;
+        let mut effects = Effects::default();
+        effects.add(Effect::new(FORMED, 0.0), 2.0);
+        effects.add(Effect::new(DROWNS, 1.0), 5.0);
+        effects.add(Effect::new(DROWNS, 2.0), 4.0);
+        clean_loaded_effects(&mut effects);
+        assert!(effects.holds(FORMED));
+        assert!(!effects.holds(DROWNS));
+        // With 1 s or less of effect 50 left, drowning stays.
+        let mut ending = Effects::default();
+        ending.add(Effect::new(FORMED, 0.0), 1.0);
+        ending.add(Effect::new(DROWNS, 1.0), 5.0);
+        clean_loaded_effects(&mut ending);
+        assert!(ending.holds(DROWNS));
     }
 }

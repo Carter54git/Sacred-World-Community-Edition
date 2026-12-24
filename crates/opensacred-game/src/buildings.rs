@@ -184,11 +184,20 @@ pub fn layer_at(heights: &Heights, at: Vec3, level: Level) -> Option<Layered> {
     Some(Layered::at(heights, at.x, at.z, level)).filter(|layered| layered.layer != 0)
 }
 
-/// The layer `layered` of a world object of the effects after its move to world `(x, z)`: kept
-/// while the place's ground cell is a building's, else the ground's, none, for good
-/// (`0x5FCCB0`).
+/// The layer `layered` of a world object of the effects after its move to world `(x, z)`
+/// (`0x5FCCB0`, `0x5FCF5E`–`0x5FCFE6`; docs/re/movement.md, "Changing layers"): kept within its
+/// own building, switched to another building's matching floor when it moves onto one that has
+/// that floor, and dropped to ground (`None`) off any building or where the other building lacks
+/// that floor.
 pub fn moved(heights: &Heights, layered: Option<Layered>, x: f32, z: f32) -> Option<Layered> {
-    layered.filter(|_| heights.building(x, z).is_some())
+    let layered = layered?;
+    let (here, _) = heights.building(x, z)?;
+    if layered.building == Some(here) {
+        return Some(layered);
+    }
+    let floor = usize::try_from(layered.layer).ok().filter(|&f| f > 0)?;
+    heights.floor_level(here, floor)?;
+    Some(Layered::of(heights, Some(here), layered.layer))
 }
 
 /// The layer that a look of the effects lies on, its meshes (its children) shown while the
@@ -311,8 +320,26 @@ impl Buildings {
     /// the building it comes out of takes the state [`OUTSIDE`], an exit's, and the one it goes
     /// into its floor's bit, an entrance's or a stair's (`1 << floor`, [`INSIDE`] on the ground
     /// floor). Nothing changes while it stays where it was.
+    #[cfg(test)]
     fn walk(&mut self, entered: Option<(Anchor, u8)>) {
+        self.walk_at(entered, false);
+    }
+
+    /// The hero goes into the building `entered` onto its floor, from 1, or out onto the ground,
+    /// keeping a building out of [`INSIDE`] (`2`) when entering at an entrance while a closed door
+    /// lies in the 5 × 5 cells around it (`0x63A160`; docs/re/movement.md, "Changing layers").
+    fn walk_at(&mut self, entered: Option<(Anchor, u8)>, closed_door_near: bool) {
         if entered == self.entered {
+            return;
+        }
+        let entering_new = entered.is_some_and(|(building, floor)| {
+            floor == 1 && self.entered.map(|(b, _)| b) != Some(building)
+        });
+        if entering_new && closed_door_near {
+            if let Some((left, _)) = self.entered {
+                self.set(left, OUTSIDE);
+                self.entered = None;
+            }
             return;
         }
         if let Some((left, _)) = self.entered {
@@ -395,6 +422,29 @@ fn scripted(
     }
 }
 
+/// Radius in cells around an entrance searched by `0x63A160` for a closed door (5 × 5 cells).
+const ENTRANCE_DOOR_RADIUS: i32 = 2;
+
+/// Whether a closed door lies in the 5 × 5 cells around `cell` (`0x63A160`; docs/re/movement.md,
+/// "Changing layers").
+fn closed_door_near(
+    cell: (i32, i32),
+    doors: &Query<(&crate::npcs::Door, &crate::npcs::Object)>,
+    npcs: Option<&crate::npcs::Npcs>,
+) -> bool {
+    doors.iter().any(|(door, object)| {
+        if door.open {
+            return false;
+        }
+        let door_cell = npcs
+            .and_then(|npcs| npcs.door_cell(door))
+            .map(|(x, y, _)| (x, y))
+            .unwrap_or_else(|| crate::paths::cell_of(object.at.x, object.at.z));
+        (door_cell.0 - cell.0).abs() <= ENTRANCE_DOOR_RADIUS
+            && (door_cell.1 - cell.1).abs() <= ENTRANCE_DOOR_RADIUS
+    })
+}
+
 /// Finds the building the hero is in and shows each building's parts and objects of its state,
 /// when a state changes, as they come and as the objects change layers. The hero is in a
 /// building while it walks on an inside layer: in the one whose cell it went onto the layer at,
@@ -407,6 +457,8 @@ pub fn enter(
     mut buildings: ResMut<Buildings>,
     heights: Res<Heights>,
     bodies: Query<(&Transform, &Body)>,
+    doors: Query<(&crate::npcs::Door, &crate::npcs::Object)>,
+    npcs: Option<Res<crate::npcs::Npcs>>,
     mut shown: ParamSet<(
         Query<(&Part, &mut Visibility)>,
         Query<(&Part, &mut Visibility), Added<Part>>,
@@ -416,17 +468,27 @@ pub fn enter(
 ) {
     // The building and the floor of the hero's level, or for a layer of no known building's,
     // the one whose cell it went onto the layer at, on its floor 1.
+    let mut blocked_entrance = false;
     let entered = bodies.iter().next().and_then(|(hero, body)| {
         let level = body.level()?;
-        heights.floor(Some(level)).or_else(|| {
+        let found = heights.floor(Some(level)).or_else(|| {
             buildings.entered.or_else(|| {
                 heights
                     .building(hero.translation.x, hero.translation.z)
                     .map(|(building, _)| (building, 1))
             })
-        })
+        });
+        if found.is_some_and(|(_, floor)| floor == 1) {
+            let hero_cell = crate::paths::cell_of(hero.translation.x, hero.translation.z);
+            if heights.nibble(hero_cell, None) == Some(9)
+                && closed_door_near(hero_cell, &doors, npcs.as_deref())
+            {
+                blocked_entrance = true;
+            }
+        }
+        found
     });
-    buildings.walk(entered);
+    buildings.walk_at(entered, blocked_entrance);
     let changed = std::mem::take(&mut buildings.changed);
     let buildings = &*buildings;
     let part = |part: &Part, mut shown: Mut<Visibility>| {
@@ -843,5 +905,137 @@ mod tests {
             waiting: Vec::new(),
         });
         assert_eq!(outside.saved().states, vec![((9, 9), INSIDE)]);
+    }
+
+    #[test]
+    fn moved_switches_to_adjacent_buildings_matching_floor_or_drops_to_ground() {
+        use opensacred_data::world::{Building, Cell, Layer, LayerCell};
+        let cell = |flags, offsets| Cell {
+            tile: 0,
+            overlays: Vec::new(),
+            heights: [0; 4],
+            light: [255; 4],
+            heights2: [0; 4],
+            offsets,
+            flags,
+            ground: 0xD1,
+        };
+        let mut cells = vec![cell(0, [0, 0]); SIDE * SIDE];
+        // Building A anchored at (4, 4) with 2 floors at (4..=5, 4).
+        cells[4 * SIDE + 4] = cell(BUILDING_CELL, [0, 0]);
+        cells[4 * SIDE + 5] = cell(BUILDING_CELL, [-1, 0]);
+        // Adjacent building B anchored at (6, 4) with 1 floor at (6..=7, 4).
+        cells[4 * SIDE + 6] = cell(BUILDING_CELL, [0, 0]);
+        cells[4 * SIDE + 7] = cell(BUILDING_CELL, [-1, 0]);
+        let layer = |x| Layer {
+            x,
+            y: 4,
+            width: 2,
+            height: 1,
+            cells: vec![
+                LayerCell {
+                    heights2: [0; 4],
+                    offsets: [0; 2],
+                    flags: 0,
+                    ground: 0xD0,
+                };
+                2
+            ],
+        };
+        let mut heights = Heights::default();
+        heights.add(&Sector {
+            x: 0,
+            y: 0,
+            id: 0,
+            liquids: [0; 2],
+            cells,
+            statics: Vec::new(),
+            layers: vec![layer(4), layer(4), layer(6)],
+            buildings: vec![
+                Building {
+                    cell: u16::try_from(4 * SIDE + 4).unwrap(),
+                    floors: vec![1, 2],
+                    heights: vec![0, 112],
+                    open: false,
+                },
+                Building {
+                    cell: u16::try_from(4 * SIDE + 6).unwrap(),
+                    floors: vec![3],
+                    heights: vec![0],
+                    open: true,
+                },
+            ],
+        });
+        let a_floor1 = Layered::of(&heights, Some((4, 4)), 1);
+        let a_floor2 = Layered::of(&heights, Some((4, 4)), 2);
+        let b_floor1 = Layered::of(&heights, Some((6, 4)), 1);
+        let at = |x: f32| crate::iso::ground(x + 0.5, 4.5);
+        // Same building keeps A's Layered.
+        assert_eq!(
+            moved(&heights, Some(a_floor1), at(5.0).x, at(5.0).z),
+            Some(a_floor1)
+        );
+        // Adjacent building B with floor 1 switches to B's floor 1 (inheriting B's open flag).
+        assert_eq!(
+            moved(&heights, Some(a_floor1), at(6.0).x, at(6.0).z),
+            Some(b_floor1)
+        );
+        // Adjacent building B without floor 2 drops to ground (`None`).
+        assert_eq!(moved(&heights, Some(a_floor2), at(6.0).x, at(6.0).z), None);
+        // Off any building drops to ground (`None`).
+        assert_eq!(moved(&heights, Some(a_floor1), at(9.0).x, at(9.0).z), None);
+    }
+
+    #[test]
+    fn closed_door_in_5x5_keeps_entrance_out_of_inside_state() {
+        let heights = Heights::built_house();
+        let entrance = (5, 6);
+        assert_eq!(heights.nibble(entrance, None), Some(9));
+        let level = heights.on_floor(entrance, 1);
+        assert!(level.is_some());
+        let anchor = heights.building_at(entrance).unwrap();
+        let mut app = App::new();
+        app.insert_resource(heights)
+            .init_resource::<Buildings>()
+            .add_systems(Update, enter);
+        let hero_pos = crate::iso::ground(5.5, 6.5);
+        app.world_mut().spawn((
+            Transform::from_translation(hero_pos),
+            Body::standing_on(level),
+        ));
+        // Closed door 2 cells away (within 5x5): keeps building state OUTSIDE (1).
+        let door = app
+            .world_mut()
+            .spawn((
+                crate::npcs::Door::for_test(false),
+                crate::npcs::Object {
+                    at: crate::iso::ground(7.5, 8.5),
+                    level: None,
+                },
+            ))
+            .id();
+        app.update();
+        assert_eq!(app.world().resource::<Buildings>().state(anchor), OUTSIDE);
+
+        // Moving the closed door 3 cells away (outside 5x5) allows INSIDE (2).
+        app.world_mut()
+            .get_mut::<crate::npcs::Object>(door)
+            .unwrap()
+            .at = crate::iso::ground(8.5, 6.5);
+        app.update();
+        assert_eq!(app.world().resource::<Buildings>().state(anchor), INSIDE);
+
+        // Opening a door inside 5x5 also allows INSIDE (2).
+        app.world_mut().resource_mut::<Buildings>().walk(None);
+        app.world_mut()
+            .get_mut::<crate::npcs::Object>(door)
+            .unwrap()
+            .at = crate::iso::ground(6.5, 6.5);
+        app.world_mut()
+            .get_mut::<crate::npcs::Door>(door)
+            .unwrap()
+            .open = true;
+        app.update();
+        assert_eq!(app.world().resource::<Buildings>().state(anchor), INSIDE);
     }
 }

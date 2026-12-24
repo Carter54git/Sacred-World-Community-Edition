@@ -65,6 +65,7 @@ mod console;
 mod containers;
 mod control_glow;
 mod controls;
+mod coverage;
 mod creature_arts;
 mod creature_casts;
 mod credits;
@@ -130,6 +131,7 @@ mod glad_sights;
 mod glance;
 mod glitter;
 mod goblin_impacts;
+mod gpu;
 mod grenade_impacts;
 mod group_looks;
 mod groups;
@@ -187,8 +189,6 @@ mod magic_lights;
 mod making;
 mod marks;
 mod master;
-#[cfg(target_arch = "wasm32")]
-mod coop;
 mod menu;
 mod menu_sound;
 mod mercenaries;
@@ -272,6 +272,7 @@ mod soulcatchers;
 mod souls;
 mod sound;
 mod sound_tap;
+mod sounding;
 mod sparkles;
 mod speed_sights;
 mod spells;
@@ -282,6 +283,7 @@ mod spits;
 mod splits;
 mod srgb;
 mod stables;
+mod stage;
 mod stargates;
 mod stashes;
 mod statics;
@@ -309,7 +311,6 @@ mod ui_tree;
 mod undead;
 mod under_cursor;
 mod underworld_glyphs;
-mod untinted_depth;
 mod vamp_casts;
 mod vamp_sights;
 mod veil;
@@ -345,8 +346,9 @@ use opensacred_rules::spawning;
     about = "OpenSacred: the game on the converted assets"
 )]
 struct Cli {
-    /// Directory of the converted assets (opensacred-convert all): assets, or in the packaged
-    /// build assets in the user's data directory (%LOCALAPPDATA%\OpenSacred on Windows)
+    /// Directory of the converted assets (opensacred-convert all): assets (falling back to the
+    /// main checkout's assets/ when run from a Git worktree), or in the packaged build assets in
+    /// the user's data directory (%LOCALAPPDATA%\OpenSacred on Windows)
     #[arg(long)]
     assets: Option<PathBuf>,
     /// The settings file, instead of settings.toml in the user's configuration directory
@@ -370,6 +372,10 @@ struct Cli {
     /// The window's height in physical pixels for this run; the settings' by default
     #[arg(long)]
     height: Option<u32>,
+    /// Preferred GPU adapter name (case-insensitive substring) for this run, overriding
+    /// settings.toml's graphics.gpu (WGPU_ADAPTER_NAME takes precedence when set)
+    #[arg(long, value_name = "NAME")]
+    gpu: Option<String>,
     #[command(flatten)]
     game: game::NewGame,
     /// Save one frame to this PNG, or raw PPM where it ends in .ppm, once the scene is ready, then
@@ -387,7 +393,8 @@ struct Cli {
     /// Frames to save with --record
     #[arg(long, default_value_t = 90)]
     record_frames: u32,
-    /// Render without vsync for this many seconds, print the frame rate and exit
+    /// Render as fast as the machine does, without vsync and without the focus too, for this many
+    /// seconds, print the frame rate and exit
     #[arg(long, value_name = "SECONDS")]
     benchmark: Option<f32>,
     /// Run these commands, between semicolons, from the start (`help` lists them), for example
@@ -397,9 +404,14 @@ struct Cli {
     /// Run the commands of this file from the start, a line each, after those of --exec
     #[arg(long, value_name = "FILE")]
     script: Option<PathBuf>,
+    /// Count the content run from the start, as `coverage on` does, the counts kept in this file
+    /// across runs: `coverage` reports those it held with the run's, and the run's are merged into
+    /// it as the game ends; a category that this game does not know is kept as it is
+    #[arg(long, value_name = "FILE")]
+    coverage: Option<PathBuf>,
     /// Listen for remote control on this port of 127.0.0.1 (Bevy's Remote Protocol): given none,
-    /// 15702, or under a Claude Code session a port of the session's own that its
-    /// tools/game/remote.py finds; the window then opens without taking the focus
+    /// inside a Git checkout a port of this worktree's own recorded for tools/game/remote.py, else
+    /// 15702; the window then opens without taking the focus
     #[arg(long, value_name = "PORT", num_args = 0..=1)]
     remote: Option<Option<u16>>,
     /// Keep the window hidden, a window as with --windowed, for a run driven from afar: it is on no
@@ -419,9 +431,20 @@ struct Cli {
     /// Advance the game's time by MS milliseconds every frame, whatever the wall clock, and stand it
     /// while what loads is not in, so that one script with one --seed renders the same frames at
     /// any window size, the sectors about the hero coming in at once whatever the window shows;
-    /// the script, the screenshots and the recordings run on the frames that advance it
+    /// the script, the screenshots and the recordings run on the frames that advance it, which come
+    /// as fast as the machine makes them, without vsync and without the focus too
     #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u16).range(1..=250))]
     fixed_step: Option<u16>,
+}
+
+/// Whether the frames come as fast as the machine makes them: for a benchmark, which measures
+/// their rate, and under --fixed-step, whose frames step the game's time whatever the wall clock,
+/// so that a scripted run takes as long as the machine needs. Such a run presents without vsync
+/// and updates continuously without the focus too, which remote control opens the window
+/// without; another presents with vsync and, without the focus, updates at 60 Hz
+/// (`WinitSettings::game`).
+fn unpaced(cli: &Cli) -> bool {
+    cli.benchmark.is_some() || cli.fixed_step.is_some()
 }
 
 /// Threads of Bevy's compute pool, which runs the systems in parallel. Bevy gives it every
@@ -439,17 +462,28 @@ fn task_pools() -> TaskPoolOptions {
     options
 }
 
-/// The assets' directory when `--assets` names none: `assets` in the working directory, or in the
-/// packaged build `assets` in the user's data directory, where the converter writes them for the
-/// player (#1495).
+/// The assets' directory when `--assets` names none: `assets` in the working directory (falling
+/// back to the main checkout's `assets/` when run from a linked Git worktree), or in the packaged
+/// build `assets` in the user's data directory, where the converter writes them for the player
+/// (#1495).
 fn default_assets() -> PathBuf {
-    let packaged = cfg!(feature = "packaged")
-        .then(opensacred_data::converted::assets_dir)
-        .flatten();
-    packaged.unwrap_or_else(|| PathBuf::from("assets"))
+    if cfg!(feature = "packaged")
+        && let Some(dir) = opensacred_data::converted::assets_dir()
+    {
+        return dir;
+    }
+    let local = PathBuf::from("assets");
+    if local.is_dir() {
+        return local;
+    }
+    std::env::current_dir()
+        .ok()
+        .and_then(|dir| opensacred_locate::main_assets(&dir))
+        .unwrap_or(local)
 }
 
 fn run(cli: Cli) -> Result<AppExit> {
+    let unpaced = unpaced(&cli);
     let given = cli.assets.clone().unwrap_or_else(default_assets);
     #[cfg(target_arch = "wasm32")]
     let assets = given;
@@ -504,6 +538,9 @@ fn run(cli: Cli) -> Result<AppExit> {
         .or_else(|| settings::state_dir().map(|dir| dir.join("logs").join("opensacred.log")));
     // The run's seed, before the plugins make their generators (#1644).
     seed::init(cli.seed);
+    if cli.fixed_step.is_some() {
+        fixed_step::track_loads();
+    }
     let mut app = App::new();
     // Before Bevy's plugins, whose `LogPlugin` takes the log's layer from it.
     app.insert_resource(journal::Journal::new(log_file));
@@ -523,8 +560,11 @@ fn run(cli: Cli) -> Result<AppExit> {
             .set(LogPlugin {
                 // gilrs warns at every start about a device it has no mapping for, such as a
                 // keyboard's game-controller collection; the game reads no gamepad yet (#440).
-                // `RUST_LOG=gilrs::gamepad=warn` shows it again.
-                filter: format!("{DEFAULT_FILTER},gilrs::gamepad=error"),
+                // `RUST_LOG=gilrs::gamepad=warn` shows it again. Bevy's stepping tells at info of
+                // each held frame of the fixed step (`fixed_step::Builds`).
+                filter: format!(
+                    "{DEFAULT_FILTER},gilrs::gamepad=error,bevy_ecs::schedule::stepping=warn"
+                ),
                 custom_layer: journal::layer,
                 ..default()
             })
@@ -543,7 +583,7 @@ fn run(cli: Cli) -> Result<AppExit> {
                     canvas: Some("#opensacred".into()),
                     #[cfg(target_arch = "wasm32")]
                     fit_canvas_to_parent: true,
-                    present_mode: if cli.benchmark.is_some() {
+                    present_mode: if unpaced {
                         PresentMode::AutoNoVsync
                     } else {
                         PresentMode::AutoVsync
@@ -559,6 +599,12 @@ fn run(cli: Cli) -> Result<AppExit> {
             })
             .set(AssetPlugin {
                 file_path: assets.to_string_lossy().into_owned(),
+                ..default()
+            })
+            .set(bevy::render::RenderPlugin {
+                render_creation: bevy::render::settings::RenderCreation::Automatic(Box::new(
+                    gpu::wgpu_settings(cli.gpu.as_deref(), &settings.graphics.gpu),
+                )),
                 ..default()
             })
             .set(TaskPoolPlugin {
@@ -636,12 +682,13 @@ fn run(cli: Cli) -> Result<AppExit> {
         containers::ContainersPlugin,
         control_glow::ControlGlowPlugin,
         controls::ControlsPlugin,
+        coverage::CoveragePlugin,
         creature_arts::CreatureArtsPlugin,
         creature_casts::CreatureCastsPlugin,
         credits::CreditsPlugin,
-        crowd::CrowdPlugin,
     ))
     .add_plugins((
+        crowd::CrowdPlugin,
         cursors::CursorsPlugin,
         daemon::DaemonPlugin,
         dark_helices::DarkHelicesPlugin,
@@ -704,6 +751,7 @@ fn run(cli: Cli) -> Result<AppExit> {
         glance::GlancePlugin,
         glitter::GlitterPlugin,
         goblin_impacts::GoblinImpactsPlugin,
+        gpu::GpuPlugin,
         grenade_impacts::GrenadeImpactsPlugin,
     ))
     .add_plugins((
@@ -853,6 +901,7 @@ fn run(cli: Cli) -> Result<AppExit> {
         soulcatchers::SoulcatchersPlugin,
         souls::SoulsPlugin,
         sound::SoundPlugin,
+        sounding::SoundingPlugin,
         sparkles::SparklesPlugin,
         speed_sights::SpeedSightsPlugin,
     ))
@@ -863,6 +912,7 @@ fn run(cli: Cli) -> Result<AppExit> {
         spider_leaps::SpiderLeapsPlugin,
         srgb::SrgbPlugin,
         stables::StablesPlugin,
+        stage::StagePlugin,
     ))
     .add_plugins((
         stargates::StargatesPlugin,
@@ -894,7 +944,6 @@ fn run(cli: Cli) -> Result<AppExit> {
         undead::UndeadPlugin,
         under_cursor::UnderCursorPlugin,
         underworld_glyphs::UnderworldGlyphsPlugin,
-        untinted_depth::UntintedDepthPlugin,
         vamp_casts::VampCastsPlugin,
         vamp_sights::VampSightsPlugin,
     ))
@@ -921,13 +970,13 @@ fn run(cli: Cli) -> Result<AppExit> {
     .insert_resource(dungeons)
     .insert_resource(hero::GameSpeed::read(&shared.tables)?)
     .insert_resource(statics::TreeFade::read(&shared.tables)?)
+    .insert_resource(talk::Portraits::read(&shared.tables, &assets)?)
+    .insert_resource(voices::Voices::read(&shared.tables)?)
+    .insert_resource(bar::UiImages::read(&shared.tables, &assets)?)
     .insert_resource(game::Data(shared))
     .insert_resource(daynight::GlowTexture(glow))
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(liquids::Liquids::read(&assets)?)
-    .insert_resource(voices::Voices::read(&assets)?)
-    .insert_resource(talk::Portraits::read(&assets)?)
-    .insert_resource(bar::UiImages::read(&assets)?)
     .insert_resource(minimaps)
     .insert_resource(weather::Rolls::read(&assets)?)
     .insert_resource(icons::Files::find(&assets))
@@ -990,6 +1039,9 @@ fn run(cli: Cli) -> Result<AppExit> {
     if let Some(path) = cli.screenshot {
         app.insert_resource(screenshot::Request::new(path, cli.frames));
     }
+    if let Some(path) = cli.coverage {
+        app.insert_resource(coverage::Kept::read(path).map_err(anyhow::Error::msg)?);
+    }
     let mut script = command::Script::default();
     if let Some(exec) = &cli.exec {
         script.push(command::exec_lines(exec));
@@ -1000,6 +1052,9 @@ fn run(cli: Cli) -> Result<AppExit> {
         script.push(command::script_lines(&text));
     }
     app.insert_resource(script);
+    if unpaced {
+        app.insert_resource(bevy::winit::WinitSettings::continuous());
+    }
     if let Some(ms) = cli.fixed_step {
         app.insert_resource(fixed_step::Fixed(std::time::Duration::from_millis(
             u64::from(ms),
@@ -1009,8 +1064,6 @@ fn run(cli: Cli) -> Result<AppExit> {
     if let Some(port) = cli.remote {
         app.add_plugins(remote::RemoteControlPlugin::new(port)?);
     }
-    #[cfg(target_arch = "wasm32")]
-    coop::install(&mut app);
     Ok(app.run())
 }
 
@@ -1068,4 +1121,20 @@ fn write_failure(text: &str) {
     // Nothing more can be told of a failure to write it.
     let _ = std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(dir.join("opensacred-error.log"), text));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_benchmark_and_a_fixed_step_go_unpaced() {
+        let unpaced = |args: &[&str]| {
+            unpaced(&Cli::try_parse_from(["opensacred-game"].iter().chain(args)).unwrap())
+        };
+        assert!(!unpaced(&[]));
+        assert!(!unpaced(&["--remote"]));
+        assert!(unpaced(&["--fixed-step", "16"]));
+        assert!(unpaced(&["--benchmark", "5"]));
+    }
 }

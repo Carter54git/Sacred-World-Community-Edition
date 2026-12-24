@@ -7,9 +7,9 @@
 //! against the undead too (#3385).
 //!
 //! A player's hero knocked back by a creature's whirlwind (#2901, [`Pushed`]): it leaves what it
-//! does, stands in its idle clip and slides away from the whirlwind's caster until it has gone the knock's
-//! distance, which each new strike sets anew (the event of the kind 3, `0x531AF7`, which the
-//! original's hero takes as a creature does; seen 2026-11-19).
+//! does, lays its standing clip at once and slides away from the whirlwind's caster until it has
+//! gone the knock's distance, which each new strike sets anew (the event of the kind 3,
+//! `0x531AF7`, which the original's hero takes as a creature does; seen 2026-11-19).
 //!
 //! A player's hero knocked back by the type 56's dash ([`Knock`], #4133) or by a creature's
 //! whirlwind slides so and is held 3 s from each knock ([`KnockHeld`], #4147, #4152): it takes no
@@ -18,13 +18,13 @@
 //! whose blow lands; a whirlwind's bolt's before its own strike, whose blow the hold makes 0.
 //!
 //! The fall's voice line of one that falls unconscious (`0x6770E0`, `0x6852B0`) is not spoken,
-//! no hero's voice holding one (a companion's is `followers::faint`'s, #3087). Its butterflies are `knockouts`' (the
-//! object 874, #3023). It lies turned to its attacker, and its terror fells no creature
+//! no hero's voice holding one (docs/decisions/fight.md, "A knock-down's unconscious line and
+//! +0x2B7 bit 8"; a companion's is `followers::faint`'s, #3087). Its butterflies are `knockouts`'
+//! (the object 874, #3023). It lies turned to its attacker, and its terror fells no creature
 //! meanwhile (`fight::terrify`, #3079).
 
-use bevy::animation::RepeatAnimation;
 use bevy::prelude::*;
-use opensacred_rules::arts::KNOCKBACK_SPEED;
+use opensacred_rules::arts::{KNOCKBACK_SPEED, KNOCKBACK_STEP};
 use opensacred_rules::fight::KNOCKED_BACK;
 
 use crate::fight::{Downed, Health, KnockMarks, Pushed};
@@ -32,8 +32,6 @@ use crate::frame::{Unpaused, WorldTick};
 use crate::hero::{Body, Clips, GameSpeed};
 use crate::terrain::Heights;
 
-/// The ground's flag of a settlement (`+0x1E` bit 1, docs/02 §5.2), where a hero's marks clear.
-const SETTLEMENT: u8 = 2;
 /// How the fall blends in.
 const BLEND: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -109,13 +107,16 @@ pub const KNOCK_HOLD: f32 = 3.0;
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct KnockHeld(pub f32);
 
-/// A player's hero knocked back `left` from `from` (the event of the kind 3, `0x531AF7`), taken
+/// A player's hero knocked back `left` from `by` (the event of the kind 3, `0x531AF7`), taken
 /// after the strikes are resolved, so that the strike that sends it lands first (the type 56's
 /// dash, `0x4E166B`–`0x4E1641`, #4133).
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct Knock {
+    /// The hero knocked back.
     pub hero: Entity,
-    pub from: Vec3,
+    /// The sender from whose place the hero slides.
+    pub by: Entity,
+    /// How far the hero slides, in world units.
     pub left: f32,
 }
 
@@ -129,14 +130,14 @@ impl Default for Dice {
     }
 }
 
-/// Knocks the player's hero back `left` from `from` and holds it [`KNOCK_HOLD`], each knock anew,
+/// Knocks the player's hero back `left` from `by` and holds it [`KNOCK_HOLD`], each knock anew,
 /// its slide's distance and its hold set again rather than added to, burning in the light of the
 /// holds (`0x531AF7`, `0x531BB6`; docs/re/ai.md, "The player's hero held").
-pub(crate) fn hold(commands: &mut Commands, hero: Entity, from: Vec3, left: f32) {
+pub(crate) fn hold(commands: &mut Commands, hero: Entity, by: Entity, left: f32) {
     info!("knock_down: the hero is knocked back {left:.0} and held");
     commands
         .entity(hero)
-        .insert((Pushed { from, left }, KnockHeld(KNOCK_HOLD)));
+        .insert((Pushed { by, left }, KnockHeld(KNOCK_HOLD)));
     crate::holding_sights::burn(commands, hero, opensacred_rules::particles::BURNING_KNOCKED);
 }
 
@@ -197,7 +198,7 @@ fn knocks(
         if refuses(holding, (attributes, params), &mut dice.0) {
             continue;
         }
-        hold(&mut commands, knock.hero, knock.from, knock.left);
+        hold(&mut commands, knock.hero, knock.by, knock.left);
     }
 }
 
@@ -212,15 +213,49 @@ fn unhold(mut commands: Commands, time: Res<Time>, mut heroes: Query<(Entity, &m
 }
 
 /// The hero knocked back by a whirlwind (#2901) leaves what it does as it is first knocked, its
-/// walk, its attack and its art, and stands in its idle clip (`0x54E6D0(0, 1)`).
+/// walk, its attack and its art, and lays its standing clip at once, looped (`0x54E6D0(0, 1)`):
+/// nothing where it already stands idle or its health is below 2, nor a new transition where its
+/// standing clip already plays or blends in.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system's query carries the hero's optional components"
+)]
 fn pushed(
     mut commands: Commands,
     clips: Option<Res<Clips>>,
     speed: Res<GameSpeed>,
-    mut heroes: Query<(Entity, &mut Body), Added<Pushed>>,
+    nearest: Option<Res<crate::crowd::Nearest>>,
+    mut heroes: Query<
+        (
+            Entity,
+            &mut Body,
+            Option<&Health>,
+            Option<&crate::fight::Holding>,
+            Option<&crate::riding::Seat>,
+            Option<&crate::effects::Effects>,
+            (
+                Has<crate::attack::Attack>,
+                Has<crate::attack::Striking>,
+                Has<crate::making::Making>,
+                Has<crate::making::Playing>,
+            ),
+        ),
+        Added<Pushed>,
+    >,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
 ) {
-    for (hero, mut body) in &mut heroes {
+    let empty_nearest = crate::crowd::Nearest::default();
+    let nearest = nearest.as_deref().unwrap_or(&empty_nearest);
+    for (hero, mut body, health, holding, seat, effects, (attack, striking, making, playing)) in
+        &mut heroes
+    {
+        let idle = body.moving().is_none()
+            && !body.ordered()
+            && body.target().is_none()
+            && !(attack || striking || making || playing);
+        if idle || health.is_some_and(|health| health.current < 2) {
+            continue;
+        }
         body.stop();
         commands.entity(hero).try_remove::<(
             crate::attack::Attack,
@@ -232,39 +267,50 @@ fn pushed(
             && let Some(player) = clips.player
             && let Ok((mut player, mut transitions)) = players.get_mut(player)
         {
-            transitions
-                .play(&mut player, clips.idle(), BLEND)
-                .set_repeat(RepeatAnimation::Count(crate::hero::STOP_LOOPS))
-                .set_speed(speed.0);
+            let standing = clips.standing(nearest, holding, (seat.is_some(), effects));
+            if transitions.get_main_animation() != Some(standing) {
+                transitions
+                    .play(&mut player, standing, std::time::Duration::ZERO)
+                    .repeat()
+                    .set_speed(speed.0);
+            }
         }
     }
 }
 
-/// Slides the hero knocked back away from its whirlwind's caster (#3305), at the knocked
-/// creatures' speed, until it has gone what is left (`0x594D12`, as `making::Knocked`), onto
-/// where it may stand, a cell it may not enter ending it; then it is free.
+/// Slides the hero knocked back away from its sender's place of each step, at [`KNOCKBACK_SPEED`]
+/// over at most [`KNOCKBACK_STEP`] of the frame, until it has gone what is left, its sender is
+/// gone or is itself (`0x594D12`, as `making::Knocked`); a cell it may not enter leaves it
+/// standing while its count runs out.
 fn slide(
     mut commands: Commands,
     time: Res<Time>,
     heights: Res<Heights>,
+    places: Query<&GlobalTransform>,
     mut heroes: Query<(Entity, &mut Transform, &Body, &mut Pushed)>,
 ) {
-    let seconds = time.delta_secs();
+    let dt = time.delta_secs().min(KNOCKBACK_STEP);
     for (hero, mut transform, body, mut pushed) in &mut heroes {
+        let from = places
+            .get(pushed.by)
+            .ok()
+            .filter(|_| pushed.left > 0.0 && pushed.by != hero);
+        let Some(from) = from.map(GlobalTransform::translation) else {
+            commands.entity(hero).remove::<Pushed>();
+            continue;
+        };
         let here = transform.translation;
-        let away = (here - pushed.from).with_y(0.0).normalize_or_zero();
-        let step = (KNOCKBACK_SPEED * seconds).min(pushed.left);
+        let away = (here - from).with_y(0.0).normalize_or_zero();
+        let step = KNOCKBACK_SPEED * dt;
+        pushed.left -= step;
         let to = here + away * step;
         let level = body.level();
-        if away == Vec3::ZERO || !heights.walkable_on(crate::paths::cell_of(to.x, to.z), level) {
-            pushed.left = 0.0;
-        } else {
+        if away != Vec3::ZERO && heights.walkable_on(crate::paths::cell_of(to.x, to.z), level) {
             transform.translation.x = to.x;
             transform.translation.z = to.z;
             if let Some(y) = heights.standing(to.x, to.z, level) {
                 transform.translation.y = y;
             }
-            pushed.left -= step;
         }
         if pushed.left <= 0.0 {
             commands.entity(hero).remove::<Pushed>();
@@ -272,9 +318,9 @@ fn slide(
     }
 }
 
-/// The hero knocked down is thrown back from its attacker at the knocked creatures' speed until
-/// it has gone 150, onto where it may stand (`+0x24D` and `+0x200` bit `0x20000`, as a kick's
-/// knock, `making::Knocked`), and gets up after its 5 s.
+/// The hero knocked down is thrown back from its attacker at [`KNOCKBACK_SPEED`] over at most
+/// [`KNOCKBACK_STEP`] of each frame until it has gone 150, onto where it may stand (`+0x24D` and
+/// `+0x200` bit `0x20000`, as a kick's knock, `making::Knocked`), and gets up after its 5 s.
 fn lie(
     mut commands: Commands,
     time: Res<Time>,
@@ -282,11 +328,12 @@ fn lie(
     mut heroes: Query<(Entity, &mut Transform, &Body, &mut Downed)>,
 ) {
     let seconds = time.delta_secs();
+    let slide_dt = seconds.min(KNOCKBACK_STEP);
     for (hero, mut transform, body, mut downed) in &mut heroes {
         let here = transform.translation;
         let away = (here - downed.from).with_y(0.0).normalize_or_zero();
         if downed.thrown < KNOCKED_BACK && away != Vec3::ZERO {
-            let step = (KNOCKBACK_SPEED * seconds).min(KNOCKED_BACK - downed.thrown);
+            let step = (KNOCKBACK_SPEED * slide_dt).min(KNOCKED_BACK - downed.thrown);
             let to = here + away * step;
             let level = body.level();
             if heights.walkable_on(crate::paths::cell_of(to.x, to.z), level) {
@@ -295,10 +342,8 @@ fn lie(
                 if let Some(y) = heights.standing(to.x, to.z, level) {
                     transform.translation.y = y;
                 }
-                downed.thrown += step;
-            } else {
-                downed.thrown = KNOCKED_BACK;
             }
+            downed.thrown += step;
         }
         downed.left -= seconds;
         if downed.left <= 0.0 {
@@ -307,10 +352,6 @@ fn lie(
         }
     }
 }
-
-/// The sides for which `0x4D4DA0` answers on a settlement's cell, where the creature's home's cell
-/// is no settlement's (docs/re/fight.md, "A knock-down").
-const AWAY_IN_SETTLEMENTS: [u8; 9] = [2, 5, 6, 8, 9, 10, 11, 14, 15];
 
 /// A hero's knock-down marks clear while it stands in a settlement at its whole health
 /// (`0x54808A`, `0x4D4DA0`), at a tick of the world; so does the same bit of a creature, the mark
@@ -330,11 +371,7 @@ fn clear(
     if tick.seconds.is_none() {
         return;
     }
-    let settled = |x: f32, z: f32| {
-        heights
-            .flags(crate::paths::cell_of(x, z))
-            .is_some_and(|flags| flags & SETTLEMENT != 0)
-    };
+    let settled = |x: f32, z: f32| crate::ai::settled(&heights, (x, z));
     for (hero, transform, health) in &heroes {
         let here = transform.translation;
         if settled(here.x, here.z) && health.current >= health.most {
@@ -343,10 +380,10 @@ fn clear(
     }
     for (creature, transform, health, mind) in &marked {
         let here = transform.translation;
-        if AWAY_IN_SETTLEMENTS.contains(&mind.side)
-            && settled(here.x, here.z)
-            && !settled(mind.home.x, mind.home.y)
-            && health.current >= health.most
+        if opensacred_rules::minds::in_settlement(
+            mind.side,
+            (settled(here.x, here.z), settled(mind.home.x, mind.home.y)),
+        ) && health.current >= health.most
         {
             debug!("knock_down: {creature}'s mark against the undead clears");
             commands.entity(creature).remove::<crate::undead::Marked>();
@@ -445,13 +482,17 @@ mod tests {
             .insert_resource(GameSpeed(1.0))
             .add_systems(Update, (pushed, slide).chain());
         let start = crate::iso::ground(20.5, 20.5);
+        let sender = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(start - Vec3::X * 10.0))
+            .id();
         let hero = app
             .world_mut()
             .spawn((Transform::from_translation(start), Body::standing()))
             .id();
         app.update();
         app.world_mut().entity_mut(hero).insert(Pushed {
-            from: start - Vec3::X * 10.0,
+            by: sender,
             left: 80.0,
         });
         for _ in 0..10 {
@@ -463,6 +504,90 @@ mod tests {
             (moved.x - 80.0).abs() < 0.01 && moved.z.abs() < 0.01,
             "{moved}"
         );
+    }
+
+    #[test]
+    fn a_push_lays_the_standing_clip_at_once_when_acting_and_leaves_an_idle_hero() {
+        // docs/re/arts.md, "The kicks" (`0x54E6D0(0, 1)`): a walking hero pushed lays its standing
+        // clip with no blend, looped; an idle hero in its standing clip starts no new transition;
+        // a hero of health below 2 is not stopped.
+        use bevy::animation::RepeatAnimation;
+        let run = |moving: bool, health: u32, start_node: AnimationNodeIndex| {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                    10,
+                )))
+                .insert_resource(GameSpeed(1.0))
+                .add_systems(
+                    Update,
+                    (
+                        pushed,
+                        bevy::animation::transition::advance_transitions,
+                        bevy::animation::transition::expire_completed_transitions,
+                    )
+                        .chain(),
+                );
+            app.update();
+            let mut anim_player = AnimationPlayer::default();
+            let mut transitions = AnimationTransitions::new();
+            transitions
+                .play(&mut anim_player, start_node, Duration::ZERO)
+                .repeat()
+                .seek_to(0.25);
+            let player = app.world_mut().spawn((anim_player, transitions)).id();
+            let clips = Clips::played_by(player);
+            let idle = clips.standing(&crate::crowd::Nearest::default(), None, (false, None));
+            app.insert_resource(clips);
+            let mut body = Body::standing();
+            if moving {
+                body.send(Vec3::X * 200.0);
+            }
+            let hero = app
+                .world_mut()
+                .spawn((
+                    body,
+                    Health {
+                        current: health,
+                        most: 100,
+                        level: 1,
+                    },
+                    Pushed {
+                        by: Entity::PLACEHOLDER,
+                        left: 60.0,
+                    },
+                ))
+                .id();
+            app.update();
+            let world = app.world();
+            let ap = world.get::<AnimationPlayer>(player).unwrap();
+            let tr = world.get::<AnimationTransitions>(player).unwrap();
+            let ordered = world.get::<Body>(hero).unwrap().ordered();
+            (
+                idle,
+                ordered,
+                tr.get_main_animation(),
+                ap.animation(idle).map(|a| (a.repeat_mode(), a.seek_time())),
+                ap.animation(start_node).is_some(),
+            )
+        };
+        let walk = AnimationNodeIndex::new(1);
+        // Walking hero pushed: stops, plays standing at once (no blend leaving walk active), looped.
+        let (idle, ordered, main, idle_state, walk_active) = run(true, 100, walk);
+        assert!(!ordered);
+        assert_eq!(main, Some(idle));
+        assert_eq!(idle_state, Some((RepeatAnimation::Forever, 0.0)));
+        assert!(!walk_active);
+        // Idle hero already in standing clip: no new transition (seek_time kept at 0.25).
+        let (idle, _, main, idle_state, _) = run(false, 100, AnimationNodeIndex::new(0));
+        assert_eq!(main, Some(idle));
+        assert_eq!(idle_state, Some((RepeatAnimation::Forever, 0.25)));
+        // Health below 2: not stopped, walk kept.
+        let (_, ordered, main, idle_state, walk_active) = run(true, 1, walk);
+        assert!(ordered);
+        assert_eq!(main, Some(walk));
+        assert_eq!(idle_state, None);
+        assert!(walk_active);
     }
 
     #[test]
@@ -478,6 +603,10 @@ mod tests {
             .add_message::<Knock>()
             .add_systems(Update, (knocks, pushed, slide, unhold).chain());
         let start = crate::iso::ground(20.5, 20.5);
+        let sender = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(start - Vec3::X * 10.0))
+            .id();
         let hero = app
             .world_mut()
             .spawn((Transform::from_translation(start), Body::standing()))
@@ -485,7 +614,7 @@ mod tests {
         app.update();
         let knock = Knock {
             hero,
-            from: start - Vec3::X * 10.0,
+            by: sender,
             left: 60.0,
         };
         app.world_mut().write_message(knock);
@@ -536,5 +665,119 @@ mod tests {
         let bare = crate::fight::Holding(opensacred_rules::fight::Holds::default());
         assert!((0..50).all(|_| !refuses(Some(&bare), ([0.0; 6], params), &mut dice)));
         assert!(!refuses(None, ([0.0; 6], params), &mut dice));
+    }
+
+    #[test]
+    fn a_heros_slide_caps_each_step_holds_at_a_barred_cell_and_tracks_its_sender() {
+        // docs/re/arts.md, "The kicks": at most 0.3 s of the frame a step; a barred cell leaves
+        // him standing while the count runs out; the way runs from the sender's current place and
+        // ends when the sender is gone.
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                500,
+            )))
+            .insert_resource(open())
+            .add_systems(Update, (slide, lie));
+        app.world_mut()
+            .resource_mut::<Time<Virtual>>()
+            .set_max_delta(Duration::from_secs(1));
+        let start = crate::iso::ground(20.5, 20.5);
+        let sender = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(start - Vec3::X * 10.0))
+            .id();
+        let hero = app
+            .world_mut()
+            .spawn((Transform::from_translation(start), Body::standing()))
+            .id();
+        app.update();
+
+        // A 0.5 s frame caps the step at 0.3 s (120 units at 400/s) for both `slide` and `lie`.
+        app.world_mut().entity_mut(hero).insert(Pushed {
+            by: sender,
+            left: 200.0,
+        });
+        app.update();
+        let moved = app.world().get::<Transform>(hero).unwrap().translation - start;
+        assert!((moved.x - 120.0).abs() < 0.01, "{moved}");
+        let left = app.world().get::<Pushed>(hero).unwrap().left;
+        assert!((left - 80.0).abs() < 0.01, "{left}");
+
+        let downed = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(start),
+                Body::standing(),
+                Downed {
+                    left: 5.0,
+                    from: start - Vec3::X * 10.0,
+                    thrown: 0.0,
+                },
+            ))
+            .id();
+        app.update();
+        let thrown = app.world().get::<Downed>(downed).unwrap().thrown;
+        assert!((thrown - 120.0).abs() < 0.01, "{thrown}");
+        app.world_mut().despawn(downed);
+
+        // Moving the sender mid-slide turns the next step away from its new place.
+        let at = app.world().get::<Transform>(hero).unwrap().translation;
+        app.world_mut().entity_mut(hero).insert(Pushed {
+            by: sender,
+            left: 200.0,
+        });
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            100,
+        )));
+        app.world_mut()
+            .entity_mut(sender)
+            .insert(GlobalTransform::from_translation(at - Vec3::Z * 10.0));
+        app.update();
+        let moved = app.world().get::<Transform>(hero).unwrap().translation - at;
+        assert!(
+            moved.x.abs() < 0.01 && (moved.z - 40.0).abs() < 0.01,
+            "{moved}"
+        );
+
+        // Despawning the sender ends the slide immediately.
+        app.world_mut().despawn(sender);
+        app.update();
+        assert!(app.world().get::<Pushed>(hero).is_none());
+
+        // A barred cell leaves the hero standing while `left` counts down to zero.
+        let edge = crate::iso::ground(63.5, 20.5);
+        let wall_sender = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(edge - Vec3::X * 10.0))
+            .id();
+        app.world_mut().entity_mut(hero).insert((
+            Transform::from_translation(edge),
+            Pushed {
+                by: wall_sender,
+                left: 160.0,
+            },
+        ));
+        // Step 1 (0.1 s = 40 units): next cell (64, 20) is outside sector (0, 0), so unwalkable.
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(hero).unwrap().translation,
+            edge
+        );
+        let left = app
+            .world()
+            .get::<Pushed>(hero)
+            .expect("still counting")
+            .left;
+        assert!((left - 120.0).abs() < 0.01, "{left}");
+        // Three more 0.1 s steps exhaust the remaining 120 units and end `Pushed`.
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(app.world().get::<Pushed>(hero).is_none());
+        assert_eq!(
+            app.world().get::<Transform>(hero).unwrap().translation,
+            edge
+        );
     }
 }

@@ -34,6 +34,19 @@ enum Unmade {
     Conversion { target: Entity, seconds: f32 },
 }
 
+/// The unmade holding sights in `world` (`(burning, target, seconds)`), for tests.
+#[cfg(test)]
+pub(crate) fn unmade(world: &mut World) -> Vec<(bool, Entity, f32)> {
+    world
+        .query::<&Unmade>()
+        .iter(world)
+        .map(|sight| match *sight {
+            Unmade::Burning { target, seconds } => (true, target, seconds),
+            Unmade::Conversion { target, seconds } => (false, target, seconds),
+        })
+        .collect()
+}
+
 /// A burning light that shows: its creature, its look and its mesh.
 #[derive(Component)]
 struct Burning {

@@ -269,7 +269,7 @@ fn whirl(
         look.look.update(dt);
         let holds = bearers
             .get(look.bearer)
-            .is_ok_and(|effects| effects.is_some_and(|effects| effects.holds_any(&[look.art])));
+            .is_ok_and(|effects| effects.is_some_and(|effects| holds_form(effects, look.art)));
         let head = crate::making::bone_entity(look.bearer, &HEAD, &children, (&bones, &worn))
             .and_then(|bone| bones.get(bone).ok())
             .map(|(_, at)| *at);
@@ -331,6 +331,19 @@ fn whirl(
             }
         }
     }
+}
+
+/// Whether the bearer's `effects` still keep the look of the Daemon's form `art`
+/// (docs/re/arts.md, "The Daemon's"; docs/re/sets.md, "Set 55's form"): a cast form's look ends
+/// with its effect 60 keyed by [`opensacred_rules::arts::DAEMON_FORM`] (`0x58887C`) or its form's
+/// key (`0x5888F0`); set 55's kept form has no effect 60 and ends with its marked effect 7.
+fn holds_form(effects: &Effects, art: u16) -> bool {
+    effects.holds_any(&[art])
+        && effects.timed().iter().any(|timed| {
+            (timed.effect.id == opensacred_rules::arts::FORM_MARK
+                && timed.effect.art == opensacred_rules::arts::DAEMON_FORM)
+                || opensacred_rules::set_bonuses::kept_form_mark(&timed.effect)
+        })
 }
 
 /// The Daemon's forms' looks.
@@ -438,5 +451,113 @@ mod tests {
             .map(|(form, resumed)| (form.bearer, form.art, resumed.0))
             .collect();
         assert_eq!(made, [(daemon, 1097, look)]);
+    }
+
+    #[test]
+    fn a_cast_forms_look_ends_with_effect_60_and_set_55_with_marked_7() {
+        // docs/re/arts.md, "The Daemon's" (`0x58887C`, `0x5888F0`, #5599): a cast form's look
+        // ends as soon as its effect 60 (`DAEMON_FORM`) is taken off (as 1091's landing does),
+        // even though its resistance keyed by the form stays; set 55's kept form stays while its
+        // marked effect 7 holds.
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<bevy::render::storage::ShaderBuffer>>()
+            .init_resource::<crate::models::Anchors>()
+            .add_systems(Update, whirl);
+        let form_record = |id| opensacred_data::tables::WeaponArt {
+            id,
+            name: 0,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            value_3c: 0,
+            regeneration: [4.0, 0.5],
+            distance: 0,
+            launch: 2,
+            factor: [44.0, 1.0],
+            value_58: [10.0, 20.0],
+            value_60: [15, 5],
+            value_68: [15, 871],
+            classes: 0x80_0000,
+            flags: 0,
+        };
+        let mut effects = Effects::default();
+        let boon = opensacred_rules::arts::form(&form_record(1098), 5).expect("1098 boon");
+        for (effect, seconds) in boon.effects {
+            effects.add(effect, seconds);
+        }
+        let daemon = app.world_mut().spawn(effects).id();
+        app.world_mut().spawn((
+            Name::new(crate::making::HEAD),
+            GlobalTransform::default(),
+            ChildOf(daemon),
+        ));
+        let cast_look = app
+            .world_mut()
+            .spawn((
+                Shown {
+                    bearer: daemon,
+                    art: 1098,
+                    look: DemonForm::new(DemonForm::variant_of(1098), 60.0),
+                    squares: Vec::new(),
+                    ribbons: Handle::default(),
+                    flares: Handle::default(),
+                    light: Entity::PLACEHOLDER,
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+        app.update();
+        assert!(app.world().get::<Shown>(cast_look).is_some());
+        // 1091's landing takes off keys 1094 and `DAEMON_FORM`, leaving resistance keyed by 1098.
+        app.world_mut()
+            .get_mut::<Effects>(daemon)
+            .unwrap()
+            .take_off(&[1094, opensacred_rules::arts::DAEMON_FORM]);
+        assert!(
+            app.world()
+                .get::<Effects>(daemon)
+                .unwrap()
+                .holds_any(&[1098])
+        );
+        app.update();
+        assert!(app.world().get::<Shown>(cast_look).is_none());
+        // Set 55's kept form (1097) has no effect 60, only its marked effect 7.
+        {
+            let mut effects = app.world_mut().get_mut::<Effects>(daemon).unwrap();
+            *effects = Effects::default();
+            for (effect, seconds) in opensacred_rules::set_bonuses::kept_form(&form_record(1097), 5)
+            {
+                effects.add(effect, seconds);
+            }
+        }
+        let set_look = app
+            .world_mut()
+            .spawn((
+                Shown {
+                    bearer: daemon,
+                    art: 1097,
+                    look: DemonForm::new(DemonForm::variant_of(1097), 60.0),
+                    squares: Vec::new(),
+                    ribbons: Handle::default(),
+                    flares: Handle::default(),
+                    light: Entity::PLACEHOLDER,
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+        app.update();
+        assert!(app.world().get::<Shown>(set_look).is_some());
+        app.world_mut()
+            .get_mut::<Effects>(daemon)
+            .unwrap()
+            .take_off(&[
+                u32::from(opensacred_rules::set_bonuses::KEPT_FORM),
+                opensacred_rules::arts::DAEMON_FORM,
+            ]);
+        app.update();
+        assert!(app.world().get::<Shown>(set_look).is_none());
     }
 }

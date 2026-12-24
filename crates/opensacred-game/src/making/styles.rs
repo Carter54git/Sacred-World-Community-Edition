@@ -2,8 +2,8 @@
 //! strike", "The special weapon arts"): what they read and change ([`Around`], [`Parts`]), the art
 //! in play brought to each frame ([`advance`], [`Act`]) and carried out by its style's function in
 //! the module of its kind; with a bow's or a gun's shot of an art ([`bow_shot`]), the Dwarf's sight
-//! and his `Rundum`'s gathering ([`in_sight`], [`gathers`]), a `Rundum`'s points
-//! ([`rundum_points`]), the guns' sounds ([`gun_sound`]) and the whirling blow's spin ([`spin`]).
+//! and his `Rundum`'s gathering ([`in_sight`], [`gathers`]), the guns' sounds ([`gun_sound`])
+//! and the whirling blow's spin ([`spin`]).
 //!
 //! The strikes are the rules' (`arts::attacke_target`, `fight::art_strike`), the first starting
 //! the regeneration of every art of its kind. A spell acts once the share of its clip still to
@@ -14,17 +14,6 @@ use bevy::animation::RepeatAnimation;
 use bevy::ecs::system::SystemParam;
 
 use super::*;
-
-/// The distance of `point` from the segment from `from` to `to` (`0x6226B0`).
-pub(super) fn segment_distance(point: Vec2, from: Vec2, to: Vec2) -> f32 {
-    let line = to - from;
-    let along = if line.length_squared() > f32::EPSILON {
-        ((point - from).dot(line) / line.length_squared()).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (from + line * along - point).length()
-}
 
 /// The rate the hero's art of `action` plays its clip at, before its motion's own factor: from the
 /// saddle by its `saddle` rate, the attack's clip speed (`0x593320`'s rate; seen 1.54 at the speed
@@ -71,13 +60,36 @@ pub(super) fn bow_shot(art: u16, ranged: bool, gun: bool) -> Option<u16> {
     .filter(|_| ranged && !gun)
 }
 
+/// The creatures alive: their places, minds and health ([`Around::creatures`]).
+pub(super) type Living<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static GlobalTransform,
+        &'static Mind,
+        &'static Health,
+    ),
+    (Without<Dies>, Without<Body>),
+>;
+
+/// The creatures that die or lie dead: their places and minds, their own while they die, kept
+/// once they lie ([`Around::dying`]).
+pub(super) type Lying<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static GlobalTransform,
+        Option<&'static Mind>,
+        Option<&'static crate::npcs::Stashed>,
+    ),
+    With<Dies>,
+>;
+
 /// What the hero's order and its art read and change about the hero: [`make`]'s resources, queries
 /// and messages, which the functions of the styles take.
 #[derive(SystemParam)]
-#[expect(
-    clippy::type_complexity,
-    reason = "a system's queries, as Bevy takes them"
-)]
 pub(super) struct Around<'w, 's> {
     /// The commands that change the world.
     pub(super) commands: Commands<'w, 's>,
@@ -106,27 +118,22 @@ pub(super) struct Around<'w, 's> {
     /// The animation graphs.
     pub(super) graphs: Res<'w, Assets<AnimationGraph>>,
     /// The creatures alive: their places, minds and health.
-    pub(super) creatures: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static GlobalTransform,
-            &'static Mind,
-            &'static Health,
-        ),
-        (Without<Dies>, Without<Body>),
-    >,
-    /// The creatures that die or lie dead, whom a kick's sparks still reach.
-    pub(super) dying: Query<'w, 's, (), With<Dies>>,
+    pub(super) creatures: Living<'w, 's>,
+    /// The creatures that die or lie dead, whom a kick's sparks still reach and an order walks
+    /// on to.
+    pub(super) dying: Lying<'w, 's>,
     /// The models' children, through which their bones are found.
     pub(super) children: Query<'w, 's, &'static Children>,
     /// The bones by their names and places.
     pub(super) bones: Query<'w, 's, (&'static Name, &'static GlobalTransform)>,
     /// The strikes sent.
     pub(super) hits: MessageWriter<'w, fight::Hit>,
+    /// The weapon swings heard at hits within reach (`0x4EA6FD` in `0x4EA3F0`).
+    pub(super) blows: MessageWriter<'w, crate::sfx::Blow>,
     /// The hero's battle cries.
     pub(super) cries: MessageWriter<'w, crate::voices::BattleCry>,
+    /// The arts made, as their clips begin, which the events' channel tells.
+    pub(super) made: MessageWriter<'w, crate::events::Made>,
     /// The creatures' ranks, a boss's or a champion's.
     pub(super) ranks: Query<'w, 's, &'static fight::Ranked>,
     /// Who flies a jump's flight.
@@ -176,6 +183,9 @@ pub(super) struct Around<'w, 's> {
     /// The combo that runs, under which the arts that would end before the combo's runner gives
     /// its next step play on ([`Around::combo_runs`]).
     pub(super) combo: Option<Res<'w, crate::combos::ComboRun>>,
+    /// The hero's creature kind and trampling horses for `0x4F7E10`/`0x54A6D0` step checks.
+    pub(super) hero: Option<Res<'w, crate::hero::Hero>>,
+    pub(super) tramplers: Query<'w, 's, (), With<crate::trample::Trampling>>,
 }
 
 impl Around<'_, '_> {
@@ -210,6 +220,8 @@ pub(super) struct Parts<'a, 'w> {
     pub(super) on_the_way: bool,
     /// Whether it rides: from the saddle its spells take the rider's clips and its `Hardhit` the rider's 194 (#2302), and its orders turn the horse with it (#4045).
     pub(super) riding: bool,
+    /// The hero's step passability (`0x4F7E10`, `0x4EBCA0`, `0x54A6D0`).
+    pub(super) pass: crate::hero::HeroPass,
     /// The type of the horse it rides, which a shot's turn of it reads, else 0.
     pub(super) mount: u32,
     /// How many times as long set 59 makes the Daemon's 1094 last (#3136).
@@ -268,6 +280,7 @@ impl Parts<'_, '_> {
             word: fight::Word::None,
             ward: false,
             object: false,
+            weapon: None,
             attacker: hero,
             target,
             share: playing.factor,
@@ -337,6 +350,12 @@ pub(super) fn make(
             Option<&fight::Base>,
             Option<&crate::effects::Effects>,
             Has<OnTheWay>,
+            (
+                Option<&crate::spells::Unseen>,
+                Has<crate::attack::Striking>,
+                Option<&crate::attack::Attack>,
+                Option<&crate::talk::Talking>,
+            ),
         ),
         (
             Without<Dies>,
@@ -351,8 +370,8 @@ pub(super) fn make(
     };
     let by_day = around
         .clock
-        .as_ref()
-        .is_none_or(|clock| clock.phase() == crate::daynight::Phase::Day);
+        .as_deref()
+        .is_none_or(crate::daynight::Clock::is_day);
     for (
         hero,
         transform,
@@ -367,6 +386,7 @@ pub(super) fn make(
         base,
         effects,
         on_the_way,
+        (unseen, striking, attack, talking),
     ) in &mut heroes
     {
         let Some((player, transitions)) =
@@ -378,6 +398,18 @@ pub(super) fn make(
             .and_then(crate::riding::Seat::ridden)
             .and_then(|horse| around.creatures.get(horse).ok())
             .map_or(0, |(_, _, mind, _)| mind.creature);
+        let charging = seat
+            .and_then(crate::riding::Seat::ridden)
+            .is_some_and(|horse| around.tramplers.contains(horse));
+        let activity =
+            crate::ai::hero_activity(striking, attack, Some(making), playing.is_some(), talking);
+        let popup_stamped = talking.is_some_and(|talk| talk.is_hero_popup(hero));
+        let pass = crate::hero::HeroPass::of(
+            hero,
+            around.hero.as_deref().map(|hero| hero.creature),
+            (seat, charging, effects),
+            (unseen, holding, activity, popup_stamped),
+        );
         let mut parts = Parts {
             hero,
             here: transform.translation,
@@ -391,7 +423,8 @@ pub(super) fn make(
             base,
             effects,
             on_the_way,
-            riding: seat.is_some_and(|seat| seat.ridden().is_some()),
+            riding: pass.riding,
+            pass,
             mount,
             flight_times: holding.map_or(1.0, |holding| holding.0.sets.flight_times()),
             player,
@@ -505,6 +538,7 @@ pub(super) fn advance<'a>(
         commands,
         tick,
         speed,
+        rules,
         animations,
         leaps,
         heights,
@@ -620,9 +654,8 @@ pub(super) fn advance<'a>(
             // speed, none after the jumps, at the rate 1.0 (docs/re/arts.md, "The art's end
             // and the stance after it", #4203, "The art's later clips").
             let left = (playing.length - seek).max(0.0) / rate.abs().max(f32::EPSILON);
-            let quickened = combat.map_or(100.0, |combat| {
-                arts::quickened(combat.speed, frenzy.map_or(0.0, |frenzy| frenzy.0))
-            });
+            let quickened =
+                fight::attack_speed(combat, frenzy, (arts.kind, effects, Some(&*rules)));
             let blend = arts::stance_blend(arts.kind, playing.style, quickened);
             if playing.stance.is_none() && arts::stance_starts(left, blend) {
                 transitions
@@ -663,21 +696,23 @@ pub(super) fn advance<'a>(
 }
 
 /// Whether an art's first run finds its way from `here` on the level `level` to its creature at
-/// `target` ([`arts::first_run_tests_way`]): a walk's line of cells that no creature but its target
-/// stops (`stops`, the hero's step's; `0x4FCC80` with the target's id, its flag 0), or with a gun
-/// in the Dwarf's hands a line of sight ([`in_sight`], its flag 1).
+/// `target` ([`arts::first_run_tests_way`]): a walk's line of cells that `walkable` admits
+/// (`0x4FCC80` with the target's id, its flag 0), or with a gun in the Dwarf's hands a line of
+/// sight ([`in_sight`], its flag 1).
 pub(super) fn first_run_way(
     (here, level): (Vec3, crate::terrain::Level),
     target: Vec3,
     gun: bool,
     (heights, dungeon): (&crate::terrain::Heights, bool),
-    stops: impl Fn(crate::paths::Cell, crate::terrain::Level) -> bool,
+    walkable: impl Fn(crate::paths::Cell, crate::terrain::Level) -> bool,
 ) -> bool {
     if gun {
         return in_sight(here, target, level, (heights, dungeon));
     }
     crate::paths::straight(here.xz(), target.xz(), |cell| {
-        heights.walkable_on(cell, level) && !stops(cell, level)
+        heights
+            .straight_level(cell, level)
+            .is_some_and(|at| walkable(cell, at))
     })
 }
 
@@ -693,7 +728,9 @@ pub(crate) fn in_sight(
     (heights, dungeon): (&crate::terrain::Heights, bool),
 ) -> bool {
     crate::paths::straight(here.xz(), there.xz(), |cell| {
-        heights.flown_onto(cell, level, dungeon)
+        heights
+            .straight_level(cell, level)
+            .is_some_and(|at| heights.flown_onto(cell, at, dungeon))
     })
 }
 
@@ -763,19 +800,6 @@ pub(super) fn in_play(
     })
 }
 
-/// The points about which a `Rundum` looks for a creature in turn, and whether the radius of each
-/// is truncated (docs/re/arts.md, "A `Rundum`'s run", #3120): the effects' bone of the item in the
-/// right hand (`right`), else the hand's own (`hand`), else its place `here`, truncated; then the
-/// bone of the item in the left hand (`left`), whole, where it has one.
-pub(super) fn rundum_points(
-    (right, hand): (Option<Vec3>, impl FnOnce() -> Option<Vec3>),
-    left: Option<Vec3>,
-    here: Vec3,
-) -> impl Iterator<Item = (Vec3, bool)> {
-    let right = right.or_else(hand).unwrap_or(here);
-    std::iter::once((right, true)).chain(left.map(|left| (left, false)))
-}
-
 /// The sounds of the Dwarf's guns' objects at him, each once as it starts: the flames' 1016
 /// `DWARF_FLAMMENWERFER` (`0x516C36`, `0x7B3EFB`), the mortar's grenade's 1018
 /// `DWARF_MOERSER_ABSCHUSS` (`0x516A4A`, `0x7B577E`) and the cannon's flash's 1017
@@ -783,9 +807,6 @@ pub(super) fn rundum_points(
 pub(super) const FLAMER_SOUND: u32 = 2113;
 pub(super) const MORTAR_SOUND: u32 = 2114;
 pub(super) const CANNON_SOUND: u32 = 2116;
-/// How long the Gladiator's bare-handed `Attacke` holds its creature at least, in seconds (the
-/// float 3.0 at `0x890768`, `0x502711`).
-pub(super) const BARE_ATTACKE_HOLD: f32 = 3.0;
 
 /// A gun's object's sound at `at`.
 pub(super) fn gun_sound(points: &mut MessageWriter<crate::sfx::PlayAt>, sound: u32, at: Vec3) {
@@ -807,9 +828,9 @@ pub(super) const WHIRLING_BLOW: u16 = 1020;
 /// How fast it spins her heading, in degrees a second (`0x890B54`).
 pub(super) const WHIRL_SPIN: f32 = 1_000.0;
 
-/// Spins the heading of a hero who makes the whirling blow 1020 by [`WHIRL_SPIN`] a second of the
-/// frame's time while it runs, as its bit `0x800000` turns her at each frame of her animation's
-/// step (`0x594C8F`; docs/re/arts.md, "The Seraphim's", #3435).
+/// Spins the heading of a hero who makes the whirling blow 1020 by [`WHIRL_SPIN`] degrees a second
+/// of the frame's time clockwise on the screen (from the grid's x toward its y, `0x594C8F`,
+/// `0x450650`, `0x44DDC0`; docs/re/arts.md, "The Seraphim's", #3435).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's query carries its filters"
@@ -820,7 +841,9 @@ pub(super) fn spin(
 ) {
     for (mut transform, making) in &mut heroes {
         if making.art == WHIRLING_BLOW {
-            transform.rotate_y(WHIRL_SPIN.to_radians() * time.delta_secs());
+            let degrees =
+                crate::npcs::degrees(transform.rotation * Vec3::X) + WHIRL_SPIN * time.delta_secs();
+            transform.rotation = hero::facing(crate::npcs::heading(degrees));
         }
     }
 }

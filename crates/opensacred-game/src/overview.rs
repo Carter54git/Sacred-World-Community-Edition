@@ -20,6 +20,7 @@ use bevy::text::FontSize;
 use opensacred_rules::quests::Marker;
 
 use crate::bar::{self, UiImages};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, FONT};
 use crate::lines::Texts;
 use crate::pause::Play;
@@ -87,6 +88,19 @@ struct Arrow(usize);
 /// The region's line, under the difficulty's name.
 #[derive(Component)]
 struct RegionLine;
+/// The quests' icons and titles of the overview's lens, holding the entries last built into it.
+#[derive(Component)]
+struct QuestLayer(Vec<crate::world_map::LensQuest>);
+/// The scripts' places and the pin of the overview's lens, holding what was last built into it.
+#[derive(Component)]
+struct PlaceLayer {
+    /// The explored places currently drawn.
+    visible: Vec<crate::world_map::LensPlace>,
+    /// The total number of script map places when last checked.
+    total: usize,
+    /// The world map pin's target when last built.
+    pin: Option<Vec2>,
+}
 
 /// The edge of [`ARROWS_RECT`] that a ray from its middle along `direction` leaves it by, 0 the
 /// top, 1 the bottom, 2 the left and 3 the right, and where (`0x6CFB56` to `0x6CFDE7`): the
@@ -263,23 +277,49 @@ fn show(
         (point, Vec2::ZERO),
         (interface.explore_map, None),
     );
-    if let Some(live) = live.as_deref() {
-        crate::world_map::quests_in_lens(
+    let pin = map.as_deref().and_then(crate::world_map::Map::pin_target);
+    let (listed_quests, visible_places, total_places) = live.as_deref().map_or_else(
+        || (Vec::new(), Vec::new(), 0),
+        |live| {
+            let quests = crate::world_map::lens_quests(live, &seek, None, point);
+            let places = live.map_places();
+            let visible = crate::world_map::visible_places(places, &land, point);
+            (quests, visible, places.len())
+        },
+    );
+    let quest_layer = commands
+        .spawn((
+            QuestLayer(listed_quests.clone()),
+            bar::placed(Vec2::ZERO, bar::SCREEN),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(plane).add_child(quest_layer);
+    let place_layer = commands
+        .spawn((
+            PlaceLayer {
+                visible: visible_places.clone(),
+                total: total_places,
+                pin,
+            },
+            bar::placed(Vec2::ZERO, bar::SCREEN),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(plane).add_child(place_layer);
+    if live.is_some() {
+        crate::world_map::spawn_quests_in_lens(
             &mut commands,
-            plane,
+            quest_layer,
             (&images, &assets, texts.as_deref()),
-            (live, &seek, None),
+            &listed_quests,
             point,
         );
-        crate::world_map::places_in_lens(
+        crate::world_map::spawn_places_in_lens(
             &mut commands,
-            plane,
+            place_layer,
             (&images, &assets),
-            (
-                live.map_places(),
-                &land,
-                map.as_deref().and_then(crate::world_map::Map::pin_target),
-            ),
+            (&visible_places, pin),
             point,
         );
     }
@@ -312,7 +352,7 @@ fn show(
     let lettering = || {
         (
             TextFont {
-                font: assets.load(FONT).into(),
+                font: assets.load_tracked(FONT).into(),
                 font_size: FontSize::Px(TEXT_SIZE),
                 ..default()
             },
@@ -389,6 +429,8 @@ fn arrows(
                 };
                 seek.aim(live, hero, marker)
             }),
+            // Resolves independent of the quest log (docs/decisions/interface.md, "Map and
+            // blinking pins independent of the quest log").
             _ => map
                 .pin_target()
                 .map(|pin| seek.aim_at(live.as_deref(), (hero, pin), None)),
@@ -442,6 +484,72 @@ fn region_line(
     }
 }
 
+/// Refreshes the open overview's fog of war, explored places and quest markers while the hero
+/// stays within the sector [`show`] laid its lens out for.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the overview's layers, the land explored, the quests and the assets"
+)]
+fn refresh(
+    mut commands: Commands,
+    overview: Res<Overview>,
+    (images, assets, mut pictures): (Res<UiImages>, Res<AssetServer>, ResMut<Assets<Image>>),
+    (land, texts): (Res<crate::explored::Land>, Option<Res<Texts>>),
+    (live, seek, map): (
+        Option<NonSend<crate::scripts::Live>>,
+        crate::compass::Seek,
+        Option<Res<crate::world_map::Map>>,
+    ),
+    mut fog_tiles: Query<(&mut crate::minimap::FogTile, &mut ImageNode)>,
+    mut place_layers: Query<(Entity, &mut PlaceLayer)>,
+    mut quest_layers: Query<(Entity, &mut QuestLayer)>,
+) {
+    let Some((laid, _)) = overview.laid.filter(|_| overview.shown) else {
+        return;
+    };
+    let land_changed = land.is_changed();
+    if land_changed {
+        crate::minimap::refresh_fog(&land, &mut pictures, &mut fog_tiles);
+    }
+    let Some(live) = live.as_deref() else {
+        return;
+    };
+    let pin = map.as_deref().and_then(crate::world_map::Map::pin_target);
+    if let Ok((entity, mut layer)) = place_layers.single_mut() {
+        let places = live.map_places();
+        if land_changed || places.len() != layer.total || pin != layer.pin {
+            let visible = crate::world_map::visible_places(places, &land, laid);
+            layer.total = places.len();
+            if visible != layer.visible || pin != layer.pin {
+                commands.entity(entity).despawn_children();
+                crate::world_map::spawn_places_in_lens(
+                    &mut commands,
+                    entity,
+                    (&images, &assets),
+                    (&visible, pin),
+                    laid,
+                );
+                layer.visible = visible;
+                layer.pin = pin;
+            }
+        }
+    }
+    if let Ok((entity, mut layer)) = quest_layers.single_mut() {
+        let listed = crate::world_map::lens_quests(live, &seek, None, laid);
+        if listed != layer.0 {
+            commands.entity(entity).despawn_children();
+            crate::world_map::spawn_quests_in_lens(
+                &mut commands,
+                entity,
+                (&images, &assets, texts.as_deref()),
+                &listed,
+                laid,
+            );
+            layer.0 = listed;
+        }
+    }
+}
+
 /// The creatures' marks of the overview's lens, laid again each frame.
 #[derive(Component)]
 struct CreatureLayer;
@@ -490,7 +598,7 @@ impl Plugin for OverviewPlugin {
             .add_systems(OnEnter(AppState::InGame), reset)
             .add_systems(
                 Update,
-                (hold, show, marks, arrows, region_line)
+                (hold, show, refresh, marks, arrows, region_line)
                     .chain()
                     .after(crate::frame::Step::Follow)
                     .run_if(in_state(AppState::InGame)),
@@ -536,5 +644,90 @@ mod tests {
         assert_eq!(edge_of(Vec2::new(600.0, -509.0)).map(|(e, _)| e), Some(0));
         assert_eq!(edge_of(Vec2::new(700.0, -509.0)).map(|(e, _)| e), Some(3));
         assert!(edge_of(Vec2::ZERO).is_none());
+    }
+
+    #[test]
+    fn walking_within_one_sector_refreshes_the_open_overviews_fog_in_place() {
+        use opensacred_rules::explored::Stamp;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Font>()
+            .init_resource::<Overview>()
+            .init_resource::<UiImages>()
+            .init_resource::<crate::minimap::Minimaps>()
+            .init_resource::<crate::explored::Land>()
+            .init_resource::<crate::terrain::Heights>()
+            .add_systems(Update, (show, refresh).chain());
+
+        let start = crate::paths::centre((3236, 2511));
+        app.world_mut()
+            .resource_mut::<crate::explored::Land>()
+            .stamp((3236, 2511), Stamp::Night);
+        let hero = app
+            .world_mut()
+            .spawn((
+                GlobalTransform::from_translation(Vec3::new(start.x, 0.0, start.y)),
+                crate::hero::Body::standing(),
+            ))
+            .id();
+        app.world_mut().resource_mut::<Overview>().shown = true;
+
+        // First frame: overview builds its root, plane and fog tiles.
+        app.update();
+        let root_before = app
+            .world_mut()
+            .query_filtered::<Entity, With<OverviewRoot>>()
+            .single(app.world())
+            .expect("overview root spawned");
+        let fog_handles = |world: &mut World| -> Vec<AssetId<Image>> {
+            let mut q = world.query_filtered::<&ImageNode, With<crate::minimap::FogTile>>();
+            q.iter(world).map(|node| node.image.id()).collect()
+        };
+        let before_ids = fog_handles(app.world_mut());
+        assert_eq!(before_ids.len(), 25);
+
+        // Hero walks within sector (50, 39) to an unexplored cell and stamps it.
+        let walked = crate::paths::centre((3236, 2541));
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(GlobalTransform::from_translation(Vec3::new(
+                walked.x, 0.0, walked.y,
+            )));
+        app.world_mut()
+            .resource_mut::<crate::explored::Land>()
+            .stamp((3236, 2541), Stamp::Night);
+        app.update();
+
+        // The same OverviewRoot stays alive (no full rebuild), while the stamped sector's fog
+        // image is replaced with an updated bitmap that clears (3236, 2541)'s texel.
+        let root_after = app
+            .world_mut()
+            .query_filtered::<Entity, With<OverviewRoot>>()
+            .single(app.world())
+            .expect("overview root still alive");
+        assert_eq!(root_after, root_before);
+        let after_ids = fog_handles(app.world_mut());
+        assert_ne!(after_ids, before_ids);
+        let changed: Vec<AssetId<Image>> = before_ids
+            .iter()
+            .zip(&after_ids)
+            .filter_map(|(a, b)| (a != b).then_some(*b))
+            .collect();
+        assert_eq!(changed.len(), 1);
+        // Cell (3236, 2541) is (36, 45) in sector (50, 39), texel (18, 22) of its 32 × 32 fog.
+        let updated = app
+            .world()
+            .resource::<Assets<Image>>()
+            .get(changed[0])
+            .expect("updated fog image");
+        let data = updated.data.as_ref().expect("fog texels");
+        assert_eq!(data[(22 * 32 + 18) * 4 + 3], 0);
+        assert_eq!(data[3], u8::MAX);
+
+        // A frame with no new cells explored replaces no fog image.
+        app.update();
+        assert_eq!(fog_handles(app.world_mut()), after_ids);
     }
 }

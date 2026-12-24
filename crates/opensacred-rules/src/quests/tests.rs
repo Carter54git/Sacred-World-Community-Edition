@@ -368,8 +368,10 @@ fn a_replace_spawns_word_ors_its_tags_bits() {
     assert_eq!(spawn_word([0x4C, 0x50]), 0x1_8000);
     assert_eq!(spawn_word([0x85, 0x74]), 0xA00_0000);
     assert_eq!(spawn_word([]), 0);
-    // Every tag of the list takes a bit.
+    // Every tag of the list takes a bit, including `0x74` (#6007).
     assert!(SPAWN_WORD_TAGS.iter().all(|&tag| spawn_word([tag]) != 0));
+    assert!(SPAWN_WORD_TAGS.contains(&0x74));
+    assert_ne!(spawn_word(SPAWN_WORD_TAGS) & 0x800_0000, 0);
     assert_eq!(spawn_word([0x74]), 0x800_0000);
 }
 
@@ -533,25 +535,6 @@ fn a_turned_create_npc_takes_the_pairs_flags_in_its_words_low_half() {
     // `0x14` clears the bits before it, not those after.
     assert_eq!(region_change_word([0x12, 0x14, 0x46]), 0x4000);
     assert_eq!(region_change_word([0x85, 0x14]), 0x200_0000);
-}
-
-#[test]
-fn the_dialogues_table_doubles_its_first_entry() {
-    let mut dialogues = Dialogues::default();
-    for name in ["first", "second", "auftrag22"] {
-        dialogues.add(name, -1);
-    }
-    assert_eq!(dialogues.len(), 4);
-    // The n-th from 1 stands at the index n, the first too; the first copy's cleared name finds
-    // the index 0, which takes the dialogue away (#5478).
-    assert_eq!(dialogues.by_name("AUFTRAG22"), Some(3));
-    assert_eq!(dialogues.stamp(dialogues.by_name("first"), 37), Some(1));
-    assert_eq!(dialogues.stamp(dialogues.by_name(""), 38), None);
-    assert_eq!(dialogues.stamp(dialogues.by_name("auftrag22"), 38), Some(3));
-    assert_eq!(dialogues.get(3).and_then(|entry| entry.creature), Some(38));
-    // Every entry's number is −1, so a number of 0 finds none.
-    assert_eq!(dialogues.stamp(dialogues.by_number(0), 38), None);
-    assert_eq!(dialogues.stamp(dialogues.by_name("nowhere"), 38), None);
 }
 
 #[test]
@@ -775,6 +758,15 @@ fn a_base_trigger_holds_its_box_split_at_the_sectors_edges() {
     triggers.set("one", (10, 20, 40), None);
     assert_eq!(triggers.at((10, 20), 0), Some("one"));
     assert_eq!(triggers.at((10, 21), 0), None);
+    // Cross-sector lookup (`0x6230C0`): searching sector `(0, 0)` for a box in sector `(1, 0)`
+    // finds nothing, while searching `(1, 0)` finds it.
+    triggers.set("edge", (64, 10, 0), Some((66, 12)));
+    assert_eq!(triggers.at_in_sector((0, 0), (64, 10), 0), None);
+    assert_eq!(triggers.at_in_sector((1, 0), (64, 10), 0), Some("edge"));
+    assert_eq!(triggers.at_in_sector((1, 0), (64, 10), 1), Some("edge"));
+    assert_eq!(triggers.at_in_sector((1, 0), (64, 10), 2), None);
+    assert_eq!(triggers.at_in_sector((1, 0), (67, 10), 0), None);
+    assert_eq!(triggers.at_in_sector((1, 0), (64, 13), 0), None);
 }
 
 #[test]
@@ -1053,15 +1045,25 @@ fn a_count_runs_its_function_once_done_and_starts_again_when_set_again() {
     kills.set(190, 5, Some("ok_10253"));
     kills.set(190, 0, None);
     assert_eq!(kills.count(190), None);
-    // A creature's type counts the item of its drop.
+    // A creature's type matches every active `SetDrop` item without overwriting its stored type.
     let mut collecting = Counts::default();
-    collecting.set(38, 1, Some("oc_10250"));
-    collecting.retype(|kind| (kind == 38).then_some(6005));
-    assert_eq!(collecting.count(38), None);
+    collecting.set(38, 2, Some("oc_10250"));
+    assert_eq!(collecting.entries().collect::<Vec<_>>(), [(38, 2)]);
+    let drops_of = |kind: u32, item: u32| kind == 38 && matches!(item, 6005 | 6006);
+    assert_eq!(collecting.count_matching(|kind| drops_of(kind, 38)), None);
     assert_eq!(
-        collecting.count(6005),
+        collecting.count_matching(|kind| drops_of(kind, 6005)),
+        Some(Counted::Goes {
+            counted: 1,
+            asked: 2
+        })
+    );
+    assert_eq!(collecting.entries().collect::<Vec<_>>(), [(38, 1)]);
+    assert_eq!(
+        collecting.count_matching(|kind| drops_of(kind, 6006)),
         Some(Counted::Done("oc_10250".into()))
     );
+    assert!(collecting.entries().next().is_none());
 }
 
 #[test]
@@ -1071,7 +1073,6 @@ fn the_scripts_state_round_trips() {
     scripts.quests.set_up(1, &mut runtime(&mut ran, true));
     scripts.quests.trigger(1, &mut runtime(&mut ran, true));
     scripts.variables.set("quest1_done", 1);
-    scripts.dialogues.add("first", -1);
     scripts.regions.init(2);
     scripts.positions.define("novizin1", &[3237, 2514]);
     scripts
@@ -1204,4 +1205,121 @@ fn an_older_saves_word_is_the_bits_0_to_31_of_its_difficulty() {
     assert!(bits.holds(2, 1) && bits.holds(2, 4) && !bits.holds(2, 0));
     assert_eq!(bits.0.iter().filter(|set| **set != [0; 5]).count(), 1);
     assert_eq!(QuestBits::of_word(5, u32::MAX), QuestBits::default());
+}
+
+#[test]
+fn compass_cell_zero_zero_clears_the_marker_without_firing_sonar() {
+    let mut quests = Quests::default();
+    quests.set_up(1, &mut |_| true);
+    quests.trigger(1, &mut |_| true);
+    // Fresh (0, 0) hides the marker and does not flag fresh.
+    quests.set_compass(
+        Some(1),
+        Compass {
+            target: Target::Cell(0, 0),
+            radius: COMPASS_RADIUS,
+        },
+    );
+    assert_eq!(quests.marker(Marker::Main), None);
+    assert_eq!(quests.marked(Marker::Main), None);
+    assert!(!quests.take_fresh());
+
+    // Non-zero cells on either axis keep the marker active and set fresh.
+    for (x, y) in [(0, 1), (1, 0), (100, 200)] {
+        quests.set_compass(
+            Some(1),
+            Compass {
+                target: Target::Cell(x, y),
+                radius: COMPASS_RADIUS,
+            },
+        );
+        assert_eq!(
+            quests.marked(Marker::Main).map(|(q, c)| (q, &c.target)),
+            Some((1, &Target::Cell(x, y)))
+        );
+        assert!(quests.take_fresh());
+    }
+
+    // Overwriting an active compass with (0, 0) clears the marker without firing fresh.
+    quests.set_compass(
+        Some(1),
+        Compass {
+            target: Target::Cell(0, 0),
+            radius: COMPASS_RADIUS,
+        },
+    );
+    assert_eq!(quests.marker(Marker::Main), None);
+    assert_eq!(quests.marked(Marker::Main), None);
+    assert!(!quests.take_fresh());
+}
+
+#[test]
+fn quest_zero_is_neither_a_main_nor_a_trackable_side_quest() {
+    assert!(!pinned(0));
+    assert!(!pinned(1));
+    assert!(!pinned(SIDE_FROM - 1));
+    assert!(pinned(SIDE_FROM));
+    assert!(pinned(SIDE_FROM + 1));
+    assert!(pinned(8999));
+    assert!(!pinned(9000));
+    assert!(!pinned(9499));
+    assert!(pinned(9500));
+
+    let mut quests = Quests::default();
+    let main_compass = Compass {
+        target: Target::Cell(10, 20),
+        radius: COMPASS_RADIUS,
+    };
+    quests.set_up(1, &mut |_| true);
+    quests.trigger(1, &mut |_| true);
+    quests.set_compass(Some(1), main_compass.clone());
+    assert!(quests.take_fresh());
+
+    // Enter quest 0 and set a compass on it: main marker stays quest 1's, side marker stays None,
+    // quest 0 is neither tracked nor trackable, and does not trigger sonar (`take_fresh`).
+    quests.set_up(0, &mut |_| true);
+    quests.trigger(0, &mut |_| true);
+    assert!(
+        quests
+            .book()
+            .iter()
+            .find(|entry| entry.quest == 0)
+            .is_some_and(|entry| !entry.main())
+    );
+    quests.set_compass(
+        Some(0),
+        Compass {
+            target: Target::Cell(30, 40),
+            radius: COMPASS_RADIUS,
+        },
+    );
+    assert_eq!(quests.marker(Marker::Main), Some(&main_compass));
+    assert_eq!(quests.marker(Marker::Side), None);
+    assert_eq!(quests.tracked(), None);
+    assert!(!quests.track(0));
+    assert!(!quests.take_fresh());
+
+    // Updating an older main quest's compass still sets fresh (distinguishing main vs newest side).
+    quests.set_up(2, &mut |_| true);
+    quests.trigger(2, &mut |_| true);
+    quests.set_compass(
+        Some(1),
+        Compass {
+            target: Target::Cell(11, 21),
+            radius: COMPASS_RADIUS,
+        },
+    );
+    assert!(quests.take_fresh());
+
+    // Updating a 9000..9499 side quest's compass does not set fresh either.
+    quests.set_up(9000, &mut |_| true);
+    quests.trigger(9000, &mut |_| true);
+    quests.set_compass(
+        Some(9000),
+        Compass {
+            target: Target::Cell(50, 60),
+            radius: COMPASS_RADIUS,
+        },
+    );
+    assert!(!quests.take_fresh());
 }

@@ -39,13 +39,30 @@ impl Npcs {
         records: &[Record],
         area: impl Fn((u32, u32)) -> Option<u8>,
     ) -> Result<Added> {
+        self.add_with(records, area, &HashMap::new())
+    }
+
+    /// As [`Self::add`], also seeing the living named creatures currently in the world
+    /// (`living`, mapping lower-cased script name to group) so a duplicate-name `CreateNPC`
+    /// teleports an existing living creature (`0x4830E4`) instead of spawning a second copy.
+    pub(super) fn add_with(
+        &mut self,
+        records: &[Record],
+        area: impl Fn((u32, u32)) -> Option<u8>,
+        living: &HashMap<String, Option<u32>>,
+    ) -> Result<Added> {
         let records: Vec<&Record> = records.iter().collect();
-        self.places.extend(positions(records.iter().copied()));
+        define_positions(&mut self.places, records.iter().copied());
         let targets = goto_targets(&records);
         let side = u32::try_from(SIDE)?;
         let mut made: HashMap<*const Record, usize> = HashMap::new();
         let mut changes = Vec::new();
         let mut into_pack = Vec::new();
+        let mut applied_obj_states: Vec<(String, Option<bool>, Option<bool>)> = Vec::new();
+        let mut teleported: Vec<(String, (u32, u32), i32)> = Vec::new();
+        let mut deleted_names: HashSet<String> = HashSet::new();
+        let mut removed_groups: HashSet<u32> = HashSet::new();
+        let mut batch_npcs: HashMap<String, usize> = HashMap::new();
         for &record in &records {
             let Body::Operands(ops) = &record.body else {
                 continue;
@@ -55,6 +72,36 @@ impl Npcs {
             {
                 self.change_kept(&change, &area)?;
                 changes.push(change);
+                continue;
+            }
+            if record.kind == FILL_REGION {
+                if let Some(region_fill) = fill_region_of(ops, &self.places) {
+                    for (sector, slice) in clip_region_fill(&region_fill) {
+                        if self.spawned.contains(&sector) {
+                            self.pending_fills.push((sector, slice));
+                        } else {
+                            self.region_filled.remove(&sector);
+                            self.region_fills.entry(sector).or_default().push(slice);
+                        }
+                    }
+                }
+                continue;
+            }
+            if record.kind == DEL_NPC {
+                if let Some((name, _)) = deleted(ops) {
+                    deleted_names.insert(name.clone());
+                    batch_npcs.remove(&name);
+                }
+                continue;
+            }
+            if record.kind == SET_GROUP_STATE {
+                let state = GroupState::of(ops, &self.dialogues);
+                if state.removes
+                    && let Some(group) = state.group
+                {
+                    removed_groups.insert(group);
+                    batch_npcs.retain(|_, &mut idx| self.placements[idx].group != Some(group));
+                }
                 continue;
             }
             if record.kind != CREATE_NPC && record.kind != CREATE_OBJ {
@@ -72,6 +119,74 @@ impl Npcs {
             };
             let (x, y) = placement.cell;
             let at = (x / side, y / side);
+            if record.kind == CREATE_NPC
+                && let Some(ref name) = placement.name
+            {
+                // `CreateNPC` teleports an existing living creature of the same name instead of
+                // spawning a duplicate (`0x4830E4`).
+                if let Some(&prev) = batch_npcs.get(name) {
+                    bevy::log::warn!(
+                        "npcs: CreateNPC duplicate name {name}, teleporting placement to {:?}",
+                        placement.cell
+                    );
+                    self.placements[prev].cell = placement.cell;
+                    self.placements[prev].layer = placement.layer;
+                    self.file_under(prev, at);
+                    if self.spawned.contains(&at) {
+                        if !self.pending.contains(&prev) {
+                            self.pending.push(prev);
+                        }
+                    } else {
+                        self.pending.retain(|&i| i != prev);
+                    }
+                    continue;
+                }
+                if !deleted_names.contains(name) {
+                    if let Some(&group) = living.get(name)
+                        && !group.is_some_and(|g| removed_groups.contains(&g))
+                    {
+                        bevy::log::warn!(
+                            "npcs: CreateNPC duplicate name {name}, teleporting living creature \
+                             to {:?}",
+                            placement.cell
+                        );
+                        teleported.push((name.clone(), placement.cell, placement.layer));
+                        continue;
+                    }
+                    let away_existing = (0..self.placements.len()).rev().find(|&idx| {
+                        let p = &self.placements[idx];
+                        !p.object
+                            && !p.ended
+                            && !self.removed.contains(&idx)
+                            && p.name.as_deref() == Some(name.as_str())
+                            && !p.group.is_some_and(|g| removed_groups.contains(&g))
+                            && (self.lives_away(idx, p).is_some() || self.pending.contains(&idx))
+                    });
+                    if let Some(prev) = away_existing {
+                        bevy::log::warn!(
+                            "npcs: CreateNPC duplicate name {name}, teleporting away placement to \
+                             {:?}",
+                            placement.cell
+                        );
+                        self.placements[prev].cell = placement.cell;
+                        self.placements[prev].layer = placement.layer;
+                        if let Some(Some(stood)) = self.kept.went.get_mut(&prev) {
+                            stood.cell = placement.cell;
+                            stood.layer = placement.layer;
+                        }
+                        self.left.remove(&prev);
+                        self.file_under(prev, at);
+                        if self.spawned.contains(&at) && !self.kept.out.contains(&prev) {
+                            if !self.pending.contains(&prev) {
+                                self.pending.push(prev);
+                            }
+                        } else {
+                            self.pending.retain(|&i| i != prev);
+                        }
+                        continue;
+                    }
+                }
+            }
             let placement = match area(at).filter(|_| placement.turns()) {
                 Some(area) => match area_turn(ops, area) {
                     Some(turn) => match self.makers.retype(&placement, turn, &mut self.slots)? {
@@ -94,10 +209,21 @@ impl Npcs {
                 );
             }
             let index = self.placements.len();
-            if record.kind == CREATE_OBJ
-                && let (Some(name), Some(trigger)) = (name_of(ops), placement.trigger.clone())
+            if record.kind == CREATE_NPC
+                && let Some(ref name) = placement.name
             {
-                self.named.insert(name, trigger);
+                batch_npcs.insert(name.clone(), index);
+            }
+            if record.kind == CREATE_OBJ
+                && let Some(trigger) = placement.trigger.clone()
+            {
+                self.registered.insert(trigger.clone());
+                if let Some(name) = unique_name_of(ops) {
+                    self.named.insert(name.clone(), trigger.clone());
+                    if let Some((barred, open)) = self.pending_obj_states.remove(&name) {
+                        applied_obj_states.push((trigger, barred, open));
+                    }
+                }
             }
             self.by_sector.entry(at).or_default().push(index);
             if placement.to_pack && placement.lies {
@@ -122,7 +248,26 @@ impl Npcs {
                     .map(|&index| (position, index))
             })
             .collect();
-        let triggers = self.add_triggers(&records, side);
+        let mut triggers = self.add_triggers(&records, side);
+        for (trigger, barred, open) in applied_obj_states {
+            match barred {
+                Some(true) => {
+                    self.locked.insert(trigger.clone());
+                }
+                Some(false) => {
+                    self.locked.remove(&trigger);
+                }
+                None => {}
+            }
+            if let Some(open) = open {
+                if open {
+                    self.opened.insert(trigger.clone());
+                } else {
+                    self.opened.remove(&trigger);
+                }
+                triggers.push((trigger, open));
+            }
+        }
         Ok(Added {
             equipped,
             placed: made.len(),
@@ -130,14 +275,25 @@ impl Npcs {
             born,
             into_pack,
             triggers,
+            teleported,
         })
     }
 
-    /// Takes the triggers that `records` make as they run ([`take_triggers`], #3867).
+    /// Takes the triggers that `records` make as they run ([`take_triggers`], #3867), registering
+    /// every `CreateTrigger` in [`Self::registered`] (`+0x765C`, `0x496520`) and attaching any
+    /// preloaded `TriggerPatch` cells from [`Self::loaded_patches`].
     pub(super) fn add_triggers(&mut self, records: &[&Record], side: u32) -> Vec<(String, bool)> {
+        for record in records.iter().filter(|r| r.kind == CREATE_TRIGGER) {
+            if let Body::Operands(ops) = &record.body
+                && let Some(name) = name_of(ops)
+            {
+                self.registered.insert(name);
+            }
+        }
         take_triggers(
             records,
             side,
+            &self.loaded_patches,
             (&mut self.triggers, &mut self.closed, &mut self.locked),
         )
     }
@@ -196,8 +352,8 @@ impl Npcs {
                 }
             };
             reicon(&self.dialogues, &mut self.icons, set_icons(records));
-            self.restate(records);
-            self.revalue(records);
+            self.restate(records, &born);
+            self.revalue(records, &born);
             self.regroup(records, &born);
             self.moves(records, 0.0);
         }
@@ -273,7 +429,8 @@ impl Npcs {
     }
 
     /// Changes the creatures that the `RegionChange` `change` reaches away from the world
-    /// (`0x4ABFE0`, #1064), each of its area where it stands (`area` the area of a sector): the
+    /// (`0x4ABFE0`, #1064; docs/decisions/netscript.md, "RegionChange reaches unloaded sectors
+    /// and rebuilds stats"), each of its area where it stands (`area` the area of a sector): the
     /// start's, the `Init`s' and the play's placements that are not in the world, where they
     /// went or were made, their health kept as its share ([`health_kept`]), and the fills' living
     /// creatures that went with their sectors. An `Enter`'s, made again at each coming, takes the
@@ -391,9 +548,11 @@ impl Npcs {
             // Its count of orders starting at 1 with the tag `0x66` (`0x49E210`), so that its
             // first order is a walk's (#1892).
             let strolls = walks && ops.iter().any(|o| o.tag == STROLLS);
+            let heading = (!walks).then(|| teleport_heading(ops)).flatten();
             let Some(whither) = [0x04, 0x0C, 0x0D]
                 .into_iter()
                 .find_map(|tag| whither(ops, tag, &self.places))
+                .or_else(|| world_whither(ops))
             else {
                 continue;
             };
@@ -405,6 +564,9 @@ impl Npcs {
                     if placement.name.as_ref() == Some(&name) && !self.kept.out.contains(&index) {
                         placement.cell = (x, y);
                         placement.layer = layer;
+                        if let Some(degrees) = heading {
+                            placement.heading = f32::from(degrees);
+                        }
                         self.left.remove(&index);
                     }
                 }
@@ -415,6 +577,7 @@ impl Npcs {
                     whither,
                     walks,
                     strolls,
+                    heading,
                 },
                 queued,
             });
@@ -439,11 +602,16 @@ impl Npcs {
 
     /// What the play's `SetCV`s give the creatures made before them (`0x48DF30`, #3873), not
     /// those of the same records before them ([`set_states`]): each record's name, the base
-    /// attribute's index and its value, given to the placements of that name here, and to the
-    /// creatures in the world by [`script_records`] ([`set_values`]). One of the hero's name
-    /// changes nothing: the hero's attributes are its own (no record names it).
-    pub(super) fn revalue(&mut self, records: &[Record]) -> Vec<(String, usize, u8)> {
-        let values = revalued(records, &mut self.placements);
+    /// attribute's index and its value, given to the placements of that name here (excluding
+    /// placements born in this batch, `born`), and to the creatures in the world by
+    /// [`script_records`] ([`set_values`]). One of the hero's name changes nothing
+    /// (docs/decisions/netscript.md, "Hero's attributes unchanged by SetCV").
+    pub(super) fn revalue(
+        &mut self,
+        records: &[Record],
+        born: &[(usize, usize)],
+    ) -> Vec<(String, usize, u8)> {
+        let values = revalued(records, born, &mut self.placements);
         self.forget_left(|name| values.iter().any(|(valued, ..)| valued == name));
         values
     }
@@ -462,31 +630,38 @@ impl Npcs {
     }
 
     /// What the play's `SetNPCState`s give the creatures made before them (#656, #658, #657):
-    /// each record's name and its state, given to the placements of that name here, and to the
-    /// creatures in the world by [`script_records`] ([`State::restates`]).
-    pub(super) fn restate(&mut self, records: &[Record]) -> Vec<(String, State)> {
-        let made: HashSet<String> = records
-            .iter()
-            .filter(|record| record.kind == CREATE_NPC)
-            .filter_map(|record| match &record.body {
-                Body::Operands(ops) => name_of(ops),
-                _ => None,
-            })
-            .collect();
+    /// each record's name and its state, given to the placements of that name here (excluding
+    /// placements born in this batch, `born`, and records whose name was created earlier in
+    /// `records`), and to the creatures in the world by [`script_records`] ([`State::restates`]).
+    pub(super) fn restate(
+        &mut self,
+        records: &[Record],
+        born: &[(usize, usize)],
+    ) -> Vec<(String, State)> {
+        let created_at: HashSet<usize> = born.iter().map(|&(pos, _)| pos).collect();
+        let batch: HashSet<usize> = born.iter().map(|&(_, index)| index).collect();
+        let mut made: HashSet<String> = HashSet::new();
         let mut stated = Vec::new();
-        for record in records.iter().filter(|record| record.kind == SET_NPC_STATE) {
+        for (pos, record) in records.iter().enumerate() {
             let Body::Operands(ops) = &record.body else {
                 continue;
             };
-            let Some(name) = name_of(ops).filter(|name| !made.contains(name)) else {
+            let Some(name) = name_of(ops) else {
                 continue;
             };
+            if record.kind == CREATE_NPC && created_at.contains(&pos) {
+                made.insert(name);
+                continue;
+            }
+            if record.kind != SET_NPC_STATE || made.contains(&name) {
+                continue;
+            }
             let state = State::of(ops, &self.dialogues);
             if !state.restates() {
                 continue;
             }
-            for placement in &mut self.placements {
-                if placement.name.as_ref() == Some(&name) {
+            for (index, placement) in self.placements.iter_mut().enumerate() {
+                if !batch.contains(&index) && placement.name.as_ref() == Some(&name) {
                     state.restate_flags(placement);
                     state.restate_placement(placement);
                 }
@@ -518,7 +693,7 @@ impl Npcs {
             let Some(name) = name_of(ops) else {
                 continue;
             };
-            if record.kind == CREATE_NPC {
+            if record.kind == CREATE_NPC && made.contains_key(&std::ptr::from_ref(*record)) {
                 named.insert(name);
                 continue;
             }
@@ -622,6 +797,9 @@ impl Npcs {
                         state.apply(&mut self.placements[index]);
                         self.left.remove(&index);
                     }
+                    // `SetGroupState 0x51` keeps dead members' bodies (`0x49FAF0`).
+                    Regrouped::Group(state) if state.removes && self.kept.lies(index).is_some() => {
+                    }
                     // Removed where it is not in the world, its `Enter`'s made again as theirs
                     // come in (`sdk_DESTROY`).
                     _ if !placement.made.0 && !self.kept.out.contains(&index) => {
@@ -645,21 +823,149 @@ impl Npcs {
         if placement.object || placement.made.0 {
             return None;
         }
+        if !self.kept.went.contains_key(&index) && placement.health_share == Some(0) {
+            return None;
+        }
         let made = placement.started || self.played.contains(&index);
         self.kept.away(index, placement.cell, made)
     }
 
+    /// Where the placement `index` lies dead away from the world: kept as a lying body in
+    /// [`Kept::lies`], or never spawned yet with `health_share == Some(0)` after a `SetHP 0` on a
+    /// held body.
+    fn lies_away(&self, index: usize, placement: &Placement) -> Option<(u32, u32)> {
+        if let Some(cell) = self.kept.lies(index) {
+            return Some(cell);
+        }
+        if placement.object || placement.made.0 || self.kept.out.contains(&index) {
+            return None;
+        }
+        let made = placement.started || self.played.contains(&index);
+        (made && !self.kept.went.contains_key(&index) && placement.health_share == Some(0))
+            .then_some(placement.cell)
+    }
+
+    /// Applies a play-time `SetHP` (`0x48E280`; docs/re/netscript.md, "`SetHP`") to placements of
+    /// `name` (case aside) currently away from the world: updates `Stood` health (killing non-held
+    /// bodies to `None`, keeping held bodies at `0`, or lifting a lying body when `current >= 2`)
+    /// and updates never-spawned started/played placements via `health_share` or `kept.went`.
+    pub(super) fn set_health_away(&mut self, name: &str, share: u32) {
+        for index in 0..self.placements.len() {
+            let placement = &mut self.placements[index];
+            if placement.object
+                || placement.made.0
+                || self.kept.out.contains(&index)
+                || !placement
+                    .name
+                    .as_deref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let holds_body = placement.dialogue
+                || placement.talk.is_some()
+                || placement.creature.2 & opensacred_rules::undead::LIES_ON != 0;
+            match self.kept.went.get_mut(&index) {
+                Some(entry) => {
+                    let Some(stood) = entry else {
+                        continue;
+                    };
+                    if stood.lies() {
+                        if share == 0 {
+                            continue;
+                        }
+                        let mut updated = stood.health;
+                        set_health_share(&mut updated, share);
+                        if updated.current >= 2 {
+                            stood.health = updated;
+                        } else {
+                            stood.health.most = updated.most;
+                        }
+                    } else {
+                        set_health_share(&mut stood.health, share);
+                        if stood.health.current == 0 && !holds_body {
+                            *entry = None;
+                            self.queues.remove(&index);
+                            self.left.remove(&index);
+                        }
+                    }
+                }
+                None => {
+                    if !(placement.started || self.played.contains(&index)) {
+                        continue;
+                    }
+                    if share == 0 {
+                        if holds_body {
+                            placement.health_share = Some(0);
+                        } else {
+                            self.kept.went.insert(index, None);
+                            self.queues.remove(&index);
+                            self.left.remove(&index);
+                        }
+                    } else {
+                        placement.health_share = Some(share);
+                    }
+                }
+            }
+        }
+    }
+
     /// The scripts' groups that hold a creature living away from the world
-    /// ([`Self::lives_away`]), as `GroupIsDead` asks of each member (`0x48C860`).
+    /// ([`Self::lives_away`]), excluding raised dead (`0x2000000`), as `GroupIsDead` asks of each
+    /// member (`0x48C860`).
     pub fn living_groups(&self) -> HashSet<u32> {
         self.placements
             .iter()
             .enumerate()
             .filter_map(|(index, placement)| {
+                if placement.creature.2 & crate::followers::RAISED != 0 {
+                    return None;
+                }
                 let group = placement.group?;
                 self.lives_away(index, placement).map(|_| group)
             })
             .collect()
+    }
+
+    /// Placements in `group` living away from the world ([`Self::lives_away`]), excluding raised
+    /// dead (`0x2000000`), with their placement index and cell (`0x48C860`).
+    pub fn living_in_group_away(
+        &self,
+        group: u32,
+    ) -> impl Iterator<Item = (usize, (u32, u32))> + '_ {
+        self.placements
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, placement)| {
+                if placement.group != Some(group)
+                    || placement.creature.2 & crate::followers::RAISED != 0
+                {
+                    return None;
+                }
+                self.lives_away(index, placement).map(|cell| (index, cell))
+            })
+    }
+
+    /// The cell where kept placement `index` currently lives away from the world, or `None` if
+    /// killed, spawned in the world, or missing.
+    pub fn away_cell(&self, index: usize) -> Option<(u32, u32)> {
+        let placement = self.placements.get(index)?;
+        self.lives_away(index, placement)
+    }
+
+    /// A minimal [`Npcs`] for tests holding one started placement (index 0) in `group` at `cell`
+    /// with creature flags `flags`.
+    #[cfg(test)]
+    pub(crate) fn test_group_away(group: u32, cell: (u32, u32), flags: u32) -> Self {
+        let mut npcs = super::tests::bare_npcs();
+        npcs.placements.push(Placement {
+            group: Some(group),
+            cell,
+            creature: (76, 0, flags),
+            started: true,
+            ..Placement::default()
+        });
+        npcs
     }
 
     /// The cell where the creature of the script name `name`, case aside, lives away from the
@@ -678,7 +984,7 @@ impl Npcs {
             })
             .find_map(|(index, placement)| {
                 self.lives_away(index, placement)
-                    .or_else(|| self.kept.lies(index))
+                    .or_else(|| self.lies_away(index, placement))
             })
     }
 
@@ -716,10 +1022,17 @@ impl Npcs {
 
     /// Puts the creatures of the script name `name`, case aside, that live away from the world
     /// ([`Self::lives_away`]) on the cell `(x, y)` at `layer`, as a script's `Teleport` moves a
-    /// creature wherever its sector stands (`0x491D40`, `sdk_ENGINE_TP`; #2448): where it stood,
-    /// or where it is to be made, undrawn about its place, the sector of that cell placing it as
-    /// it comes in, at once where that sector is in the world already. Whether any was.
-    pub fn put_away(&mut self, name: &str, (x, y): (i32, i32), layer: i32) -> bool {
+    /// creature wherever its sector stands (`0x491D40`, `sdk_ENGINE_TP`;
+    /// docs/decisions/netscript.md, "Creatures' script teleports land on their cell"): where it
+    /// stood, or where it is to be made, undrawn about its place, the sector of that cell placing
+    /// it as it comes in, at once where that sector is in the world already. Whether any was.
+    pub fn put_away(
+        &mut self,
+        name: &str,
+        (x, y): (i32, i32),
+        layer: i32,
+        heading: Option<u16>,
+    ) -> bool {
         let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
             return false;
         };
@@ -742,11 +1055,17 @@ impl Npcs {
             let placement = &mut self.placements[index];
             placement.cell = (x, y);
             placement.layer = layer;
+            if let Some(degrees) = heading {
+                placement.heading = f32::from(degrees);
+            }
             placement.spread = 0;
             self.left.remove(&index);
             if let Some(Some(stood)) = self.kept.went.get_mut(&index) {
                 stood.cell = (x, y);
                 stood.layer = layer;
+                if let Some(degrees) = heading {
+                    stood.heading = f32::from(degrees);
+                }
             }
             self.file_under(index, to);
             let now = self.spawned.contains(&to);
@@ -841,12 +1160,13 @@ pub(super) fn made_again(commands: &mut Commands, old: Entity, made: Entity) {
 #[derive(Resource, Default)]
 pub struct AreaChanges(pub(super) Vec<quests::AreaChange>);
 
-/// Carries out the play's `RegionChange`s on the creatures in the world (`0x4ABFE0`, #1064;
-/// [`Npcs::add`] those away from it): each creature of a placement that its area's change turns,
-/// where it stands now, is made again of the new type in its place, on its floor, with its share
-/// of health, its group, its dialogue and its death's functions, its sector's still; a kept one's
-/// placement changes with it. The followers, hired already or to be hired (#2839), and the
-/// creatures of no placement (the console's, the summons) are not changed.
+/// Carries out the play's `RegionChange`s on the creatures and objects in the world (`0x4ABFE0`,
+/// #1064; [`Npcs::add`] those away from it; docs/decisions/netscript.md, "RegionChange reaches
+/// unloaded sectors and rebuilds stats"): each creature (placed, remade, follower, hired, or
+/// unplaced) or non-creature object that its area's change turns, where it stands now, is made
+/// again of the new type in its place, on its floor, with its share of health, its group, its
+/// dialogue, its death's functions and any follower/hire/queue state kept; a kept one's placement
+/// changes with it.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
@@ -869,13 +1189,31 @@ pub(super) fn region_changes(
                 Option<&Remakes>,
                 Option<&OnDeath>,
                 Option<&Talk>,
+                (
+                    Option<&crate::followers::Hired>,
+                    Option<&crate::followers::Follower>,
+                    Option<&ScriptName>,
+                    Option<&Trades>,
+                    Has<RisesAgain>,
+                ),
+                (
+                    Option<&Arms>,
+                    Option<&crate::creature_casts::ScriptCast>,
+                    Option<&ScriptQueue>,
+                ),
             ),
         ),
+        Without<Dies>,
+    >,
+    objects: Query<
         (
-            Without<Dies>,
-            Without<crate::followers::Hired>,
-            Without<crate::followers::Follower>,
+            Entity,
+            &Object,
+            &Named,
+            Option<&ObjectName>,
+            Option<&Special>,
         ),
+        (Without<Dies>, Without<ai::Mind>),
     >,
 ) {
     if changes.0.is_empty() {
@@ -884,12 +1222,45 @@ pub(super) fn region_changes(
     let changes = std::mem::take(&mut changes.0);
     let npcs = &mut *npcs;
     let side = u32::try_from(SIDE).unwrap_or(64);
-    for (entity, at, way, health, mind, (placed, remakes, on_death, talk)) in &creatures {
+    let assets_dir = npcs.makers.assets.clone();
+    for (
+        entity,
+        at,
+        way,
+        health,
+        mind,
+        (
+            placed,
+            remakes,
+            on_death,
+            talk,
+            (hired, follower, named, trades, rises),
+            (arms, cast, queue),
+        ),
+    ) in &creatures
+    {
+        let unplaced = placed.is_none() && remakes.is_none();
         let placement = match (placed.map(|placed| &placed.source), remakes) {
             (Some(Source::Kept(index)), _) => npcs.placements.get(*index).cloned(),
             (Some(Source::Filled(placement)), _) => Some((**placement).clone()),
             (None, Some(remakes)) => Some((*remakes.0).clone()),
-            (None, None) => None,
+            (None, None) => npcs.template(mind.creature, &assets_dir).ok().map(|mut p| {
+                p.creature.2 = mind.flags;
+                p.side = mind.side;
+                p.trades = trades.map_or(0, |t| t.0);
+                p.rises = rises;
+                p.name = named.map(|n| n.0.clone());
+                p.made = (false, true);
+                if let Some(arms) = arms {
+                    p.items = arms
+                        .holding
+                        .iter()
+                        .map(|(held, _)| held.item)
+                        .chain(arms.worn.iter().map(|&(item, ..)| item))
+                        .collect();
+                }
+                p
+            }),
         };
         let Some(mut placement) = placement else {
             continue;
@@ -948,9 +1319,28 @@ pub(super) fn region_changes(
             &heights,
             &states,
             &assets,
-            (health.level, &npcs.fight, &npcs.items),
+            (health.level, &npcs.fight, &npcs.items, &npcs.horses),
         );
         commands.entity(made).insert(kept);
+        if let Some(hired) = hired {
+            commands.entity(made).insert(*hired);
+        }
+        if let Some(&cast) = cast {
+            commands.entity(made).insert(cast);
+        }
+        if let Some(queue) = queue {
+            commands.entity(made).insert(queue.clone());
+        }
+        if let Some(&follower) = follower {
+            commands.queue(move |world: &mut bevy::prelude::World| {
+                crate::followers::rehire(
+                    world,
+                    made,
+                    follower.master,
+                    (follower.escorted(), follower.listed()),
+                );
+            });
+        }
         match placed {
             Some(placed) => {
                 let source = match &placed.source {
@@ -962,9 +1352,75 @@ pub(super) fn region_changes(
                     source,
                 });
             }
-            None => {
+            None if !unplaced => {
                 commands.entity(made).insert(Remakes(Box::new(placement)));
             }
+            None => {}
+        }
+        made_again(&mut commands, entity, made);
+        streamer.disown(entity);
+        if follower.is_some() || unplaced {
+            commands
+                .entity(made)
+                .insert(bevy::prelude::DespawnOnExit(crate::game::AppState::InGame));
+        } else {
+            streamer.adopt(&mut commands, sector, made);
+        }
+    }
+    // Non-creature placed objects in the target area (`0x4ABFE0`).
+    for (entity, object, named, object_name, special) in &objects {
+        let Id::Placed(idx) = named.0 else {
+            continue;
+        };
+        let Ok(index) = usize::try_from(idx) else {
+            continue;
+        };
+        let Some(mut placement) = npcs.placements.get(index).filter(|p| p.object).cloned() else {
+            continue;
+        };
+        let (x, y) = paths::cell_of(object.at.x, object.at.z);
+        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+            continue;
+        };
+        let sector = (x / side, y / side);
+        let area = streamer.area(sector);
+        let mut changed = false;
+        for change in changes.iter().filter(|change| Some(change.area) == area) {
+            if !placement.changes() {
+                break;
+            }
+            match npcs.makers.change(&placement, change, &mut npcs.slots) {
+                Ok(Some(new)) => {
+                    placement = new;
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(e) => bevy::log::warn!("npcs: {e:#}"),
+            }
+        }
+        if !changed {
+            continue;
+        }
+        npcs.placements[index] = placement.clone();
+        let mut there = placement.clone();
+        there.cell = (x, y);
+        there.layer = heights
+            .floor(object.level)
+            .map_or(0, |(_, floor)| i32::from(floor));
+        let made = spawn(
+            &mut commands,
+            &there,
+            &heights,
+            &states,
+            &assets,
+            (1, &npcs.fight, &npcs.items, &npcs.horses),
+        );
+        commands.entity(made).insert(Named(Id::Placed(idx)));
+        if let Some(name) = object_name {
+            commands.entity(made).insert(name.clone());
+        }
+        if special.is_some() || there.special {
+            commands.entity(made).insert(Special(there.creature.0));
         }
         made_again(&mut commands, entity, made);
         streamer.disown(entity);
@@ -972,9 +1428,22 @@ pub(super) fn region_changes(
     }
 }
 
-/// Carries out the scripts' `SetHP`s (`0x48E280`, #1001): the creatures of the name, the hero for
-/// none, take the share of their most health, truncated; a creature of none dies, as by no
-/// player's hand (it drops nothing).
+/// Sets `health.current` to `share` % of `health.most`, truncated, after initializing
+/// `health.most` to `(level + 1) * 100` where it is below 1 (`0x48E280`; docs/re/netscript.md,
+/// "`SetHP`").
+fn set_health_share(health: &mut fight::Health, share: u32) {
+    if health.most < 1 {
+        health.most = health.level.saturating_add(1).saturating_mul(100);
+    }
+    let current = u64::from(health.most) * u64::from(share) / 100;
+    health.current = u32::try_from(current).unwrap_or(health.most);
+}
+
+/// Carries out the scripts' `SetHP`s (`0x48E280`, #1001; docs/re/netscript.md, "`SetHP`"): the
+/// creatures of the name (in the world or away), or the hero for none, take the share of their
+/// most health (initializing most health `< 1` to `(level + 1) * 100`), truncated; a living
+/// creature or hero taken to `0` dies as by no player's hand, and a dead one taken to at least `2`
+/// is lifted (`0x54E6D0`).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
@@ -982,6 +1451,7 @@ pub(super) fn region_changes(
 pub(crate) fn script_healths(
     mut commands: Commands,
     healths: Option<ResMut<crate::scripts::Healths>>,
+    mut npcs: Option<ResMut<Npcs>>,
     mut creatures: Query<(
         Entity,
         &ScriptName,
@@ -989,7 +1459,16 @@ pub(crate) fn script_healths(
         Option<&Stashed>,
         Has<Dies>,
     )>,
-    mut heroes: Query<&mut fight::Health, (With<hero::Body>, Without<ScriptName>)>,
+    mut heroes: Query<
+        (
+            Entity,
+            &mut hero::Body,
+            &mut fight::Health,
+            Has<Dies>,
+            Has<hero::Fallen>,
+        ),
+        Without<ScriptName>,
+    >,
 ) {
     let Some(mut healths) = healths else {
         return;
@@ -999,14 +1478,36 @@ pub(crate) fn script_healths(
     let mut lifted = HashSet::new();
     for set in std::mem::take(&mut healths.0) {
         let Some(name) = &set.name else {
-            for mut health in &mut heroes {
-                health.current = health.most * set.share / 100;
+            for (entity, mut body, mut health, has_dies, has_fallen) in &mut heroes {
+                let dead = (has_dies || has_fallen) && !lifted.contains(&entity);
+                if dead {
+                    if set.share == 0 {
+                        continue;
+                    }
+                    set_health_share(&mut health, set.share);
+                    if health.current >= 2 {
+                        body.halt();
+                        commands.entity(entity).remove::<(Dies, hero::Fallen)>();
+                        lifted.insert(entity);
+                        bevy::log::info!(
+                            "npcs: the scripts raise the hero at {}/{}",
+                            health.current,
+                            health.most
+                        );
+                    }
+                    continue;
+                }
+                set_health_share(&mut health, set.share);
+                if health.current == 0 {
+                    commands.entity(entity).insert(Dies::unkilled());
+                    lifted.remove(&entity);
+                }
             }
             bevy::log::info!("npcs: the scripts set the hero's health to {} %", set.share);
             continue;
         };
         for (entity, named, mut health, stashed, dead) in &mut creatures {
-            if &named.0 != name {
+            if !named.0.eq_ignore_ascii_case(name) {
                 continue;
             }
             let dead = dead && !lifted.contains(&entity);
@@ -1017,7 +1518,7 @@ pub(crate) fn script_healths(
                 if set.share == 0 {
                     continue;
                 }
-                health.current = health.most * set.share / 100;
+                set_health_share(&mut health, set.share);
                 if let Some(stashed) = stashed
                     && health.current >= 2
                 {
@@ -1031,7 +1532,7 @@ pub(crate) fn script_healths(
                 }
                 continue;
             }
-            health.current = health.most * set.share / 100;
+            set_health_share(&mut health, set.share);
             bevy::log::info!(
                 "npcs: the scripts set {name}'s health to {}/{}",
                 health.current,
@@ -1042,15 +1543,29 @@ pub(crate) fn script_healths(
                 lifted.remove(&entity);
             }
         }
+        if let Some(npcs) = npcs.as_deref_mut() {
+            npcs.set_health_away(name, set.share);
+        }
     }
 }
 
-/// A creature whose queue is gone waits no more: it hears its foes again (#3253).
-pub(super) fn hear_again(gone: On<Remove<ScriptQueue>>, mut minds: Query<&mut ai::Mind>) {
-    if let Ok(mut mind) = minds.get_mut(gone.entity)
+/// A creature whose queue is removed externally while actively waiting on a stopping `Wait`
+/// (`0x59`–`0x5C`) hears its foes again (#3253); normal queue completion (empty queue) and
+/// queues without a stopping `Wait` leave `deaf` untouched (`0x59CABB`–`0x59CE48`).
+pub(super) fn hear_again(
+    gone: On<Remove<ScriptQueue>>,
+    queues: Query<&ScriptQueue>,
+    mut minds: Query<&mut ai::Mind>,
+) {
+    if let Ok(queue) = queues.get(gone.entity)
+        && matches!(
+            queue.0.front(),
+            Some(Queued::Wait { until, .. }) if until.stops() && !matches!(until, Until::Mode)
+        )
+        && let Ok(mut mind) = minds.get_mut(gone.entity)
         && mind.thinks.deaf()
     {
-        mind.thinks.waits(false, false);
+        mind.waits(false, false);
     }
 }
 

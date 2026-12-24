@@ -5,13 +5,14 @@
 //! the hero's attack, defence, damage, resistances, attack speed and regeneration, an NPC's with
 //! its pace and its hits' share too. Of the adder's own cases by the effect's id (#761), the
 //! module follows the poison's merging (30, #1354) and its cure, the potions' 33 held alone
-//! (#1353), the Daemon's form 50 held alone (#3897), and the conversion's turn of sides (14); the
+//! (#1353), the ids held alone, renewed or refused (`opensacred_rules::fight::alone`), and the
+//! conversion's turn of sides (14); the
 //! others are followed where a feature reads them. At each tick an NPC's bleeding (23) and a
 //! creature's poison (30) strike their bearer, and an NPC whose time (29) is out dies.
 
 use bevy::ecs::entity::MapEntities;
 use bevy::prelude::*;
-use opensacred_rules::fight::{Effect, combat_with, regeneration_with};
+use opensacred_rules::fight::{Effect, TimedEffect, combat_with, regeneration_with};
 
 use crate::fight::{self, Base, Combat, Experience, Holding, Regenerates, Rules};
 use crate::frame::{Step, WorldTick};
@@ -29,6 +30,42 @@ pub struct Timed {
     #[entities]
     #[serde(with = "crate::names::optional")]
     pub source: Option<Entity>,
+}
+
+impl TimedEffect for Timed {
+    type Source = Entity;
+
+    fn new(effect: Effect, left: f32, source: Option<Entity>) -> Self {
+        Self {
+            effect,
+            left,
+            source,
+        }
+    }
+
+    fn effect(&self) -> &Effect {
+        &self.effect
+    }
+
+    fn effect_mut(&mut self) -> &mut Effect {
+        &mut self.effect
+    }
+
+    fn left(&self) -> f32 {
+        self.left
+    }
+
+    fn left_mut(&mut self) -> &mut f32 {
+        &mut self.left
+    }
+
+    fn source(&self) -> Option<Entity> {
+        self.source
+    }
+
+    fn source_mut(&mut self) -> &mut Option<Entity> {
+        &mut self.source
+    }
 }
 
 /// The effects that a rise takes off: the bleeding (23), the poison (30) and the knock-out (31)
@@ -56,71 +93,26 @@ impl Effects {
         }
     }
 
-    /// Adds `effect` from `source` for `seconds` at the list's end, as `0x582D50` adds an effect
-    /// of an adder's creature.
+    /// Adds `effect` from `source` for `seconds` at the list's end, held alone as
+    /// [`opensacred_rules::fight::add_effect`] holds it.
     pub fn add_from(&mut self, effect: Effect, seconds: f32, source: Entity) {
-        self.0.push(Timed {
-            effect,
-            left: seconds,
-            source: Some(source),
-        });
+        opensacred_rules::fight::add_effect(&mut self.0, effect, seconds, Some(source));
     }
 
-    /// Adds `effect` for `seconds` at the list's end; the Daemon's form 50 alone, a second
-    /// renewing the first's seconds (`0x582D50` at `0x584B16`, docs/re/arts.md, "The effects", 50;
-    /// #3897), so that 1094's two leave one, whose countdown comes in the form's last seconds.
+    /// Adds `effect` for `seconds` at the list's end, held alone as
+    /// [`opensacred_rules::fight::add_effect`] holds it: so that a creature frozen by the frost's
+    /// 15 that a bite 1030, a stone or a cage holds keeps the frost's value for the hold's
+    /// seconds, and 1094's two 50s leave one, whose countdown comes in the form's last seconds
+    /// (docs/re/arts.md, "The effects").
     pub fn add(&mut self, effect: Effect, seconds: f32) {
-        // Not followed (#5411): the adder's other one-alone cases: a second 15 renews the first's
-        // seconds and keeps its value, a 28 of two sources, 32 and 40 renewed where their callers
-        // do not, 61 and 37 refused where one holds; the 15's remover gives 1.0 back only where
-        // no zone of the kind 3 holds the cell (`0x586D80`).
-        if effect.id == opensacred_rules::arts::FORMED
-            && let Some(held) = self.0.iter_mut().find(|timed| timed.effect.id == effect.id)
-        {
-            held.left = seconds;
-            return;
-        }
-        self.0.push(Timed {
-            effect,
-            left: seconds,
-            source: None,
-        });
+        opensacred_rules::fight::add_effect(&mut self.0, effect, seconds, None);
     }
 
-    /// Adds a strike's poison from `source` as `0x582D50` adds the effect 30 (at `0x583E40`;
-    /// #1354): to the first effect 30 that holds, unless `source` gave it, both doses spread over
-    /// the longer time and the source the larger dose's, its whole value as it was
-    /// (`opensacred_rules::fight::poison_added`); else at the list's end, slowing by its whole
-    /// value and gathering from its key (`Effect::art`, `+0x1C`). Whether it changed the list.
-    /// The caller leaves out a bearer whose sets refuse the poison
+    /// Adds a strike's poison from `source` ([`opensacred_rules::fight::add_poison`], #1354).
+    /// Whether it changed the list. The caller leaves out a bearer whose sets refuse the poison
     /// (`opensacred_rules::set_bonuses::Stats::refuses_poison`).
     pub fn poison(&mut self, poison: opensacred_rules::fight::Poison, source: Entity) -> bool {
-        let held = self
-            .0
-            .iter_mut()
-            .find(|timed| timed.effect.id == opensacred_rules::fight::effects::SLOWS);
-        let Some(timed) = held else {
-            self.0.push(Timed {
-                effect: Effect {
-                    whole: poison.whole,
-                    art: poison.gathered,
-                    ..Effect::new(opensacred_rules::fight::effects::SLOWS, poison.value)
-                },
-                left: poison.seconds,
-                source: Some(source),
-            });
-            return true;
-        };
-        if timed.source == Some(source) {
-            return false;
-        }
-        let was = (timed.effect.value, timed.left);
-        let added = (poison.value, poison.seconds);
-        if opensacred_rules::fight::poison_outweighs(was, added) {
-            timed.source = Some(source);
-        }
-        (timed.effect.value, timed.left) = opensacred_rules::fight::poison_added(was, added);
-        true
+        opensacred_rules::fight::add_poison(&mut self.0, poison, source)
     }
 
     /// Whether it bleeds, an effect 23 holding.
@@ -154,67 +146,27 @@ impl Effects {
         }
     }
 
-    /// Adds a strike's open wound from `source` (`opensacred_rules::fight::open_wound`, #1727):
+    /// Adds a strike's open wound from `source` ([`opensacred_rules::fight::add_wound`], #1727):
     /// the effect 23 of the value `value` for `seconds`, unless it bleeds already. Whether it went.
     pub fn wound(&mut self, value: f32, seconds: f32, source: Entity) -> bool {
-        if self.bleeds() {
-            return false;
-        }
-        self.0.push(Timed {
-            effect: Effect::new(opensacred_rules::arts::BLEEDS, value),
-            left: seconds,
-            source: Some(source),
-        });
-        true
+        opensacred_rules::fight::add_wound(&mut self.0, value, seconds, source)
     }
 
-    /// Adds the effect 38 from `source` for `seconds` (`0x56E0A4`, #3438): its own of that source
-    /// takes the new seconds, else a new one at the list's end.
+    /// Adds the effect 38 from `source` for `seconds` ([`opensacred_rules::fight::add_spare`],
+    /// #3438).
     pub fn spare(&mut self, seconds: f32, source: Entity) {
-        let id = opensacred_rules::fight::SPARED_BY_FIRE;
-        let held = self
-            .0
-            .iter_mut()
-            .find(|timed| timed.effect.id == id && timed.source == Some(source));
-        match held {
-            Some(timed) => timed.left = seconds,
-            None => self.0.push(Timed {
-                effect: Effect::new(id, 0.0),
-                left: seconds,
-                source: Some(source),
-            }),
-        }
+        opensacred_rules::fight::add_spare(&mut self.0, seconds, source);
     }
 
-    /// Adds a potion's effect 33 for `seconds` as `0x582D50` does (at `0x584328`): one of the
-    /// same whole value alone, which keeps its place and value and takes the longer time.
+    /// Adds a potion's effect 33 for `seconds` ([`opensacred_rules::fight::add_alone`]).
     pub fn add_alone(&mut self, effect: Effect, seconds: f32) {
-        let held = self
-            .0
-            .iter_mut()
-            .find(|timed| timed.effect.id == effect.id && timed.effect.whole == effect.whole);
-        match held {
-            Some(timed) => timed.left = timed.left.max(seconds),
-            None => self.add(effect, seconds),
-        }
+        opensacred_rules::fight::add_alone(&mut self.0, effect, seconds);
     }
 
-    /// Adds the butterflies' effect 31 `effect` for `seconds` as `0x582D50` does (at `0x58437C`;
-    /// #3023): to the first that holds, its seconds then `seconds`, its art grown by `effect`'s
-    /// where that is the larger, its value the larger of the two; else at the list's end. The art
-    /// that its butterflies then take (`0x584528`): the one that holds, else `effect`'s.
+    /// Adds the butterflies' effect 31 `effect` for `seconds`
+    /// ([`opensacred_rules::fight::add_knock_out`], #3023).
     pub fn knock_out(&mut self, effect: Effect, seconds: f32) -> u32 {
-        let held = self.0.iter_mut().find(|timed| timed.effect.id == effect.id);
-        let Some(timed) = held else {
-            self.add(effect, seconds);
-            return effect.art;
-        };
-        timed.left = seconds;
-        if timed.effect.art < effect.art {
-            timed.effect.art = timed.effect.art.saturating_add(effect.art);
-        }
-        timed.effect.value = timed.effect.value.max(effect.value);
-        timed.effect.art
+        opensacred_rules::fight::add_knock_out(&mut self.0, effect, seconds)
     }
 
     /// A green potion's cure of `per_cent` (`0x582D50` at `0x583F1B`): each effect 30 keeps the
@@ -267,11 +219,9 @@ impl Effects {
         }
     }
 
-    /// The place of the last effect of `id` keyed by `art`, the latest given.
+    /// The place of the last effect of `id` keyed by `art` ([`opensacred_rules::fight::last_keyed`]).
     fn last_keyed(&self, id: u32, art: u32) -> Option<usize> {
-        self.0
-            .iter()
-            .rposition(|timed| timed.effect.id == id && timed.effect.art == art)
+        opensacred_rules::fight::last_keyed(&self.0, id, art)
     }
 
     /// Whether an effect of `id` keyed by `art` holds.
@@ -585,6 +535,7 @@ fn bled(attacker: Entity, target: Entity, damage: u32, ticks: bool) -> fight::Hi
         },
         ward: false,
         object: false,
+        weapon: None,
     }
 }
 
@@ -683,6 +634,7 @@ fn poison(
                 word: fight::Word::Tick,
                 ward: false,
                 object: false,
+                weapon: None,
             });
         }
     }
@@ -732,7 +684,7 @@ fn refit_hero(
         regenerates.value = regeneration_with(base, level, &skills, &list, &rules);
         // Its walk and run at its pace's factor, which the effects 28, 30, 52 and 58 change.
         if let Some(hero) = hero.as_mut() {
-            hero.pace = combat.pace_factor();
+            hero.set_pace(combat.pace_factor_for(base.id, &list, &rules));
         }
     }
 }
@@ -1042,6 +994,48 @@ mod tests {
     }
 
     #[test]
+    fn the_adder_renews_or_refuses_the_ids_it_holds_alone() {
+        // docs/re/arts.md, "The effects": the adder's one-alone cases (#5411).
+        use opensacred_rules::fight::effects::{KEPT, SPEEDS};
+        use opensacred_rules::fight::{TIME, time_factor};
+        let keyed = |id, value, art| Effect {
+            art,
+            ..Effect::new(id, value)
+        };
+        // A creature under the frost's 15 of 0.5, bitten by 1030: one 15, the frost's value and
+        // key, its seconds the bite's.
+        let mut effects = Effects::default();
+        effects.add(keyed(TIME, 0.5, 47), 5.0);
+        effects.add(keyed(TIME, 0.0, 1030), 3.0);
+        assert_eq!(effects.0.len(), 1);
+        assert_eq!(effects.0[0].effect.art, 47);
+        assert_eq!(effects.left(TIME), Some(3.0));
+        assert!((time_factor(&effects.list()) - 0.5).abs() < 1e-6);
+        // The mark 32 and the kept boon 40 renewed so too, from a source as well.
+        effects.add(Effect::new(32, 0.0), 2.0);
+        effects.add_from(Effect::new(32, 0.0), 6.0, Entity::PLACEHOLDER);
+        effects.add(Effect::new(KEPT, 0.2), 1.0);
+        effects.add(Effect::new(KEPT, 0.4), 4.0);
+        assert_eq!(effects.0.len(), 3);
+        assert_eq!(effects.left(32), Some(6.0));
+        assert_eq!(effects.left(KEPT), Some(4.0));
+        // A second 28, 37 or 61 refused, the first's seconds kept.
+        for id in [SPEEDS, 37, 61] {
+            effects.add(Effect::new(id, 1.5), 8.0);
+            effects.add(Effect::new(id, 2.0), 20.0);
+            assert_eq!(effects.left(id), Some(8.0));
+        }
+        assert_eq!(effects.0.len(), 6);
+        // A first 40 of less than a second refused; others stack as they come.
+        let mut fresh = Effects::default();
+        fresh.add(Effect::new(KEPT, 0.2), 0.9);
+        assert!(!fresh.holds(KEPT));
+        fresh.add(Effect::new(2, 0.35), 34.0);
+        fresh.add(Effect::new(2, 0.35), 34.0);
+        assert_eq!(fresh.0.len(), 2);
+    }
+
+    #[test]
     fn a_scripts_bleeding_strikes_its_bearer_itself_until_it_is_ended() {
         let mut effects = Effects::default();
         effects.bleed_by_script(10.0, 600.0);
@@ -1302,5 +1296,88 @@ mod tests {
         assert!(effects.poison_step(0.3, true).is_empty());
         assert!(effects.wear(0.01).went);
         assert!(!effects.holds(30));
+    }
+
+    #[test]
+    fn refit_hero_recomputes_speeds_on_pace_change_and_daemon_battle_form_brake() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        let balance = opensacred_data::tables::Balance {
+            variables: vec![opensacred_data::tables::BalanceVariable {
+                name: "Kampfdaemonbremse".to_owned(),
+                offset: 0,
+                value: opensacred_data::tables::BalanceValue::F32(0.75),
+            }],
+            ..Default::default()
+        };
+        let rules = opensacred_rules::fight::Rules::of(Some(&balance));
+        let mut hero = crate::hero::Hero::new(
+            String::new(),
+            [String::new(), String::new(), String::new()],
+            Vec3::ZERO,
+        );
+        hero.creature = 9;
+        hero.set_speeds([70, 180], 1.25, 1.30);
+        assert!((hero.speeds[1] - 180.0 * 1.25 * 1.30).abs() < 1e-4);
+
+        let base = Base(opensacred_rules::fight::Base {
+            id: 9,
+            ..Default::default()
+        });
+        let initial = opensacred_rules::fight::combat(
+            &base.0,
+            1,
+            opensacred_rules::fight::Holds::default(),
+            &[],
+            &rules,
+        );
+
+        app.insert_resource(Rules(rules))
+            .insert_resource(Experience::default())
+            .insert_resource(hero)
+            .add_systems(Update, refit_hero);
+
+        let mut effects = Effects::default();
+        // Effect 28 scales pace by 1.2 (130 * 1.2 = 156, pace_factor 1.56).
+        effects.add(Effect::new(28, 1.2), 30.0);
+        let entity = app
+            .world_mut()
+            .spawn((
+                Body::standing(),
+                effects,
+                base,
+                Combat(initial),
+                Regenerates::new(0.0),
+                Holding(opensacred_rules::fight::Holds::default()),
+            ))
+            .id();
+
+        app.update();
+        let hero = app.world().resource::<crate::hero::Hero>();
+        assert!((hero.pace - 1.56).abs() < 1e-6, "pace={}", hero.pace);
+        assert!(
+            (hero.speeds[1] - 180.0 * 1.25 * 1.56).abs() < 1e-3,
+            "speeds={:?}",
+            hero.speeds
+        );
+
+        // Replace with Daemon Battle Form 1097 (`0x449`): pace 130 * 0.75 = 97.5 -> trunc 97 -> 0.97.
+        let mut form_effects = Effects::default();
+        form_effects.add(
+            Effect {
+                art: u32::from(opensacred_rules::arts::BATTLE_FORM),
+                ..Effect::new(50, 0.0)
+            },
+            30.0,
+        );
+        app.world_mut().entity_mut(entity).insert(form_effects);
+        app.update();
+        let hero = app.world().resource::<crate::hero::Hero>();
+        assert!((hero.pace - 0.97).abs() < 1e-6, "braked pace={}", hero.pace);
+        assert!(
+            (hero.speeds[1] - 180.0 * 1.25 * 0.97).abs() < 1e-3,
+            "braked speeds={:?}",
+            hero.speeds
+        );
     }
 }

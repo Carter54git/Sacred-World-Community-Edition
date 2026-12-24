@@ -1,13 +1,13 @@
 //! The scripts' rewards (#1162; docs/re/netscript.md, "The rewards"): the records `AddExp` (17),
-//! `AddGold` (18) and `Gewinn` (125) that the scripts ran, carried out on the hero before `npcs`
-//! takes the records. `AddExp` adds its points to the hero's experience (`0x48D480`), `AddGold`
+//! `AddGold` (18) and `Gewinn` (125) that the scripts ran, which `scripts` hands to [`Owed`]
+//! apart from the world's records, carried out on the hero. `AddExp` adds its points to the hero's experience (`0x48D480`), `AddGold`
 //! its amount to the hero's gold, less than 0 too, with a line of the amount and the game's word
 //! for gold over the hero, light yellow, or red for a loss (`0x48DA40`); `Gewinn` gives a quest's
 //! gold and experience by its flags and an item at most, laid beside the hero (`0x4AC940`,
 //! `opensacred_rules::rewards`, #1386). `scripts` keeps them out of the functions of finished
 //! quests and reads their variables. A side quest won may give the hero a rune of its class
 //! (`0x45FC60`, #1386), and every experience that the hero gains shows a line of the points and
-//! the game's word for experience over it, under the lines it shows (`0x57E160`).
+//! the game's word for experience over it (`0x57E160`).
 //!
 //! Each `Gewinn` counts the hero's quests and, by a second count, now and then has the hero drop
 //! a piece of an item set before the rest (`0x4AC940`, `0x559BF0`, [`QuestCounts`], #2886).
@@ -30,7 +30,6 @@ use crate::hero::Body;
 use crate::lines::{Says, Texts};
 use crate::npcs::Npcs;
 use crate::pickup::Pack;
-use crate::scripts::WorldRecords;
 use crate::terrain::Level;
 
 /// The records' kinds: `AddExp`, `AddGold` and `Gewinn`.
@@ -41,9 +40,7 @@ const PRIZE: u16 = 125;
 const NAME: u8 = 0x01;
 const NUMBER: u8 = 0x0B;
 const NUMBER_TOO: u8 = 0x9F;
-/// The game's word for gold (the text 1004), and the line's colours for a gain and a loss
-/// (`0xFFFFFF80`, `0xFFFF4040`).
-const GOLD_WORD: &str = "1004";
+/// The colours of a line of gold for a gain and a loss (`0xFFFFFF80`, `0xFFFF4040`).
 const GAIN: Color = Color::srgb(1.0, 1.0, 0.5);
 const LOSS: Color = Color::srgb(1.0, 0.25, 0.25);
 /// The game's word for experience (the text 1071) and its line's colour (`0xFFFFFF20`,
@@ -68,6 +65,23 @@ pub struct QuestWon(pub u32);
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RunesGiven(pub(crate) u32);
 
+/// The rewards' records that the scripts ran and [`reward`] has not carried out yet, in order:
+/// `scripts` hands them here, apart from the world's records that `npcs` takes, from its own
+/// systems and from a function run outside them alike ([`owed`]), so that none is lost to the
+/// frame's order (#5839).
+#[derive(Resource, Default)]
+pub struct Owed(pub Vec<Record>);
+
+/// Whether `record` is a reward's, `AddExp`, `AddGold` or `Gewinn`, which goes to [`Owed`].
+pub(crate) fn owed(record: &Record) -> bool {
+    [ADD_EXP, ADD_GOLD, PRIZE].contains(&record.kind)
+}
+
+/// A game left leaves no reward owed to the next.
+fn forget(mut owed: ResMut<Owed>) {
+    owed.0.clear();
+}
+
 /// A new game's counts of the runes given (#2799) and of the quests (#2886), from nothing.
 fn start(mut given: ResMut<RunesGiven>, mut counts: ResMut<QuestCounts>) {
     *given = RunesGiven::default();
@@ -88,13 +102,14 @@ impl RunesGiven {
 pub(crate) struct QuestCounts(pub(crate) opensacred_rules::rewards::QuestCounts);
 
 /// What laying a reward's item takes: the drops' tables and rolls, the assets, the hero's arts,
-/// the runes of its class given and the difficulty.
+/// the town chest, the runes of its class given and the difficulty.
 #[derive(SystemParam)]
 struct Laying<'w> {
     tables: Option<Res<'w, crate::drops::Tables>>,
     dice: ResMut<'w, crate::drops::Dice>,
     assets: Res<'w, AssetServer>,
     arts: Option<Res<'w, crate::arts::HeroArts>>,
+    chest: Option<Res<'w, crate::town_stash::Chest>>,
     given: ResMut<'w, RunesGiven>,
     difficulty: Option<Res<'w, crate::game::Difficulty>>,
 }
@@ -146,7 +161,12 @@ impl Laying<'_> {
             return;
         };
         let mut hero = crate::drops::hero(base, level);
-        crate::drops::carrying(&mut hero, pack, self.arts.as_deref(), tables);
+        crate::drops::carrying(
+            &mut hero,
+            (pack, self.chest.as_deref()),
+            self.arts.as_deref(),
+            tables,
+        );
         let difficulty = self.difficulty.as_deref().map(|d| d.0).unwrap_or_default();
         let made = crate::drops::hero_forced(
             commands,
@@ -160,9 +180,8 @@ impl Laying<'_> {
 
 /// A record's numbers of its tags `0x0B` and `0x9F`, in their order in the record, the first
 /// three. The scripts' calls hold each tag's numbers together, the `0x0B`s before the `0x9F`s;
-/// of the orders that the trees' 5,666 `Gewinn`s take (4,606 `0B 0B 0B`, 1,000 `0B 9F 9F`, 20
-/// `9F 9F 9F`, 40 `0B 9F 0B`, counted 2026-10-27 on the listings), only the last differs, a
-/// variable's value between two numbers, which is put back there.
+/// of the orders that the trees' `Gewinn`s take (`0B 0B 0B`, `0B 9F 9F`, `9F 9F 9F`, `0B 9F 0B`),
+/// only the last differs, a variable's value between two numbers, which is put back there.
 fn numbers(record: &Record) -> Vec<i32> {
     let RecordBody::Operands(ops) = &record.body else {
         return Vec::new();
@@ -185,8 +204,8 @@ fn numbers(record: &Record) -> Vec<i32> {
     }
 }
 
-/// Whether a record names the hero: by `HERO`, case aside, or by no name, as the scripts' own
-/// rewards do (**hypothesis**: the function's creature, the hero, for a record without a name).
+/// Whether a record names the hero: by `HERO`, case aside, or by no name (nameless `AddGold`
+/// defaults to `"hero"`, `0x94E118`; every reachable `AddExp` names `HERO`).
 fn for_hero(record: &Record) -> bool {
     let RecordBody::Operands(ops) = &record.body else {
         return true;
@@ -209,39 +228,29 @@ type Gains<'w> = (
     ResMut<'w, QuestCounts>,
 );
 
-/// Gives the hero the rewards that the scripts ran this frame, before `npcs` takes the records.
+/// Gives the hero the rewards that the scripts ran ([`Owed`]), once it is in the world.
 fn reward(
     mut commands: Commands,
-    records: Option<Res<WorldRecords>>,
+    mut owed: ResMut<Owed>,
     (mut pack, mut experience, rules, difficulty, mut counts): Gains,
     npcs: Option<Res<Npcs>>,
     texts: Option<Res<Texts>>,
     mut laying: Laying,
     heroes: Query<(Entity, &Transform, &crate::fight::Base, &Body)>,
 ) {
-    let Some(records) = records else {
+    if owed.0.is_empty() {
         return;
-    };
+    }
     let Some((hero, at, base, body)) = heroes.iter().next() else {
         return;
     };
+    let records = std::mem::take(&mut owed.0);
     let gold = |commands: &mut Commands, pack: &mut Pack, amount: i64| {
         pack.add_gold(amount);
-        let word = texts
-            .as_deref()
-            .and_then(|texts| texts.named(GOLD_WORD))
-            .unwrap_or_default();
         let colour = if amount < 1 { LOSS } else { GAIN };
-        Says::add(
-            commands,
-            hero,
-            Says::own(format!("{amount} {word}").trim_end().to_owned(), colour),
-        );
+        Says::add(commands, hero, Says::gold(amount, texts.as_deref(), colour));
     };
-    for record in &records.0 {
-        if ![ADD_EXP, ADD_GOLD, PRIZE].contains(&record.kind) {
-            continue;
-        }
+    for record in &records {
         if !for_hero(record) {
             debug!("rewards: a reward to another creature than the hero is not followed");
             continue;
@@ -297,7 +306,12 @@ fn reward(
                     continue;
                 };
                 let mut drops_hero = crate::drops::hero(base, level);
-                crate::drops::carrying(&mut drops_hero, &pack, laying.arts.as_deref(), tables);
+                crate::drops::carrying(
+                    &mut drops_hero,
+                    (&pack, laying.chest.as_deref()),
+                    laying.arts.as_deref(),
+                    tables,
+                );
                 let quality = prize.quality(difficulty, tables.rules(), &mut laying.dice.0);
                 let Some(item) =
                     prize.item(tables.catalogue(), &drops_hero, quality, &mut laying.dice.0)
@@ -343,7 +357,12 @@ fn quest_runes(
             continue;
         };
         let mut hero = crate::drops::hero(base, experience.0.level);
-        crate::drops::carrying(&mut hero, &pack, laying.arts.as_deref(), tables);
+        crate::drops::carrying(
+            &mut hero,
+            (&pack, laying.chest.as_deref()),
+            laying.arts.as_deref(),
+            tables,
+        );
         let range = tables.rules().quest_rune_range(&hero, &mut laying.given.0);
         if !tables.rules().rune_given(range, &mut laying.dice.0) {
             debug!("rewards: quest {quest} won, no rune (of 0 to {range})");
@@ -367,10 +386,10 @@ fn quest_runes(
 #[derive(Resource, Default)]
 pub struct Unearned(pub bool);
 
-/// Shows a line of the experience the hero gained over it, under the lines it shows
-/// (`0x57E160`: the engine's event 6 of the points and the game's word for experience, at each
-/// gain of a player's): the gains of a frame together; none of an experience put back or carried
-/// ([`Unearned`]).
+/// Shows a line of the experience the hero gained over it (`0x57E160`: the engine's event 6 of
+/// the points and the game's word for experience, at each gain of a player's): the gains of a
+/// frame together (docs/decisions/netscript.md, "Experience gains of a frame shown in one line");
+/// none of an experience put back or carried ([`Unearned`]).
 fn experience_line(
     mut commands: Commands,
     (experience, mut unearned): (Res<Experience>, ResMut<Unearned>),
@@ -413,8 +432,10 @@ impl Plugin for RewardsPlugin {
         app.init_resource::<RunesGiven>()
             .init_resource::<QuestCounts>()
             .init_resource::<Unearned>()
+            .init_resource::<Owed>()
             .add_message::<QuestWon>()
             .add_systems(OnEnter(AppState::InGame), start)
+            .add_systems(OnExit(AppState::InGame), forget)
             .add_systems(
                 Update,
                 (reward, quest_runes, experience_line)
@@ -473,5 +494,59 @@ mod tests {
         assert!(for_hero(&named("HERO")));
         assert!(!for_hero(&named("someone")));
         assert_eq!(numbers(&named("hero")), [-100]);
+    }
+
+    /// The rewards that `scripts` handed on are the hero's at the next run, whatever the frame's
+    /// order (#5839): an `AddGold` and an `AddExp` owed are given and the queue emptied, and
+    /// another creature's gold is not.
+    #[test]
+    fn the_rewards_owed_are_given_once_and_taken_away() {
+        let to = |name: &str, kind: u16, amount: i32| {
+            record(
+                kind,
+                vec![
+                    (NAME, Value::Str(name.into())),
+                    (NUMBER, Value::I32(amount)),
+                ],
+            )
+        };
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_resource::<Pack>()
+            .init_resource::<Experience>()
+            .init_resource::<Rules>()
+            .init_resource::<QuestCounts>()
+            .init_resource::<RunesGiven>()
+            .insert_resource(crate::drops::Dice(crate::seed::dice(1)))
+            .insert_resource(Owed(vec![
+                to("hero", ADD_GOLD, 3000),
+                to("hero", ADD_EXP, 1000),
+                to("someone", ADD_GOLD, 5),
+            ]))
+            .add_systems(Update, reward);
+        app.world_mut().spawn((
+            Transform::default(),
+            crate::fight::Base(opensacred_rules::fight::Base::default()),
+            Body::standing(),
+        ));
+        app.update();
+        app.update();
+        let world = app.world();
+        assert_eq!(world.resource::<Pack>().gold, 3000);
+        assert_eq!(world.resource::<Experience>().0.points, 1000);
+        assert!(world.resource::<Owed>().0.is_empty());
+    }
+
+    /// A run's records parted: the rewards' to [`Owed`], the rest to the world's records.
+    #[test]
+    fn only_the_rewards_records_are_owed() {
+        let kinds = [ADD_EXP, 1, ADD_GOLD, 22, PRIZE];
+        let owed: Vec<u16> = kinds
+            .iter()
+            .map(|&kind| record(kind, Vec::new()))
+            .filter(owed)
+            .map(|record| record.kind)
+            .collect();
+        assert_eq!(owed, [ADD_EXP, ADD_GOLD, PRIZE]);
     }
 }

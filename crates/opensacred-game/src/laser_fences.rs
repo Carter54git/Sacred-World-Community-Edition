@@ -19,7 +19,6 @@
 //! onto the maker of the same point in place of its run's own (#3450).
 
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
-use bevy::diagnostic::FrameCount;
 use bevy::prelude::*;
 use opensacred_rules::script_traps::{
     self, LASER_DAMAGES, LASER_GLOW_TEXTURE, LASER_HALF_WIDTH, LASER_SIZE, LASER_TEXTURE, Laser,
@@ -378,20 +377,28 @@ fn ribbon(segment: &Segment, sway: [[f32; 2]; 2]) -> [[Vec3; 4]; 2] {
     })
 }
 
+/// The sway counter from `steps`: the count of frames on which the game's time ran, wrapped to
+/// `u32`, so the fixed step's held frames do not shift a fence's phase.
+fn sway_step(steps: Option<&crate::fixed_step::Steps>) -> u32 {
+    let ran = steps.map_or(0, crate::fixed_step::Steps::ran);
+    u32::try_from(ran & u64::from(u32::MAX)).unwrap_or(0)
+}
+
 /// Draws each segment (`0x7A2CE0`): its ribbon grey by its fade, its texture's `u` and its
-/// joints swayed by the frame; a glow at its fence's far end and at its maker's end.
+/// joints swayed by the step; a glow at its fence's far end and at its maker's end.
 fn draw(
     lasers: Query<(&Flying, &Transform)>,
-    (dice, frame, orders): (Res<Dice>, Res<FrameCount>, Orders),
+    (dice, steps, orders): (Res<Dice>, Option<Res<crate::fixed_step::Steps>>, Orders),
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    let step = sway_step(steps.as_deref());
     let s = iso::MODEL_SCALE;
     for (flying, at) in &lasers {
         let laser = &flying.laser;
         let segment = &laser.segment;
         let shade = laser.shade();
         let grey = [shade / 2.0, shade / 2.0, shade / 2.0, 1.0];
-        let (sway, shift) = segment.sway(&dice.table, frame.0);
+        let (sway, shift) = segment.sway(&dice.table, step);
         let mut strip = Quads::default();
         for (corners, [from, to]) in ribbon(segment, sway).into_iter().zip(segment.u()) {
             let [from, to] = [from + shift, to + shift];
@@ -524,5 +531,36 @@ mod tests {
         assert_eq!(kept.segments.len(), 3);
         assert!(kept.segments.contains(&(there, laser(false))));
         assert!(!kept.segments.contains(&(here, laser(false))));
+    }
+
+    #[test]
+    fn held_fixed_step_frames_do_not_advance_the_sway_phase() {
+        use std::time::Duration;
+
+        #[derive(Resource, Default)]
+        struct Hold(bool);
+
+        let run = |held_frames: usize| {
+            use crate::fixed_step::{Fixed, FixedStepPlugin, HoldsSteps, Steps};
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, FixedStepPlugin))
+                .insert_resource(Fixed(Duration::from_millis(16)))
+                .init_resource::<Hold>()
+                .hold_steps("test hold", |hold: Res<Hold>| hold.0);
+            app.finish();
+            app.update();
+            app.update();
+            app.world_mut().resource_mut::<Hold>().0 = true;
+            app.update();
+            for _ in 0..held_frames {
+                app.update();
+            }
+            app.world_mut().resource_mut::<Hold>().0 = false;
+            app.update();
+            app.update();
+            sway_step(Some(app.world().resource::<Steps>()))
+        };
+        assert_eq!(run(0), run(5));
+        assert_eq!(run(0), 3);
     }
 }

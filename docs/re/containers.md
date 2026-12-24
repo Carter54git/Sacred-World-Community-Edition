@@ -2,7 +2,7 @@
 
 Recovered from the GOG `Sacred.exe` 2.28 with Ghidra on 2026-10-28 (#1379, a subagent of the session), and on the Seraphim's script trees by scans of their Luau translations.
 Status: **confirmed** by code unless marked otherwise; the opening of a chest and a barrel seen in the running original on 2026-10-28 (below).
-Implemented in `opensacred-game` (`containers`, `npcs/objects`, `scripts`, `stashes`, `town_stash`) and `opensacred-rules` (`containers`, `drops`, `fight`, `particles/glitter`, `quests`, `ways`) (generated from the code's citations of this note).
+Implemented in `opensacred-game` (`containers`, `npcs/objects`, `scripts`, `stashes`, `town_stash`) and `opensacred-rules` (`containers`, `drops`, `fight/rules`, `particles/glitter`, `quests`, `ways`) (generated from the code's citations of this note).
 
 The containers are the `CreateObj` objects of the `items.pak` category 4 (`+0x2E`), the client's `cChest3D`: the chests, the barrels, the vases, the coffins, the graves, the cabinets, the book stands and the shrines.
 A click sends the hero to one; at it the container's own trigger opens with its model's clip and sound, its `Take:` function runs and fills it, and it throws everything it holds to the hero's feet at once.
@@ -79,7 +79,7 @@ Its operands (the jump table `0x4A14C4`, the byte table `0x4A14E4`):
 In this order (`0x4A0711` on), with `B` the eight numbers of `BalanceSpawnItem` (107, the walker's case `0x475EBE`; 15, 82, 20, 1, 40, 40, 1, 1 in all 20 trees, 25, 45, 30, 10, 50, 50, 50, 50 by default, `0x4614CB`):
 
 1. without a value, a count of books or `T`, the value is the hero's level times 800;
-2. with a value above 0, `R(0, 100) ≤ B[0]` gives nothing (16 cases in 101); the shrines and the graves (5214 to 5217, 5219, 5223 to 5226; the table `0x4A158C`) raise a creature instead, at the hero's level (`0x564D60`), with `+0x1F4` bit 1 and the stance `0x52E420(1, 0xB)`: the ghost 46 in 2 cases of 3, else the noble 597 in 2 of 3 or 598;
+2. with a value above 0, `R(0, 100) ≤ B[0]` gives nothing (16 cases in 101); the shrines and the graves (5214 to 5217, 5219, 5223 to 5226; the table `0x4A158C`) raise a creature instead, at the hero's level (`0x564D60`), with `+0x1F4` bit 0 (`0x4A0867`) and the stance `0x52E420(1, 0xB)`: the ghost 46 in 2 cases of 3, else the noble 597 in 2 of 3 or 598;
    its place is the one that `0x45FF80` gives about the hero (docs/re/netscript.md, "A creature's place"), the point it asks for being two of `FillChest`'s own values (`0x4A07D0`: the key's −1, or 15, and the −1 that `0x4A02E7` sets), the world's corner, to which no straight way leads: so the creature takes the first of the twelve points 60 from the hero whose cell no other object holds first and to which a straight way leads, else the hero's own point, and the hero's own on a floor (read 2026-11-19 for #2858, **confirmed** by code);
 3. else, for the local hero, a run of items (`0x4A08BE`) while `R(0, 100) ≥ B[1]` (19 cases in 101), each:
    - of a category by `R(0, 100)`: the weapons below `B[4]`, else one of 6, 13, 17, 18, 19, 21 to 25 below `B[5]`, else a rune below `B[6]`, else one of 7, 8, 9, 15, 16, 20, 29, 30, 31 below `B[7]`, else rolled again;
@@ -123,7 +123,7 @@ The local player's marked item (`+0xB0` bit `0x8000000`), once it lands, is test
 - where the hero may not stand on its cell (the hero's test of a cell `0x4EBCA0`, on the item's cell position `0x6224E0` and its layer `+0x2C`), or no straight line of walkable cells leads to it from the hero (`0x4FCC80`), the item leaves the world's map (`0x5FC8B0`) and comes back into it at the hero's own place (`0x5FCCB0` with the hero's `+0x18`), its transform made again (`0x44D520`): it lies at the hero's feet;
 - in a network game (`0x182EBEC`) it stays where it lies if any of the players 1 to 16 stands within 2,000 of it (the integer root), on its level, with a straight walkable line to it.
 
-Besides the container's throw (`0x5C9E9C`), the bit is set by the jump of an item without room (`0x5592B0`, docs/re/items.md) and by a throw from a creature's place at `0x556565` (its function not read), found by a scan of the stores of `0x8000000`.
+Besides the container's throw (`0x5C9E9C`), the bit is set by the jump of an item without room (`0x5592B0`, docs/re/items.md) and by the put-back of a follower's items, which throws its given ones from its place (`0x5563D0` at `0x556565`; docs/re/ai.md, "A hireling's own items"), of all the stores of `0x8000000`.
 
 ## The triggers and the locks
 

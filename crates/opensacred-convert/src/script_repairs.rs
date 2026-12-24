@@ -5,7 +5,7 @@
 //!   one after it; a tree it names whose start script lacks such a record is left as it is, with a
 //!   warning.
 //! - The quests' defects that the community reports (#356; docs/re/netscript.md, "The community's
-//!   quest defects"), the maintainer's decisions of 2026-10-25: an [`Edit`] changes the functions
+//!   quest defects"): an [`Edit`] changes the functions
 //!   of one name in every tree that holds them, a [`Rename`] makes every record that names a
 //!   function no tree defines name the one meant, and an [`Addition`] adds a function beside
 //!   another. A function whose records are not what its repair expects is left as it is, with a
@@ -15,9 +15,12 @@
 //! - The sounds that the records name wrongly, which the original never plays (#2652,
 //!   docs/decisions/sound.md, "Scripts' misnamed sounds named right"): [`rename_sounds`], and
 //!   with it the companions' location lines by the companion that their branch tests (#2684,
-//!   "Companions' location lines named right"), heard whole before the hero's ([`companion_waits`],
-//!   #2688), and the hero's line that the desert bridge's announcement calls with Vilya, an
-//!   [`Edit`] ("Desert bridge's hero's line with Vilya").
+//!   docs/decisions/sound.md, "Companions' location lines named right"), heard whole before the
+//!   hero's ([`companion_waits`], #2688), and the hero's line that the desert bridge's
+//!   announcement calls with Vilya, an [`Edit`] (docs/decisions/sound.md, "Desert bridge's hero's
+//!   line with Vilya").
+//! - The underworld's statues of the power-up 1 (#5824, docs/decisions/netscript.md,
+//!   "Underworld's statues of power-up 1 open their own dialogue"): an [`Edit`].
 
 use opensacred_data::netscript::{Body, Function, Operand, Record, Tree, Value};
 
@@ -62,6 +65,9 @@ const PLAY_MUSIC: u16 = 127;
 /// `0x5F` seconds of the real clock, hundredths where negative (docs/re/netscript.md, "The other
 /// kinds, the waits and the cinema").
 const WAIT: u16 = 90;
+/// `Popup`, which gives the hero the dialogue that its first string (`0x01`) names
+/// (docs/re/netscript.md, "Other records").
+const POPUP: u16 = 95;
 
 /// The old potions and the new ones that the original's object maker makes of them, of the same
 /// kind and size (`0x43FC40`, which `sdk_OBJ_CREATE_NPOS` at `0x5FB530` calls on the type of
@@ -110,8 +116,8 @@ pub fn renew_potions(tree: &mut Tree) -> usize {
     made
 }
 
-/// The sounds that the scripts name wrongly, and the names of the sounds they mean (#2652, the
-/// maintainer's decision of 2026-11-13): the original finds a `PlaySound`'s or a `PlayMusic`'s
+/// The sounds that the scripts name wrongly, and the names of the sounds they mean (#2652;
+/// docs/decisions/sound.md, "Scripts' misnamed sounds named right"): the original finds a `PlaySound`'s or a `PlayMusic`'s
 /// sound by its name, `SOUND_FX_` put before one that lacks it, compared without case with the
 /// client's table (`0x85AA60`, `0x676170`), and these names match none of it, so that it never
 /// plays their 127 sounds. Each right name is one sound's of `sound.ron`'s table, which no other
@@ -302,13 +308,14 @@ const SHAREEFA: &str = "res:18237";
 const VALOR: &str = "res:18104";
 const GLUBBA: &str = "res:18308";
 
-/// The companions' location lines that the scripts name wrongly (#2684, the maintainer's decision
-/// of 2026-11-13): the announcements of the places (`*_audiomeldungen`), in the branch that tests a
+/// The companions' location lines that the scripts name wrongly (#2684; docs/decisions/sound.md,
+/// "Companions' location lines named right"): the announcements of the places (`*_audiomeldungen`), in the branch that tests a
 /// companion with the hero, play `SFX_Loc<N>_SH`, which no sound matches, where the companion's
 /// sample is `SFX_LOC<NN>_SH<COMPANION>`, so that the original never plays these 23. Each the wrong
 /// name, the companion's key that the test before it names and the sound meant, each the same in
-/// the 20 trees. Two names lack the location's number too, which the hero's line that the same
-/// branch calls gives: Vilya's 3 (`sprich_3`) and Glubba's 43 (`sprich_2.13`). Prince Valor's
+/// the 20 trees. One name lacks the location's number (`SFX_Loc_SH`, Glubba's 43 `sprich_2.13`)
+/// and one places it after `_SH` (`SFX_Loc_SH3`, Vilya's 3 `sprich_3`), both given by the hero's
+/// line that the same branch calls. Prince Valor's
 /// `SFX_Loc36_SH` is left out, as no sample is his line of the location 36.
 pub const COMPANION_SOUNDS: [CompanionLine; 23] = [
     line("SFX_Loc_SH3", VILYA, "SOUND_FX_SFX_LOC03_SHVILYA", 395),
@@ -647,7 +654,7 @@ pub struct Addition {
 }
 
 /// The repairs of functions that `netscript` makes.
-pub const EDITS: [Edit; 30] = [
+pub const EDITS: [Edit; 31] = [
     Edit {
         what: "quest 10260's item named (#957)",
         function: "fillchest_chestQJ_03",
@@ -798,6 +805,11 @@ pub const EDITS: [Edit; 30] = [
         function: "OMO1prüfung_beginnen",
         edit: test_field_gone,
     },
+    Edit {
+        what: "the underworld's statues of the power-up 1 (#5824)",
+        function: "PowerupUW1",
+        edit: |records| underworld_statue(records),
+    },
 ];
 
 /// The functions that `netscript` adds.
@@ -816,7 +828,8 @@ pub const ADDITIONS: [Addition; 2] = [
     },
 ];
 
-/// The repairs of names that `netscript` makes.
+/// The repairs of names that `netscript` makes (docs/decisions/netscript.md, "Misspelt function
+/// names and a swapped id").
 pub const RENAMES: [Rename; 3] = [
     Rename {
         what: "quest 1401's soldier's death function (#944)",
@@ -1039,7 +1052,8 @@ fn the(
 
 /// 10260's right vase gives the item 4609 without a name, so the hero's list of main quest items
 /// gets its entry of the key 0, which refuses every later quest item (`0x5D8280`): the record
-/// names it `res:4609`, as 402 and 601 name theirs.
+/// names it `res:4609`, as 402 and 601 name theirs (docs/decisions/netscript.md, "Quest 10260's
+/// vase item named").
 fn riddle_item(records: &mut [Record]) -> Result<(), String> {
     let i = the(records, "CreateObj of the item 4609", CREATE_OBJ, |r| {
         has(r, 0x02, &Value::I32(4609))
@@ -1058,7 +1072,8 @@ fn riddle_item(records: &mut [Record]) -> Result<(), String> {
     Ok(())
 }
 
-/// The `SetTimer` of the function `function` for `from` minutes runs for `to`.
+/// The `SetTimer` of the function `function` for `from` minutes runs for `to`
+/// (docs/decisions/netscript.md, "Quests 1202 and 1803 timed as stated").
 fn timer(records: &mut [Record], function: &str, from: i32, to: i32) -> Result<(), String> {
     let i = the(
         records,
@@ -1075,7 +1090,8 @@ fn timer(records: &mut [Record], function: &str, from: i32, to: i32) -> Result<(
 }
 
 /// 2203's six objects count whatever the quest's state, and `tot2203`'s first branch offers the
-/// win with the quest never entered: the branch enters it first.
+/// win with the quest never entered: the branch enters it first (docs/decisions/netscript.md,
+/// "Quests 2203, 7619 and 5005 end once").
 fn pure_water(records: &mut Vec<Record>) -> Result<(), String> {
     if the(records, "IF of bit 3 of 2203a", IF, |r| {
         has(r, 0x49, &bit(3, "2203a"))
@@ -1089,7 +1105,8 @@ fn pure_water(records: &mut Vec<Record>) -> Result<(), String> {
 
 /// 1303's timer writes the failure, then the generic completion line, and its target's dialogue,
 /// which tests nothing, still takes the goods: the completion line goes, and the target's
-/// dialogue is taken away, as `Dialog:ziel1303` takes it at the delivery.
+/// dialogue is taken away, as `Dialog:ziel1303` takes it at the delivery
+/// (docs/decisions/netscript.md, "Five quests' log records mended").
 fn goods_late(records: &mut Vec<Record>) -> Result<(), String> {
     let i = the_line(records, "res:NQ_Log_Qend")?;
     records.remove(i);
@@ -1198,10 +1215,28 @@ fn glubba_lost(records: &mut [Record]) -> Result<(), String> {
     Ok(())
 }
 
+/// The underworld's statues of the power-up 1 (`PowerupUW1`) set the underworld's
+/// `statue_powerupUW` but open the surface's dialogue `Powerup_Statue`, whose button reads the
+/// surface's `statue_powerup`, so that they gave the last surface statue's power-up, or none.
+/// Their `Popup` names the underworld's `Powerup_StatueUW`, as those of `PowerupUW2` to
+/// `PowerupUW5` do (docs/decisions/netscript.md, "Underworld's statues of power-up 1 open their own dialogue").
+fn underworld_statue(records: &mut [Record]) -> Result<(), String> {
+    let i = the(records, "Popup of Powerup_Statue", POPUP, |r| {
+        has(r, 0x01, &text("Powerup_Statue"))
+    })?;
+    if let Body::Operands(ops) = &mut records[i].body {
+        for o in ops.iter_mut().filter(|o| o.tag == 0x01) {
+            o.value = text("Powerup_StatueUW");
+        }
+    }
+    Ok(())
+}
+
 /// Quest 1's release of the Mage's test (`OMO1prüfung_beginnen`) opens the cage of closed cells
 /// about the troll and wakes it, but leaves its bubble prison `buble2`, the cage's look, which
 /// only the troll's death deletes (`tot10`): its field stood empty beside the fight
-/// (docs/re/netscript.md, "The Mage's test in the stone circle (quests 1 and 10)"). The
+/// (docs/re/netscript.md, "The Mage's test in the stone circle (quests 1 and 10)";
+/// docs/decisions/netscript.md, "Mage's test's field gone at the troll's release"). The
 /// release deletes it as it opens the cage, at the trigger's opening.
 fn test_field_gone(records: &mut Vec<Record>) -> Result<(), String> {
     let i = the(
@@ -1216,7 +1251,8 @@ fn test_field_gone(records: &mut Vec<Record>) -> Result<(), String> {
 
 /// 9009's target first tests whether the hero carries the barrel 17713, 2203's reward, and offers
 /// to buy it, so that 9009's win (bit 25 of `goodies`) is never reached while the hero carries it:
-/// the dialogue tests the win first (bit 25 set, bit 26 clear), with the win's line and button.
+/// the dialogue tests the win first (bit 25 set, bit 26 clear), with the win's line and button
+/// (docs/decisions/netscript.md, "Crossing quests left able to end").
 fn whisky(records: &mut Vec<Record>) -> Result<(), String> {
     let barrel = records
         .first()
@@ -1291,7 +1327,8 @@ fn horn(records: &mut Vec<Record>) -> Result<(), String> {
 
 /// 72's `BadToGood` makes the creatures 296 of area 31 the peaceful 297 (`RegionChange`), 1702's
 /// target 17215 among them, whose death 1702's win needs: after it, the target takes back the
-/// hostile side and the mode word that his `CreateNPC` gives him.
+/// hostile side (`0x08`), the mode word (`0x12`) and the boss level (`0x1F`, 1000) that his
+/// `CreateNPC` gives him (docs/decisions/netscript.md, "Crossing quests left able to end").
 fn baron(records: &mut Vec<Record>) -> Result<(), String> {
     let i = the(records, "CallFunktion of BadToGood", CALL_FUNCTION, |r| {
         has(r, 0x01, &text("BadToGood"))
@@ -1319,7 +1356,8 @@ fn spawn_of(record: &Record, area: &str) -> bool {
 /// 45's `GoodToBad` swaps the soldiers for the hostile ones in the fills of the areas 2, 4, 5, 7,
 /// 11 and 24, and 72's `BadToGood` swaps them back in the areas 4 to 7, 11 and 24, not in 2, so
 /// that area 2's fills keep the hostile soldiers for good: `BadToGood` swaps area 2's back as it
-/// does area 4's, its five `ReplaceSpawn`s of area 4 written again for area 2 before them.
+/// does area 4's, its five `ReplaceSpawn`s of area 4 written again for area 2 before them
+/// (docs/decisions/netscript.md, "Area 2's fills turned back after quest 72").
 fn area_two_back(records: &mut Vec<Record>) -> Result<(), String> {
     if records.iter().any(|r| spawn_of(r, "2")) {
         return Err("no ReplaceSpawn of area 2".to_owned());
@@ -1350,8 +1388,9 @@ fn area_two_back(records: &mut Vec<Record>) -> Result<(), String> {
 
 /// A `ReplaceSpawn` of the pair `pair` in the area `area` that carries neither a side (`0x08`,
 /// `0x0E`) nor the guards' mode (`0x46`), which every other `ReplaceSpawn` of its function
-/// carries, so that the run it changes takes the side 0 and the flags word 0 (**hypothesis**:
-/// peaceful): it takes its siblings' `0x08` and `0x46`.
+/// carries, so that the run it changes takes the side 0 (peaceful, `0x4A7A38`) and the flags word
+/// 0: it takes its siblings' `0x08` and `0x46` (docs/decisions/netscript.md, "Area 2's fills
+/// turned back after quest 72").
 fn sided(records: &mut [Record], pair: [i32; 2], area: &str) -> Result<(), String> {
     let i = the(
         records,
@@ -1408,7 +1447,8 @@ fn compass(x: i32, y: i32) -> Record {
 /// The 5.7 dungeon's entrance by Frostgard (5.7.4) points 61's compass for no branch where the
 /// elements of the air and of the fire (bits 6 and 9 of `61`) are both held, so that it keeps
 /// pointing back at Frostgard's side: a branch of them points it at the way on, where the hero
-/// comes in by the entrance 5.7.1 (`tpreinzHQ_5.7.1`, (5536, 2291)), whose exit leads on.
+/// comes in by the entrance 5.7.1 (`tpreinzHQ_5.7.1`, (5536, 2291)), whose exit leads on
+/// (docs/decisions/netscript.md, "Quest 61's compass and quest 9006's spawn").
 fn dungeon_way(records: &mut Vec<Record>) -> Result<(), String> {
     let both = |r: &Record| has(r, 0x49, &bit(6, "61")) && has(r, 0x49, &bit(9, "61"));
     if records.iter().any(both) {
@@ -1483,7 +1523,8 @@ fn jacquaire_not_again(records: &mut Vec<Record>) -> Result<(), String> {
 
 /// 2303's dialogue of its win sets bit 2 of `2303a`, which nothing reads, while 2203's objects
 /// count in that variable (`obj2203`): ORed into a count below 4 (`0x49B840`), it makes 2203's
-/// count of six hold early or never. The write goes.
+/// count of six hold early or never. The write goes (docs/decisions/netscript.md, "Quests 2203
+/// and 501 kept apart").
 fn count_apart(records: &mut Vec<Record>) -> Result<(), String> {
     let i = the(records, "SetVarBit of bit 2 of 2303a", SET_VAR_BIT, |r| {
         has(r, 0x01, &text("2303a")) && has(r, 0x0B, &Value::I32(2))
@@ -1520,7 +1561,8 @@ fn ghosts_apart(records: &mut [Record]) -> Result<(), String> {
 /// The desert bridge's announcement (the location 67, the bit 21 of `audiomeldungen_2`) calls the
 /// hero's line of the location 2 (`sprich_2`) in its branch that tests Vilya with the hero, after
 /// her line of the location 67, where its other branch, and both branches of every other
-/// announcement, call the location's own (`sprich_2.21`): the branch calls it too (#2684).
+/// announcement, call the location's own (`sprich_2.21`): the branch calls it too (#2684;
+/// docs/decisions/sound.md, "Desert bridge's hero's line with Vilya").
 fn desert_bridge(records: &mut [Record]) -> Result<(), String> {
     the(
         records,
@@ -1544,7 +1586,8 @@ fn desert_bridge(records: &mut [Record]) -> Result<(), String> {
 }
 
 /// 602's knight 17136, whom `ok1_602` walks once, is named 17163 after, the two digits swapped:
-/// quest 1202's target, whom `ritterweg_602` would delete. The `count` operands become his.
+/// quest 1202's target, whom `ritterweg_602` would delete. The `count` operands become his
+/// (docs/decisions/netscript.md, "Misspelt function names and a swapped id").
 fn knight(records: &mut [Record], count: usize) -> Result<(), String> {
     let found = records
         .iter()
@@ -2252,6 +2295,20 @@ mod tests {
             ]
         );
         assert!(air_last(&mut records).is_err());
+    }
+
+    #[test]
+    fn the_underworlds_statues_of_the_power_up_1_open_their_own_dialogue() {
+        let popup = |name| new(POPUP, vec![op(0x01, text(name))]);
+        let set = new(
+            67,
+            vec![op(0x01, text("statue_powerupUW")), op(0x0B, Value::I32(1))],
+        );
+        let mut records = vec![set.clone(), popup("Powerup_Statue")];
+        underworld_statue(&mut records).unwrap();
+        assert_eq!(records, [set, popup("Powerup_StatueUW")]);
+        // Repaired, it finds no surface dialogue to rename.
+        assert!(underworld_statue(&mut records).is_err());
     }
 
     #[test]

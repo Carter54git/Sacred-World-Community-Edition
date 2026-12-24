@@ -1,0 +1,5 @@
+#!/bin/sh
+# Git's pre-commit hook (core.hooksPath is tools/githooks, which tools/stack/claim.py sets; docs/03-toolchain.md,
+# §3.4): checks staged files for prohibited paths/media/agent configs, UTF-8 without BOM / LF line ends, verbatim
+# CLAUDE.md, and `cargo fmt` on staged Rust code.
+exec uv run --no-project python -I tools/guards/rust_checks.py precommit

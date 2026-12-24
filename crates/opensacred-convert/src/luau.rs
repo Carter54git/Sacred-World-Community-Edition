@@ -25,8 +25,8 @@
 //! `call_function { … }` where it does not. A value is a
 //! number, a string,
 //! `true` for a marker, a list for a tuple, `var("name")` for a variable, and a number's
-//! expression (`A+VAR(B)`), whose value the client looks up in the variables, `var("A" ..
-//! var("B"))`; a string built at run time (`Res:…+VAR(…)`) stays the string the engine expands;
+//! expression (`A+VAR(B)`), whose value the client looks up in the variables, `var("A+Var(B)",
+//! n)`; a string built at run time (`Res:…+VAR(…)`) stays the string the engine expands;
 //! a payload the client reads from past its record's end is `truncated()`. The translation is
 //! strict: a record of no type it knows, an expression it cannot read or a flow that does not
 //! structure fails it, naming the tree, the function and the record.
@@ -99,20 +99,21 @@ fn list<T: ToString>(values: &[T]) -> String {
 }
 
 /// The Luau expression of a number's expression `A+VAR(B)…` (the operand reader `0x473C48`):
-/// the name built of its parts, literal or a variable's value, looked up as a variable.
-fn expression(text: &str) -> Result<String> {
-    let mut parts = Vec::new();
+/// validates the parts and emits `var(expr, default)` so the runtime expands `+Var(…)` via
+/// `ConstructVar` (`0x460720`, deleting unset inner variables) and keeps `default` when the outer
+/// variable is unset.
+fn expression(text: &str, default: i32) -> Result<String> {
     for part in text.split('+') {
         let upper = part.to_ascii_uppercase();
         if upper.starts_with("VAR(") && part.ends_with(')') {
-            parts.push(format!("var({})", string(&part[4..part.len() - 1])));
-        } else if !part.is_empty() && !part.contains(['(', ')']) {
-            parts.push(string(part));
-        } else {
-            bail!("the expression {text:?} does not read as names and VAR(…)");
+            continue;
         }
+        if !part.is_empty() && !part.contains(['(', ')']) {
+            continue;
+        }
+        bail!("the expression {text:?} does not read as names and VAR(…)");
     }
-    Ok(format!("var({})", parts.join(" .. ")))
+    Ok(format!("var({}, {default})", string(text)))
 }
 
 /// The Luau value of an operand's payload.
@@ -135,10 +136,10 @@ fn value(value: &Value) -> Result<String> {
             expression: None,
         } => format!("{{ {number}, {} }}", string(text)),
         Value::NumStr {
+            number,
             text,
             expression: Some(e),
-            ..
-        } => format!("{{ {}, {} }}", expression(e)?, string(text)),
+        } => format!("{{ {}, {} }}", expression(e, *number)?, string(text)),
         Value::Variable(name) => format!("var({})", string(name)),
         Value::Flag { flag, text: None } => flag.to_string(),
         Value::Flag {
@@ -156,8 +157,9 @@ fn value(value: &Value) -> Result<String> {
 /// The table of `operands`, keyed by their tags, a tag that repeats a list of its values; and, for
 /// a record of two markers or more, `marks`, the markers' tags in their order (#993): the table's
 /// keys keep none, and `CreateNPC` and `SetNPCState` take the last of their mode's and their
-/// hostility's markers (`0x482510`, `0x4839F6`). Where `ordered` and the valued operands' tags do
-/// not follow one another upwards, `order`, those tags in their order (#1835).
+/// hostility's markers (`0x482510`, `0x4839F6`). Where `ordered` and the operands' tags (valued
+/// and markers alike) do not follow one another upwards, `order`, those tags in their order
+/// (#1835, #6006).
 fn operands_table(operands: &[Operand], ordered: bool) -> Result<String> {
     let mut by_tag: BTreeMap<u8, Vec<String>> = BTreeMap::new();
     for operand in operands {
@@ -184,13 +186,9 @@ fn operands_table(operands: &[Operand], ordered: bool) -> Result<String> {
     if marks.len() > 1 {
         fields.push(format!("{MARKS} = {{ {} }}", marks.join(", ")));
     }
-    let valued: Vec<u8> = operands
-        .iter()
-        .filter(|operand| operand.value != Value::Marker)
-        .map(|operand| operand.tag)
-        .collect();
-    if ordered && !valued.is_sorted() {
-        let order: Vec<String> = valued.iter().map(|tag| format!("0x{tag:02X}")).collect();
+    let all: Vec<u8> = operands.iter().map(|operand| operand.tag).collect();
+    if ordered && !all.is_sorted() {
+        let order: Vec<String> = all.iter().map(|tag| format!("0x{tag:02X}")).collect();
         fields.push(format!("{ORDER} = {{ {} }}", order.join(", ")));
     }
     Ok(format!("{{ {} }}", fields.join(", ")))
@@ -387,6 +385,95 @@ fn places(tree: &Tree) -> BTreeMap<String, Vec<i32>> {
     places
 }
 
+/// The record type `TriggerPatch` and `StartCode` base-trigger binding (type 39, `0x4918B0`).
+const TRIGGER_PATCH: u16 = 50;
+const TRIGGER_BIND: u16 = 39;
+
+/// The base triggers' bound functions from `tree.start`'s type-39 records (`0x4918B0`, `0xAB44AC`;
+/// docs/re/netscript.md, "Base triggers"), preserving `StartCode` order: `(lower_cased_trigger,
+/// function_name)`.
+fn triggers(tree: &Tree) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for record in tree
+        .start
+        .iter()
+        .filter(|record| record.kind == TRIGGER_BIND)
+    {
+        let Body::Operands(operands) = &record.body else {
+            continue;
+        };
+        let Some(trigger) =
+            operands
+                .iter()
+                .find_map(|operand| match (operand.tag, &operand.value) {
+                    (0x01, Value::Str(name) | Value::Name(name)) => Some(name.to_lowercase()),
+                    _ => None,
+                })
+        else {
+            continue;
+        };
+        let Some(function) =
+            operands
+                .iter()
+                .find_map(|operand| match (operand.tag, &operand.value) {
+                    (0x0B, Value::I32(index)) => usize::try_from(*index)
+                        .ok()
+                        .and_then(|index| tree.functions.get(index))
+                        .map(|function| function.name.clone()),
+                    _ => None,
+                })
+        else {
+            continue;
+        };
+        out.push((trigger, function));
+    }
+    out
+}
+
+/// The dialogues' table entries (type 40, `Body::Dialog`) of `tree`'s start and then its
+/// functions, in file order (`0x46F9B0`; docs/re/netscript.md, "The tree's load and its tables").
+fn dialogues(tree: &Tree) -> Vec<(String, i32)> {
+    tree.start
+        .iter()
+        .chain(tree.functions.iter().flat_map(|function| &function.records))
+        .filter_map(|record| match &record.body {
+            Body::Dialog { name, values } => Some((name.clone(), values[1])),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `TriggerPatch` (50, `0x496F20`) cells of `tree`'s start and then its functions, in file
+/// order (`0x46F9B0`; docs/re/netscript.md, "The tree's load and its tables"): each trigger's
+/// lower-cased name and its `(x, y, floor)` cells.
+fn trigger_patches(tree: &Tree) -> Vec<(String, (i32, i32, i32))> {
+    let mut out = Vec::new();
+    let records = tree
+        .start
+        .iter()
+        .chain(tree.functions.iter().flat_map(|function| &function.records));
+    for record in records.filter(|record| record.kind == TRIGGER_PATCH) {
+        let Body::Operands(operands) = &record.body else {
+            continue;
+        };
+        let Some(name) = operands
+            .iter()
+            .find_map(|operand| match (operand.tag, &operand.value) {
+                (0x01, Value::Str(name)) => Some(name.to_lowercase()),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        for operand in operands {
+            if let (0x2A, Value::I32x3([x, y, floor])) = (operand.tag, &operand.value) {
+                out.push((name.clone(), (*x, *y, *floor)));
+            }
+        }
+    }
+    out
+}
+
 /// The record type `Teleport`.
 const TELEPORT: u16 = 46;
 /// A `Teleport`'s tags of a cell or a place's name, and of a place in world units.
@@ -396,7 +483,8 @@ const POINT_TAG: u8 = 0x20;
 /// Where a function of the records `records` leads, where its first is a `Teleport`: its last
 /// operand of a cell, a place's name or a place in world units, in the record's order, as the
 /// markers' way in reads it (`0x472BC0`, `0x4A5938`; docs/re/interface.md, "The markers
-/// (`sdk_MARKER_RESOLVE`, `0x4A5980`)", #3419).
+/// (`sdk_MARKER_RESOLVE`, `0x4A5980`)"; docs/decisions/interface.md, "Compass points at the way
+/// out of a dungeon"). A `Teleport` without a destination operand yields `None`.
 fn lead(records: &[Record]) -> Option<Lead> {
     let first = records.first().filter(|r| r.kind == TELEPORT)?;
     let Body::Operands(operands) = &first.body else {
@@ -469,8 +557,20 @@ pub fn translate(source: &str, tree: &Tree) -> Result<(BTreeMap<String, String>,
     let mut groups: BTreeMap<String, Vec<(String, &[Record])>> = BTreeMap::new();
     // Each file by its name lower-cased, the first spelling kept for the later ones (#1043).
     let mut spelt: BTreeMap<String, String> = BTreeMap::new();
+    let mut quest_names: BTreeMap<String, u32> = BTreeMap::new();
+    for quest in &tree.quests {
+        if quest.id != 0 && !quest.name.is_empty() {
+            quest_names
+                .entry(quest.name.to_lowercase())
+                .or_insert(quest.id);
+        }
+    }
     let mut index = Index {
         places: places(tree),
+        quest_names,
+        dialogues: dialogues(tree),
+        trigger_patches: trigger_patches(tree),
+        triggers: triggers(tree),
         ..Index::default()
     };
     let named = [(START, -1, &tree.start), (QUEST_FLAGS, -1, &tree.quest)]
@@ -799,7 +899,7 @@ mod tests {
             call(&create).unwrap(),
             "create_npc { _01 = \"res:1\", _04 = { 1098, 905, 0 }, _0E = true, \
              _19 = { { 76, 100, 1 }, { 77, 50, 1 } }, \
-             _48 = { var(\"MaxVerstecke_r\" .. var(\"RNr\")), \"Q\" }, _9F = var(\"dq_level\") }"
+             _48 = { var(\"MaxVerstecke_r+Var(RNr)\", -1), \"Q\" }, _9F = var(\"dq_level\") }"
         );
         // The markers' order beside the keys: the start's captain's `0E 46 13` (#993).
         let captain = record(
@@ -848,8 +948,38 @@ mod tests {
             call(&record(50, vec![op(0x2A, Value::Truncated)])).unwrap(),
             "trigger_patch { _2A = truncated() }"
         );
-        assert!(expression("A+VAR(B").is_err());
+        assert!(expression("A+VAR(B", -1).is_err());
+        assert_eq!(expression("OUTER", -1).unwrap(), "var(\"OUTER\", -1)");
         assert_eq!(string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+        let tree = Tree {
+            quests: vec![
+                opensacred_data::netscript::Quest {
+                    id: 0,
+                    name: "Zero".into(),
+                    values: [0; 8],
+                },
+                opensacred_data::netscript::Quest {
+                    id: 5,
+                    name: "Main_Five".into(),
+                    values: [0; 8],
+                },
+                opensacred_data::netscript::Quest {
+                    id: 6,
+                    name: "main_five".into(),
+                    values: [0; 8],
+                },
+            ],
+            ..Tree {
+                functions: Vec::new(),
+                start: Vec::new(),
+                quest: Vec::new(),
+                quests: Vec::new(),
+                regions: Vec::new(),
+            }
+        };
+        let (_, index) = translate("test", &tree).unwrap();
+        assert_eq!(index.quest_names.get("zero"), None);
+        assert_eq!(index.quest_names.get("main_five"), Some(&5));
     }
 
     #[test]
@@ -1105,6 +1235,154 @@ mod tests {
                 ("pos_arena2002_1".into(), vec![3205, 2910, 0, 1]),
                 ("pos_start".into(), vec![1, 2]),
             ])
+        );
+    }
+
+    #[test]
+    fn ordered_records_preserve_full_operand_order_and_index_preloads_dialogues_and_patches() {
+        // #6005: `SetBaseTrigger` (4) emits `order` when `_0C` precedes `_04`.
+        let base = record(
+            4,
+            vec![
+                op(0x01, Value::Str("t".into())),
+                op(0x0C, Value::I32x3([10, 20, 1])),
+                op(0x04, Value::I32x3([12, 22, 2])),
+            ],
+        );
+        let base_call = call(&base).unwrap();
+        assert!(
+            base_call.contains("order = { 0x01, 0x0C, 0x04 }"),
+            "{base_call}"
+        );
+
+        // #6006: `SetTriggerState` (49) emits `order` across both markers and `_0B`.
+        let trig_markers = record(
+            49,
+            vec![
+                op(0x01, Value::Str("tr".into())),
+                op(0x0F, Value::Marker),
+                op(0x06, Value::Marker),
+            ],
+        );
+        let trig_call = call(&trig_markers).unwrap();
+        assert!(
+            trig_call.contains("order = { 0x01, 0x0F, 0x06 }"),
+            "{trig_call}"
+        );
+        let trig_mixed = record(
+            49,
+            vec![
+                op(0x01, Value::Str("tr".into())),
+                op(0x0F, Value::Marker),
+                op(0x0B, Value::I32(0)),
+            ],
+        );
+        let mixed_call = call(&trig_mixed).unwrap();
+        assert!(
+            mixed_call.contains("order = { 0x01, 0x0F, 0x0B }"),
+            "{mixed_call}"
+        );
+
+        // #6020: `SetNPCState` (3) preserves marker-vs-valued order (`0x80` before `0x7F`).
+        let npc_state = record(
+            3,
+            vec![
+                op(0x01, Value::Str("n".into())),
+                op(0x80, Value::Marker),
+                op(0x7F, Value::I32(20)),
+            ],
+        );
+        let npc_call = call(&npc_state).unwrap();
+        assert!(
+            npc_call.contains("order = { 0x01, 0x80, 0x7F }"),
+            "{npc_call}"
+        );
+
+        // #6011: `Index::dialogues` and `Index::trigger_patches` scan both `StartCode` and
+        // `FunkCode` in file order.
+        let tree = Tree {
+            start: vec![Record {
+                kind: 40,
+                body: Body::Dialog {
+                    name: "start_dlg".into(),
+                    values: [-1, 3],
+                },
+            }],
+            quest: Vec::new(),
+            functions: vec![Function {
+                name: "later_fn".into(),
+                quest: 5,
+                region: 0,
+                records: vec![
+                    Record {
+                        kind: 40,
+                        body: Body::Dialog {
+                            name: "fn_dlg".into(),
+                            values: [-1, 7],
+                        },
+                    },
+                    record(
+                        TRIGGER_PATCH,
+                        vec![
+                            op(0x01, Value::Str("Tür_X".into())),
+                            op(0x2A, Value::I32x3([100, 200, 1])),
+                        ],
+                    ),
+                ],
+            }],
+            quests: Vec::new(),
+            regions: Vec::new(),
+        };
+        let (_, index) = translate("bin/Test", &tree).unwrap();
+        assert_eq!(
+            index.dialogues,
+            vec![("start_dlg".into(), 3), ("fn_dlg".into(), 7)]
+        );
+        assert_eq!(index.trigger_patches, vec![("tür_x".into(), (100, 200, 1))]);
+
+        // #6301: `Index::triggers` preserves `StartCode` type-39 order for multi-function triggers.
+        let trigger_tree = Tree {
+            start: vec![
+                record(
+                    TRIGGER_BIND,
+                    vec![
+                        op(0x01, Value::Str("GateA".into())),
+                        op(0x0B, Value::I32(1)),
+                    ],
+                ),
+                record(
+                    TRIGGER_BIND,
+                    vec![
+                        op(0x01, Value::Str("gatea".into())),
+                        op(0x0B, Value::I32(0)),
+                    ],
+                ),
+            ],
+            quest: Vec::new(),
+            functions: vec![
+                Function {
+                    name: "OMO-1GateA_alpha".into(),
+                    quest: -1,
+                    region: 0,
+                    records: Vec::new(),
+                },
+                Function {
+                    name: "OMO-1GateA_zeta".into(),
+                    quest: -1,
+                    region: 0,
+                    records: Vec::new(),
+                },
+            ],
+            quests: Vec::new(),
+            regions: Vec::new(),
+        };
+        let (_, trig_index) = translate("bin/TrigTest", &trigger_tree).unwrap();
+        assert_eq!(
+            trig_index.triggers,
+            vec![
+                ("gatea".into(), "OMO-1GateA_zeta".into()),
+                ("gatea".into(), "OMO-1GateA_alpha".into()),
+            ]
         );
     }
 }

@@ -89,14 +89,43 @@ pub struct Makes {
 }
 
 impl Makes {
-    /// Whether an order to walk is lost while it makes its art: the maker's `+0x200` bit
-    /// `0x10` (`0x52EE6B`, `arts::holds_bit`), which the ice druid's BFG and energy bolts
-    /// hold to their end and the arts of strikes (1059, 1066, 1067) never set, whatever
-    /// their acts (#4156).
+    /// The art it makes, 0 in a save that kept none.
+    pub(crate) fn art(&self) -> u16 {
+        self.art
+    }
+
+    /// Whether an order to walk is lost and strike reactions are spared while it makes its art:
+    /// the maker's `+0x200` bit `0x10` (`0x52EE6B`, `0x534FB2`, `arts::holds_bit`), which the ice
+    /// druid's BFG and energy bolts hold to their end and the arts of strikes (1059, 1066, 1067)
+    /// never set, whatever their acts (#4156).
     pub(crate) fn bars_walks(&self) -> bool {
         self.boon
             .as_ref()
             .is_some_and(|&(art, _)| arts::holds_bit(art, 0))
+    }
+
+    /// A creature making the art `art` at `target`, as a boon when `boon` is true, for other
+    /// modules' tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(art: u16, target: Entity, boon: bool) -> Self {
+        Self {
+            target,
+            art,
+            style: if boon { Style::Bolts } else { Style::Attacke },
+            level: 1,
+            factor: 1.0,
+            boon: boon.then_some((
+                art,
+                arts::Boon {
+                    point: 0.5,
+                    effects: Vec::new(),
+                    starts: Vec::new(),
+                    replaces: Vec::new(),
+                    clears: Vec::new(),
+                    ends: true,
+                },
+            )),
+        }
     }
 }
 
@@ -141,11 +170,12 @@ fn start(
         Option<&mut Transform>,
     )>,
     places: Query<&GlobalTransform>,
-    (arts_tables, rules, mut dice, mut lines): (
+    (arts_tables, rules, mut dice, mut lines, mut made): (
         Option<Res<crate::arts::HeroArts>>,
         Res<fight::Rules>,
         ResMut<ClipDice>,
         MessageWriter<crate::voices::Speak>,
+        MessageWriter<crate::events::Made>,
     ),
 ) {
     for (entity, order, mut mind, rank, arms, transform) in &mut ordered {
@@ -195,6 +225,11 @@ fn start(
                 lines.write(crate::voices::Speak {
                     speaker: entity,
                     group: crate::voices::ATTACK,
+                });
+                made.write(crate::events::Made {
+                    maker: entity,
+                    art: order.art,
+                    level,
                 });
                 commands
                     .entity(entity)
@@ -283,6 +318,11 @@ fn start(
         if order.art == casts::ICE_DRUIDS_BFG {
             crate::sera_sights::charge_on(&mut commands, entity);
         }
+        made.write(crate::events::Made {
+            maker: entity,
+            art: order.art,
+            level,
+        });
         commands
             .entity(entity)
             .remove::<(npcs::Walk, npcs::Strikes)>()
@@ -344,8 +384,11 @@ const BLADES: u16 = 1008;
 /// (`0x582D50`), the energy bolts' sights at its hands with 1019's; the art ends with them where
 /// it does so, the others' clips playing on to their ends (the Seraphim's 1018 and 1019,
 /// `0x503B52`, #4065).
-fn give(mut commands: Commands, makers: Query<(Entity, &Makes), With<npcs::ClipActs>>) {
-    for (entity, makes) in &makers {
+fn give(
+    mut commands: Commands,
+    mut makers: Query<(Entity, &Makes, Option<&mut Mind>), With<npcs::ClipActs>>,
+) {
+    for (entity, makes, mind) in &mut makers {
         let Some((art, boon)) = &makes.boon else {
             continue;
         };
@@ -368,6 +411,9 @@ fn give(mut commands: Commands, makers: Query<(Entity, &Makes), With<npcs::ClipA
         }
         if boon.ends {
             commands.entity(entity).remove::<(Makes, ScriptClip)>();
+            if let Some(mut mind) = mind {
+                mind.cast_ends();
+            }
         }
     }
 }
@@ -442,7 +488,7 @@ fn strike(
         Option<&crate::hero::Size>,
     )>,
     nearest: Res<crate::crowd::Nearest>,
-    mut hits: MessageWriter<fight::Hit>,
+    (mut hits, mut blows): (MessageWriter<fight::Hit>, MessageWriter<crate::sfx::Blow>),
 ) {
     for point in points.read() {
         let Ok((mut makes, transform, at, mind)) = makers.get_mut(point.creature) else {
@@ -451,48 +497,34 @@ fn strike(
         let here = at.translation();
         let strikes = match makes.style {
             Style::Attacke => {
-                // A creature by its id: its place, its whole distance, the two's reach, whether
-                // it lives, and whether it lives and the maker may strike it by their sides.
-                let candidate = |id: usize, entity: Entity| {
+                // A creature by its id: its whole distance, the two's reach, whether it lives,
+                // and whether it lives and the maker may strike it by their sides.
+                let candidate = |entity: Entity| {
                     let (_, there, health, other, hero) = targets.get(entity).ok()?;
                     let size = other
                         .map(|other| other.size())
                         .or(hero.map(|size| size.0))
                         .unwrap_or(minds::SIZE);
                     let alive = health.current > 0;
-                    let candidate = arts::Candidate {
-                        id: u32::try_from(id).unwrap_or(u32::MAX),
+                    Some(arts::Candidate {
+                        id: 0,
                         distance: crate::making::whole_distance(there.translation(), here),
                         reach: minds::reach(mind.size(), size),
                         hostile: alive && other.is_some_and(|other| mind.hostile_to(other)),
                         alive,
-                    };
-                    Some((entity, there.translation(), candidate))
+                    })
                 };
-                let mut listed: Vec<(Entity, Vec3, arts::Candidate)> = Vec::new();
-                for &entity in nearest.hostiles.iter().filter(|&&e| e != point.creature) {
-                    if let Some(found) = candidate(listed.len(), entity) {
-                        listed.push(found);
-                    }
-                }
-                let target = listed
+                let listed: Vec<(Entity, arts::Candidate)> = nearest
+                    .hostiles
                     .iter()
-                    .find(|(entity, ..)| *entity == makes.target)
-                    .copied()
-                    .or_else(|| candidate(listed.len(), makes.target));
-                let others: Vec<arts::Candidate> = listed.iter().map(|&(.., c)| c).collect();
-                let chosen = target.and_then(|target| {
-                    let id = arts::attacke_target(Some(target.2), &others)?;
-                    if id == target.2.id {
-                        return Some(target);
-                    }
-                    usize::try_from(id)
-                        .ok()
-                        .and_then(|index| listed.get(index))
-                        .copied()
-                });
+                    .filter(|&&e| e != point.creature)
+                    .filter_map(|&entity| Some((entity, candidate(entity)?)))
+                    .collect();
+                let found = candidate(makes.target);
+                let chosen =
+                    found.and_then(|_| crate::making::attacke_next(makes.target, found, &listed));
                 match chosen {
-                    Some((entity, there, _)) => {
+                    Some(entity) => {
                         if entity != makes.target {
                             debug!(
                                 "creature_arts: {} takes {entity} for its art's target",
@@ -500,7 +532,8 @@ fn strike(
                             );
                             makes.target = entity;
                             if let Some(mut transform) = transform
-                                && let Some(rotation) = turned(here, there, 0.0)
+                                && let Ok((_, there, ..)) = targets.get(entity)
+                                && let Some(rotation) = turned(here, there.translation(), 0.0)
                             {
                                 transform.rotation = rotation;
                             }
@@ -523,6 +556,10 @@ fn strike(
                 "creature_arts: {} strikes {} at its art's hit point {}",
                 point.creature, makes.target, point.n
             );
+            blows.write(crate::sfx::Blow::Swing {
+                striker: point.creature,
+                air: None,
+            });
             hits.write(fight::Hit {
                 attacker: point.creature,
                 target: makes.target,
@@ -534,6 +571,7 @@ fn strike(
                 word: fight::Word::None,
                 ward: false,
                 object: false,
+                weapon: None,
             });
         }
     }
@@ -547,8 +585,9 @@ struct KickDice(crate::spawning::Rng);
 /// executor kicks (the Dark Elf's 1068, `0x506770` at `0x507A6A`; docs/re/arts.md, "The other
 /// classes' kicks", #4600): a roll of 0 to 99 below the kick's chance knocks a creature it kicks
 /// back by the kick's distance, and ends the slide of a player's hero, whom no creature's kick
-/// knocks (the bit `0x40` of `+0x200`, `0x507B57`–`0x507B71`); then its sparks and the strike of
-/// the art's factor at a target that lives. The art ends at its point, its clip playing on.
+/// knocks (the bit `0x40` of `+0x200`, `0x507B57`–`0x507B71`); then its sparks at any creature
+/// ([`crate::making::kicked`]) and the strike of the art's factor at a target that lives. The art
+/// ends at its point, its clip playing on.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their filters"
@@ -556,7 +595,13 @@ struct KickDice(crate::spawning::Rng);
 fn kick(
     mut commands: Commands,
     makers: Query<(Entity, &Makes), With<npcs::ClipActs>>,
-    targets: Query<(&Health, Option<&Mind>, Has<crate::fight::Pushed>)>,
+    mut targets: Query<(
+        Option<&Health>,
+        Option<&Mind>,
+        Has<crate::fight::Pushed>,
+        Option<&mut crate::fight::Downed>,
+        Has<crate::npcs::Dies>,
+    )>,
     ranks: Query<&fight::Ranked>,
     (arts_tables, hero, npcs, rules): (
         Option<Res<crate::arts::HeroArts>>,
@@ -565,9 +610,10 @@ fn kick(
         Res<fight::Rules>,
     ),
     mut dice: ResMut<KickDice>,
-    (mut hits, mut sparks): (
+    (mut hits, mut sparks, mut blows): (
         MessageWriter<fight::Hit>,
         MessageWriter<crate::hit_sparks::Spark>,
+        MessageWriter<crate::sfx::Blow>,
     ),
 ) {
     for (entity, makes) in &makers {
@@ -575,12 +621,24 @@ fn kick(
             continue;
         }
         commands.entity(entity).remove::<(npcs::ClipActs, Makes)>();
-        let Ok((health, mind, pushed)) = targets.get(makes.target) else {
+        let Ok((health, mind, pushed, downed, dying)) = targets.get_mut(makes.target) else {
             continue;
         };
-        if health.current == 0 {
+        let (bursts, strikes) = crate::making::kicked(health, dying);
+        if !bursts {
             continue;
         }
+        sparks.write(crate::hit_sparks::Spark {
+            art: makes.art,
+            by: entity,
+            on: makes.target,
+        });
+        if !strikes {
+            continue;
+        }
+        let Some(health) = health else {
+            continue;
+        };
         // The chance by the target's level, a player's scaled by the difficulty
         // (`0x552230(L, 0)`), and the target's alone but for the kick's level in play.
         let chance = match mind {
@@ -629,26 +687,35 @@ fn kick(
                         });
                 }
             }
-            // Its distance −1 (`0x507C49`) ends a slide the hero is in (`0x594D59`).
-            // Not followed (#5407): a passed roll ends the hero's knock-down's slide too, not only
-            // his push.
-            None if knocked && pushed => {
-                debug!(
-                    "creature_arts: {entity}'s kick ends {}'s slide",
-                    makes.target
-                );
-                commands
-                    .entity(makes.target)
-                    .remove::<crate::fight::Pushed>();
+            // Its distance −1 (`0x507C49`) ends a slide the hero is in (`0x594D59`, `0x594EFC`),
+            // whether from a push or a knock-down's throw.
+            None if knocked => {
+                if pushed {
+                    debug!(
+                        "creature_arts: {entity}'s kick ends {}'s slide",
+                        makes.target
+                    );
+                    commands
+                        .entity(makes.target)
+                        .remove::<crate::fight::Pushed>();
+                }
+                if let Some(mut downed) = downed
+                    && downed.thrown < opensacred_rules::fight::KNOCKED_BACK
+                {
+                    debug!(
+                        "creature_arts: {entity}'s kick ends {}'s knock-down slide",
+                        makes.target
+                    );
+                    downed.thrown = opensacred_rules::fight::KNOCKED_BACK;
+                }
             }
             _ => {}
         }
-        sparks.write(crate::hit_sparks::Spark {
-            art: makes.art,
-            by: entity,
-            on: makes.target,
-        });
         debug!("creature_arts: {entity} kicks {}", makes.target);
+        blows.write(crate::sfx::Blow::Swing {
+            striker: entity,
+            air: None,
+        });
         hits.write(fight::Hit {
             attacker: entity,
             target: makes.target,
@@ -660,14 +727,23 @@ fn kick(
             word: fight::Word::None,
             ward: false,
             object: false,
+            weapon: None,
         });
     }
 }
 
-/// An art whose clip is over, or gone, is over.
-fn end(mut commands: Commands, ended: Query<Entity, (With<Makes>, Without<ScriptClip>)>) {
+/// An art whose clip is over, or gone, is over, taking its melee up again from its start
+/// (`0x4FE80A`).
+fn end(
+    mut commands: Commands,
+    ended: Query<Entity, (With<Makes>, Without<ScriptClip>)>,
+    mut minds: Query<&mut Mind>,
+) {
     for entity in &ended {
         commands.entity(entity).remove::<Makes>();
+        if let Ok(mut mind) = minds.get_mut(entity) {
+            mind.cast_ends();
+        }
     }
 }
 
@@ -728,7 +804,7 @@ pub(crate) fn stare(
         world.write_message(crate::sfx::PlayAt {
             sound: crate::sfx::Of::Id(casts::STARE_SOUND),
             point: at,
-            rate: (1.0, crate::sfx::Roll::None),
+            rate: (0.5, crate::sfx::Roll::None),
             factor: 1.0,
         });
     }
@@ -743,7 +819,7 @@ pub(crate) fn stare(
             (kind.weapon_arts, Table::WeaponArts),
         ] {
             if drains {
-                arts.arts.start(seconds, table, None, 0);
+                arts.arts.start(seconds, table, None);
             }
         }
     }
@@ -861,6 +937,7 @@ fn leaps(
             mind.phase = Some(casts::DRYAD_LANDED);
             if !flying {
                 commands.entity(entity).remove::<Leaps>();
+                mind.cast_ends();
                 debug!("creature_arts: {entity} lands at {}", transform.translation);
             }
         }
@@ -1018,7 +1095,7 @@ fn volleys(
             Entity,
             &mut Volley,
             &mut Transform,
-            &Mind,
+            &mut Mind,
             &npcs::Arms,
             &fight::Combat,
             Option<&fight::Ranked>,
@@ -1028,7 +1105,7 @@ fn volleys(
     >,
     targets: Query<&GlobalTransform, With<crate::hero::Body>>,
 ) {
-    for (entity, mut volley, mut transform, mind, arms, combat, rank, way) in &mut throwers {
+    for (entity, mut volley, mut transform, mut mind, arms, combat, rank, way) in &mut throwers {
         if volley.flying {
             continue;
         }
@@ -1039,6 +1116,7 @@ fn volleys(
         let (Ok(target_at), Some((dagger, values))) = (targets.get(volley.target), arms.right())
         else {
             commands.entity(entity).remove::<Volley>();
+            mind.cast_ends();
             continue;
         };
         let here = transform.translation;
@@ -1132,7 +1210,7 @@ fn daggers(
     mut dice: ResMut<DaggerDice>,
     mut hits: MessageWriter<fight::Hit>,
     mut flying: Query<(Entity, &mut Transform, &mut Thrown)>,
-    mut volleys: Query<&mut Volley>,
+    mut volleys: Query<(&mut Volley, Option<&mut Mind>)>,
     throwers: Query<(Option<&Health>, Has<crate::making::Knocked>), Without<crate::hero::Body>>,
     targets: Query<
         (
@@ -1165,8 +1243,11 @@ fn daggers(
             .filter(|(place, health, size, ..)| {
                 let size = size.map_or(minds::SIZE, |size| size.0);
                 health.current > 0
-                    && (place.translation().xz() - at).length()
-                        <= flight.size + crate::arrows::size(size)
+                    && arts::blade_touches(
+                        (place.translation().xz() - at).length(),
+                        crate::arrows::size(size),
+                        flight.size,
+                    )
             });
         if let Some((.., holding, seat)) = struck {
             // Its slots against the hero's class count in the hit (`0x56ACD0`, #3383): the
@@ -1213,14 +1294,18 @@ fn daggers(
                 word: fight::Word::None,
                 ward: false,
                 object: false,
+                weapon: None,
             });
         } else if share < 1.0 {
             continue;
         }
         commands.entity(entity).despawn();
-        if let Ok(mut volley) = volleys.get_mut(flight.thrower) {
+        if let Ok((mut volley, mind)) = volleys.get_mut(flight.thrower) {
             if volley.more == 0 {
                 commands.entity(flight.thrower).remove::<Volley>();
+                if let Some(mut mind) = mind {
+                    mind.cast_ends();
+                }
             } else {
                 volley.more -= 1;
                 volley.wait = casts::DAGGER_THROWN_AFTER;
@@ -1238,7 +1323,8 @@ pub struct CreatureArtsPlugin;
 
 impl Plugin for CreatureArtsPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(DaggerDice(crate::seed::dice(2575)))
+        app.add_message::<crate::events::Made>()
+            .insert_resource(DaggerDice(crate::seed::dice(2575)))
             .insert_resource(ClipDice(crate::seed::dice(3428)))
             .insert_resource(KickDice(crate::seed::dice(4600)))
             .add_systems(
@@ -1646,8 +1732,10 @@ mod tests {
             .insert_resource(ClipDice(crate::spawning::Rng::of(1, 2, 3)))
             .init_resource::<Struck>()
             .add_message::<fight::Hit>()
+            .add_message::<crate::sfx::Blow>()
             .add_message::<ArtHit>()
             .add_message::<crate::voices::Speak>()
+            .add_message::<crate::events::Made>()
             .init_resource::<crate::crowd::Nearest>()
             .add_systems(Update, (start, strike, collect).chain());
         let target = |x| {
@@ -1761,6 +1849,7 @@ mod tests {
             .init_resource::<fight::Rules>()
             .insert_resource(ClipDice(crate::spawning::Rng::of(1, 2, 3)))
             .add_message::<crate::voices::Speak>()
+            .add_message::<crate::events::Made>()
             .add_systems(Update, start);
         let mut target = |x| {
             app.world_mut()
@@ -1837,8 +1926,10 @@ mod tests {
             .insert_resource(ClipDice(crate::spawning::Rng::of(1, 2, 3)))
             .init_resource::<Struck>()
             .add_message::<fight::Hit>()
+            .add_message::<crate::sfx::Blow>()
             .add_message::<ArtHit>()
             .add_message::<crate::voices::Speak>()
+            .add_message::<crate::events::Made>()
             .init_resource::<crate::crowd::Nearest>()
             .add_systems(Update, (start, strike, collect).chain());
         let health = Health {
@@ -1948,8 +2039,10 @@ mod tests {
             .insert_resource(ClipDice(crate::spawning::Rng::of(1, 2, 3)))
             .init_resource::<Struck>()
             .add_message::<fight::Hit>()
+            .add_message::<crate::sfx::Blow>()
             .add_message::<ArtHit>()
             .add_message::<crate::voices::Speak>()
+            .add_message::<crate::events::Made>()
             .init_resource::<crate::crowd::Nearest>()
             .add_systems(Update, (start, strike, collect).chain());
         let health = Health {
@@ -2044,6 +2137,7 @@ mod tests {
             .init_resource::<Struck>()
             .init_resource::<Sparked>()
             .add_message::<fight::Hit>()
+            .add_message::<crate::sfx::Blow>()
             .add_message::<crate::hit_sparks::Spark>()
             .add_systems(Update, (kick, collect, sparked).chain());
         let creature = |creature, level| {
@@ -2077,7 +2171,7 @@ mod tests {
                     level: 1,
                 },
                 crate::fight::Pushed {
-                    from: Vec3::X,
+                    by: Entity::PLACEHOLDER,
                     left: 200.0,
                 },
             ))
@@ -2149,13 +2243,174 @@ mod tests {
             .iter()
             .map(|spark| (spark.art, spark.on))
             .collect();
-        assert_eq!(sparked, [(1068, goblin), (1068, unmoved), (1068, hero)]);
+        assert_eq!(
+            sparked,
+            [(1068, goblin), (1068, unmoved), (1068, hero), (1068, dead)]
+        );
         // The goblin of level 2, its chance `100·25/2` past any roll, slides 110 off.
         let knocked = app.world().get::<crate::making::Knocked>(goblin).unwrap();
         assert_eq!((knocked.by, knocked.left), (kickers[0], 110.0));
         assert!(app.world().get::<crate::making::Knocked>(unmoved).is_none());
+        assert!(app.world().get::<crate::making::Knocked>(dead).is_none());
         // The hero is knocked by no creature's kick; the roll passed ends its slide.
         assert!(app.world().get::<crate::making::Knocked>(hero).is_none());
         assert!(app.world().get::<crate::fight::Pushed>(hero).is_none());
+    }
+
+    #[test]
+    fn a_creatures_passed_kick_ends_the_heros_knock_down_slide_and_leaves_him_down() {
+        // docs/re/arts.md, "The other classes' kicks" (`0x507C49`, `0x594D59`): a passed roll ends
+        // the hero's knock-down's throw slide while keeping him down for his 5 s; a missed roll
+        // leaves the slide running.
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<fight::Rules>()
+            .insert_resource(KickDice(crate::spawning::Rng::of(1, 2, 3)))
+            .add_message::<fight::Hit>()
+            .add_message::<crate::sfx::Blow>()
+            .add_message::<crate::hit_sparks::Spark>()
+            .add_systems(Update, kick);
+        let hero_hit = app
+            .world_mut()
+            .spawn((
+                Health {
+                    current: 80,
+                    most: 80,
+                    level: 1,
+                },
+                crate::fight::Downed {
+                    left: 5.0,
+                    from: Vec3::new(-50.0, 0.0, 0.0),
+                    thrown: 0.0,
+                },
+            ))
+            .id();
+        let hero_missed = app
+            .world_mut()
+            .spawn((
+                Health {
+                    current: 80,
+                    most: 80,
+                    level: 1,
+                },
+                crate::fight::Downed {
+                    left: 5.0,
+                    from: Vec3::new(-50.0, 0.0, 0.0),
+                    thrown: 0.0,
+                },
+            ))
+            .id();
+        // Level 5 kick against level 1 hero has chance > 100 (always passes); level 0 has chance 0.
+        for (target, level) in [(hero_hit, 5), (hero_missed, 0)] {
+            app.world_mut().spawn((
+                Makes {
+                    target,
+                    art: 1068,
+                    style: Style::Kick,
+                    level,
+                    factor: 1.0,
+                    boon: None,
+                },
+                GlobalTransform::default(),
+                npcs::ClipActs,
+            ));
+        }
+        app.update();
+        let swings: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<crate::sfx::Blow>>()
+            .drain()
+            .collect();
+        assert_eq!(swings.len(), 2);
+        assert!(
+            swings
+                .iter()
+                .all(|b| matches!(*b, crate::sfx::Blow::Swing { air: None, .. }))
+        );
+        let stopped = app.world().get::<crate::fight::Downed>(hero_hit).unwrap();
+        assert_eq!(stopped.thrown, opensacred_rules::fight::KNOCKED_BACK);
+        assert_eq!(stopped.left, 5.0);
+        let sliding = app
+            .world()
+            .get::<crate::fight::Downed>(hero_missed)
+            .unwrap();
+        assert_eq!(sliding.thrown, 0.0);
+        assert_eq!(sliding.left, 5.0);
+    }
+
+    #[test]
+    fn a_creatures_thrown_dagger_uses_strict_less_than_for_touch_distance() {
+        // docs/re/arts.md, "The Gladiator's" (`0x600340`, #5884): exact equality `distance ==
+        // size + blade` does not touch, whereas strictly smaller distance hits.
+        let hero_size = crate::arrows::size(minds::SIZE);
+        let blade_size = 5.0;
+        let run = |hero_x: f32| -> usize {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(crate::terrain::Heights::row(&[0x40; 4]))
+                .insert_resource(DaggerDice(crate::spawning::Rng::of(1, 2, 3)))
+                .add_message::<fight::Hit>()
+                .add_systems(Update, daggers);
+            let world = app.world_mut();
+            let thrower = world.spawn_empty().id();
+            let target = world
+                .spawn((
+                    crate::hero::Body::standing(),
+                    GlobalTransform::from_translation(Vec3::new(hero_x, 0.0, 0.0)),
+                    Health {
+                        current: 100,
+                        most: 100,
+                        level: 1,
+                    },
+                ))
+                .id();
+            world.spawn((
+                Transform::default(),
+                Thrown {
+                    from: Vec2::ZERO,
+                    to: Vec2::new(100.0, 0.0),
+                    height: 10.0,
+                    time: 10.0,
+                    flown: 0.0,
+                    level: None,
+                    thrower,
+                    target,
+                    art: (1, 1.0),
+                    values: None,
+                    attributes: [0.0; 6],
+                    thrower_type: 1,
+                    times: 1.0,
+                    size: blade_size,
+                    look: None,
+                },
+            ));
+            app.update();
+            app.world()
+                .resource::<Messages<fight::Hit>>()
+                .iter_current_update_messages()
+                .count()
+        };
+        assert_eq!(run(hero_size + blade_size), 0);
+        assert_eq!(run(hero_size + blade_size - 0.1), 1);
+    }
+
+    #[test]
+    fn brain_footer_stare_plays_laser_at_unity_rate_factor() {
+        let mut world = World::new();
+        world.init_resource::<Messages<crate::sfx::PlayAt>>();
+        let starer = world
+            .spawn(GlobalTransform::from_translation(Vec3::new(
+                10.0, 0.0, 20.0,
+            )))
+            .id();
+        let target = world.spawn_empty().id();
+        stare(&mut world, (starer, target), (203, 5.0), 0);
+        let plays: Vec<_> = world
+            .resource_mut::<Messages<crate::sfx::PlayAt>>()
+            .drain()
+            .collect();
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].sound, crate::sfx::Of::Id(casts::STARE_SOUND));
+        assert_eq!(plays[0].rate, (0.5, crate::sfx::Roll::None));
     }
 }

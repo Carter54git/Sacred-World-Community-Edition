@@ -38,9 +38,13 @@ use crate::{attack, hero, paths, pick, sfx};
 const HELD: usize = 11;
 pub(crate) const OVER_ALL: i32 = 1_000;
 
-/// The held item's camera, light and picture.
+/// The held item's fullscreen picture node, kept alive for the game session.
 #[derive(Component)]
-struct View;
+struct ViewNode;
+
+/// The held item's persistent camera, auto-idled by [`item_pictures::DrawnOnChange`].
+#[derive(Component)]
+struct ViewCamera;
 
 /// The held item's model: its key in the pack, its size and its pose.
 #[derive(Component)]
@@ -138,19 +142,19 @@ fn click(
     }
 }
 
-/// Makes the held item's camera, picture and model as an item comes onto the cursor, and takes
-/// them away as it leaves.
+/// Swaps the held item's model as an item comes onto or leaves the cursor, reusing a persistent
+/// camera and full-window render target for the game session.
 #[expect(
     clippy::too_many_arguments,
-    clippy::type_complexity,
-    reason = "a Bevy system takes its resources and queries as arguments, its queries with their filters"
+    reason = "a Bevy system takes its resources and queries as arguments"
 )]
 fn show(
     mut commands: Commands,
     pack: Res<Pack>,
     (tables, assets): (Option<Res<Tables>>, Res<AssetServer>),
-    views: Query<Entity, Or<(With<View>, With<Model>)>>,
-    models: Query<&Model>,
+    mut view_nodes: Query<&mut Visibility, (With<ViewNode>, Without<Model>)>,
+    view_cameras: Query<(), With<ViewCamera>>,
+    models: Query<(Entity, &Model)>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     mut targets: ResMut<Assets<Image>>,
     mut layers: ResMut<Assets<Layer>>,
@@ -158,57 +162,68 @@ fn show(
     if !pack.is_changed() {
         return;
     }
-    let key = pack.held.as_ref().map(|held| held.key);
-    if models.iter().map(|model| model.key).next() == key {
+    let wanted = pack
+        .held
+        .as_ref()
+        .zip(tables.as_deref())
+        .filter(|(_, tables)| !crate::blacksmith::holds_upgrade(&pack, tables))
+        .and_then(|(held, tables)| {
+            tables
+                .look(held.dropped.item)
+                .map(|look| (held.key, held.size, look))
+        });
+    let key = wanted.as_ref().map(|(key, ..)| *key);
+    if models.iter().map(|(_, model)| model.key).next() == key {
         return;
     }
-    for view in &views {
-        commands.entity(view).despawn();
+    for (entity, _) in &models {
+        commands.entity(entity).despawn();
     }
-    let (Some(held), Some(tables), Some(window)) = (pack.held.as_ref(), tables, window) else {
+    let Some((key, size, (model, texture, pose))) = wanted else {
+        for mut visibility in &mut view_nodes {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
         return;
     };
-    // An upgrade shows its button's picture (`blacksmith`, the cursor's kind 5).
-    if crate::blacksmith::holds_upgrade(&pack, &tables) {
-        return;
+    if view_nodes.is_empty() || view_cameras.is_empty() {
+        let Some(window) = window else {
+            return;
+        };
+        let scale = (window.height() / crate::bar::SCREEN.y).max(0.01);
+        let size = Vec2::new(window.width(), window.height()) / scale;
+        let target = targets.add(item_pictures::target(item_pictures::pixels(size, scale)));
+        commands.spawn((
+            ViewNode,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            MaterialNode(layers.add(Layer {
+                figures: target.clone(),
+            })),
+            GlobalZIndex(OVER_ALL),
+            Pickable::IGNORE,
+            DespawnOnExit(AppState::InGame),
+        ));
+        commands.spawn((
+            ViewCamera,
+            item_pictures::camera(
+                target,
+                (item_pictures::WindowPixels::Whole, size),
+                (-3, HELD),
+            ),
+        ));
+    } else {
+        for mut visibility in &mut view_nodes {
+            visibility.set_if_neq(Visibility::Inherited);
+        }
     }
-    let Some((model, texture, pose)) = tables.look(held.dropped.item) else {
-        return;
-    };
-    let scale = (window.height() / crate::bar::SCREEN.y).max(0.01);
-    let size = Vec2::new(window.width(), window.height()) / scale;
-    let target = targets.add(item_pictures::target(item_pictures::pixels(size, scale)));
-    commands.spawn((
-        View,
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            top: Val::Px(0.0),
-            width: Val::Percent(100.0),
-            height: Val::Percent(100.0),
-            ..default()
-        },
-        MaterialNode(layers.add(Layer {
-            figures: target.clone(),
-        })),
-        GlobalZIndex(OVER_ALL),
-        Pickable::IGNORE,
-        DespawnOnExit(AppState::InGame),
-    ));
-    commands.spawn((
-        View,
-        item_pictures::camera(
-            target,
-            (item_pictures::WindowPixels::Whole, size),
-            (-3, HELD),
-        ),
-    ));
     let mut entity = commands.spawn((
-        Model {
-            key: held.key,
-            size: held.size,
-            pose,
-        },
+        Model { key, size, pose },
         Matte,
         crate::models::scene(&assets, model),
         Transform::default(),
@@ -242,9 +257,14 @@ fn follow(
     }
 }
 
-/// Hides the system's cursor while an item is held: the item is the cursor.
-fn cursor(pack: Res<Pack>, mut options: Query<&mut CursorOptions, With<PrimaryWindow>>) {
-    let visible = pack.held.is_none();
+/// Hides the system's cursor while an item is held, the item the cursor, and while the stand
+/// stands (`stage`), whose frames show none.
+fn cursor(
+    pack: Res<Pack>,
+    stand: Option<Res<crate::stage::Stand>>,
+    mut options: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) {
+    let visible = pack.held.is_none() && stand.is_none();
     for mut options in &mut options {
         if options.visible != visible {
             options.visible = visible;
@@ -287,17 +307,9 @@ fn drop_held(
     let toward = pointer
         .0
         .and_then(|cursor| camera.viewport_to_world(view, cursor).ok())
-        .map(
-            |ray| match pick::pick(ray, &heights, &buildings, (here.y, level)) {
-                Some(picked) => picked.point,
-                None => {
-                    let along = (here.y - ray.origin.y) / ray.direction.y;
-                    ray.origin + ray.direction.as_vec3() * along
-                }
-            },
-        )
+        .map(|ray| pick::order_point(ray, Some(&heights), Some(&buildings), (here.y, level)))
         .map_or(hero_cell, |point| paths::cell_of(point.x, point.z));
-    let cell = drop_cell(hero_cell, toward, |cell| heights.walkable_at(cell, level));
+    let cell = drop_cell(hero_cell, toward, |cell| heights.walkable_on(cell, level));
     let Some(held) = pack.held.take() else {
         return;
     };
@@ -313,6 +325,8 @@ fn drop_held(
         (cell, level),
         held.dropped,
     );
+    // An item already carried passed `0x558080`'s `SetOnCollect` check (`+0x14` bit `0x4000`).
+    commands.entity(dropped).insert(crate::pickup::Counted);
     if let Some(function) = kept {
         commands
             .entity(dropped)
@@ -386,7 +400,7 @@ fn drop_shifted(
     let level = body.level();
     let hero_cell = paths::cell_of(here.x, here.z);
     let cell = drop_cell(hero_cell, hero_cell, |cell| {
-        heights.walkable_at(cell, level)
+        heights.walkable_on(cell, level)
     });
     info!(
         "held: {} dropped from the backpack at {cell:?}",
@@ -398,6 +412,8 @@ fn drop_shifted(
         (cell, level),
         dropped,
     );
+    // An item already carried passed `0x558080`'s `SetOnCollect` check (`+0x14` bit `0x4000`).
+    commands.entity(dropped).insert(crate::pickup::Counted);
     if let Some(function) = kept {
         commands
             .entity(dropped)

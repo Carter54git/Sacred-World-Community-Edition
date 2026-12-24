@@ -41,7 +41,7 @@ pub enum Outcome {
     Ran,
     /// A record stopped it (`return false`).
     Stopped,
-    /// It is marked done, never to run again (`return "done"`, `DeleteFunktionBlock`).
+    /// Already marked done by an earlier run (`DeleteFunktionBlock`) and skipped without running.
     Done,
     /// The runner refuses it by its name ([`refused`]), so that it never runs.
     Refused,
@@ -92,8 +92,14 @@ pub trait Host {
     /// and the answers
     /// of the functions it asked to run so far ([`Handled::Run`]), none at first.
     fn record(&mut self, name: &str, operands: &[Operand], ran: &[bool]) -> Handled;
-    /// The value of the variable `name` (`var("name")`).
-    fn var(&mut self, name: &str) -> i32;
+    /// The value of the variable `name` (`var("name")`), or `None` when never set.
+    fn var(&mut self, name: &str) -> Option<i32>;
+    /// Whether the function `function` (its canonical name in the tree's index) may run
+    /// (`0x46BA90`'s quest `SET_UP` guard): by default it may; returning false refuses the call
+    /// ([`Outcome::Refused`]) without loading its file or calling [`Host::begins`].
+    fn may_run(&mut self, _function: &str) -> bool {
+        true
+    }
     /// The function `function` begins to run, one neither done nor refused: the runner makes its
     /// index the running function's (`0x94E07C`, at `0x46BD0D`).
     fn begins(&mut self, _function: &str) {}
@@ -170,6 +176,7 @@ struct Inner {
     load: Loader,
     files: RefCell<BTreeMap<String, Table>>,
     done: RefCell<BTreeSet<Done>>,
+    running: RefCell<Vec<Done>>,
     unknown: RefCell<BTreeSet<String>>,
     steps: Rc<Cell<u64>>,
     budget: Rc<Cell<u64>>,
@@ -232,19 +239,28 @@ impl Runtime {
         lua.sandbox(true).map_err(failed)?;
         let bridge = lua.create_table().map_err(failed)?;
         let environment = lua.create_table().map_err(failed)?;
+        let cache = lua.create_table().map_err(failed)?;
+        let cache_meta = lua.create_table().map_err(failed)?;
         let globals = lua.globals();
         // A name of the built-ins reads them; any other is a record's call through the bridge.
+        // Cached in the shared `cache` table (attached via `environment.__index`) so repeated calls
+        // resolve in Luau without allocating a closure, while each file's own environment stays
+        // empty and rejects global writes via `__newindex`.
         let reads = {
             let bridge = bridge.clone();
-            lua.create_function(move |lua, (_, name): (Value, String)| {
+            lua.create_function(move |lua, (cache, name): (Table, String)| {
                 if BUILT_INS.contains(&name.as_str()) {
-                    return globals.raw_get::<Value>(name.as_str());
+                    let value: Value = globals.raw_get(name.as_str())?;
+                    cache.raw_set(name, value.clone())?;
+                    return Ok(value);
                 }
                 let bridge = bridge.clone();
+                let key = name.clone();
                 let call = lua.create_function(move |_, args: MultiValue| {
                     let call: Function = bridge.raw_get("call")?;
                     call.call::<Value>((name.clone(), args))
                 })?;
+                cache.raw_set(key, call.clone())?;
                 Ok(Value::Function(call))
             })
             .map_err(failed)?
@@ -254,7 +270,9 @@ impl Runtime {
                 Err(mlua::Error::runtime(format!("a global written: {name:?}")))
             })
             .map_err(failed)?;
-        environment.raw_set("__index", reads).map_err(failed)?;
+        cache_meta.raw_set("__index", reads).map_err(failed)?;
+        cache.set_metatable(Some(cache_meta)).map_err(failed)?;
+        environment.raw_set("__index", cache).map_err(failed)?;
         environment.raw_set("__newindex", writes).map_err(failed)?;
         let steps = Rc::new(Cell::new(0));
         let budget = Rc::new(Cell::new(STEPS));
@@ -279,6 +297,7 @@ impl Runtime {
                 load: Box::new(load),
                 files: RefCell::new(BTreeMap::new()),
                 done: RefCell::new(BTreeSet::new()),
+                running: RefCell::new(Vec::new()),
                 unknown: RefCell::new(BTreeSet::new()),
                 steps,
                 budget,
@@ -304,6 +323,12 @@ impl Runtime {
         self.inner
             .found(function)
             .map_or(0, |(_, entries)| entries.len())
+    }
+
+    /// The canonical name in the tree's index of the function matching `function`, case aside
+    /// (`0x859690`), none where the tree lacks it.
+    pub fn canonical<'a>(&'a self, function: &str) -> Option<&'a str> {
+        self.inner.found(function).map(|(name, _)| name)
     }
 
     /// Runs the function of the name `function` that stands `entry`-th of those of its name
@@ -406,9 +431,58 @@ fn dispatch(
                 Value::String(var) => var.to_string_lossy(),
                 _ => String::new(),
             };
-            Ok(Value::Number(f64::from(host.borrow_mut().var(&var))))
+            // A two-argument `var(expr, default)` carries a `NumStr` expression (`0x473C48`):
+            // expand `+Var(…)` through `ConstructVar` (`0x460720`, deleting unset inner vars) and
+            // fall back to `default` when the outer variable is missing.
+            let fallback = match args.get(1) {
+                Some(Value::Integer(n)) => i32::try_from(*n).ok(),
+                Some(Value::Number(n)) => record::int(*n),
+                _ => None,
+            };
+            let key = if fallback.is_some() {
+                expand(&var, |name| host.borrow_mut().var(name))
+            } else {
+                var
+            };
+            let value = host.borrow_mut().var(&key).or(fallback).unwrap_or(0);
+            Ok(Value::Number(f64::from(value)))
         }
         "truncated" => Ok(Value::Nil),
+        // `DeleteFunktionBlock` (14, `0x46BA90`) with string operands marks each named function
+        // done (case aside, expanding `+Var(...)`), and with `0x0B` marks the running function
+        // done.
+        "delete_function_block" => {
+            if let Operand::Tags(tags) = operand(&first()) {
+                if tags.contains_key("_0B")
+                    && let Some(current) = inner.running.borrow().last().cloned()
+                {
+                    inner.done.borrow_mut().insert(current);
+                }
+                let mut names = Vec::new();
+                if let Some(op) = tags.get("_01") {
+                    match op {
+                        Operand::Text(name) => names.push(name.as_str()),
+                        Operand::List(list) => {
+                            for item in list {
+                                if let Operand::Text(name) = item {
+                                    names.push(name.as_str());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for raw in names {
+                    let expanded = expand(raw, |name| host.borrow_mut().var(name));
+                    if let Some((_, entries)) = inner.found(&expanded)
+                        && let Some(entry) = entries.first()
+                    {
+                        inner.done.borrow_mut().insert(done_of(entry));
+                    }
+                }
+            }
+            Ok(Value::Nil)
+        }
         _ => {
             let operands: Vec<Operand> = args.iter().map(operand).collect();
             // The host's borrow ends with each answer, so that a function it asks to run reaches
@@ -452,22 +526,35 @@ pub fn refused(name: &str) -> bool {
 }
 
 /// A name as the engine expands it as it runs (`ConstructVar` `0x460720`, from the strings' field
-/// reader `0x472C4D` wherever a string holds a `+`; #2468): each `+Var(NAME)`, case aside, the
-/// value of the variable `NAME` that `var` answers. The gravestones' `grab_ok` calls
-/// `grab_+Var(GNr)`, the tree's `grab_11` and the others.
-pub fn expand(name: &str, mut var: impl FnMut(&str) -> i32) -> String {
-    const MARK: &str = "+var(";
+/// readers `0x472C4D` and `0x4751C4` wherever a string holds a `+`; docs/re/netscript.md,
+/// "Operand reader `FUN_00472BC0`"): each `+Var(NAME)`, case aside, becomes the base-10 value of
+/// `NAME` when `var` answers `Some(value)` and empty when `None` (`0x460851`–`0x46092A`); a bare
+/// `+` without `Var(` after it is stripped (`0x46092C`–`0x46095B`), and an unclosed `+Var(` stays
+/// as written (docs/decisions/netscript.md, "Unclosed +Var( left as written").
+/// The gravestones' `grab_ok` calls `grab_+Var(GNr)`, the tree's `grab_11` and the others.
+pub fn expand(name: &str, mut var: impl FnMut(&str) -> Option<i32>) -> String {
+    const MARK: &str = "var(";
     let mut out = String::new();
     let mut rest = name;
-    while let Some(at) = rest.to_ascii_lowercase().find(MARK) {
+    while let Some(at) = rest.find('+') {
         out.push_str(&rest[..at]);
-        let after = &rest[at + MARK.len()..];
-        let Some(end) = after.find(')') else {
-            out.push_str(&rest[at..]);
-            return out;
-        };
-        out.push_str(&var(&after[..end]).to_string());
-        rest = &after[end + 1..];
+        let after_plus = &rest[at + 1..];
+        if after_plus
+            .get(..MARK.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MARK))
+        {
+            let after = &after_plus[MARK.len()..];
+            let Some(end) = after.find(')') else {
+                out.push_str(&rest[at..]);
+                return out;
+            };
+            if let Some(value) = var(&after[..end]) {
+                out.push_str(&value.to_string());
+            }
+            rest = &after[end + 1..];
+        } else {
+            rest = after_plus;
+        }
     }
     out.push_str(rest);
     out
@@ -498,8 +585,13 @@ fn run(
     if inner.done.borrow().contains(&done_of(entry)) {
         return Ok(Outcome::Done);
     }
+    if !host.borrow_mut().may_run(function) {
+        return Ok(Outcome::Refused);
+    }
     host.borrow_mut().begins(function);
+    inner.running.borrow_mut().push(done_of(entry));
     let outcome = run_entry(lua, inner, entry, function);
+    inner.running.borrow_mut().pop();
     host.borrow_mut().ends();
     outcome
 }
@@ -544,7 +636,7 @@ fn run_entry(
             Value::Boolean(false) => return Ok(Outcome::Stopped),
             Value::String(end) if end.to_string_lossy() == "done" => {
                 inner.done.borrow_mut().insert(done_of(entry));
-                return Ok(Outcome::Done);
+                return Ok(Outcome::Ran);
             }
             Value::String(end) if end.to_string_lossy() == "again" => {}
             _ => return Ok(Outcome::Ran),
@@ -647,11 +739,12 @@ mod tests {
             }
         }
 
-        fn var(&mut self, name: &str) -> i32 {
+        fn var(&mut self, name: &str) -> Option<i32> {
             if name == "n" {
                 self.n += 1;
+                return Some(self.n);
             }
-            self.n
+            (name == "GNr").then_some(self.n)
         }
 
         fn begins(&mut self, function: &str) {
@@ -857,19 +950,79 @@ mod tests {
 
     #[test]
     fn a_calls_name_built_with_var_is_expanded() {
-        // The gravestones' `grab_ok` calls `grab_+Var(GNr)` (#2468); the recorder's variables
-        // all answer 0 here.
+        // The gravestones' `grab_ok` calls `grab_+Var(GNr)` (#2468); `GNr` set to 0 expands to
+        // `"0"`, while an unset variable expands to `""` (`ConstructVar`, `0x460720`, #5867).
         let (runtime, _) = runtime(&[(
             "grab.luau",
             "local t = {}\nt.grab_ok = function()\n  call(\"grab_+Var(GNr)\")\n  \
-             return true\nend\nt.grab_0 = function()\n  touch({})\n  return true\nend\nreturn t",
+             call(\"grab_+Var(Unset)\")\n  return true\nend\n\
+             t.grab_0 = function()\n  touch({})\n  return true\nend\n\
+             t.grab_ = function()\n  touch({})\n  return true\nend\nreturn t",
         )]);
         let mut host = Recorder::default();
         assert_eq!(runtime.call("grab_ok", &mut host).ok(), Some(Outcome::Ran));
-        assert_eq!(host.records.len(), 1);
+        assert_eq!(host.records.len(), 2);
         assert!(host.events.iter().any(|event| event == "+grab_0"));
-        assert_eq!(expand("a+VAR(x)b+var(y)", |_| 7), "a7b7");
-        assert_eq!(expand("no+var(end", |_| 7), "no+var(end");
+        assert!(host.events.iter().any(|event| event == "+grab_"));
+        assert_eq!(expand("a+VAR(x)b+var(y)", |_| Some(7)), "a7b7");
+        assert_eq!(
+            expand("STATUE_POWERUP_0+Var(s)", |_| None),
+            "STATUE_POWERUP_0"
+        );
+        assert_eq!(
+            expand("STATUE_POWERUP_0+Var(s)", |_| Some(0)),
+            "STATUE_POWERUP_00"
+        );
+        assert_eq!(expand("a+Var(neg)+b", |_| Some(-3)), "a-3b");
+        assert_eq!(
+            expand("POOL1_HQ_+Var(PoolDLG)+_+Var(Z)", |name| {
+                (name == "Z").then_some(0)
+            }),
+            "POOL1_HQ__0"
+        );
+        assert_eq!(expand("no+var(end", |_| Some(7)), "no+var(end");
+    }
+
+    #[test]
+    fn var_with_fallback_expands_inner_vars_and_preserves_default_when_outer_unset() {
+        let (runtime, _) = runtime(&[(
+            "expr.luau",
+            "local t = {}\n\
+             t.run = function()\n\
+               touch({ a = var(\"A+Var(B)\", -1), b = var(\"OUTER\", -1), c = var(\"MISSING\") })\n\
+               return true\n\
+             end\nreturn t",
+        )]);
+        struct Vars(BTreeMap<String, i32>, Vec<Operand>);
+        impl Host for Vars {
+            fn record(&mut self, _name: &str, operands: &[Operand], _ran: &[bool]) -> Handled {
+                self.1.extend(operands.iter().cloned());
+                Handled::Done
+            }
+            fn var(&mut self, name: &str) -> Option<i32> {
+                self.0.get(name).copied()
+            }
+        }
+        let read = |vars: &[(&str, i32)]| -> (f64, f64, f64) {
+            let mut host = Vars(
+                vars.iter().map(|&(k, v)| (k.to_owned(), v)).collect(),
+                Vec::new(),
+            );
+            assert_eq!(runtime.call("run", &mut host).ok(), Some(Outcome::Ran));
+            let Operand::Tags(tags) = &host.1[0] else {
+                panic!("expected tags");
+            };
+            let num = |k| match tags.get(k) {
+                Some(Operand::Number(n)) => *n,
+                other => panic!("expected number for {k}, got {other:?}"),
+            };
+            (num("a"), num("b"), num("c"))
+        };
+        // Unset inner `B` expands to "" (`"A"` = 5, not `"A0"`), unset literal `"OUTER"` keeps -1,
+        // 1-arg `var("MISSING")` stays 0.
+        assert_eq!(read(&[("A", 5), ("A0", 99)]), (5.0, -1.0, 0.0));
+        // Set inner `B = 1` with unset outer `"A1"` keeps -1 (not 0); set `"OUTER"` returns 9.
+        assert_eq!(read(&[("B", 1), ("OUTER", 9)]), (-1.0, 9.0, 0.0));
     }
 
     #[test]
@@ -934,10 +1087,7 @@ mod tests {
         ]);
         let mut host = Recorder::default();
         assert_eq!(runtime.entries("Sprich71"), 2);
-        assert_eq!(
-            runtime.call("Sprich71", &mut host).ok(),
-            Some(Outcome::Done)
-        );
+        assert_eq!(runtime.call("Sprich71", &mut host).ok(), Some(Outcome::Ran));
         // The dialogue's marked done, the quest's still runs.
         assert_eq!(
             runtime.call_entry("Sprich71", 1, &mut host).ok(),
@@ -965,15 +1115,15 @@ mod tests {
             runtime.call_entry("Region2Init", 1, &mut host).ok(),
             Some(Outcome::Ran)
         );
-        assert_eq!(
-            runtime.call("Region2Init", &mut host).ok(),
-            Some(Outcome::Done)
-        );
+        // First run of `DeleteFunktionBlock` runs its body and answers `Ran` (`0x46BA90` returns
+        // 1); later calls skip the body and answer `Done` (`0x46BD87` returns 0).
+        let first = runtime.call("Region2Init", &mut host).ok();
+        assert_eq!(first, Some(Outcome::Ran));
+        assert!(first.unwrap().ran());
         // The first marked done, the second still runs.
-        assert_eq!(
-            runtime.call("Region2Init", &mut host).ok(),
-            Some(Outcome::Done)
-        );
+        let second = runtime.call("Region2Init", &mut host).ok();
+        assert_eq!(second, Some(Outcome::Done));
+        assert!(!second.unwrap().ran());
         assert_eq!(
             runtime.call_entry("Region2Init", 1, &mut host).ok(),
             Some(Outcome::Ran)
@@ -1049,8 +1199,8 @@ mod tests {
                 self.0 += 1;
                 Handled::Answer(false)
             }
-            fn var(&mut self, _: &str) -> i32 {
-                0
+            fn var(&mut self, _: &str) -> Option<i32> {
+                None
             }
         }
         for function in ["StartCode", "Sector5039Init", "Sector5039Enter"] {
@@ -1075,6 +1225,7 @@ mod tests {
             "local t = {}\n\
              t.Stops = function() return false end\n\
              t.Once = function() touch({}) return \"done\" end\n\
+             t.CallOnce = function() if call(\"Once\") then return true end return false end\n\
              t.Thrice = function() if var(\"n\") < 3 then return \"again\" end return true end\n\
              t.Fails = function() broken({}) return true end\n\
              t.Asks = function() mystery({}) if mystery({}) then return true end return false end\n\
@@ -1085,8 +1236,13 @@ mod tests {
             runtime.call("Stops", &mut host).ok(),
             Some(Outcome::Stopped)
         );
-        assert_eq!(runtime.call("Once", &mut host).ok(), Some(Outcome::Done));
-        // Marked done, it runs no more.
+        // First call of a `DeleteFunktionBlock` function runs and reports `Ran` (`call()` true);
+        // the second skips the body and reports `Done` (`call()` false).
+        assert_eq!(runtime.call("CallOnce", &mut host).ok(), Some(Outcome::Ran));
+        assert_eq!(
+            runtime.call("CallOnce", &mut host).ok(),
+            Some(Outcome::Stopped)
+        );
         assert_eq!(runtime.call("Once", &mut host).ok(), Some(Outcome::Done));
         assert_eq!(host.records.len(), 1);
         // It starts again until its variable reaches 3.
@@ -1130,5 +1286,157 @@ mod tests {
         assert!(!refused("InitRg5pools"));
         assert!(!refused("InitRg12"));
         assert!(!refused("Region1Init"));
+    }
+
+    #[test]
+    fn canonical_and_may_run_gate_top_level_and_nested_calls() {
+        struct Gated {
+            allowed: BTreeSet<String>,
+            events: Vec<String>,
+        }
+        impl Host for Gated {
+            fn record(&mut self, name: &str, _: &[Operand], ran: &[bool]) -> Handled {
+                if name == "run_inner" {
+                    return if ran.is_empty() {
+                        Handled::Run("blocked".to_owned())
+                    } else {
+                        self.events.push(format!("ran={}", ran[0]));
+                        Handled::Done
+                    };
+                }
+                self.events.push(name.to_owned());
+                Handled::Done
+            }
+            fn var(&mut self, _: &str) -> Option<i32> {
+                None
+            }
+            fn may_run(&mut self, function: &str) -> bool {
+                self.allowed.contains(function)
+            }
+            fn begins(&mut self, function: &str) {
+                self.events.push(format!("+{function}"));
+            }
+            fn ends(&mut self) {
+                self.events.push("-".to_owned());
+            }
+        }
+        let (runtime, _) = runtime(&[(
+            "gate.luau",
+            "local t = {}\n\
+             t.Outer = function()\n  call(\"BLOCKED\")\n  run_inner({})\n  return true\nend\n\
+             t.blocked = function()\n  hit({})\n  return true\nend\n\
+             return t",
+        )]);
+        assert_eq!(runtime.canonical("BLOCKED"), Some("blocked"));
+        assert_eq!(runtime.canonical("missing"), None);
+        let mut host = Gated {
+            allowed: BTreeSet::from(["Outer".to_owned()]),
+            events: Vec::new(),
+        };
+        assert_eq!(
+            runtime.call("BLOCKED", &mut host).ok(),
+            Some(Outcome::Refused)
+        );
+        assert!(host.events.is_empty());
+        assert_eq!(runtime.call("outer", &mut host).ok(), Some(Outcome::Ran));
+        assert_eq!(host.events, ["+Outer", "ran=false", "-"]);
+    }
+
+    #[test]
+    fn delete_function_block_with_names_or_0x0b_marks_functions_done() {
+        let (runtime, _) = runtime(&[(
+            "del.luau",
+            "local t = {}\n\
+             t.disable_targets = function()\n\
+               delete_function_block({ _01 = { \"TARGET_A\", \"target_+Var(GNr)\" } })\n\
+               return false\n\
+             end\n\
+             t.target_a = function() hit({}) return true end\n\
+             t.target_2 = function() hit({}) return true end\n\
+             t.disable_self = function()\n\
+               hit({})\n\
+               delete_function_block({ _0B = 1 })\n\
+               return false\n\
+             end\n\
+             return t",
+        )]);
+        let mut host = Recorder {
+            n: 2,
+            ..Recorder::default()
+        };
+        assert_eq!(
+            runtime.call("disable_targets", &mut host).ok(),
+            Some(Outcome::Stopped)
+        );
+        assert_eq!(
+            runtime.call("target_a", &mut host).ok(),
+            Some(Outcome::Done)
+        );
+        assert_eq!(
+            runtime.call("target_2", &mut host).ok(),
+            Some(Outcome::Done)
+        );
+        assert!(host.records.is_empty());
+
+        assert_eq!(
+            runtime.call("disable_self", &mut host).ok(),
+            Some(Outcome::Stopped)
+        );
+        assert_eq!(host.records.len(), 1);
+        assert_eq!(
+            runtime.call("disable_self", &mut host).ok(),
+            Some(Outcome::Done)
+        );
+        assert_eq!(host.records.len(), 1);
+    }
+
+    #[test]
+    fn record_closures_are_cached_across_calls_while_global_writes_still_fail() {
+        let (runtime, _) = runtime(&[
+            (
+                "a.luau",
+                "local t = {}\n\
+                 local saved\n\
+                 t.First = function()\n\
+                   saved = touch\n\
+                   if touch == saved then ok({}) end\n\
+                   return true\n\
+                 end\n\
+                 t.Second = function()\n\
+                   if touch == saved then ok({}) end\n\
+                   return true\n\
+                 end\n\
+                 t.WriteCached = function()\n\
+                   touch = 1\n\
+                   return true\n\
+                 end\n\
+                 t.WriteBuiltin = function()\n\
+                   var = 1\n\
+                   return true\n\
+                 end\n\
+                 return t",
+            ),
+            (
+                "b.luau",
+                "local t = {}\n\
+                 t.Other = function()\n\
+                   touch({})\n\
+                   return true\n\
+                 end\n\
+                 return t",
+            ),
+        ]);
+        let mut host = Recorder::default();
+        assert_eq!(runtime.call("First", &mut host).ok(), Some(Outcome::Ran));
+        assert_eq!(runtime.call("Second", &mut host).ok(), Some(Outcome::Ran));
+        assert_eq!(runtime.call("Other", &mut host).ok(), Some(Outcome::Ran));
+        let names: Vec<&str> = host.records.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["ok", "ok", "touch"]);
+        for writer in ["WriteCached", "WriteBuiltin"] {
+            let err = runtime
+                .call(writer, &mut host)
+                .expect_err("writing a cached or built-in global still fails");
+            assert!(err.to_string().contains("a global written"), "{err}");
+        }
     }
 }

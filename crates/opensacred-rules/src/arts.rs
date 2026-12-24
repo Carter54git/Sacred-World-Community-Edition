@@ -6,7 +6,11 @@
 //! `fight::art_strike` resolves; and how every other art is made ([`Style`]): the kicks, each
 //! class's special arts and the spells' casts, the clips they play ([`action`]), the parts of
 //! their clips at which they act and what their records give at a level. `opensacred-game` keeps
-//! the hero's list; the combos are not here.
+//! the hero's list; the combos are not here. Each class's own arts lie in a module of its own
+//! ([`vampiress`], [`dark_elf`], [`dwarf`], [`daemon`], [`gladiator`], [`wood_elf`]), the clips in
+//! [`clips`].
+
+use std::ops::RangeInclusive;
 
 use opensacred_data::heroes::HeroArt;
 use opensacred_data::tables::{Arts as Tables, Balance, Spell, WeaponArt};
@@ -20,6 +24,18 @@ pub use attacke::{
 pub use bolts::{
     BFG_BEYOND, Bolt, SECOND_BOLT_LEFT, bolt_damages, bolt_damages_by, second_bolt_due,
 };
+pub use choices::{
+    Aim, BARE_ATTACKE_HOLD, Sting, Under, aim, attacke_holds, backbreaker_flight, cannon_reach,
+    glance_damages, glance_target, knocks_back, line_strikes, rundum_points, shell_strikes,
+    thrown_meets, told_times, viper_stung,
+};
+pub use clips::*;
+pub use daemon::*;
+pub use dark_elf::*;
+pub use dwarf::*;
+pub use gladiator::*;
+pub use vampiress::*;
+pub use wood_elf::*;
 
 /// The bit of an entry's flags that marks an art new to the spells page: the adder sets it on
 /// every art it adds (`0x580750`), a rune's and a new game's first alike, and a rune on every art
@@ -129,11 +145,6 @@ const GROUPS: [&[u16]; 2] = [
     &[1051, 1052, 1053, 1048, 1049, 1047, 1050],
     &[1030, 1031, 1032, 1033, 1034, 1035, 1036, 1037],
 ];
-/// The bits of the stats' `+0x148` that would take the time a use adds to 0.8 of it (`0x562470`):
-/// for the spells and for the weapon arts; nothing of the original sets either (docs/re/arts.md,
-/// "The regeneration").
-pub const QUICKER_SPELLS: u32 = 8;
-pub const QUICKER_WEAPON_ARTS: u32 = 4;
 /// What is still to run of an art that is ready, at most (`0x580DF0`).
 const READY: f32 = 0.01;
 /// The arts that `0x581D40` finds for the generic `Rundum`, `Hardhit`, `Attacke` and `Kick`
@@ -372,125 +383,6 @@ pub const BFG_ITEM: u32 = 3809;
 /// "The Seraphim's", her shots with 1018's and 1019's effects).
 pub const RAILGUN: u32 = 17;
 
-/// The Gladiator's effect of 1016 (`GUI_MOVE_KLINGENBLICK`, `0x12`): while it holds on the
-/// local player's creature, it strikes a creature of the hero's list of hostiles near it about
-/// once a second with its whole value ([`glance_due`], [`glance_reach`]; docs/re/arts.md, "The
-/// Gladiator's"). Its bit `0x800000` of `+0x200` has no reader.
-pub const GLANCE: u32 = 18;
-
-/// The milliseconds of [`GLANCE`]'s count above which its bearer strikes, at which a new effect
-/// starts it (`0x562730` at `0x5630CE`; the adder `0x582D50`).
-pub const GLANCE_EVERY: u32 = 1000;
-
-/// Whether a bearer of [`GLANCE`] of the count `count` strikes at a frame of `seconds`, the hero's
-/// list of hostiles holding any, `hostiles` (`0x562730` at `0x563048`): above [`GLANCE_EVERY`]
-/// with hostiles the count starts again from 0 and it strikes; then the count takes the frame's
-/// milliseconds, taken whole (`0x5633ED`).
-pub fn glance_due(count: &mut u32, seconds: f32, hostiles: bool) -> bool {
-    let due = *count > GLANCE_EVERY && hostiles;
-    if due {
-        *count = 0;
-    }
-    let milliseconds = u32::try_from(whole_units(f64::from(seconds) * 1000.0)).unwrap_or(0);
-    *count = count.saturating_add(milliseconds.min(u32::from(u16::MAX)));
-    due
-}
-
-/// How near its bearer of level `level` a creature is struck by [`GLANCE`]: `(l + 20)·10`
-/// (`0x5370B0`).
-pub fn glance_reach(level: u32) -> f32 {
-    narrow((f64::from(level) + 20.0) * 10.0)
-}
-
-/// What the Gladiator's 1016 gives (`0x4FF0B0` at `0x500186`, [`Style::Glance`]): below 0.3 of
-/// its clip the effect [`GLANCE`] of the whole value `L·[+0x54] + [+0x50]` (3 + 7·L) times
-/// `factor` ([`crate::fight::Rules::glance_factor`]), taken whole, for `L·[+0x5C] + [+0x58]`
-/// seconds (39.5 + 0.5·L), keyed by it (seen: 12 and 39 at the levels 1 and 4 of a Gladiator of
-/// `a0` 33); the effect 34 of its time is left out, as 1015's. None for another art.
-pub fn glance(record: &WeaponArt, level: u32, factor: f64) -> Option<Boon> {
-    if record.id != 1016 {
-        return None;
-    }
-    let l = f64::from(level);
-    let by_level = |[base, step]: [f32; 2]| narrow(l.mul_add(f64::from(step), f64::from(base)));
-    let whole = whole_units(f64::from(by_level(record.factor)) * factor);
-    let effect = Effect {
-        id: GLANCE,
-        whole: i32::try_from(whole).unwrap_or(i32::MAX),
-        value: 0.0,
-        art: u32::from(record.id),
-        level: 0,
-    };
-    Some(Boon {
-        point: 0.7,
-        effects: vec![(effect, by_level(record.value_58))],
-        clears: Vec::new(),
-        starts: Vec::new(),
-        replaces: Vec::new(),
-        ends: false,
-    })
-}
-
-/// The Dark Elf's effect of 1044 (`GUI_MOVE_SOULCATCHER`, `0x23`), which his object 869 gives
-/// him for its life: while it holds, each body that vanishes within [`SOUL_REACH`] of him sends
-/// him a soul that heals him ([`soul_speed`], [`soul_heals`]; docs/re/arts.md, "The Dark Elf's").
-pub const SOULCATCHER: u32 = 35;
-
-/// How near the Dark Elf a creature dies whose soul his 1044 catches: the sum of the sizes of the
-/// objects 869 and 780, 500 and 50 (`0x5FF7C0`).
-pub const SOUL_REACH: f32 = 550.0;
-
-/// How much nearer than his size a soul reaches the Dark Elf (`0x5ABD80`'s case `0x30C`): its
-/// own size, 50.
-pub const SOUL_SIZE: f32 = 50.0;
-
-/// The speed of a soul of the age `age` in seconds toward the Dark Elf, in units a second
-/// (`0x5A7BB2`, `0x76C9D0`): `⌊10·t⌋`.
-pub fn soul_speed(age: f32) -> f32 {
-    (10.0 * age).floor()
-}
-
-/// What the Dark Elf's 1044 gives him (`0x506770` at `0x507E82`, the object 869's start
-/// `0x76AA40`): at once the effect [`SOULCATCHER`] for the first table's record 47's value 0 at
-/// the level `level`, `39 + L` at most 90 taken whole (`spell`), keyed by 1044; and the effect
-/// `0x22` keyed by 1044 for 0.8 of his shown time of the art, `shown`, its time over his weapon
-/// arts' speed (`0x539E70` given no seconds, `0x5828E0`; docs/re/arts.md, "The first table: the spells",
-/// #3439), by which the art is refused while it holds; and its clip plays on to its end, the
-/// action's ending flag set (`0x507E94`).
-pub fn soulcatcher(spell: &Spell, level: u32, shown: f32) -> Boon {
-    let [base, step] = spell.values[0].map(u32::from);
-    let mut seconds = base + step * level;
-    if spell.caps[0] > 0 {
-        seconds = seconds.min(u32::from(spell.caps[0]));
-    }
-    let effect = Effect {
-        id: SOULCATCHER,
-        whole: 0,
-        value: 0.0,
-        art: 1044,
-        level: 0,
-    };
-    let lasts = Effect {
-        id: crate::spells::LASTS,
-        ..effect
-    };
-    Boon {
-        point: 0.0,
-        effects: vec![(effect, narrow(f64::from(seconds))), (lasts, 0.8 * shown)],
-        clears: Vec::new(),
-        starts: Vec::new(),
-        replaces: Vec::new(),
-        ends: false,
-    }
-}
-
-/// The health a soul of the Dark Elf's 1044 gives him (`0x5ABD80`'s case `0x30C`, the event 6):
-/// the record 47's value 1 at his art's level in play `level`, `10 + 30·L` (`spell`).
-pub fn soul_heals(spell: &Spell, level: u32) -> u32 {
-    let [base, step] = spell.values[1].map(u32::from);
-    base + step * level
-}
-
 /// The key of the Daemon's forms' effects of attack speed and defence (`0x4321`), beside the
 /// arts' own keys.
 pub const DAEMON_FORM: u32 = 0x4321;
@@ -508,11 +400,10 @@ pub const RUNDUM_HOP: f32 = 0.2;
 
 /// Whether the `Rundum` `art` adds [`RUNDUM_HOP`] of its time for each new creature it strikes:
 /// the Seraphim's (1069, and the whirling blow 1020 of her case), the Wood Elf's (1061), the
-/// Dark Elf's (1065), the Vampiress's (1038, 1073) and the generic executor's 1000; not the
-/// Gladiator's, the Dwarf's nor the Daemon's (`0x5038F0`, `0x50AC00`, `0x506770`, `0x50E6C0`,
-/// `0x50CD10`).
+/// Dark Elf's (1065) and the Vampiress's (1038, 1073); not the Gladiator's, the Dwarf's nor the
+/// Daemon's (`0x5038F0`, `0x50AC00`, `0x506770`, `0x50E6C0`).
 pub fn rundum_hops(art: u16) -> bool {
-    matches!(art, 1000 | 1020 | 1038 | 1061 | 1065 | 1069 | 1073)
+    matches!(art, 1020 | 1038 | 1061 | 1065 | 1069 | 1073)
 }
 
 /// How far a creature slides that a `Rundum` knocks back by a kick's roll after each strike: the
@@ -521,21 +412,21 @@ pub fn rundum_hops(art: u16) -> bool {
 pub const RUNDUM_KNOCKBACK: f32 = 200.0;
 
 /// How far the `Rundum` `art` knocks back a creature it strikes, where a kick's roll lets it: the
-/// Dark Elf's 1065 (`0x506770` at `0x5073CF` and `0x507882`) and the generic executor's 1000
-/// (`0x50CD10` at `0x50D8CE` and `0x50DD5A`) [`RUNDUM_KNOCKBACK`]; none for the others, the
-/// Seraphim's whirling blow knocking by its own value ([`whirl_knockback`]).
+/// Dark Elf's 1065 (`0x506770` at `0x5073CF` and `0x507882`) [`RUNDUM_KNOCKBACK`]; none for the
+/// others, the Seraphim's whirling blow knocking by its own value ([`whirl_knockback`]).
 pub fn rundum_knockback(art: u16) -> Option<f32> {
-    matches!(art, 1000 | 1065).then_some(RUNDUM_KNOCKBACK)
+    (art == 1065).then_some(RUNDUM_KNOCKBACK)
 }
 
-/// How a `Rundum`'s first frame starts its regeneration: the generic executor's 1000
-/// none, the Gladiator's and the Dwarf's none ([`rundum_starts_late`]), the Dark Elf's 1065 its
-/// own id the group (`0x5070E8`), every other with the group 0 (`None`: the Vampiress's 1038 and
-/// 1073 so its time to her bites and bats 1030 to 1037 too, `0x50EF94`); `Some(None)` a start of
-/// no group, `None` no start.
+/// How a `Rundum`'s first frame starts its regeneration: the Gladiator's, the Dwarf's, and the
+/// Seraphim's 1020 and 1069 none (the Gladiator's and the Dwarf's at [`rundum_starts_late`], the
+/// Seraphim's 1020 and 1069 at the first sub-state-1 tick, `0x504F37`–`0x504F61`), the Dark Elf's
+/// 1065 its own id the group (`0x5070E8`), every other with the group 0 (`None`: the Vampiress's
+/// 1038 and 1073 so its time to her bites and bats 1030 to 1037 too, `0x50EF94`); `Some(None)` a
+/// start of no group, `None` no start.
 pub fn rundum_starts(art: u16) -> Option<Option<u16>> {
     match art {
-        1000 | GLADIATOR_RUNDUM | DWARF_RUNDUM => None,
+        GLADIATOR_RUNDUM | DWARF_RUNDUM | 1020 | 1069 => None,
         1065 => Some(Some(art)),
         _ => Some(None),
     }
@@ -555,223 +446,6 @@ pub fn rundum_starts_late(art: u16) -> Option<f32> {
         _ => None,
     }
 }
-/// The Dwarf's `Hardhit` 1079 (the family 1001), firing a gun he holds (`0x515298`).
-pub const DWARF_HARDHIT: u16 = 1079;
-/// The Dwarf's 1083, which throws its target ([`Style::Hurl`]).
-pub const HURL: u16 = 1083;
-/// The Dwarf's 1084, which strikes its target and those about it ([`Style::Sweep`]).
-pub const SWEEP: u16 = 1084;
-/// The Dwarf's `Attacke` 1080 (the family 1002), firing a gun he holds (`0x514E8F`).
-pub const DWARF_ATTACKE: u16 = 1080;
-
-/// The Dwarf's guns' classes of what he holds (`0x546F80` with the flag 1; docs/re/arts.md, "The
-/// Dwarf's"): his pistols' 13 and his muskets' 14, which the order's call reads as 12 (a
-/// crossbow's) without the flag.
-pub const PISTOL: u8 = 13;
-pub const MUSKET: u8 = 14;
-
-/// The class of what the Dwarf holds as his executor and the order of his gun arts read it
-/// (`0x546F80` with the flag 1, `0x51847F`, `0x51551D`), of the class without the flag `class`
-/// (`motions::class`) and whether he holds a gun (`gun`): a musket's [`MUSKET`], which the
-/// class without the flag gives as 12, a crossbow's; any other as it is.
-pub fn executors_class(class: u8, gun: bool) -> u8 {
-    if gun && class == 12 { MUSKET } else { class }
-}
-
-/// Whether the art `art` is one of the Dwarf's own three that his gun fires ([`DWARF_RUNDUM`],
-/// [`DWARF_HARDHIT`], [`DWARF_ATTACKE`]).
-pub fn dwarf_gun_art(art: u16) -> bool {
-    matches!(art, DWARF_RUNDUM | DWARF_HARDHIT | DWARF_ATTACKE)
-}
-
-/// The distance from which the order makes one of the Dwarf's gun arts ([`dwarf_gun_art`]) with a
-/// gun of the class `class` in hand (`0x4FD0F0`, the case 8 of its switch on the type; `0x4FD40D`,
-/// `0x4FD773`): a musket's 0, where he stands; a pistol's 0 where a line of sight or flight leads
-/// from him to the target (`sight`, the straight way of the flyer's flag), else none, the record's
-/// own; and none for what is no gun. The order asks it again as he walks, so that the line, once
-/// it opens, makes the art where he is (its sub-state 1).
-pub fn gun_order_distance(class: u8, sight: impl FnOnce() -> bool) -> Option<i32> {
-    match class {
-        MUSKET => Some(0),
-        PISTOL if sight() => Some(0),
-        _ => None,
-    }
-}
-
-/// How near the Dwarf his `Rundum` with a gun gathers its other creatures, in whole world units
-/// (the float 1,000 at `0x890B54`, against `0x5370B0`'s distance rounded).
-pub const GUN_RUNDUM_WITHIN: u32 = 1_000;
-
-/// How many creatures beside its target his `Rundum` with a gun gathers (the state's `+0x180`,
-/// `+0x184` and `+0x188`).
-pub const GUN_RUNDUM_GATHERS: usize = 3;
-
-/// The creatures that the Dwarf's `Rundum` with a gun gathers before its clip (`0x518760` to
-/// `0x518894`): of the hero's list of hostiles in its order, nearest first (`hostiles`), up to
-/// [`GUN_RUNDUM_GATHERS`] other than its target (`target`), each hostile to him and alive
-/// (`0x548F60`), nearer him than [`GUN_RUNDUM_WITHIN`] and in his line of sight (`sees`, the
-/// straight way of the flyer's flag from him, `0x4FCC80`), in that order.
-pub fn gun_rundum_gathers(
-    target: Option<u32>,
-    hostiles: &[Candidate],
-    mut sees: impl FnMut(&Candidate) -> bool,
-) -> Vec<u32> {
-    hostiles
-        .iter()
-        .filter(|c| Some(c.id) != target && c.hostile && c.distance < GUN_RUNDUM_WITHIN)
-        .filter(|c| sees(c))
-        .take(GUN_RUNDUM_GATHERS)
-        .map(|c| c.id)
-        .collect()
-}
-
-/// Whom the shot `shot` (from 0) of the Dwarf's `Rundum` with a gun strikes (`0x515C95`): the
-/// order's target (`target`) for the first, the creatures gathered (`gathered`,
-/// [`gun_rundum_gathers`]) for the next three in turn, and none for a slot the gathering left
-/// unfilled (its word the order's copy's, **seen** 0) nor for the fifth and later, whose word
-/// is the count of the shots itself; with none he turns to the order's point and strikes
-/// nothing.
-pub fn gun_rundum_shot<T: Copy>(shot: usize, target: Option<T>, gathered: &[T]) -> Option<T> {
-    match shot {
-        0 => target,
-        _ => gathered.get(shot - 1).copied(),
-    }
-}
-
-/// The Daemon's art of her form, 1094, and its effect, keyed by it (`0x584B16`, docs/re/arts.md,
-/// "The effects", 50).
-pub const FORM: u16 = 1094;
-pub const FORMED: u32 = 50;
-
-/// The Daemon's clips while an effect [`FORMED`] lies in her list, whatever its key and its
-/// seconds, and she does not ride (`0x5467A0` at `0x5469F2`–`0x546A69`, docs/re/motions.md, "The
-/// Daemon's form"): standing and in her stance, moving at either gait, and every plain strike and
-/// shot. Their top bone raises her off the ground: she soars by her clips alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FormedSlots {
-    pub stand: u16,
-    pub moving: u16,
-    pub strike: u16,
-}
-
-/// The [`FormedSlots`] of the Daemon holding what is of `class`: 145 standing, 148 moving and 147
-/// striking, and holding the class 2 alone 146 and 149, the other two-handed classes taking the
-/// first two.
-pub fn formed_slots(class: u8) -> FormedSlots {
-    let two = class == 2;
-    FormedSlots {
-        stand: if two { 146 } else { 145 },
-        moving: if two { 149 } else { 148 },
-        strike: 147,
-    }
-}
-
-/// Whether the order's test refuses `art` where its maker stands (`0x51D840`; docs/re/arts.md, "The
-/// Daemon's"), `town` where its cell is a building's footprint (the ground's bit 0,
-/// `0x635240`; seen: a settlement's ground alone refuses nothing), `walkable` where it may be
-/// walked on (`0x636890`), `wading` while an effect keyed by [`FORM`] holds: her 1094 on a town's
-/// cell (its case `0x446`), which would take the form off her at once; and her forms 1097 to 1100
-/// wading where she may not walk (its cases `0x449` to `0x44C`, `0x51DAC7`–`0x51DAFF`), over the
-/// water or the fence that 1094's form lets her onto.
-pub fn refused_where(art: u16, (town, walkable): (bool, bool), wading: bool) -> bool {
-    match art {
-        FORM => town,
-        1097..=1100 => wading && !walkable,
-        _ => false,
-    }
-}
-
-/// Whether `art` is one of the Daemon's forms, 1094 and 1097 to 1100, which the launch's test
-/// passes for a maker of the type 9 (`0x51D840`) and which change her own form alone, never a
-/// friend's (docs/re/arts.md, "The special weapon arts").
-pub fn forms(art: u16) -> bool {
-    art == FORM || (1097..=1100).contains(&art)
-}
-
-/// The effect that strikes the Daemon whose form ends where she may not stand, keyed by
-/// [`DAEMON_FORM`] (`0x5881A0`): 55.
-pub const DROWNS: u32 = 55;
-
-/// Whether the Daemon in her form of 1094 may step onto a cell of the ground that the client's test
-/// of a cell refuses, by its ground byte (`+0x1F`) and its first corner heights (`+0x10` to
-/// `+0x13`), as `0x4EBCA0` lets a creature of an effect keyed by 1094 (at `0x4EBD62`) or a flyer
-/// aloft (`+0x1F4` `0x200000`): a cell of the low nibble 2, those an arrow flies over, the ponds,
-/// the fences and the walls, with a corner below 2, signed (**hypothesis**: the shallow water and
-/// the low fences).
-pub fn wades(ground: u8, heights: [i8; 4]) -> bool {
-    ground & 0xF == 2 && heights.iter().any(|&height| height < 2)
-}
-
-/// The seconds of her form within which a number counts them down over the Daemon (`0x5635BB`).
-pub const COUNTS_DOWN: f32 = 5.5;
-
-/// The number that counts the Daemon's form down over her at a tick that took its seconds from
-/// `before` to `after`, and its colour (ARGB), where she stands on a cell she may walk on or not
-/// (`walkable`): at each whole second crossed below 5.5 s, the seconds rounded (`0x5635BB`, the
-/// engine's event 6, as the townsfolk's lines), in [`countdown_colour`].
-pub fn countdown(before: f32, after: f32, walkable: bool) -> Option<(u32, u32)> {
-    let crossed = f64::from(before).trunc() > f64::from(after);
-    if !crossed || after >= COUNTS_DOWN || after < 0.0 {
-        return None;
-    }
-    let shown = u32::try_from(crate::fight::truncated(f64::from(after) + 0.5)).ok()?;
-    Some((shown, countdown_colour(after, walkable)))
-}
-
-/// The countdown's colour at `left` seconds of the form (ARGB, `0x5635BB`): yellow, `0xFFF2FF00`,
-/// where he may walk on his cell; else red, `0xFFFF0000`, from 1 s, and above it orange, its red
-/// `0xF2` and `⌊13/s⌋`, its green `0xFF` less `⌊255/s⌋`, toward red as the seconds go.
-pub fn countdown_colour(left: f32, walkable: bool) -> u32 {
-    if walkable {
-        return 0xFFF2_FF00;
-    }
-    if left <= 1.0 {
-        return 0xFFFF_0000;
-    }
-    let left = f64::from(left);
-    let red = crate::fight::truncated(-13.0 / left);
-    let green = crate::fight::truncated(-255.0 / left);
-    let rgb = 0xFF_F2FF + green - (red << 8);
-    u32::try_from((rgb << 8) & 0xFFFF_FFFF).unwrap_or(0xFFFF_0000)
-}
-
-/// How far about the Daemon, in cells, her form's end on a cell she may not stand on looks for one
-/// she may (`0x5881A0`).
-pub const LANDS_WITHIN: i32 = 5;
-
-/// The cell the Daemon is put on as her form ends on `at`, a cell she may not stand on: one at
-/// random of the first ring about her, 1 to 5 cells off, that holds one she may (`walkable`,
-/// `0x636C10`, `0x5FC8B0` in `0x5881A0`; the rings square, `0x58813B`–`0x588223`);
-/// none where none does, and she drowns ([`drowning`]).
-pub fn landing(
-    (x, y): (i32, i32),
-    walkable: impl Fn((i32, i32)) -> bool,
-    dice: &mut impl crate::spawning::Dice,
-) -> Option<(i32, i32)> {
-    (1..=LANDS_WITHIN).find_map(|ring| {
-        let cells: Vec<(i32, i32)> = (-ring..=ring)
-            .flat_map(|dy| (-ring..=ring).map(move |dx| (dx, dy)))
-            .filter(|&(dx, dy)| dx.abs().max(dy.abs()) == ring)
-            .map(|(dx, dy)| (x + dx, y + dy))
-            .filter(|&cell| walkable(cell))
-            .collect();
-        let count = u32::try_from(cells.len()).ok().filter(|&n| n > 0)?;
-        cells.get(usize::try_from(dice.below(count)).ok()?).copied()
-    })
-}
-
-/// How long the drowning's effect 55 holds, renewed while the Daemon lives, and how often it
-/// strikes her (`0x5881A0`).
-pub const DROWNING_SECONDS: f32 = 5.0;
-pub const DROWNING_EVERY: f32 = 0.5;
-
-/// The strike of the drowning's effect 55 that the Daemon's form gives her as it ends where she
-/// may not stand and none can take her, by her health: a tenth of it and 1, its whole value, which
-/// strikes her from herself every 0.5 s (`0x5881A0`, the hit's kind `0x11`).
-pub fn drowning(health: u32) -> u32 {
-    health / 10 + 1
-}
-
 /// The arts that `0x51D840` refuses while an effect of theirs holds on their maker (`0x582B00`):
 /// 1005, 1015 and 1016 (`0x51DA48`, `0x51D9F5`), 1031, 1042, 1044 to 1048, 1082 and 1089 (the
 /// byte table `0x51E0A0`), and 1018 and 1019 while either's does (`0x51DA8F`); for a spell (an
@@ -911,7 +585,7 @@ pub fn style(art: u16) -> Option<Style> {
     if art == 1020 {
         return Some(Style::Whirl);
     }
-    if art == 1017 || art == 1003 || art == 1032 {
+    if JUMPS.contains(&art) {
         return Some(Style::Jump);
     }
     if art == 1014 {
@@ -1106,453 +780,6 @@ pub fn rundum_target(
         .map(|c| c.id)
 }
 
-/// The clip of an art's action (`0x593320` from the executors): a motion slot of the creature's
-/// model, or one of its attack's clips (the action 4, `0x5467A0`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArtClip {
-    Slot(u16),
-    Attack,
-}
-
-/// What a creature's art plays: its clip, and the rate it plays at as a factor of its attack's
-/// clip speed (the attack speed over 100, `0x584FE0`), or, `fixed`, the rate itself (the kicks',
-/// the Dwarf's and the Daemon's), or, `cast` too, a factor of its casts' rate ([`cast_rate`]; the
-/// spells' and the Dwarf's guns'), the slot it falls back to where the model lacks the clip's
-/// (the Dwarf's), and the blend its executor gives the player (`0x593320`), which
-/// [`clip_blend`] makes seconds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ArtAction {
-    /// The clip it plays.
-    pub clip: ArtClip,
-    /// The factor of its clip's rate.
-    pub rate: f32,
-    /// Whether that factor is not of the attack's clip speed.
-    pub fixed: bool,
-    /// Whether that factor is of the casts' rate.
-    pub cast: bool,
-    /// The slot it plays where the model lacks the clip's.
-    pub fallback: Option<u16>,
-    /// The blend its executor gives the clip.
-    pub blend: f32,
-}
-
-/// The Seraphim's `Attacke`'s rate with a weapon of the classes it plays the slot 211 for
-/// (`0x891080`).
-const SERAPHIMS_ATTACKE: f32 = 0.73;
-
-/// What the art of `style` of a creature of type `kind` plays, holding what is of `class`
-/// (`motions::class`, `0x546F80`), on foot (the Gladiator's `0x4FF0B0`, the Seraphim's
-/// `0x5038F0`, the Dark Elf's `0x506770`, the Wood Elf's `0x50AC00`, the Vampiress's
-/// `0x50E6C0`, the Dwarf's `0x514790`, the Daemon's `0x5192E0`; docs/re/arts.md, "The arts'
-/// clips" and "The other classes' clips"), and the generic `Attacke` 1002 and `Hardhit`
-/// 1001 of the type 3's `0x50CD10`: none with a bow or a crossbow (the classes 7 and 12, whose
-/// arts are shots, not here), nor for the Daemon's `Rundum` and the generic `Rundum` 1000. The Vampiress by night (7) plays her claws' column
-/// (**hypothesis**: her night form is the one of the flag `+0x14` bit `0x2000`).
-pub fn action(kind: u32, style: Style, class: u8) -> Option<ArtAction> {
-    // A spell's clip is its slot's whatever the class and the hand, at the rate of the casts'
-    // speed (`0x51E110`).
-    if let Style::Cast(slot) = style {
-        // At the blend 0.2, on foot and from the saddle (`0x521BD2` to `0x521C0F`).
-        return Some(ArtAction {
-            fixed: true,
-            cast: true,
-            blend: RIDER_BLEND,
-            ..slot_of(slot)
-        });
-    }
-    if matches!(class, 7 | 12) {
-        return None;
-    }
-    let slot = slot_of;
-    let kick = |slot| ArtAction {
-        fixed: true,
-        ..slot_of(slot)
-    };
-    // The Dwarf's and the Daemon's play at the rate 1.0, the Dwarf's falling back to `back`.
-    let plain = |slot| ArtAction {
-        fixed: true,
-        ..slot_of(slot)
-    };
-    let dwarfs = |slot, back| ArtAction {
-        fallback: Some(back),
-        ..plain(slot)
-    };
-    let attack = ArtAction {
-        clip: ArtClip::Attack,
-        ..slot_of(0)
-    };
-    // The Wood Elf's `Attacke`, `Hardhit` and `Rundum` at the blend 0.25 (`0x50C232` to
-    // `0x50C4D5`).
-    let elfs = |slot| ArtAction {
-        blend: WOOD_ELFS_BLEND,
-        ..slot_of(slot)
-    };
-    match (kind, style) {
-        (1, Style::Attacke) => Some(match class {
-            2 => slot(212),
-            4 => slot(214),
-            8 => slot(216),
-            _ => ArtAction {
-                rate: SERAPHIMS_ATTACKE,
-                ..slot(211)
-            },
-        }),
-        (1, Style::Rundum) => Some(slot(153)),
-        (1, Style::Hardhit) => Some(attack),
-        (1, Style::Kick) => Some(kick(81)),
-        (2, Style::Kick) => Some(kick(148)),
-        // The other classes' kicks (docs/re/arts.md, "The other classes' clips"): the
-        // Dark Elf's 1068 its 144, the Wood Elf's 1064 and the generic 1009 147 with a weapon of
-        // the classes 2 and 3, else 146, the Vampiress's 1076 and 1041 151.
-        (4, Style::Kick) => Some(kick(144)),
-        (3 | 5, Style::Kick) => Some(kick(if matches!(class, 2 | 3) { 147 } else { 146 })),
-        (6 | 7, Style::Kick) => Some(kick(151)),
-        (2, Style::Attacke) => Some(slot(match class {
-            0 => 210,
-            2 => 212,
-            3 => 213,
-            8 => 216,
-            _ => 211,
-        })),
-        (2, Style::Rundum) => Some(slot(match class {
-            2 => 221,
-            3 => 222,
-            _ => 220,
-        })),
-        (2, Style::Hardhit) => Some(slot(match class {
-            0 => 201,
-            2 => 203,
-            3 => 204,
-            8 => 207,
-            _ => 202,
-        })),
-        // The hurled weapon 1013 the slot 147 at the blend 0.5 and the rate 1.0 (`0x50325C`),
-        // which need an item in a hand (`0x5031C6`; **hypothesis**: the class 0 holds none).
-        (2, Style::Throw) if class != 0 => Some(plain(147)),
-        // The backbreaker: the slot 202 at the rate 1.0, whatever he holds (`0x50317E` to
-        // `0x50318D`; seen with a one-handed weapon).
-        (2, Style::Backbreaker) => Some(plain(202)),
-        (4, Style::Attacke) => Some(slot(match class {
-            0 => 210,
-            2 => 212,
-            8 => 216,
-            _ => 211,
-        })),
-        (4, Style::Hardhit) => Some(match class {
-            0 => slot(145),
-            1 => slot(202),
-            2 => slot(203),
-            4 => slot(205),
-            8 => slot(207),
-            _ => attack,
-        }),
-        (4, Style::Rundum) => Some(slot(match class {
-            0 => 219,
-            2 => 221,
-            4 => 223,
-            8 => 225,
-            _ => 220,
-        })),
-        (5, Style::Attacke) => Some(elfs(match class {
-            0 => 210,
-            4 => 214,
-            5 => 215,
-            _ => 211,
-        })),
-        (5, Style::Hardhit) => Some(elfs(match class {
-            0 => 201,
-            4 => 205,
-            5 => 206,
-            _ => 202,
-        })),
-        (5, Style::Rundum) => Some(elfs(match class {
-            0 => 219,
-            4 => 223,
-            5 => 224,
-            _ => 220,
-        })),
-        // The generic executor's `Attacke` 1002 at the rate 1.0, its `Hardhit` 1001 the action
-        // 4's clip at the rate 1.0 (`0x50CD10`).
-        (3, Style::Attacke) => Some(ArtAction {
-            blend: GENERIC_ATTACKE_BLEND,
-            ..plain(match class {
-                0 => 210,
-                4 => 214,
-                5 => 215,
-                _ => 211,
-            })
-        }),
-        (3, Style::Hardhit) => Some(ArtAction {
-            fixed: true,
-            ..attack
-        }),
-        (7, Style::Attacke) => Some(slot(210)),
-        (7, Style::Hardhit) => Some(slot(201)),
-        (7, Style::Rundum) => Some(slot(219)),
-        (6, Style::Attacke) => Some(slot(match class {
-            2 => 212,
-            8 => 216,
-            _ => 211,
-        })),
-        (6, Style::Hardhit) => Some(attack),
-        // The boons, on foot, at the blend 0.5 and the rate 1.0: the Dark Elf's the slot 180
-        // (`0x506770` at `0x50A09F`; mounted, 194 at 0.2, `saddle_clip`'s), the Dwarf's 1089 the
-        // slot 154 (`0x514790`).
-        (4, Style::Boon) => Some(plain(180)),
-        // The Gladiator's 1012 the slot 146 at the blend 0.5 and the rate 1.0 (`0x4FF0B0` at
-        // `0x502C10`).
-        (2, Style::Smite) => Some(plain(146)),
-        // The Seraphim's 1020 the slot 149 at the blend 0.5 and the rate 1.0 (`0x5038F0` at
-        // `0x50619A`).
-        (1, Style::Whirl) => Some(plain(149)),
-        // The Seraphim's 1017 the slot 147 at the blend 0.15 (`0x5038F0` at `0x505C99`), its
-        // rate by its distance ([`jump_rate`]).
-        (1, Style::Jump) => Some(ArtAction {
-            blend: JUMP_BLEND,
-            ..plain(147)
-        }),
-        // The Gladiator's 1003 the slot 144 at the blend 0.15 (`0x4FF0B0` at `0x502619`), at the
-        // same rate.
-        (2, Style::Jump) => Some(ArtAction {
-            blend: JUMP_BLEND,
-            ..plain(144)
-        }),
-        // The Vampiress's claw jump by night: the slot 153 at the blend 0.5 (`0x5137FD`; seen at
-        // the rate 3).
-        (7, Style::Jump) => Some(plain(153)),
-        // Her blood bite by night: the slot 144 at the rate 1.0 (seen).
-        (7, Style::Bite) => Some(plain(144)),
-        // Her domination: the slot 149 at the rate 1.0 (seen by day; by night a **hypothesis**).
-        (6 | 7, Style::Dominate) => Some(plain(149)),
-        // Her call of the wolf: the slot 147 at the blend 0.5 and the rate 1.0, by day and by
-        // night alike (`0x513C6D`; **hypothesis**: the night's model has its own 147).
-        (6 | 7, Style::Summon) => Some(plain(147)),
-        // Her awakening by night: the slot 150 at the blend 0.5 and the rate 1.0 (`0x513868`).
-        (7, Style::Raise) => Some(plain(150)),
-        // Her master's bite by night: the slot 154 at the rate 1.0 (seen).
-        (7, Style::MasterBite) => Some(plain(154)),
-        // Her bats by night: the slot 145 at the blend 0.5 and the rate 1.0 (seen, 1036).
-        (7, Style::Bats) => Some(plain(145)),
-        // Her death's kiss by night: the slot 148 at the rate 1.0 (seen).
-        (7, Style::Kiss) => Some(plain(148)),
-        // The Gladiator's 1014 the slot 149 at the blend 0.5 and the rate 1.0 (`0x4FF0B0` at
-        // `0x502C2F`; 169 mounted).
-        (2, Style::Roar) => Some(plain(149)),
-        // The Dark Elf's 1042 the slot 148 at the blend 0.5 and the rate 1.0 (`0x506770` at
-        // `0x509DEE`).
-        (4, Style::Viper) => Some(plain(148)),
-        // The Dark Elf's 1043 the slot 182 at the blend 0.5 (`0x506770` at `0x50A04D`), its rate
-        // by its reach ([`panther_rate`]).
-        (4, Style::Panther) => Some(plain(182)),
-        // The changeling in either form: the slot 144 at the blend 0.25 and the rate 0.7
-        // (`0x513D10`, `0x513DB0`; seen).
-        (6 | 7, Style::Changeling) => Some(ArtAction {
-            rate: CHANGELING_RATE,
-            blend: CHANGELING_BLEND,
-            ..plain(144)
-        }),
-        // The dash: the slot 144 at the rate 5 (seen by day).
-        (6 | 7, Style::Dash) => Some(ArtAction {
-            rate: DASH_RATE,
-            ..plain(144)
-        }),
-        // The Dark Elf's 1045 the slot 146 at the blend 0.5 and the rate 1.0 (`0x506770` at
-        // `0x509E28`; 194 at the blend 0.2 mounted).
-        (4, Style::Ward) => Some(plain(146)),
-        // His spellproof 1046 the slot 147 at the blend 0.5 and the rate 1.0 (`0x509E62`).
-        (4, Style::WardSpells) => Some(plain(147)),
-        // His traps the first of the slots 109, 84 and 79 that his model has, at the blend 0.5 and
-        // the rate 1.0 (`0x50A0FC`); 79 is never asked, the Dark Elf's model holding 109.
-        (4, Style::Trap) => Some(ArtAction {
-            fallback: Some(84),
-            ..plain(109)
-        }),
-        // The Seraphim's 1054 the slot 148 at the blend 0.5 and the rate 1.6 (`0x5038F0` at
-        // `0x505D44`).
-        (1, Style::Blades) => Some(ArtAction {
-            rate: 1.6,
-            ..plain(148)
-        }),
-        (8, Style::Boon) => Some(plain(154)),
-        // His guns the slots 147 (1085), 145 (1086) and 146 (1087) at the blend 0.5 and the
-        // casts' rate (`0x518CF6`, `0x518C65`, `0x518D87`).
-        (8, Style::Flamer) => Some(ArtAction {
-            cast: true,
-            ..plain(147)
-        }),
-        (8, Style::Mortar) => Some(ArtAction {
-            cast: true,
-            ..plain(145)
-        }),
-        (8, Style::Cannon) => Some(ArtAction {
-            cast: true,
-            ..plain(146)
-        }),
-        // His 1084 the slot 144 at the blend 0.5 and the rate 1.0 (`0x518BF5`), which the order
-        // refuses unless what his right hand holds is of the class 2 or 3 (`0x51D840`).
-        (8, Style::Sweep) if matches!(class, 2 | 3) => Some(plain(144)),
-        // His 1083 the slot 201 so (`0x518E07`), refused so too.
-        (8, Style::Hurl) if matches!(class, 2 | 3) => Some(plain(201)),
-        // His 1082 the slot 157 at the rate 1.0 (`0x514790` at `0x518600`).
-        (8, Style::Frenzy) => Some(plain(157)),
-        // The Daemon's 1094 the slot 150 at the blend 0.5 and the rate 1.0 (`0x5192E0` at
-        // `0x51BC63`), and her charge 1091 the slot 148 so (seen), where the game finds no running
-        // clip of her: the charge plays her running clip (`0x5467A0(2)` at `0x51B68A`), her form's
-        // 148 or 149 while it holds (`making`).
-        (9, Style::Boon) => Some(plain(150)),
-        (9, Style::Charge) => Some(plain(148)),
-        // Her 1101 the slot 155 and her 1103 the slot 144 so (`0x51B46E`).
-        (9, Style::Ring) => Some(plain(155)),
-        (9, Style::Fan) => Some(plain(144)),
-        // Her 1102 the slot 157 so; its flags forbid the saddle.
-        (9, Style::Breath) => Some(plain(157)),
-        // The Daemon's forms the slot 160 at the blend 0.2 and the rate 1.0 on herself
-        // (`0x5192E0` at `0x51BEF5`; from the saddle 197, `saddle_clip`'s).
-        (9, Style::Form) => Some(ArtAction {
-            blend: RIDER_BLEND,
-            ..plain(160)
-        }),
-        // The Gladiator's 1015 the slot 151 (`0x4FF0B0` at `0x502C5A`; 169 mounted), and his
-        // 1016 the slot 150 (at `0x502C85`).
-        (2, Style::Boon) => Some(plain(151)),
-        (2, Style::Glance) => Some(plain(150)),
-        // The Seraphim's 1018 the slot 149 at the blend 0.5 and the rate 1.0 (`0x5038F0` at
-        // `0x506017`), and her 1019 the slot 152 so (at `0x506137`); the ice druid's both 154
-        // (`casts::ice_druids_slot`).
-        (1, Style::Boon) => Some(plain(149)),
-        (1, Style::Bolts) => Some(plain(152)),
-        (6, Style::Rundum) => Some(slot(if class == 8 { 225 } else { 221 })),
-        (8, Style::Attacke) => Some(dwarfs(
-            match class {
-                0 => 210,
-                2 => 212,
-                3 => 213,
-                8 => 216,
-                13 | 14 => 248,
-                _ => 211,
-            },
-            211,
-        )),
-        (8, Style::Hardhit) => Some(dwarfs(
-            match class {
-                0 => 201,
-                2 => 203,
-                3 => 204,
-                8 => 207,
-                13 => 247,
-                14 => 148,
-                _ => 202,
-            },
-            202,
-        )),
-        (8, Style::Rundum) => Some(dwarfs(
-            match class {
-                0 => 219,
-                2 => 221,
-                3 => 222,
-                PISTOL | MUSKET => 248,
-                _ => 220,
-            },
-            220,
-        )),
-        (9, Style::Attacke) => Some(plain(match class {
-            0 => 210,
-            2 => 212,
-            3 => 213,
-            8 => 216,
-            _ => 211,
-        })),
-        _ => None,
-    }
-}
-
-/// The hit points of an art's clip, the fractions of it at which its strikes are due: its
-/// motion's floats from `MotionDesc +0xA0` (`floats_62[1..]` of `tables/motions.ron`), the
-/// `n`-th read for the `n`-th strike (`0x4135D0` at `8 + n`), up to the first that is not above
-/// 0, which ends an `Attacke`.
-pub fn hit_points(floats: &[f32]) -> Vec<f32> {
-    floats
-        .iter()
-        .copied()
-        .take_while(|&point| point > 0.0)
-        .collect()
-}
-
-/// The point of a `Hardhit`'s one strike: its clip's first hit point, half the clip where that is
-/// not within (0, 1] (`0x4FF0B0`, `0x5038F0`).
-pub fn hardhit_point(points: &[f32]) -> f32 {
-    points
-        .first()
-        .copied()
-        .filter(|&point| point > 0.0 && point <= 1.0)
-        .unwrap_or(0.5)
-}
-
-/// The clip of the slot `slot` at its attack's rate.
-fn slot_of(slot: u16) -> ArtAction {
-    ArtAction {
-        clip: ArtClip::Slot(slot),
-        rate: 1.0,
-        fixed: false,
-        cast: false,
-        fallback: None,
-        blend: CLIP_BLEND,
-    }
-}
-
-/// The blend that most executors give an art's clip (`0x593320`'s 0.5), and the standing clip
-/// that some play at its end ([`attacke_end_blend`], the Daemon's charge as it lands at
-/// `0x519E6E`); her rage's form's 0.5 at `0x519B89` is the game's `making::FORM_BLEND`.
-pub const CLIP_BLEND: f32 = 0.5;
-/// The blend of the jumps' clips, the Seraphim's 1017 and the Gladiator's 1003, and the 0.15 of
-/// the standing clip that [`attacke_end_blend`] and [`act_cut`] give.
-const JUMP_BLEND: f32 = 0.15;
-/// The blend of the Wood Elf's `Attacke`, `Hardhit` and `Rundum`.
-const WOOD_ELFS_BLEND: f32 = 0.25;
-/// The blend of the generic `Attacke` 1002 (`0x50CD10`).
-const GENERIC_ATTACKE_BLEND: f32 = 0.25;
-/// The blend of the Vampiress's changeling 1022 and 1023.
-const CHANGELING_BLEND: f32 = 0.25;
-/// The blend of a rider's clip of an art (194, 197, 199), of a spell's cast and of the Daemon's
-/// forms' 160.
-pub const RIDER_BLEND: f32 = 0.2;
-/// The Gladiator's rider's clip of 1014 to 1016, which takes the blend 0.5 (`0x502C35`,
-/// `0x502C60`, `0x502C8B`).
-const GLADIATORS_SADDLE: u16 = 169;
-
-/// The blend that an executor gives the rider's clip `slot` that an art plays from the saddle
-/// ([`saddle_clip`], a `Hardhit`'s 194): the Gladiator's 169 at 0.5, the others at 0.2
-/// (docs/re/arts.md, "The blends of the arts' clips").
-pub fn saddle_blend(slot: u16) -> f32 {
-    if slot == GLADIATORS_SADDLE {
-        CLIP_BLEND
-    } else {
-        RIDER_BLEND
-    }
-}
-
-/// The blend of the standing clip that the art `art` plays over its own at its act, ending at
-/// the next tick ([`stance_at_act`]), if it does: the Dwarf's `Hardhit` 1079 at its strike
-/// (`0x515500`, `0x515507`) and his 1083 at its throw (`0x5183B4`, `0x5183C8`), at 0.15; every
-/// other plays its clip on (docs/re/arts.md, "Which arts end at their act").
-pub fn act_cut(art: u16) -> Option<f32> {
-    matches!(art, DWARF_HARDHIT | HURL).then_some(JUMP_BLEND)
-}
-
-/// The ticks counted toward the art's end ([`ends_after_stance`]) that the art `art` takes at its
-/// act where it ends before its stance (docs/re/arts.md, "Which arts end at their act"): 1, so
-/// that it ends at the next tick, for the sub-state 2 set at the act, the Dwarf's `Hardhit` 1079,
-/// 1083 and 1084 (`0x515507`, `0x5183C8`, `0x517BE4`); 0, so that it ends two ticks after, for a
-/// clip played at the act that empties the queued stance, the Daemon's 1094 at its point
-/// (`0x519B6B`–`0x519BBE`); none for every other, which plays on to its stance.
-pub fn stance_at_act(art: u16) -> Option<u8> {
-    match art {
-        DWARF_HARDHIT | HURL | SWEEP => Some(1),
-        FORM => Some(0),
-        _ => None,
-    }
-}
-
 /// What a boon art gives its maker ([`Style::Boon`]): the part of its clip at which it gives
 /// it, and each effect with its seconds; and as it starts, the keys whose effects it takes off
 /// (`0x5888F0`) and the effects it gives then.
@@ -1567,6 +794,11 @@ pub struct Boon {
     /// Whether it ends as it gives them, the rest of its clip cut (the Daemon's 1094).
     pub ends: bool,
 }
+
+/// What is left of the Seraphim's 1018's and 1019's clips, as a part of them, below which their
+/// effects come (`0x5038F0`; docs/re/arts.md, "The Seraphim's").
+const BFG_LEFT: f32 = 0.5;
+const RAILGUN_LEFT: f32 = 0.35;
 
 /// The boon of the art `record` at its level in play `level` (docs/re/arts.md, "The special
 /// weapon arts"), each effect keyed by the art, the values `L·[+0x54] + [+0x50]` (`a`) and
@@ -1607,17 +839,23 @@ pub fn boon(record: &WeaponArt, level: u32, flight: f32) -> Option<Boon> {
     };
     if record.id == 1094 {
         let art = u32::from(record.id);
-        let seconds = a.min(180.0) * flight;
+        let seconds = a.min(FORM_SECONDS_MOST) * flight;
         let quickens = narrow(whole(record.value_60) * 0.01);
         return Some(Boon {
             point: 0.7,
             effects: vec![
-                (keyed(50, 0.0, art), seconds),
-                (keyed(2, b, DAEMON_FORM), seconds),
-                (keyed(52, quickens, DAEMON_FORM), seconds),
+                (keyed(FORMED, 0.0, art), seconds),
+                (
+                    keyed(crate::fight::effects::DEFENCE, b, DAEMON_FORM),
+                    seconds,
+                ),
+                (
+                    keyed(crate::fight::effects::QUICKENS, quickens, DAEMON_FORM),
+                    seconds,
+                ),
             ],
             clears: vec![1094, 1097, 1098, 1099, 1100, DAEMON_FORM],
-            starts: vec![(keyed(50, 0.0, art), 10.0)],
+            starts: vec![(keyed(FORMED, 0.0, art), 10.0)],
             replaces: Vec::new(),
             // Its second run plays her standing slot, her form's, over the clip 150 before its
             // end (`0x593320`; seen).
@@ -1627,8 +865,8 @@ pub fn boon(record: &WeaponArt, level: u32, flight: f32) -> Option<Boon> {
     // The Seraphim's 1018 and 1019 their effects of the whole value `L`, their clips playing on
     // to their ends, which lift her and raise the staff (`0x5038F0`, `0x503B52`).
     if let Some((id, point)) = match record.id {
-        1018 => Some((BFG, 0.5)),
-        1019 => Some((RAILGUN, 0.65)),
+        1018 => Some((BFG, 1.0 - BFG_LEFT)),
+        1019 => Some((RAILGUN, 1.0 - RAILGUN_LEFT)),
         _ => None,
     } {
         let given = Effect {
@@ -1685,98 +923,61 @@ pub fn boon(record: &WeaponArt, level: u32, flight: f32) -> Option<Boon> {
     })
 }
 
-/// The effect of the Dwarf's 1082 (`0x2F`): while it holds, his attack speed is his stats' and
-/// his frenzy's (the creature's float `+0x584`; [`quickened`], `0x584FE0`), which his strikes
-/// raise toward its whole value ([`frenzy_rises`]) and which falls by its value a second
-/// ([`frenzy_falls`]).
-pub const FRENZY: u32 = 47;
+/// The Daemon's battle form art whose key (`0x449`) applies `Kampfdaemonbremse` to her attack
+/// speed (`0x584FE0`; docs/re/arts.md, "The effects").
+pub const BATTLE_FORM: u16 = 1097;
 
-/// The Dwarf's berserk's per cent of the art `record` at the level `level`, his effect
-/// [`FRENZY`]'s list word: `[+0x68]·L + [+0x64]` (27 + 3·L on file; `0x51604A`), which the
-/// strike's resolution adds to his wounds' per cent (`0x56E165`) and the art's tooltip tells.
-pub fn berserk(record: &WeaponArt, level: u32) -> u16 {
-    let word = i64::from(record.value_68[0]) * i64::from(level) + i64::from(record.value_60[1]);
-    u16::try_from(word.max(0)).unwrap_or(u16::MAX)
+/// The attack speed brake for a creature of type `kind`, holding an effect keyed by [`BATTLE_FORM`]
+/// (`0x449`), with the balance's `Kampfdaemonbremse` `factor` (`0x584FE0`): `Some(factor)` for the
+/// Daemon (type 9) while the effect holds, `None` otherwise.
+pub fn daemon_brake(kind: u32, holds_form: bool, factor: f32) -> Option<f32> {
+    (kind == 9 && holds_form).then_some(factor)
 }
 
-/// The Dwarf's frenzy `frenzy` after a strike of his lands, his effect [`FRENZY`] of the whole
-/// value `whole` holding (`0x56B130` at `0x56DC09`): a third of the way to the whole value, held
-/// at it.
-pub fn frenzy_rises(frenzy: f32, whole: i32) -> f32 {
-    let whole = narrow(f64::from(whole));
-    if frenzy < whole {
-        frenzy + (whole - frenzy) * 0.333_333_34
-    } else {
-        whole
-    }
+/// The attack speed of a creature whose stats give `speed`, its frenzy `frenzy`, and whose Daemon
+/// battle-form brake is `brake` (`Kampfdaemonbremse`, `Balance.bin +0x1270`, applied only for the
+/// Daemon while an effect keyed by `0x449` holds, [`daemon_brake`]) (`0x584FE0`): their sum
+/// truncated, times `brake` where given, then at most [`crate::fight::SPEED_MOST`].
+pub fn quickened(speed: f32, frenzy: f32, brake: Option<f32>) -> f32 {
+    let base = (speed + frenzy).trunc();
+    let scaled = match brake {
+        Some(factor) => base * factor,
+        None => base,
+    };
+    scaled.min(crate::fight::SPEED_MOST)
 }
 
-/// The Dwarf's frenzy `frenzy` after a frame of `dt` seconds, his effect [`FRENZY`] of the value
-/// `value` holding (`0x537E57`): less the value a second, a fifth of it while he fights a foe
-/// (his query `0x11`, seen: 1 a second while he struck a goblin, 5 once it was dead), and 0 once
-/// it comes to about 0 (`0x890C9C`).
-pub fn frenzy_falls(frenzy: f32, value: f32, dt: f32, fighting: bool) -> f32 {
-    let value = if fighting { value * 0.2 } else { value };
-    let frenzy = frenzy - value * dt;
-    if frenzy <= 1.192_092_9e-7 {
-        0.0
-    } else {
-        frenzy
-    }
-}
-
-/// The Vampiress's bloodlust `lust` (the creature's float `+0x584`, as the Dwarf's frenzy) after
-/// a strike of hers lands in her night form (`+0x14` bit `0x2000`; `0x56B130` at `0x56DB08`):
-/// `(lust + 10) · 1.1` while it is at most 90, else as it is.
-pub fn bloodlust_rises(lust: f32) -> f32 {
-    if lust <= 90.0 {
-        narrow((f64::from(lust) + 10.0) * f64::from(1.1_f32))
-    } else {
-        lust
-    }
-}
-
-/// The health that a strike of the Vampiress in her night form takes, `damage` before her
-/// bloodlust `lust` (risen by the strike, [`bloodlust_rises`]) adds to it (`0x56DB80`): with a
-/// bloodlust above 0 and below 150, `⌊lust · damage⌋ / 65` more, the division truncated.
-pub fn bloodlust_damage(damage: u32, lust: f32) -> u32 {
-    if lust > 0.0 && lust < 150.0 {
-        let more = (f64::from(lust) * f64::from(damage)).trunc();
-        damage.saturating_add(u32::try_from(whole_units(more) / 65).unwrap_or(0))
-    } else {
-        damage
-    }
-}
-
-/// How fast the Vampiress's bloodlust falls, a second (`0x537DEC`: 5, or 1 while she fights a
-/// foe, as [`frenzy_falls`] of this value).
-pub const BLOODLUST_FALLS: f32 = 5.0;
-
-/// The attack speed of a creature whose stats give `speed`, its frenzy `frenzy` (`0x584FE0`): their
-/// sum truncated, at most 220.
-pub fn quickened(speed: f32, frenzy: f32) -> f32 {
-    // Not followed (#5413): the Daemon's attack speed times Kampfdaemonbremse (`Balance.bin`
-    // `+0x1270`) while an effect keyed by `0x449` holds.
-    (speed + frenzy).trunc().min(220.0)
-}
+/// What is left of a kick's clip, as a part of it, below which it strikes (docs/re/arts.md, "The
+/// kicks"): the Gladiator's (`0x4FF0B0` at `0x5019D6`) and his with a weapon of class 2 or 3, the
+/// Seraphim's (`0x5038F0` at `0x50408E`), the Dark Elf's 1068 (`0x506770` at `0x507A6A`) and the
+/// Vampiress's 1076 and 1041 (`0x50E6C0` at `0x5125AE`).
+const GLADIATOR_KICK_LEFT: f32 = 0.4;
+const GLADIATOR_HEAVY_KICK_LEFT: f32 = 0.45;
+const SERAPHIM_KICK_LEFT: f32 = 0.6;
+const DARK_ELF_KICK_LEFT: f32 = 0.65;
+const VAMPIRESS_KICK_LEFT: f32 = 0.45;
 
 /// The share of its clip played at which a kick strikes, of a creature of type `kind` holding
-/// what is of `class` (docs/re/arts.md, "The kicks"): the Gladiator's (`0x4FF0B0`
-/// at `0x5019D6`) once what is left of the clip is less than 0.4 of it, 0.45 with a weapon of
-/// class 2 or 3; the Seraphim's (`0x5038F0` at `0x50408E`) less than 0.6; the Dark Elf's 1068
-/// (`0x506770` at `0x507A6A`) less than 0.65; the Vampiress's 1076 and 1041 (`0x50E6C0` at
-/// `0x5125AE`) less than 0.45; none for the Wood Elf's 1064 and the generic 1009, whose executors
-/// hold no case for them after their first run, so that they strike nothing.
+/// what is of `class` (docs/re/arts.md, "The kicks"): once what is left of the clip is less than
+/// its class's part ([`GLADIATOR_KICK_LEFT`], [`GLADIATOR_HEAVY_KICK_LEFT`],
+/// [`SERAPHIM_KICK_LEFT`], [`DARK_ELF_KICK_LEFT`], [`VAMPIRESS_KICK_LEFT`]); none for the Wood
+/// Elf's 1064 and the generic 1009, whose executors hold no case for them after their first run,
+/// so that they strike nothing.
 pub fn kick_point(kind: u32, class: u8) -> Option<f32> {
-    match (kind, class) {
-        (1, _) => Some(0.4),
-        (2, 2 | 3) => Some(0.55),
-        (2, _) => Some(0.6),
-        (4, _) => Some(0.35),
-        (6 | 7, _) => Some(0.55),
-        _ => None,
-    }
+    let left = match (kind, class) {
+        (1, _) => SERAPHIM_KICK_LEFT,
+        (2, 2 | 3) => GLADIATOR_HEAVY_KICK_LEFT,
+        (2, _) => GLADIATOR_KICK_LEFT,
+        (4, _) => DARK_ELF_KICK_LEFT,
+        (6 | 7, _) => VAMPIRESS_KICK_LEFT,
+        _ => return None,
+    };
+    Some(1.0 - left)
 }
+
+/// A kick's knockback chance's factors for a boss and for a big type (`0x4FC9D0`).
+const KNOCKBACK_BOSS: f32 = 0.769_230_8;
+const KNOCKBACK_BIG: f32 = 0.833_333_3;
 
 /// The chance in per cent that a kick of the level in play `level` knocks back its target of
 /// type `creature` and level `target` (`0x4FC9D0`): `100 · 5L/M`, 0 for a target of level 0 and
@@ -1794,12 +995,34 @@ pub fn knockback_chance(level: u32, (creature, target): (u32, u32), boss: bool, 
     }
     let mut chance = narrow(f64::from(5 * level) / f64::from(target));
     if boss {
-        chance *= 0.769_230_8;
+        chance *= KNOCKBACK_BOSS;
     }
     if big {
-        chance *= 0.833_333_3;
+        chance *= KNOCKBACK_BIG;
     }
     chance * 100.0
+}
+
+/// The spell of the first table that the weapon art `art` casts (`0x4D1E10`): 1018 (8), 1019
+/// (51), 1044 (47) and the Dark Elf's traps 1049 to 1053 ([`trap_spell`]); none for another.
+pub fn cast_spell(art: u16) -> Option<u16> {
+    match art {
+        1018 => Some(8),
+        1019 => Some(51),
+        1044 => Some(47),
+        1049..=1053 => Some(trap_spell(art)),
+        _ => None,
+    }
+}
+
+/// The ratio `min(1, 5·L/M)` of a kick's reach and knockback (`0x4FF0B0`, `0x5893B0`), 1 for a
+/// target level of 0.
+pub fn kick_ratio(level: u32, target: u32) -> f64 {
+    if target == 0 {
+        1.0
+    } else {
+        (f64::from(5 * level) / f64::from(target)).min(1.0)
+    }
 }
 
 /// How far a kick of `record` at the level in play `level` knocks back its target of level
@@ -1807,11 +1030,7 @@ pub fn knockback_chance(level: u32, (creature, target): (u32, u32), boss: bool, 
 /// target slides away from the kicker at [`KNOCKBACK_SPEED`] until it has gone that far
 /// (`0x594D12`).
 pub fn knockback(record: &WeaponArt, level: u32, target: u32) -> Option<u32> {
-    let ratio = if target == 0 {
-        1.0
-    } else {
-        (f64::from(5 * level) / f64::from(target)).min(1.0)
-    };
+    let ratio = kick_ratio(level, target);
     let distance = whole_units(f64::from(record.value_60[0]) * ratio);
     u32::try_from(distance)
         .ok()
@@ -1836,45 +1055,6 @@ fn whole_units(value: f64) -> i64 {
         .trunc()
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64
 }
-
-/// A struck or knocked creature's first hit clip (`HIT_A`), its slot, and how fast it plays: at
-/// three times the rate (`0x593770`, **seen**: over the clip in play).
-pub const HIT_CLIP: u16 = 175;
-pub const HIT_CLIP_RATE: f32 = 3.0;
-
-/// A hit clip's weight at its start (`0x593770`'s blend, Granny's weights at the control's start
-/// and end; docs/re/motions.md, "A clip over the clip in play"): 0.25, and 0.1 for a creature of
-/// the heroes' class struck by a blow (the event 5's handler, `0x535950`–`0x535981`; docs/re/
-/// fight.md, "The struck creature's hit clip"); a knock's is 0.25 whatever the creature.
-pub const HIT_CLIP_WEIGHT: f32 = 0.25;
-pub const HEROES_HIT_CLIP_WEIGHT: f32 = 0.1;
-
-/// The seconds over which a hit clip's weight eases in from its start to 1 (`0x593770`'s 10.0),
-/// so that it rises in a straight line over the clip's short life and never fades out.
-pub const HIT_CLIP_EASE: f32 = 10.0;
-
-/// A hit clip's weight `seconds` after its start, its weight at its start `start`:
-/// `w0 + (1 − w0)·e/10`, 1 at most (`0x10001A30`, the envelope of `0x593770`'s control): 0.25 to
-/// some 0.286 over a goblin's 0.483 s, the control's parameters **seen**.
-pub fn hit_clip_weight(start: f32, seconds: f32) -> f32 {
-    (start + (1.0 - start) * seconds.max(0.0) / HIT_CLIP_EASE).min(1.0)
-}
-/// A creature's dying clip, which one that a thrown creature bowls over plays (`0x44DFE0`'s
-/// blows).
-pub const BOWLED_CLIP: u16 = 173;
-
-/// Whether a knock of the strength `strength` (`+0x24D`) plays its creature's hit clip: above 10,
-/// as `0x4FF0B0`'s kicks and the blast 1091 test it; the roar 1014 and the cannon 1087 play it
-/// with no test, their strengths (`52 + 4·L`, 100) always above 10 (docs/re/arts.md, "The
-/// kicks").
-pub fn knock_plays_hit_clip(strength: f32) -> bool {
-    strength > 10.0
-}
-
-/// How fast a knocked-back creature slides away from its kicker, in units a second, and the most
-/// of a frame's time that one step takes (`0x594D12`: `0x890D5C`, `0x8907E4`).
-pub const KNOCKBACK_SPEED: f32 = 400.0;
-pub const KNOCKBACK_STEP: f32 = 0.3;
 
 /// Whether a strike of an art at the hit point `point` is due, `done` of its clip played: past
 /// the point (the executors wait while what is left of the clip is at least `1 − point` of it).
@@ -1997,10 +1177,11 @@ fn turned(
         .collect()
 }
 
-/// The arts that the order makes where their creature stands, whatever their record's distance,
-/// once a straight way leads to the target (`0x4FD0F0`, `0x4FCC80`): the jumps 1003 and 1017,
-/// and 1032.
-const MADE_WHERE_IT_STANDS: [u16; 3] = [1003, 1017, 1032];
+/// The jumps, the Gladiator's 1003, the Seraphim's 1017 and the Vampiress's 1032, of the style
+/// [`Style::Jump`], which the order makes where their creature stands, whatever their record's
+/// distance, once a straight way leads to the target (`0x4FD0F0`, `0x4FCC80`; [`order_distance`]),
+/// and to which a combo's step gives another creature always (`0x4FE870`, #3433).
+pub const JUMPS: [u16; 3] = [1003, 1017, 1032];
 
 /// The `Rundum` with a bow (1061; docs/re/arts.md, "The Wood Elf's"): every class's own
 /// `Rundum` (1057, 1061, 1065, 1069, 1073, 1078) made with a bow or a crossbow in hand is a shot
@@ -2024,6 +1205,37 @@ pub fn refused_with_bow(executor: u32, art: u16, class: u8) -> bool {
 /// Whether the art `art` is a class's own `Rundum`, which a bow makes [`BOW_RUNDUM`].
 pub fn bow_rundum(art: u16) -> bool {
     matches!(art, 1057 | 1061 | 1065 | 1069 | 1073 | 1078)
+}
+
+/// The leaps and the Wood Elf's special arrows, whose launch test Ctrl held skips whatever the
+/// hand holds (`0x4FD21E`–`0x4FD22B`, `0x4FD320`–`0x4FD348`).
+const CTRL_SKIPS: [u16; 7] = [1003, 1004, 1006, 1007, 1008, 1017, 1032];
+
+/// The bow arts of the heroes' types, whose launch test Ctrl held skips with a bow or a crossbow
+/// in the right hand (the table `0x4FE840`, `0x4FD23E`–`0x4FD317`): the Seraphim's (1), the
+/// Gladiator's (2), the Dark Elf's (4), the Wood Elf's (5), the Vampiress's (6), the Dwarf's (8)
+/// and the Daemon's (9); the types 3 and 7 none.
+const CTRL_BOW_ARTS: [(u32, RangeInclusive<u16>); 7] = [
+    (1, 1069..=1071),
+    (2, 1057..=1059),
+    (4, 1065..=1067),
+    (5, 1061..=1063),
+    (6, 1073..=1075),
+    (8, 1078..=1080),
+    (9, 1092..=1092),
+];
+
+/// Whether Ctrl held as the order of `art` runs skips its launch test, the hero of the type
+/// `kind` with what is of the class `class` in its right hand (`0x546F80(0)`), so that the art
+/// is made at the point clicked (`0x4FD462`; docs/re/arts.md, "An art in a strike"): the leaps
+/// and the special arrows whatever it holds ([`CTRL_SKIPS`]), its type's bow arts with a bow or
+/// a crossbow, the classes 7 and 12 ([`CTRL_BOW_ARTS`]).
+pub fn launch_skipped(art: u16, kind: u32, class: u8) -> bool {
+    CTRL_SKIPS.contains(&art)
+        || (matches!(class, 7 | 12)
+            && CTRL_BOW_ARTS
+                .iter()
+                .any(|(of, arts)| *of == kind && arts.contains(&art)))
 }
 
 /// How many arrows the `Rundum` or the `Attacke` with a bow at the level in play `level` looses
@@ -2059,13 +1271,9 @@ pub fn bow_attacke(art: u16) -> bool {
 }
 
 /// The distance the order makes the art `art` of the record's distance `distance` from
-/// ([`made_from`]): 0 for [`MADE_WHERE_IT_STANDS`], else the record's.
+/// ([`made_from`]): 0 for the [`JUMPS`], else the record's.
 pub fn order_distance(art: u16, distance: i32) -> i32 {
-    if MADE_WHERE_IT_STANDS.contains(&art) {
-        0
-    } else {
-        distance
-    }
+    if JUMPS.contains(&art) { 0 } else { distance }
 }
 
 /// Whether an art's first run wants a straight way to its target before it turns its maker: one
@@ -2099,995 +1307,15 @@ pub fn holds_bit(art: u16, acts: usize) -> bool {
     }
 }
 
-/// How long an art's clip blends in, in seconds, `blend` the blend its executor gives the
-/// player and `rate` the rate it plays at, neither the game's speed nor its motion's own factor
-/// in it (neither divides the blend):
-/// the blend over the rate, at most 0.2 s, on the clock of the clips (`0x593320`; docs/re/motions.md,
-/// "The player"); 0.0375 s for the Gladiator's 1003 at 0.15 and the rate 4.
-pub fn clip_blend(blend: f32, rate: f32) -> f32 {
-    (blend / rate.max(f32::EPSILON)).min(LONGEST_BLEND)
-}
-
-/// The longest blend of a clip that the player starts (`0x593320`, the float at `0x8907D8`).
-const LONGEST_BLEND: f32 = 0.2;
-
-/// How long the stance queued after the clip of an art of the style `style` of a hero of the
-/// kind `kind` blends in, in seconds, at the maker's attack speed `speed` (in hundredths,
-/// quickened): the slot's 0.1 over the speed's rate, 0.065 for the Seraphim's 154 and 0.071 for
-/// the Gladiator's 140 (`0x5467A0(0)`, `0x5491F0`; docs/re/arts.md, "The art's end and the
-/// stance after it"); none after the Seraphim's and the Gladiator's jumps, whose stance comes
-/// whole at the clip's end (`0x505CCD`, `0x50263B`; docs/re/arts.md, "The art's later clips").
-pub fn stance_blend(kind: u32, style: Style, speed: f32) -> f32 {
-    if matches!(kind, 1 | 2) && style == Style::Jump {
-        0.0
-    } else {
-        STANCE_BLEND * 100.0 / speed.max(1.0)
-    }
-}
-
-/// The queued stance's own blend, before the attack speed's rate.
-const STANCE_BLEND: f32 = 0.1;
-
-/// Whether the stance queued after an art's clip starts, `left` the seconds of the clip still to
-/// play and `blend` the stance's ([`stance_blend`]): once at most its blend is left, so that the
-/// stance stands whole as the clip ends (the animation step's `0x5948FA`).
-pub fn stance_starts(left: f32, blend: f32) -> bool {
-    left <= blend
-}
-
-/// Whether an art ends at this tick of the world, `ticks` the ticks since its queued stance started
-/// (none before): at the second, the first finding the stance gone and setting the sub-state 2, the
-/// second ending the action, for every class's art (the Seraphim's `0x503B20`–`0x503B52` and
-/// `0x503AA4`–`0x503B04`, the Gladiator's `0x4FF2A0`–`0x4FF82E` and `0x4FF257`–`0x4FF281`, the
-/// Vampiress's `0x50E891`–`0x50E8CD`; docs/re/arts.md, "Her arts' ends").
-pub fn ends_after_stance(ticks: Option<u8>) -> bool {
-    ticks.is_some_and(|ticks| ticks >= 2)
-}
-
-/// Whether a left click on a hostile creature, given while an art plays, is taken at this tick of
-/// the world, `ticks` the ticks since the art's last act (none before it): at the second, the
-/// executor's run at the first having set `+0x2B8` bit 8 (docs/re/arts.md, "The click after the
-/// act").
-pub fn click_taken(ticks: Option<u8>) -> bool {
-    ticks.is_some_and(|ticks| ticks >= 2)
-}
-
-/// What is left of its clip, as a part of it, below which a [`Style::Jump`] of a hero of the
-/// kind `kind` flies to its target, and below which it lands: the Seraphim's 0.75 and 0.4
-/// (`0x5038F0` at `0x504570`), the Gladiator's 0.8 and 0.6 (`0x4FF0B0` at `0x50057C`), the
-/// Vampiress's by night 0.8 and 0.35 (`0x50E6C0`; seen: her flight 0.2 of her clip in).
-pub fn jump_points(kind: u32) -> [f32; 2] {
-    match kind {
-        2 => [0.8, 0.6],
-        7 => [0.8, 0.35],
-        _ => [0.75, 0.4],
-    }
-}
-
-/// What is left of its clip, as a part of it, below which the death's kiss's skull leaves her
-/// (seen: its curse on a goblin two cells off 1.84 s into the 3.17 s of the slot 148), and how
-/// long the curse holds (seen: 5 s at the levels 1 and 9).
-pub const KISSES: f32 = 0.6;
-pub const CURSE_SECONDS: f32 = 5.0;
-/// The kiss's skull 905 (`FX_FLYINGSKULL`, `0x7A6370`, `0x5A6680`): its speed, how fast it turns
-/// toward its aim in radians a second, how near it touches a creature with the creature's size,
-/// how far it looks for a creature to home on (a squared 100,000) and for its next one (a squared
-/// 1,000,000).
-pub const SKULL_SPEED: f32 = 150.0;
-pub const SKULL_TURNS: f32 = 3.0;
-pub const SKULL_REACH: f32 = 20.0;
-pub const SKULL_LOOKS: f32 = 316.2;
-pub const SKULL_NEXT: f32 = 1_000.0;
-/// The effect of the kiss's bleeding (`0x560340`).
-pub const BLEEDS: u32 = 23;
-
-/// How long the kiss of `record` at the level in play `level` keeps its skull flying
-/// (`0x7A6370`): `[+0x58] + [+0x5C]·L` seconds, 8 + 0.5·L.
-pub fn skull_life(record: &WeaponArt, level: u32) -> f32 {
-    let [base, step] = record.value_58.map(f64::from);
-    narrow(f64::from(level).mul_add(step, base))
-}
-
-/// The value of the effect 23 that the kiss of `record` at the level in play `level` gives
-/// (`0x5ABD80` at `0x5AF091`): ten times its factor, `10·(1 + 0.1·L)`, 10 + L (seen: 11 at the
-/// level 1, 19 at 9).
-pub fn bleed_value(record: &WeaponArt, level: u32) -> f32 {
-    let [base, step] = record.factor.map(f64::from);
-    narrow(10.0 * f64::from(level).mul_add(step, base))
-}
-
-/// The Vampiress's death's kiss, whose bleeding alone strikes as a plain strike.
-pub const KISS: u32 = 1033;
-
-/// Whether a bleeding keyed by the art `art` strikes as an effect's tick, of the second word 17,
-/// which meets no resistance and leeches nothing: every one but the kiss's [`KISS`]
-/// (`0x560528`–`0x560538`; docs/re/fight.md, "The rare effects").
-pub fn bleed_ticks(art: u32) -> bool {
-    art != KISS
-}
-
-/// A step of `dt` seconds of the bleeding of the value `value` whose gathered whole is `whole`
-/// (`0x560340`): `whole` grows by `⌊100·v·dt⌋`, and once it is 100 or more and above `99·v` it
-/// strikes for `⌊whole/100⌋` physical and keeps the rest of 100; the new whole and the strike.
-pub fn bleed(whole: i32, value: f32, dt: f32) -> (i32, Option<u32>) {
-    let grown = f64::from(whole) + (100.0 * f64::from(value) * f64::from(dt)).trunc();
-    let whole = i32::try_from(whole_units(grown)).unwrap_or(i32::MAX);
-    if whole >= 100 && f64::from(whole) > 99.0 * f64::from(value) {
-        (whole % 100, u32::try_from(whole / 100).ok())
-    } else {
-        (whole, None)
-    }
-}
-
-/// The value of the effects 1 and 2 that the death's kiss of `record` at the level in play
-/// `level` gives its target (`0x50E6C0`): `−1/(L·[+0x54] + [+0x50])`, `−1/(1 + 0.1·L)` (seen:
-/// −0.909 at level 1 and −0.526 at level 9), its attack and defence multiplied by
-/// `1 − 1/(1 + 0.1·L)`.
-pub fn curse(record: &WeaponArt, level: u32) -> f32 {
-    let [base, step] = record.factor.map(f64::from);
-    narrow(-1.0 / f64::from(level).mul_add(step, base).max(f64::EPSILON))
-}
-
-/// What is left of its clip, as a part of it, below which the domination takes its target
-/// (`0x50E6C0`; seen: 1.77 s into the 4.29 s of the slot 149), and the effect it gives it, which
-/// sets its `+0x1F4` bit `0x20000` (`0x582D50`): while it holds the target does not fight her.
-pub const DOMINATES: f32 = 0.6;
-pub const DOMINATED: u32 = 13;
-
-/// The group of the regeneration that both dominations start at their point, 1024 for 1024 and
-/// 1025 (the group `0x400` at `0x51259E`).
-pub const DOMINATION: u16 = 1024;
-
-/// How long the domination of `record` at the level in play `level` holds a target of the level
-/// `target` (`0x50E6C0`): its factor `L·[+0x54] + [+0x50]` in seconds, 17 + 3·L by day and
-/// 21 + 4·L by night, times `5L/M` where the target's level `M` is above `5L` (seen: 20 s on a
-/// goblin warrior of level 1 at level 1).
-pub fn domination_seconds(record: &WeaponArt, level: u32, target: u32) -> f32 {
-    let [base, step] = record.factor.map(f64::from);
-    let seconds = f64::from(level).mul_add(step, base);
-    let most = 5 * level;
-    if target > most {
-        narrow(seconds * f64::from(most) / f64::from(target))
-    } else {
-        narrow(seconds)
-    }
-}
-
-/// What is left of its clip, as a part of it, below which a trap is thrown (`0x506770`).
-pub const TRAPS: f32 = 0.7;
-/// The trap's ball (867, `0x5A55B2`, `0x5A706C`): how high its arc rises at its middle, in the
-/// models' frame (`+0xAC`), and how fast its course's part grows a second (`+0xB0`), so that it
-/// flies 2/3 s at any distance; it leaves its thrower's right hand (the bone 2, `+0x70`).
-pub const BALL_RISE: f32 = 60.0;
-pub const BALL_RATE: f32 = 1.5;
-/// The traps' objects' reaches, their sizes in `items.pak` (`0x5AB490`): the explosion 794 (a
-/// Dwarf's mine's too), the pentagram 782 (its size 0 counting 50), the confusion 871 and the ground's poison 792; the
-/// pentagram's time unarmed (`0x772C40`); the fog's sights 868 about its centre along each axis.
-pub const EXPLOSION_REACH: f32 = 80.0;
-pub const PENTAGRAM_REACH: f32 = 50.0;
-pub const PENTAGRAM_ARMS: f32 = 2.0;
-pub const CONFUSION_REACH: f32 = 160.0;
-pub const POISON_REACH: f32 = 80.0;
-pub const FOG_FROM: f32 = 60.0;
-
-/// The spell whose record the trap `art` makes its trap of (`0x506770`, `0x4D2310`): 45 for the
-/// bomb 1049, 6 for the pentagram 1050, 48 for the confusion 1051, 12 for the poison 1052 and 46
-/// for the fog 1053.
-pub fn trap_spell(art: u16) -> u16 {
-    match art {
-        1049 => 45,
-        1050 => 6,
-        1051 => 48,
-        1052 => 12,
-        _ => 46,
-    }
-}
-
-/// How high over its straight course the trap's ball flies at the part `s` of it, in the models'
-/// frame (`0x5A706C`): `60·(1 − 4(s − 0.5)²)`.
-pub fn ball_rise(s: f32) -> f32 {
-    BALL_RISE * (1.0 - 4.0 * (s - 0.5) * (s - 0.5))
-}
-
-/// How long the confusion at the level `level` holds a creature of the level `creature`
-/// (`0x5AD8D0`): `3·min(1, 5·L/M)` seconds.
-pub fn confusion_seconds(level: u32, creature: u32) -> f32 {
-    let ratio = 5.0 * crate::fight::to_f32(level) / crate::fight::to_f32(creature.max(1));
-    3.0 * ratio.min(1.0)
-}
-
-/// Whether the fog at the level `level` takes a creature of the level `creature`, a boss or a
-/// champion (`proof`) or not (the zone's kind 4, `0x59F960` at `0x59FDDD`): neither, its level at
-/// most `5·L + 3`, as the banishing circle's.
-pub fn fog_takes(level: u32, creature: u32, proof: bool) -> bool {
-    crate::spells::banishes(level, creature, proof)
-}
-
-/// What is left of its clip, as a part of it, below which the bats come (`0x50E6C0`), and their
-/// flags word's bits of a critter that passes through the creatures (`0x1200000`); no level of the
-/// art caps theirs.
-pub const BATS: f32 = 0.87;
-pub const BATS_FLAGS: u32 = 0x120_0000;
-
-/// The type of the bat that `art` calls (`0x50E6C0`): 594 for 1035, 595 for 1036, 596 for 1037.
-pub fn bat(art: u16) -> u32 {
-    match art {
-        1035 => 594,
-        1036 => 595,
-        _ => 596,
-    }
-}
-
-/// How many bats of its type each of the Vampiress's 1035, 1036 and 1037 keeps at the level in
-/// play `level` (`0x50E6C0`): `⌊(34·L + 8)/(7·L + 35)⌋` of the floats compiled in, at least 1,
-/// whatever their records' factors (1035's `0x51CC30`, 1036's and 1037's inline at `0x5113C3` and
-/// `0x51065A`): 1 at the levels 1 to 3, 2 at 4 to 7, 3 at 8 to 21 and 4 from 22 on.
-pub fn bats_most(level: u32) -> u32 {
-    let most = BATS_KEPT
-        .0
-        .saturating_mul(level)
-        .saturating_add(BATS_KEPT.1)
-        / BATS_KEPT
-            .2
-            .saturating_mul(level)
-            .saturating_add(BATS_KEPT.3);
-    most.max(1)
-}
-
-/// The four numbers of the bats' count kept, `⌊(34·L + 8)/(7·L + 35)⌋` (the floats at
-/// `0x8910B4`, `0x890918`, `0x8909EC` and `0x8910B0`).
-const BATS_KEPT: (u32, u32, u32, u32) = (34, 8, 7, 35);
-
-/// The level of a bat that the Vampiress of level `hero` calls in a sector whose range's middle
-/// is `middle` (`sdk_HIRE` at `0x510B38`, `0x5118B9`, `0x5120BE`): the greater of hers and the
-/// middle, the art's own `min(5·L, l)` set before it by `0x564D60` undone by the hire (seen 37 at
-/// 64,41 for her of level 1 with the art at 1).
-pub fn bat_level(hero: u32, middle: u32) -> u32 {
-    hero.max(middle).max(1)
-}
-
-/// The mark's bit of her blood bat 594 (`+0x25F`, `0x511FB4`), by which each of its strikes feeds
-/// her ([`feed`]); it swoops (`opensacred_rules::minds`' swoops' marks).
-pub const BAT_FEEDS: u16 = 0x100;
-/// The mark's bit of her distracting bat 595 (`0x5116A0`), by which it swoops.
-pub const BAT_DISTRACTS: u16 = 0x80;
-/// The mark's bit of her guarding bat 596 (`0x51092F`), by which it takes her damage on itself
-/// ([`guard`]) and the alert of a creature coming at her passes it over (`0x4E0183`).
-pub const BAT_GUARDS: u16 = 0x200;
-
-/// The mark's bit that the bat of type `bat` takes as her art makes it, over the mask of `0xF000`
-/// and its own bit (`(mark & (0xF000 | bit)) | bit`): 594's [`BAT_FEEDS`], 595's
-/// [`BAT_DISTRACTS`], 596's [`BAT_GUARDS`].
-pub fn bat_mark(bat: u32) -> u16 {
-    match bat {
-        594 => BAT_FEEDS,
-        595 => BAT_DISTRACTS,
-        _ => BAT_GUARDS,
-    }
-}
-
-/// How much of a strike's whole damage `damage` an attacker of the flags' bit `0x100` and the
-/// mark's bit `0x100` that has a master gives the master's health, at most what it lacks: half,
-/// truncated, of a damage above 1 (`0x56F9B0`–`0x56FB0B`; docs/re/fight.md, "The health's
-/// transfers"), her blood bat's feeding.
-pub fn feed(damage: u32) -> u32 {
-    damage / 2
-}
-
-/// What her guarding bats of the healths `bats`, in her list's order, take of a strike's damage
-/// `damage` at her (`0x54E350`, docs/re/arts.md, "The Vampiress's"), each health left in place,
-/// and how many of them the guard passed and what it gives her back: a bat whose health passes
-/// what is left takes it all from its health, the taken set to it, not added (`0x54E618`, so
-/// that a second bat forgets the first's part), and the guard stops; else it lifts its health's
-/// worth, which it keeps (its strike for the rest dropped, its master no foe of it), and the
-/// guard goes on.
-pub fn guard(damage: u32, bats: &mut [u32]) -> (usize, u32) {
-    let mut left = damage;
-    let mut taken = 0;
-    for (passed, health) in bats.iter_mut().enumerate() {
-        if left < *health {
-            *health -= left;
-            return (passed + 1, left);
-        }
-        left -= *health;
-        taken += *health;
-    }
-    (bats.len(), taken)
-}
-
-/// What is left of its clip, as a part of it, below which the master's bite takes its target
-/// (`0x50E6C0`; seen: 0.85 s into the slot 154), and a boss's level's factor in its test.
-pub const MASTER_BITES: f32 = 0.6;
-const MASTER_BITE_BOSS: f64 = 1.3;
-
-/// Whether the master's bite at the level in play `level` of the Vampiress of level `hero` takes
-/// a creature of a big type or not, of the level `creature`, a boss or not (`0x50E6C0` at
-/// `0x50FBB3`): of no big type (`0x426CB0`; its tests of the classes 10 and 9, `0x426B70` and
-/// `0x426B20`, both lead to that one), its level, a boss's times 1.3, below `0.4·l + 5·L`.
-pub fn master_bites(big: bool, creature: u32, boss: bool, hero: u32, level: u32) -> bool {
-    let creature = if boss {
-        f64::from(creature) * MASTER_BITE_BOSS
-    } else {
-        f64::from(creature)
-    };
-    !big && creature < 0.4f64.mul_add(f64::from(hero), 5.0 * f64::from(level))
-}
-
-/// How long the master's bite of `record` at the level in play `level` turns its target over:
-/// `[+0x58] + [+0x5C]·L` seconds, 12 + 3·L (seen: 15 s at level 1, the effect 14 of the whole
-/// value 1 keyed by 1031 on the target).
-pub fn master_bite_seconds(record: &WeaponArt, level: u32) -> f32 {
-    let [base, step] = record.value_58.map(f64::from);
-    narrow(f64::from(level).mul_add(step, base))
-}
-
-/// What is left of its clip, as a part of it, below which the awakening raises its target
-/// (`0x511088`), and how far from her a target may lie, with a straight way to it (`0x513868`).
-pub const RAISES: f32 = 0.6;
-pub const RAISES_WITHIN: f32 = 400.0;
-
-/// Whether the awakening takes a dead creature of `Creature.pak` class `class` and type
-/// `creature`, with a dialogue or not, a follower or not (`0x51D840`, case 4): no follower, no
-/// dialogue, not of the class 10 nor of the type 55.
-pub fn raises(class: u8, creature: u32, dialogue: bool, follower: bool) -> bool {
-    !follower && !dialogue && class != 10 && creature != 55
-}
-
-/// The level of the creature that the Vampiress of level `hero` raises at the level in play
-/// `level` (`0x511088`): `⌊3·L + 0.4·l⌋`.
-pub fn raised_level(hero: u32, level: u32) -> u32 {
-    u32::try_from(whole_units(
-        0.4f64.mul_add(f64::from(hero), 3.0 * f64::from(level)),
-    ))
-    .unwrap_or(0)
-}
-
-/// How long the creature that the awakening of `record` raises at the level in play `level`
-/// lives, the effect 29's time (`0x511088`): twice its factor, `2·(27 + 3·L)`.
-pub fn raised_seconds(record: &WeaponArt, level: u32) -> f32 {
-    2.0 * factor(record, level)
-}
-
-/// The spiders that the spider arrow 1006 makes at its first hit (`0x5BB010`): their type, their
-/// side, a friend of the heroes', their flags word, the guards' (`0x4000`, docs/re/ai.md), and how
-/// long they live, the effect 29's time.
-pub const SPIDER: u32 = 71;
-pub const SPIDERS_SIDE: u8 = 7;
-pub const SPIDERS_FLAGS: u32 = 0x4000;
-pub const SPIDERS_LIVE: f32 = 15.0;
-
-/// How many spiders the spider arrow of `record` at the level in play `level` makes, and their
-/// level, the local hero of the level `hero` (`0x5BB010`): `⌊([+0x60] + [+0x64]·L) / ([+0x68] +
-/// [+0x6C]·L)⌋`, `⌊(10 + 130·L) / (50 + 20·L)⌋` in GOG 2.28, at least 1, each of the level
-/// `min(5·L, M)` (`0x564D60`).
-pub fn spiders(record: &WeaponArt, level: u32, hero: u32) -> (u32, u32) {
-    let value = |[base, step]: [i32; 2]| i64::from(base) + i64::from(step) * i64::from(level);
-    let below = value(record.value_68).max(1);
-    let count = u32::try_from(value(record.value_60) / below)
-        .unwrap_or(0)
-        .max(1);
-    (count, (5 * level).min(hero).max(1))
-}
-
-/// What is left of its clip, as a part of it, below which the call of the wolf makes its
-/// summoning, and its regeneration starts whether it does or not (`0x512A13`, `0x512AEC`).
-pub const SUMMONS: f32 = 0.6;
-/// The wolf's level's factors of the call's level in play, by day and by night (`0x8910A8`,
-/// `0x890768`).
-const WOLF_BY_DAY: f64 = 2.5;
-const WOLF_BY_NIGHT: f64 = 3.0;
-/// The steps of the radius about the call's point that its summoning is tried at (`0x512A13`).
-const SUMMONING_STEP: u32 = 20;
-const SUMMONING_MOST: u32 = 200;
-
-/// The level of the wolf that the Vampiress of level `hero` calls at the level in play `level`
-/// (`0x512A13`): `⌊0.4·l + ⌊k·L⌋⌋`, `k` 2.5 by day and 3.0 by night (the renderer's day test
-/// `0x41BA60`, not her form).
-pub fn wolf_level(hero: u32, level: u32, night: bool) -> u32 {
-    let k = if night { WOLF_BY_NIGHT } else { WOLF_BY_DAY };
-    let level = (k * f64::from(level)).floor();
-    u32::try_from(whole_units(0.4f64.mul_add(f64::from(hero), level))).unwrap_or(0)
-}
-
-/// Where the call of the wolf at `point` makes its summoning (`0x512A13`): for `r` 20, 40, … 200
-/// one point `(x − r/2 + U[0, r], y − r/2 + U[0, r])`, the first that a straight way from her
-/// reaches (`reaches`, `0x4FCC80`); none where none does.
-pub fn summoning_point(
-    [x, y]: [f32; 2],
-    rng: &mut impl Dice,
-    mut reaches: impl FnMut([f32; 2]) -> bool,
-) -> Option<[f32; 2]> {
-    (1..=SUMMONING_MOST / SUMMONING_STEP)
-        .map(|i| i * SUMMONING_STEP)
-        .map(|r| {
-            let mut off = || {
-                let u = rng.below(r + 1);
-                crate::fight::to_f32(u) - crate::fight::to_f32(r) / 2.0
-            };
-            [x + off(), y + off()]
-        })
-        .find(|&at| reaches(at))
-}
-
-/// What is left of its clip, as a part of it, below which the blood bite bites (`0x50E6C0`), and
-/// how long its target is held, with the effect 15 keyed by 1030 (seen: 0.44 s into the clip, and
-/// the target frozen about 4.4 s).
-pub const BITES: f32 = 0.9;
-pub const BITE_HOLD: f32 = 4.4;
-
-/// What the blood bite of `record` at the level in play `level` drains (`0x50E6C0`): its factor
-/// `L·[+0x54] + [+0x50]`, 10 + 20·L, whole and at most 65,534, a fixed physical damage to its
-/// target (the event `0x406`) and as much health to her (seen: at level 1 a goblin warrior lost
-/// 25 of it through its resistance, and she took 30).
-pub fn bite_drain(record: &WeaponArt, level: u32) -> u32 {
-    let [base, step] = record.factor.map(f64::from);
-    let drain = whole_units(f64::from(level).mul_add(step, base)).clamp(0, 65_534);
-    u32::try_from(drain).unwrap_or(0)
-}
-
-/// The rate of the Vampiress's claw jump's clip (seen: 3, where the others' rule by the distance
-/// gives 4; how she takes it, not read).
-pub const CLAW_JUMP_RATE: f32 = 3.0;
-
-/// How long the claw jump holds a creature that its roll takes as she lands (`0x50E6C0`, its
-/// landing at `0x512F6F`: stopped, its timer set back by the float at `0x890768`; seen: about
-/// 3 s).
-pub const CLAW_HOLD: f32 = 3.0;
-
-/// The radius about the Vampiress beyond the reach of the two and the fixed physical damage of the
-/// strike her claw jump of `record` sends each creature in it as she lands, at the level in play
-/// `level` (`0x50E6C0` at `0x512F6F`, the event 5 with the damage in its record's first fixed
-/// damage): `L·[+0x54] + [+0x50]`, 190 + 10·L, and `L·[+0x5C] + [+0x58]`, 5 + 10·L, whole and at
-/// most 65,534 (seen: each goblin warrior of level 1 about her lost 10 of it).
-pub fn claw_quake(record: &WeaponArt, level: u32) -> (f32, f32) {
-    let radius = {
-        let [base, step] = record.factor.map(f64::from);
-        narrow(f64::from(level).mul_add(step, base))
-    };
-    let damage = {
-        let [base, step] = record.value_58.map(f64::from);
-        whole_units(f64::from(level).mul_add(step, base)).clamp(0, 65_534)
-    };
-    (
-        radius,
-        narrow(f64::from(u32::try_from(damage).unwrap_or(0))),
-    )
-}
-
-/// The screen's quake that the Gladiator's jump sends as he lands, an event of the weather of the
-/// kind 7 (`0x4FF0B0` at `0x500765`; docs/re/weather.md): a shake of 15 pixels for 1.5 s.
-pub const JUMP_SHAKES: u32 = 45;
-
-/// The radius about the Gladiator and the factor of the strikes of his jump of `record` as he
-/// lands, at the level in play `level` (`0x4FF0B0` at `0x500824`): `L·[+0x54] + [+0x50]`,
-/// 190 + 10·L for 1003, a creature of the hero's list nearer him than that struck with
-/// `L·[+0x5C] + [+0x58]`, 1.8 + 0.2·L.
-pub fn jump_quake(record: &WeaponArt, level: u32) -> (f32, f32) {
-    let radius = {
-        let [base, step] = record.factor.map(f64::from);
-        narrow(f64::from(level).mul_add(step, base))
-    };
-    let factor = {
-        let [base, step] = record.value_58.map(f64::from);
-        narrow(f64::from(level).mul_add(step, base))
-    };
-    (radius, factor)
-}
-
-/// How long the Gladiator's jump stuns a creature of the level `target` that its roll takes
-/// (`0x4FF0B0` at `0x50097D`): its level and 3 seconds, at least 2.
-pub fn jump_stun(target: u32) -> f32 {
-    (f32::from(u16::try_from(target).unwrap_or(u16::MAX)) + 3.0).max(2.0)
-}
-/// The part of its clip's time that a jump's flight takes (`0x44DED0`'s time, the clip's times
-/// the float 0.25 at `0x8907C4`).
-pub const JUMP_FLIGHT: f32 = 0.25;
-
-/// The rate of a jump's clip, its maker `distance` from its target (`0x5038F0` at `0x505C4C`):
-/// 5 within 10, 1 beyond 500, else `5 − ⌊d/99⌋`, at least 1, where the original's falls to 0
-/// from 495 to 500 and holds its clip (docs/decisions/arts.md, "Seraphim's jump rate at least 1").
-pub fn jump_rate(distance: u32) -> f32 {
-    let rate = match distance {
-        0..10 => 5,
-        10..=500 => 5_u32.saturating_sub(distance / 99).max(1),
-        _ => 1,
-    };
-    f32::from(u8::try_from(rate).unwrap_or(1))
-}
-
-/// Where a jump from `from` to its target at `to` lands (`0x5038F0` at `0x504570`): the target's
-/// place brought nearer by half the reach of the two (`reach`, `0x4DBC60`, halved as a whole
-/// number), along the line from the jumper; its point itself without a target (`None`).
-pub fn jump_landing(from: [f32; 2], to: [f32; 2], reach: Option<u32>) -> [f32; 2] {
-    let Some(reach) = reach else {
-        return to;
-    };
-    let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
-    let distance = dx.hypot(dy);
-    if distance <= f32::EPSILON {
-        return to;
-    }
-    let half = f32::from(u16::try_from(reach / 2).unwrap_or(u16::MAX));
-    [to[0] - half * dx / distance, to[1] - half * dy / distance]
-}
-
-/// What a form of the Daemon's `record` gives at the level in play `level` ([`Style::Form`],
-/// `0x5192E0`), as a [`Boon`]: as it starts, the effects keyed by 1094, 1097 to 1100 and
-/// [`DAEMON_FORM`] taken off her (`0x51C5F0`, `0x5888F0`), and again below 0.3 left of its clip on
-/// its target of a hero's class (`0x51A3D8`), a form made on herself passing that over; then
-/// for `[+0x50] + [+0x54]·L` seconds (44 + L) at most 180:
-///
-/// - 1097: the effects 3 (the physical damage's multiplier) of `([+0x60] + [+0x64]·L) / 100`
-///   and 1 (`A`'s) of `([+0x68] + [+0x6C]·L) / 100`, 0.15 + 0.05·L each, keyed by
-///   [`DAEMON_FORM`], and 7 (the first resistance) of `[+0x58] + [+0x5C]·L` (10 + 20·L), keyed by
-///   the art (`0x51A6C9`);
-/// - 1098, 1099 and 1100: the effect 53 (`fight::effects::TURNS`) of the whole value `L`, the
-///   value `[+0x6C] / 1000` (0.871) and the level `0x100`, `0x300` or `0x200`, keyed by
-///   [`DAEMON_FORM`], turning `1 − 0.871^L` of the physical damage into fire, poison or magic
-///   ([`crate::fight::turned`]); and the effect 8, 10 or 9 (that kind's resistance) of 10 + 20·L,
-///   keyed by the art (`0x51A77E`), its whole value `L`: while it holds, the recompute raises a
-///   kind's second multiplier by `0.02·L` ([`crate::fight::form_rise`]);
-///
-/// each with the effect 60 keyed by [`DAEMON_FORM`] (its whole value, an id, not kept).
-pub fn form(record: &WeaponArt, level: u32) -> Option<Boon> {
-    let l = f64::from(level);
-    let by_level = |[base, step]: [f32; 2]| narrow(l.mul_add(f64::from(step), f64::from(base)));
-    let whole = |[base, step]: [i32; 2]| l.mul_add(f64::from(step), f64::from(base));
-    let art = u32::from(record.id);
-    let keyed = |id, whole, value, art| Effect {
-        id,
-        whole,
-        value,
-        art,
-        level: 0,
-    };
-    let seconds = by_level(record.factor).min(180.0);
-    let resistance = by_level(record.value_58);
-    let aura = narrow(f64::from(record.value_68[1]) / 1000.0);
-    // The effect 53 of the whole value `L` and the kinds from the physical to the form's.
-    let turns = |kinds| Effect {
-        level: kinds,
-        ..keyed(
-            53,
-            i32::try_from(level).unwrap_or(i32::MAX),
-            aura,
-            DAEMON_FORM,
-        )
-    };
-    // The form's resistance, its whole value its level, which its rise takes.
-    let resists = |id| {
-        keyed(
-            id,
-            i32::try_from(level).unwrap_or(i32::MAX),
-            resistance,
-            art,
-        )
-    };
-    let mut effects = match record.id {
-        1097 => vec![
-            keyed(3, 0, narrow(whole(record.value_60) * 0.01), DAEMON_FORM),
-            keyed(1, 0, narrow(whole(record.value_68) * 0.01), DAEMON_FORM),
-            keyed(7, 0, resistance, art),
-        ],
-        1098 => vec![turns(0x100), resists(8)],
-        1099 => vec![turns(0x300), resists(10)],
-        1100 => vec![turns(0x200), resists(9)],
-        _ => return None,
-    };
-    effects.push(keyed(60, 0, 0.0, DAEMON_FORM));
-    let off = vec![1094, 1097, 1098, 1099, 1100, DAEMON_FORM];
-    Some(Boon {
-        point: 0.7,
-        effects: effects
-            .into_iter()
-            .map(|effect| (effect, seconds))
-            .collect(),
-        clears: off.clone(),
-        starts: Vec::new(),
-        replaces: off,
-        ends: false,
-    })
-}
-
-/// What the Wood Elf's multi-shot `record` gives her at the level in play `level` as it starts
-/// ([`Style::Volley`], `0x50AC00` at `0x50C585`): the effect `0x15` (`arrows::MULTI_SHOT`) of
-/// the whole value `⌊(L·[+0x54] + [+0x50]) / (L·[+0x5C] + [+0x58])⌋` arrows,
-/// `⌊(50 + 144·L) / (77 + 20·L)⌋`, for `L·[+0x64] + [+0x60]` seconds (20), keyed by 1005.
-pub fn volley(record: &WeaponArt, level: u32) -> (Effect, f32) {
-    let l = f64::from(level);
-    let by_level = |[base, step]: [f32; 2]| l.mul_add(f64::from(step), f64::from(base));
-    let whole = by_level(record.factor) / by_level(record.value_58);
-    let arrows = i32::try_from(whole_units(whole)).unwrap_or(1);
-    let seconds = l.mul_add(f64::from(record.value_60[1]), f64::from(record.value_60[0]));
-    let effect = Effect {
-        id: crate::arrows::MULTI_SHOT,
-        whole: arrows,
-        value: 0.0,
-        art: u32::from(record.id),
-        level: 0,
-    };
-    (effect, narrow(seconds))
-}
-
-/// How long the blades of the Wood Elf's 1008 `record` at the level in play `level` fly, in
-/// seconds, and the factor of their strikes (`0x5BD2D0`): `[+0x50] + [+0x54]·L`, 5.66 + 0.35·L,
-/// and `[+0x58] + [+0x5C]·L`, 0.7 + 0.05·L.
-pub fn blades(record: &WeaponArt, level: u32) -> (f32, f32) {
-    let l = f64::from(level);
-    let by_level = |[base, step]: [f32; 2]| narrow(l.mul_add(f64::from(step), f64::from(base)));
-    (by_level(record.factor), by_level(record.value_58))
-}
-
-/// How far the Wood Elf's club arrow `record` at the level in play `level` knocks back the
-/// creature it knocks (`0x5BB010`): the event 3 of the whole value `[+0x60] + [+0x64]·L`, 15.
-pub fn club_knockback(record: &WeaponArt, level: u32) -> u32 {
-    let [base, step] = record.value_60;
-    u32::try_from(base.saturating_add(step.saturating_mul(i32::try_from(level).unwrap_or(0))))
-        .unwrap_or(0)
-}
-
-/// The Vampiress's types by day and by night (docs/02 §6.2), and the effect that her night's form
-/// lasts for (`0x50E6C0`, the adder `0x582D50` with no art's key).
-pub const VAMPIRESS_BY_DAY: u32 = 6;
-pub const VAMPIRESS_BY_NIGHT: u32 = 7;
-pub const NIGHT_FORM: u32 = 22;
-/// The Vampiress's changeling into her night's form (`GUI_MOVE_CHANGELING_DAY`), whose level in
-/// play the sun's burn of that form takes ([`sunburn`]).
-pub const NIGHT_CHANGELING: u16 = 1022;
-
-/// What is left of its clip, as a part of it, below which a [`Style::Changeling`] changes its
-/// maker's form, and the rate of its clip (seen: the slot 144 at 0.7 in either form).
-pub const CHANGES: f32 = 0.5;
-pub const CHANGELING_RATE: f32 = 0.7;
-
-/// How long the night's form of the changeling `record` at the level in play `level` lasts
-/// (`0x50E6C0`, `0x51CC20`): `[+0x50] + [+0x54]·L` seconds, 24 + 6·L, doubled but by day (`day`,
-/// `0x41BA60`, from 05:20 to 20:20), and `times` as long by set 42
-/// (`crate::set_bonuses::Stats::night_form_times`, `0x5128D6`).
-pub fn changeling_seconds(record: &WeaponArt, level: u32, day: bool, times: f32) -> f32 {
-    let [base, step] = record.factor.map(f64::from);
-    let seconds = narrow(f64::from(level).mul_add(step, base));
-    let seconds = if day { seconds } else { 2.0 * seconds };
-    seconds * times
-}
-
-/// What the effect 22's gatherer gathers a second (the float at `0x8910D0`,
-/// `0x560A26`–`0x560A56`), and what it takes for a mark of the sun's test (`0x560D8B`–`0x560DA7`):
-/// a mark every 4 s of the world's ticks.
-const SUN_GATHERS: f64 = 500.0;
-const SUN_MARK: u32 = 2_000;
-/// The factor of the sun's burn at or below which her night form does not burn (the float at
-/// `0x891254`).
-const SUN_BURNS_ABOVE: f32 = 0.03;
-/// The skill whose level shrinks the sun's burn of her night form (`0x560A60`–`0x560B60`, the
-/// stats' `+0x24`, `+0x2C`, `+0x34`).
-pub const SUN_SKILL: u8 = 20;
-
-/// A step of `dt` seconds of the gatherer `gathered` of an effect 22 (its entry's `+0x1C`, 0 as
-/// 1022 adds it; `0x560340`, `dt` held at 0.3 s by its caller): `⌊500·dt + gathered⌋`, less 2,000
-/// and a mark of the sun's test where it reaches 2,000, whether she burns at it or not; the new
-/// gathered and whether it marked.
-pub fn sun_tick(gathered: u32, dt: f32) -> (u32, bool) {
-    let grown = whole_units(SUN_GATHERS.mul_add(f64::from(dt), f64::from(gathered)));
-    let grown = u32::try_from(grown).unwrap_or(0);
-    if grown >= SUN_MARK {
-        (grown - SUN_MARK, true)
-    } else {
-        (grown, false)
-    }
-}
-
-/// The health that the sun takes off her night form of the health `health` at a mark where she
-/// stands by day in the open (`0x560A60`–`0x560BBE`; docs/re/arts.md, "The Vampiress's", "Her
-/// night form under the sun"): `⌊⌊H/5⌋·f²⌋`, at least 1 and at most `H − 1`, taken straight off
-/// her health, `f = L/(L + S)` of her level in play `level` of 1022 and her skill
-/// [`SUN_SKILL`]'s `skill` (`0x43EEE0` of the exponent 1, [`crate::fight::hit_chance`]). None,
-/// neither the burn nor its smoke, where her health is 0 or `f` is at most 0.03.
-pub fn sunburn(health: u32, level: u32, skill: u32) -> Option<u32> {
-    if health == 0 || level == 0 {
-        return None;
-    }
-    let factor = crate::fight::hit_chance(1.0, narrow(f64::from(skill) / f64::from(level)));
-    if factor <= SUN_BURNS_ABOVE {
-        return None;
-    }
-    let burn = f64::from(health / 5) * f64::from(factor) * f64::from(factor);
-    let burn = u32::try_from(whole_units(burn)).unwrap_or(0);
-    Some(burn.max(1).min(health - 1))
-}
-
-/// What is left of its clip, as a part of it, below which the backbreaker lets its target go: 0.7
-/// with a weapon of the classes 2 and 3, else 0.5 (`0x4FF0B0`; seen: 0.88 s into the 1.98 s of
-/// `GLAD_SPECIAL_HHIT_1H` at 1.25 with a one-handed weapon).
-pub fn backbreaker_lets_go(class: u8) -> f32 {
-    if matches!(class, 2 | 3) { 0.7 } else { 0.5 }
-}
-
-/// The `Creature.pak` classes whose creatures the backbreaker takes up (`0x4FF0B0` at `0x502D06`):
-/// the undead, the hirelings, the goblins, the elves and the class 14.
-const BACKBREAKER_CLASSES: [u8; 5] = [5, 7, 8, 12, 14];
-
-/// The tallest box (`crate::pick::creature_size`) of a creature that the backbreaker takes up
-/// (`0x502D85`).
-const BACKBREAKER_TALLEST: u16 = 260;
-
-/// Whether the backbreaker takes up a creature of the type `creature`, of the `Creature.pak` class
-/// `class` and big where `big` (`Creature.pak` flags bit `0x02`), as its first run asks
-/// (`0x4FF0B0` at `0x502D01` to `0x502D8D`): one of [`BACKBREAKER_CLASSES`], not big (`0x426CB0`)
-/// and no taller than [`BACKBREAKER_TALLEST`] (`0x428850`); for any other the art ends at once,
-/// its regeneration not started (seen).
-pub fn backbreaker_takes(creature: u32, class: u8, big: bool) -> bool {
-    BACKBREAKER_CLASSES.contains(&class)
-        && !big
-        && crate::pick::creature_size(creature).1 <= BACKBREAKER_TALLEST
-}
-
-/// How long the backbreaker holds its target of the level `target` that a Gladiator of the level
-/// `maker` takes up (`0x4FF0B0`): `2·L' + 3 − M` seconds, from 5 to 10 (seen: about 5.4 s on a
-/// goblin warrior of level 1 by the Gladiator of level 1).
-pub fn backbreaker_hold(maker: u32, target: u32) -> f32 {
-    let seconds = (2 * i64::from(maker) + 3 - i64::from(target)).clamp(5, 10);
-    f32::from(u8::try_from(seconds).unwrap_or(10))
-}
-
-/// How fast the backbreaker throws its target up as it lets it go (`0x44DED0`'s third argument,
-/// the float 10 at `0x89076C`).
-pub const BACKBREAKER_RISE: f32 = 10.0;
-
-/// The speed on the ground of the backbreaker's throw of its target as it lets it go, `record`
-/// at the level in play `level` by its maker of level `maker` and its target of level `target`
-/// (`0x5014C7`–`0x501769`, `0x44DED0`; docs/re/arts.md, "The Gladiator's"): ten times
-/// `v = max(r₅₀, r₅₀ + L·r₅₄ + G·r₅₈ − M·r₅C)` of the record's `+0x50` to `+0x5C` (70, 6, 0 and 1
-/// for 1010), the throw's step moving it a tenth of that a second.
-pub fn backbreaker_throw(record: &WeaponArt, level: u32, maker: u32, target: u32) -> f32 {
-    let [base, step] = record.factor.map(f64::from);
-    let [by_maker, by_target] = record.value_58.map(f64::from);
-    let v = (base + f64::from(level) * step + f64::from(maker) * by_maker
-        - f64::from(target) * by_target)
-        .max(base);
-    narrow(10.0 * v)
-}
-
-/// The factor of the backbreaker's strike at its level in play `level` (`0x4FF0B0`; `0x4D1EB0`
-/// gives the same): `1 + 0.1·L`, its record's `[+0x50]` and `[+0x54]` not read.
-pub fn backbreaker_factor(level: u32) -> f32 {
-    narrow(f64::from(level).mul_add(0.1, 1.0))
-}
-
-/// Whether the backbreaker's target of the level `target` stays held once let go, by a roll
-/// `roll` of 0 to 99 (`0x4FF0B0`): at most `100·L/M`, its level in play `L` and `M` the target's,
-/// times 0.769 for a boss, only a roll above it letting it go (`0x50182A`); else its timer
-/// comes back within [`LET_GO`].
-pub fn backbreaker_holds(level: u32, target: u32, boss: bool, roll: u32) -> bool {
-    let mut chance = 100.0 * f64::from(level) / f64::from(target.max(1));
-    if boss {
-        chance *= 0.769;
-    }
-    f64::from(roll) <= chance
-}
-pub const LET_GO: f32 = 0.5;
-
-/// What is left of its clip, as a part of it, below which a [`Style::Dash`] puts its maker at its
-/// point, and the rate of its clip (seen: the slot 144 at 5, and the Vampiress at her point 0.36 s
-/// after the click).
-pub const DASHES: f32 = 0.8;
-pub const DASH_RATE: f32 = 5.0;
-
-/// The Vampiress's reach for her dash `record` at the level in play `level` (`0x50E6C0`):
-/// `[+0x60] + [+0x64]·L`, 400 + 25·L by day (1028), 500 + 50·L by night (1029), counted along the
-/// line's longer axis ([`dash`]); seen: at level 1 a dash along the screen's horizontal ended 450
-/// units off along each axis, 8 cells along each (11.9 cells away).
-pub fn dash_reach(record: &WeaponArt, level: u32) -> u32 {
-    let [base, step] = record.value_60.map(i64::from);
-    u32::try_from(base + step * i64::from(level)).unwrap_or(0)
-}
-
-/// The steps of the dash's line at which she is put on it (`0x50F6AD`): every thirtieth.
-pub const DASH_STEP: u32 = 30;
-
-/// The Vampiress's dash ([`dash`]): where it ends, and the points at which a figure of her in red
-/// sparks is made (`0x50F857`, the 856 of the variant 0 in [`DASH_SPARKS`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Dash {
-    pub end: [f32; 2],
-    pub figures: Vec<[f32; 2]>,
-}
-
-/// The Vampiress's dash from `from` to the action's point `to` (`0x50F6AD`, the loop `0x50F74F` to
-/// `0x50F90E`; docs/re/arts.md, "The Vampiress's", 1028): along the line a step of a whole
-/// unit along its longer axis at a time, the other axis following, the count of the steps from 0
-/// to one below the line's longer extent, each count's point the one after one step more; at every
-/// [`DASH_STEP`]th count the line ends on its point where the count is above her reach `reach`
-/// and she may stand there (`stands`, `0x4EBC40`), else a figure stands there; a line that runs
-/// whole ends at `to`. So her reach is counted along the longer axis, a dash along the world's
-/// diagonal goes √2 farther than one along a cell's side, the first figure stands a step off her
-/// start, none where the reach ends the line, and one at her landing where the line runs whole
-/// and its extent is one more than a multiple of 30.
-pub fn dash(from: [f32; 2], to: [f32; 2], reach: u32, stands: impl Fn([f32; 2]) -> bool) -> Dash {
-    let delta = [0, 1].map(|i| f64::from(to[i] - from[i]).trunc());
-    let steps = delta[0].abs().max(delta[1].abs());
-    let mut figures = Vec::new();
-    for count in (0_u32..)
-        .map(|k| k * DASH_STEP)
-        .take_while(|&count| f64::from(count) < steps)
-    {
-        let after = f64::from(count) + 1.0;
-        let point = [0, 1].map(|i| narrow(f64::from(from[i]) + (delta[i] * after / steps).trunc()));
-        if count > reach && stands(point) {
-            return Dash {
-                end: point,
-                figures,
-            };
-        }
-        figures.push(point);
-    }
-    Dash { end: to, figures }
-}
-
-/// The colour of the dash's figures in sparks (`0xFF842222`, a red).
-pub const DASH_SPARKS: u32 = 0xFF84_2222;
-
-/// The equipment's slot of the Dwarf's cannon (`+0x1DC`, the category 33's).
-pub const CANNON_SLOT: u8 = 14;
-
-/// Whether `art` wants a cannon worn (`0x51D840`): the Dwarf's flamethrower, mortar and cannon
-/// (1085 to 1087) are refused while the equipment's slot 14 is empty (`0x51DB68`, `0x51DB82`).
-pub fn wants_cannon(art: u16) -> bool {
-    matches!(art, 1085..=1087)
-}
-
-/// Whether a Vampiress of type `kind` may make `art` in her form (`0x51D840`): by day none of her
-/// night arts ([`night_art`]), by night none of her day arts ([`day_art`]), any other art in
-/// either, 1023 too.
-pub fn in_form(art: u16, kind: u32) -> bool {
-    match kind {
-        VAMPIRESS_BY_DAY => !night_art(art),
-        VAMPIRESS_BY_NIGHT => !day_art(art),
-        _ => true,
-    }
-}
-
-/// Whether `art` is one of the Vampiress's night arts, refused by day (`0x4D1D60`, its table's
-/// bytes at `0x4D1D8C`): 1025, 1027 and 1029 to 1041.
-pub fn night_art(art: u16) -> bool {
-    matches!(art, 1025 | 1027 | 1029..=1041)
-}
-
-/// Whether `art` is one of the Vampiress's day arts, refused by night (`0x4D1DA0`, its table's
-/// bytes at `0x4D1DCC`): 1022, 1024, 1026, 1028 and 1073 to 1076.
-pub fn day_art(art: u16) -> bool {
-    matches!(art, 1022 | 1024 | 1026 | 1028 | 1073..=1076)
-}
-
-/// What is left of its clip, as a part of it, below which a [`Style::Panther`] leaps, and the
-/// part of its clip's time that its flight takes (`0x506770` at `0x507DAA`: the double 0.7 at
-/// `0x891068`, the float 0.5 at `0x890670`).
-pub const PANTHER_LEAPS: f32 = 0.7;
-pub const PANTHER_FLIGHT: f32 = 0.5;
-
-/// How far the panther `record` leaps at most at the level in play `level` (`0x509F0F`):
-/// `L·[+0x54] + [+0x50]` truncated, 400 + 50·L.
-pub fn panther_reach(record: &WeaponArt, level: u32) -> u32 {
-    let [base, step] = record.factor.map(f64::from);
-    u32::try_from(whole_units(f64::from(level).mul_add(step, base))).unwrap_or(0)
-}
-
-/// The rate of the panther's clip by its reach `reach` (`0x509FF5`): 5 within 10, 1 beyond 500,
-/// else `6 − 0.0101·reach` (the floats at `0x890954` and `0x891090`).
-pub fn panther_rate(reach: u32) -> f32 {
-    match reach {
-        0..10 => 5.0,
-        10..=500 => {
-            let reach = f64::from(reach) * f64::from(f32::from_bits(0x3C25_7EB5));
-            narrow(6.0 - reach)
-        }
-        _ => 1.0,
-    }
-}
-
-/// Where the panther from `from`, aimed at the point `to` on the ground, leaps (`0x509E7B`): `to`
-/// itself within its reach `reach`, else the point at that reach along the line, and at that reach
-/// too where the middle button is held (`far`), moved by `(to − from) · reach / d` in whole units,
-/// `d` the whole distance, 1 at least.
-pub fn panther_point(from: [f32; 2], to: [f32; 2], reach: u32, far: bool) -> [f32; 2] {
-    let delta = [0, 1].map(|i| f64::from(to[i] - from[i]).trunc());
-    let d = delta[0].hypot(delta[1]).trunc().max(1.0);
-    let reach = f64::from(reach);
-    if reach >= d && !far {
-        return to;
-    }
-    [0, 1].map(|i| narrow(f64::from(from[i]) + (delta[i] * reach / d).trunc()))
-}
-
-/// What is left of its clip, as a part of it, below which a [`Style::Ward`] gives its effect
-/// (`0x506770` at `0x508561`: the double 0.2 at `0x890DB0`).
-pub const WARD_LEFT: f32 = 0.2;
-
-/// What the arrowproof or the spellproof `record` gives at the level in play `level`
-/// ([`Style::Ward`], [`Style::WardSpells`], `0x506770` at `0x508561`), as a [`Boon`]: below
-/// [`WARD_LEFT`] of its clip, on its target where it is a creature (`0x426610`), else on
-/// its maker, the effect `0x19`, the arrows' deflection (`arrows::deflection_chance`), or for
-/// 1046 the effect `0x1A`, the spells' (`crate::spells::TURNS_SPELLS`), of
-/// `[+0x58] + [+0x5C]·L` (1 + 0.05·L) for `[+0x50] + [+0x54]·L` seconds (44 + L), keyed by the
-/// art and with its level; its whole value, the object 883 or 870 it makes, is left out.
-pub fn ward(record: &WeaponArt, level: u32) -> Option<Boon> {
-    let id = match record.id {
-        1045 => crate::arrows::DEFLECTION,
-        1046 => crate::spells::TURNS_SPELLS,
-        _ => return None,
-    };
-    let l = f64::from(level);
-    let by_level = |[base, step]: [f32; 2]| narrow(l.mul_add(f64::from(step), f64::from(base)));
-    let effect = Effect {
-        id,
-        whole: 0,
-        value: by_level(record.value_58),
-        art: u32::from(record.id),
-        level: u16::try_from(level).unwrap_or(u16::MAX),
-    };
-    Some(Boon {
-        point: 1.0 - WARD_LEFT,
-        effects: vec![(effect, by_level(record.factor))],
-        clears: Vec::new(),
-        starts: Vec::new(),
-        replaces: Vec::new(),
-        ends: false,
-    })
-}
-
-/// What is left of its clip, as a part of it, below which a [`Style::Viper`] stuns
-/// (`0x506770` at `0x508C3B`: the double 0.2 at `0x890DB0`).
-pub const VIPER_LEFT: f32 = 0.2;
-
-/// The radius about its target and the seconds of a [`Style::Viper`] of `record` at the level in
-/// play `level` (`0x506770` at `0x508E5B`): `[+0x50] + [+0x54]·L`, 148 + 2·L for 1042, a creature
-/// of the hero's list nearer the target than that stunned too; each stunned for
-/// `[+0x58] + [+0x5C]·L` seconds, 19.5 + 0.5·L, its timer set back so far and the effect 35 for
-/// that time.
-pub fn viper(record: &WeaponArt, level: u32) -> (f32, f32) {
-    let radius = {
-        let [base, step] = record.factor.map(f64::from);
-        narrow(f64::from(level).mul_add(step, base))
-    };
-    let seconds = {
-        let [base, step] = record.value_58.map(f64::from);
-        narrow(f64::from(level).mul_add(step, base))
-    };
-    (radius, seconds)
-}
-
-/// The radius of a [`Style::Roar`] of `record` at the level in play `level` (`0x4FF0B0` at
-/// `0x4FFC15`): `L·[+0x54] + [+0x50]` truncated, 150 + 10·L for 1014; a creature nearer than
-/// that to its target, where `0x5490B0` admits it as a friend, else to its maker, is roared at.
-pub fn roar_radius(record: &WeaponArt, level: u32) -> u32 {
-    let [base, step] = record.factor.map(f64::from);
-    u32::try_from(whole_units(f64::from(level).mul_add(step, base))).unwrap_or(0)
-}
-
-/// How far a [`Style::Roar`] of `record` at the level in play `level` knocks a creature back
-/// (`0x4FF0B0` at `0x4FFCA2`): `[+0x60] + [+0x68] − [+0x6C] + ([+0x64] + 1)·L`, 52 + 4·L for
-/// 1014, at least 10, taken by the creature's `+0x24D` and sent with the event of kind 3.
-pub fn roar_knockback(record: &WeaponArt, level: u32) -> u32 {
-    let level = i64::from(level);
-    let [base, step] = record.value_60.map(i64::from);
-    let [plus, minus] = record.value_68.map(i64::from);
-    let distance = base + plus - minus + (step + 1) * level;
-    u32::try_from(distance.max(10)).unwrap_or(10)
-}
-
-/// How long a creature that a [`Style::Roar`] of `record` at the level in play `level` knocks
-/// back is held at least, in seconds (`0x4FF0B0` at `0x4FFDCA`): `[+0x58] + [+0x5C]·L`,
-/// 3 + 0.35·L for 1014, its timer set back to fire no sooner.
-pub fn roar_hold(record: &WeaponArt, level: u32) -> f32 {
-    let [base, step] = record.value_58.map(f64::from);
-    narrow(f64::from(level).mul_add(step, base))
-}
-
 /// How high a jump of the length `distance` flies at the part `t` of its flight, in units of the
-/// models' height (`0x44DED0`, `0x44DFE0`): `distance / 12` at its middle ([`arc`]).
+/// models' height (`0x44DED0`, `0x44DFE0`): the distance over [`JUMP_PARTS`] at its middle
+/// ([`arc`]).
 pub fn jump_height(distance: f32, t: f32) -> f32 {
-    arc(distance / 12.0, t)
+    arc(distance / JUMP_PARTS, t)
 }
+
+/// The parts of a jump's length that its middle flies high (the float 1/12 at `0x891070`).
+const JUMP_PARTS: f32 = 12.0;
 
 /// How high a flight whose middle is `peak` high flies at the part `t` of it, in units of the
 /// models' height (`0x44DFE0`): on a parabola from the ground to the ground.
@@ -3103,253 +1331,6 @@ pub fn flight_samples(t: f32) -> impl Iterator<Item = f32> {
     (0..=6_u8)
         .map(move |k| t / 15.0 + t * 0.2 * f32::from(k))
         .take_while(move |&part| part < 1.1 * t)
-}
-
-/// Whether the flight of a creature of the type `creature` ends at the first cell of its way that
-/// it may not pass (`0x636A60`), where the last it passed put it (`0x44DFE0` at `0x44E3E6`): the
-/// types up to 8, the heroes' but the Daemon's (9), whose flights and every other creature's go
-/// over whatever lies under them.
-pub fn flight_stops(creature: u32) -> bool {
-    creature <= 8
-}
-
-/// The flight of the Daemon's charge to a target `distance` away (`0x5192E0` at `0x519CA6`): its
-/// time in seconds, the distance times the float 1/1400 (`0x8910DC`), and how high its middle
-/// flies ([`arc`]), a tenth of it (`0x890D9C`; seen: 0.096 s and 13.4 for 134).
-pub fn charge_flight(distance: f32) -> (f32, f32) {
-    (distance * f32::from_bits(0x3A3B_3EE7), distance * 0.1)
-}
-
-/// Whether a creature `offset` from the target of the Dwarf's 1084 `record` lies within its sweep
-/// (`0x600730`): its squared whole distance at most `⌊[+0x58]⌋` (26,000, a radius of about 161).
-pub fn sweep_reaches(record: &WeaponArt, [dx, dy]: [f32; 2]) -> bool {
-    let [dx, dy] = [dx, dy].map(|d| f64::from(d.trunc()));
-    dx.mul_add(dx, dy * dy) <= f64::from(record.value_58[0]).trunc()
-}
-
-/// The factor of the Dwarf's 1084's strikes at the creatures about its target, of `record` at
-/// the level in play `level`: its own factor ([`factor`]) times `[+0x5C]` (0.6).
-pub fn sweep_factor(record: &WeaponArt, level: u32) -> f32 {
-    narrow(f64::from(factor(record, level)) * f64::from(record.value_58[1]))
-}
-
-/// A burn of the effect 62, which the caster keeps keyed by its target (the adder `0x584DDB`;
-/// docs/re/arts.md, "The Daemon's"): its damage in its kind for its seconds, a blow whenever its
-/// count of seconds passes 1.0, at once at its first update ([`Burn::step`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Burn {
-    pub damage: f32,
-    pub kind: usize,
-    pub left: f32,
-    count: f32,
-}
-
-impl Burn {
-    /// A burn of `damage` in the damage kind `kind` (1 fire, 3 poison) for `seconds`.
-    pub fn new(damage: f32, kind: usize, seconds: f32) -> Self {
-        Self {
-            damage,
-            kind,
-            left: seconds,
-            count: 1.0,
-        }
-    }
-
-    /// Steps it by `dt` seconds (`0x562730` at `0x563786`): its count takes them, and above 1.0 it
-    /// strikes and starts again from 0; whether it strikes now.
-    pub fn step(&mut self, dt: f32) -> bool {
-        self.left -= dt;
-        self.count += dt;
-        let due = self.count > 1.0;
-        if due {
-            self.count = 0.0;
-        }
-        due
-    }
-
-    /// Whether its seconds are out.
-    pub fn over(&self) -> bool {
-        self.left <= 0.0
-    }
-
-    /// Its damages by kind, for the blow it strikes (held at 65,534).
-    pub fn damages(&self) -> [f32; 4] {
-        let mut damages = [0.0; 4];
-        if let Some(damage) = damages.get_mut(self.kind) {
-            *damage = self.damage.min(65_534.0);
-        }
-        damages
-    }
-}
-
-/// What is left of the clip of the Daemon's 1101, 1102 and 1103 below which each acts
-/// (`0x8907E4`).
-pub const DAEMON_ACTS: f32 = 0.3;
-
-/// How far from the Daemon her ring of poison reaches, besides a creature's size: its type's size
-/// (`items.pak +0x14` of 1008).
-pub const RING_REACH: f32 = 350.0;
-
-/// The Daemon's 1101's, 1102's and 1103's ratio `⌊([+0x60] + [+0x64]·L)/([+0x68] + [+0x6C]·L)⌋`
-/// of `record` at the level in play `level`, 0 for a divisor not above 2⁻²³ (`0x5537B0`, the
-/// float `0x890C9C`): the seconds of the burns of 1101 and 1102 (3 at the level 1), the count of
-/// 1103's bolts on each side of its aim.
-pub fn daemon_ratio(record: &WeaponArt, level: u32) -> u32 {
-    let l = f64::from(level);
-    let [a, b] = record.value_60.map(f64::from);
-    let [c, d] = record.value_68.map(f64::from);
-    let divisor = l.mul_add(d, c);
-    if divisor <= f64::from(f32::EPSILON) {
-        return 0;
-    }
-    u32::try_from(whole_units(l.mul_add(b, a) / divisor)).unwrap_or(0)
-}
-
-/// The poison of each blow of the Daemon's 1101 (and the fire of 1102's) of `record` at the
-/// level in play `level`, her multiplier of the kind `multiplier` (1.0 for another caster):
-/// `m·([+0x50] + [+0x54]·L)` taken whole (10 + 10·L).
-pub fn ring_poison(record: &WeaponArt, level: u32, multiplier: f32) -> f32 {
-    let [base, step] = record.factor.map(f64::from);
-    let value = f64::from(level).mul_add(step, base) * f64::from(multiplier);
-    narrow(f64::from(i32::try_from(whole_units(value)).unwrap_or(0)))
-}
-
-/// The magic of each bolt of the Daemon's 1103 of `record` at the level in play `level`, her
-/// magic multiplier `multiplier`: `m·([+0x58] + [+0x5C]·L)` taken whole (10 + 10·L).
-pub fn fan_magic(record: &WeaponArt, level: u32, multiplier: f32) -> f32 {
-    let [base, step] = record.value_58.map(f64::from);
-    let value = f64::from(level).mul_add(step, base) * f64::from(multiplier);
-    narrow(f64::from(i32::try_from(whole_units(value)).unwrap_or(0)))
-}
-
-/// The directions of the `2n + 1` bolts of the Daemon's 1103 toward `aim`, the line to its target
-/// or point (`0x51AF2B` to `0x51B0BC`, `0x51B170`): over `(2n + 1)·25/d` radians about it, `d` its
-/// length held to 50 to 300, in even steps, so that neighbours lie about 25 apart at `d`. The
-/// original takes the line, `d` and the turns in the effects' frame, which the bolts' flight
-/// brings to the ground (docs/re/effects.md, "The frames of the offsets about a point"): `aim`
-/// and the directions are the frame's, `aim` with its height, which counts in `d` and not in the
-/// turns about the line on the ground.
-pub fn fan(aim: [f32; 3], n: u32) -> Vec<[f32; 2]> {
-    let length = aim[0].hypot(aim[1]).hypot(aim[2]);
-    let d = f64::from(length.clamp(50.0, 300.0));
-    let base = f64::from(aim[1]).atan2(f64::from(aim[0]));
-    let count = 2 * n + 1;
-    let total = f64::from(count) * 25.0 / d;
-    let step = if n == 0 {
-        0.0
-    } else {
-        total / f64::from(2 * n)
-    };
-    (0..count)
-        .map(|i| {
-            let angle = base - total / 2.0 + step * f64::from(i);
-            let angle = if n == 0 { base } else { angle };
-            [narrow(angle.cos()), narrow(angle.sin())]
-        })
-        .collect()
-}
-
-/// The course of a bolt of the Daemon's 1103 (`cParticleSystem_emperor`): its speed, 500, less 300
-/// a second, for the 1.14 s of its rays, some 375 units, and on while the last of them lives
-/// ([`crate::particles::EMPEROR_RAYS_LIVE`]).
-pub const EMPEROR_COURSE: (f32, f32, f32) = (500.0, 300.0, 1.14);
-
-/// The casts' rate of a maker of the casts' speed `cast` in per cent, the stats' `+0x3E`: the rate
-/// of its spells' clips (`0x51E110`) and of the Dwarf's guns' clips and their fires' sights
-/// (`0x518CF6`, `0x518C65`, `0x518D87`; docs/re/arts.md, "The Dwarf's").
-pub fn cast_rate(cast: f32) -> f32 {
-    cast / 100.0
-}
-
-/// The damage of a kind of the Dwarf's guns, its record's pair `[base, step]` at the level in play
-/// `level`, his multiplier of the kind `multiplier` and the gun's factor `gun` (`0x4D21C0`,
-/// [`crate::fight::Rules::glance_factor`] of his `a2`): `⌊⌊(base + step·L)·m⌋·g⌋`.
-pub fn gun_damage([base, step]: [f32; 2], level: u32, multiplier: f32, gun: f64) -> f32 {
-    let value = f64::from(level).mul_add(f64::from(step), f64::from(base));
-    let first = whole_units(value * f64::from(multiplier));
-    narrow(f64::from(
-        i32::try_from(whole_units(
-            f64::from(i32::try_from(first).unwrap_or(0)) * gun,
-        ))
-        .unwrap_or(0),
-    ))
-}
-
-/// What is left of the flamethrower's clip within which it burns (`0x516D45`): from 0.65 to 0.2.
-pub const FLAMES: [f32; 2] = [0.65, 0.2];
-/// How far before the Dwarf his flames reach (`0x44CDF0`).
-pub const FLAMES_LENGTH: f32 = 300.0;
-
-/// The seconds of the flamethrower's burns, of `record` at the level in play `level`:
-/// `max(2, ⌊([+0x60] + [+0x64]·L)/([+0x68] + [+0x6C]·L)⌋)` (3 at the level 1).
-pub fn flame_seconds(record: &WeaponArt, level: u32) -> u32 {
-    daemon_ratio(record, level).max(2)
-}
-
-/// How near the Dwarf a mortar's shell lands at least, how long after it leaves it strikes, and
-/// how far about its point (`0x5B40CD`, `0x5B05E3`; the impact 1020's size).
-pub const MORTAR_LEAST: f32 = 200.0;
-pub const MORTAR_DELAY: f32 = 0.775;
-pub const MORTAR_REACH: f32 = 150.0;
-
-/// Where the Dwarf's mortar shell lands, from `here` toward the point `aim` (his target's place,
-/// else the action's point): the point itself, or where it lies nearer than [`MORTAR_LEAST`],
-/// that far along the line to it, truncated; along `facing` where the point is within 20, where
-/// the original's line is random (docs/decisions/arts.md, "Mortar's shell from his own feet
-/// along his facing").
-pub fn mortar_point(here: [f32; 2], aim: [f32; 2], facing: [f32; 2]) -> [f32; 2] {
-    let [dx, dy] = [aim[0] - here[0], aim[1] - here[1]];
-    let distance = dx.hypot(dy);
-    if distance >= MORTAR_LEAST {
-        return aim;
-    }
-    let [ux, uy] = if distance > 20.0 {
-        [dx / distance, dy / distance]
-    } else {
-        facing
-    };
-    [
-        (here[0] + ux * MORTAR_LEAST).trunc(),
-        (here[1] + uy * MORTAR_LEAST).trunc(),
-    ]
-}
-
-/// What is left of the cannon's clip below which it shoots, its target `distance` off
-/// (`0x5174E7`): `0.5 − 0.0002·d`, `d` held to 100 to 1,000, later the farther.
-pub fn cannon_left(distance: f32) -> f32 {
-    0.5 - 0.0002 * distance.clamp(100.0, 1000.0)
-}
-
-/// The cannon's line: steps of 40 to the first cell that stops it, at most 25.
-pub const CANNON_STEP: f32 = 40.0;
-pub const CANNON_STEPS: u32 = 25;
-/// The part of each damage that the cannon's shot deals a creature other than its target, at
-/// least 1 each; and how far its knockback slides a creature.
-pub const CANNON_OTHERS: f32 = 0.1;
-pub const CANNON_KNOCK: f32 = 100.0;
-
-/// The damages of the cannon's shot of `record` at the level in play `level`, the Dwarf's
-/// multipliers `multipliers` and gun factor `gun`, on its target (`target`) or another: the
-/// physical of `[+0x50] + [+0x54]·L` times his fire multiplier, the fire of `[+0x58] +
-/// [+0x5C]·L` times his physical one (**hypothesis**: swapped by a defect, as the code reads),
-/// another creature a tenth of each, at least 1 each.
-pub fn cannon_damages(
-    record: &WeaponArt,
-    level: u32,
-    multipliers: [f32; 4],
-    gun: f64,
-    target: bool,
-) -> [f32; 4] {
-    let physical = gun_damage(record.factor, level, multipliers[1], gun);
-    let fire = gun_damage(record.value_58, level, multipliers[0], gun);
-    let part = |d: f32| {
-        if target {
-            d
-        } else {
-            (d * CANNON_OTHERS).trunc().max(1.0)
-        }
-    };
-    [part(physical), part(fire), 0.0, 0.0]
 }
 
 /// The part of its velocity by which a thrown object moves, and by which its velocity falls, each
@@ -3409,106 +1390,6 @@ impl Flight {
     }
 }
 
-/// The speed at which the Dwarf's 1083 `record` at the level in play `level` throws a creature of
-/// type `creature` and level `target` (`0x514790`, `0x4D2160`): `35·s`, `s` its `[+0x50]` (400)
-/// times `min(1, L/M)`, `[+0x50]·[+0x54]` (120) for a big type (`big`, `0x426CB0`) and 0 for the
-/// type 52.
-pub fn hurl_speed(
-    record: &WeaponArt,
-    level: u32,
-    (creature, target): (u32, u32),
-    big: bool,
-) -> f32 {
-    let strength = f64::from(record.factor[0]);
-    let s = if creature == 52 {
-        0.0
-    } else if big {
-        strength * f64::from(record.factor[1])
-    } else {
-        strength * (f64::from(level) / f64::from(target.max(1))).min(1.0)
-    };
-    narrow(35.0 * s)
-}
-
-/// How long the Dwarf's 1083 at the level in play `level` holds its target of level `target`, in
-/// seconds: `max(2, 2·L + 3 − M)`.
-pub fn hurl_hold(level: u32, target: u32) -> f32 {
-    narrow((2.0 * f64::from(level) + 3.0 - f64::from(target)).max(2.0))
-}
-
-/// The factor of the Dwarf's 1083's strike at its target, `record` at the level in play
-/// `level`: `L·[+0x5C] + [+0x58]` (0.9 + 0.1·L).
-pub fn hurl_factor(record: &WeaponArt, level: u32) -> f32 {
-    let [base, step] = record.value_58.map(f64::from);
-    narrow(f64::from(level).mul_add(step, base))
-}
-
-/// What is left of the Gladiator's 1013's clip as the item leaves his hand (`0x501D39`).
-pub const THROW_LEFT: f32 = 0.6;
-
-/// How far beyond its target a hurled item flies, and how far one of a creature that is no player
-/// flies in all (`0x501D39`).
-const THROWN_BEYOND: f32 = 200.0;
-const THROWN_FAR: f32 = 750.0;
-
-/// Where an item that a thrower at `from` hurls at a target at `to` ends (`0x501D39`): `d + 200`
-/// along the line from it, `d` the ground distance (at least 1), or 750 for a thrower that is no
-/// player; and `d`.
-pub fn throw_end(from: [f32; 2], to: [f32; 2], player: bool) -> ([f32; 2], f32) {
-    let line = [to[0] - from[0], to[1] - from[1]];
-    let d = line[0].hypot(line[1]).max(1.0);
-    let far = if player {
-        d + THROWN_BEYOND
-    } else {
-        THROWN_FAR
-    };
-    let end = [from[0] + line[0] / d * far, from[1] + line[1] / d * far];
-    (end, d)
-}
-
-/// The height of a hurled item's arc: 80 for a player's (an id up to 16), 55 for another's
-/// (`0x501F7F`).
-pub fn throw_height(player: bool) -> f32 {
-    if player { 80.0 } else { 55.0 }
-}
-
-/// The seconds a hurled item flies, the ground distance `d` to its target over 1,000
-/// (`0x501D39`).
-pub fn throw_time(d: f32) -> f32 {
-    d / 1000.0
-}
-
-/// The point of a hurled item's arc from `from` to `to` at the share `s` of its flight
-/// (`0x44DFE0`'s arc branch): along the line, and its height above the ground,
-/// `height·(1 − 4(s − 0.5)²)`.
-pub fn throw_point(from: [f32; 2], to: [f32; 2], s: f32, height: f32) -> ([f32; 2], f32) {
-    let s = s.clamp(0.0, 1.0);
-    let at = [
-        from[0] + (to[0] - from[0]) * s,
-        from[1] + (to[1] - from[1]) * s,
-    ];
-    let rise = (s - 0.5).powi(2).mul_add(-4.0, 1.0) * height;
-    (at, rise)
-}
-
-/// The damages of an item that the Gladiator's 1013 hurls (`0x56B130` at `0x56BCE2`,
-/// `0x56ACD0`): each kind's least and most (`damage`, its own and its slots',
-/// `crate::fight::ItemValues::hurled_damage`) times `times`,
-/// `1 + c(s₂)/100 + (a0 + e0)/BalanceGeschick`, 1016's of `a0` and the points spent on it, which
-/// `a0` holds already (`crate::fight::Rules::glance_factor`, the stats' byte `+0x1C`), then rolled
-/// at the hundredth between the two, `R(⌊100·least⌋, ⌊100·most⌋)/100`.
-pub fn thrown_damage(
-    damage: &[[f32; 2]; crate::fight::KINDS],
-    times: f64,
-    dice: &mut impl crate::spawning::Dice,
-) -> [f32; crate::fight::KINDS] {
-    damage.map(|[least, most]| {
-        let [least, most] = [least, most].map(|end| hundredths(f64::from(end) * times));
-        let rolled = crate::drops::between(least.into(), most.into(), dice);
-        narrow(f64::from(i32::try_from(rolled).unwrap_or(0)) / 100.0)
-    })
-}
-
 /// A damage's whole hundredths, truncated, none below 0.
 #[expect(
     clippy::cast_possible_truncation,
@@ -3536,63 +1417,6 @@ pub fn bowled(velocity: [f32; 2], to_it: [f32; 2]) -> Flight {
     let [dx, dy] = unit([hx + lx, hy + ly]);
     let keeps = BOWL_KEEPS * speed;
     Flight::new([dx * keeps, dy * keeps], keeps * 90.0 / 3500.0)
-}
-
-/// How long the Daemon's blast lives, in seconds, and until when its radius grows (its system's
-/// `0x7C1790` and `0x7C1890`).
-pub const BLAST_LIFE: f32 = 3.0;
-pub const BLAST_GROWS: f32 = crate::particles::RING_SPREADS;
-
-/// The Daemon's blast as her charge lands, the object 1168 (`FX_KAMIKAZE`; docs/re/arts.md, "The
-/// Daemon's", the objects 1168 and 842): its most radius `R`, `[+0x58] + [+0x5C]·L` at most
-/// `[+0x60]` taken whole (150 + 2·L at most 400), the factor of its strikes,
-/// `[+0x50] + [+0x54]·L` ([`factor`], 1.35 + 0.15·L), and its knockback's strength `[+0x64]`
-/// (20; the FX event `0x92`, `0x51A231`).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Blast {
-    pub most: f32,
-    pub factor: f32,
-    pub strength: f32,
-}
-
-impl Blast {
-    /// The blast of the charge `record` at the level in play `level`.
-    pub fn of(record: &WeaponArt, level: u32) -> Self {
-        let [base, step] = record.value_58.map(f64::from);
-        let most = f64::from(level)
-            .mul_add(step, base)
-            .min(f64::from(record.value_60[0]));
-        Self {
-            most: narrow(f64::from(
-                i32::try_from(whole_units(most)).unwrap_or(i32::MAX),
-            )),
-            factor: factor(record, level),
-            strength: narrow(f64::from(record.value_60[1])),
-        }
-    }
-
-    /// Its radius at its time `t` in seconds, its last `last` (set as it is drawn, `0x7C1890`):
-    /// `R·t` taken whole below [`BLAST_GROWS`], then three quarters of the last taken whole, so
-    /// that it falls to nothing within a few frames.
-    pub fn radius(&self, t: f32, last: f32) -> f32 {
-        let radius = if t < BLAST_GROWS {
-            f64::from(self.most) * f64::from(t)
-        } else {
-            f64::from(last) * 0.75
-        };
-        narrow(f64::from(i32::try_from(whole_units(radius)).unwrap_or(0)))
-    }
-
-    /// The share of the Daemon's strike at a creature `distance` from her (`0x5ABD80` at
-    /// `0x5B1EB1`): `(R − d)/R · max(1, f/2)`; none beyond `R`, where the original takes `R − d`
-    /// as an unsigned number (**hypothesis**), a factor of some four thousand million over `R`
-    /// (docs/decisions/arts.md, "Daemon's blast edge and level").
-    pub fn share(&self, distance: u32) -> Option<f32> {
-        let most = f64::from(self.most);
-        let distance = f64::from(distance);
-        (distance <= most && most > 0.0)
-            .then(|| narrow((most - distance) / most * f64::from((self.factor * 0.5).max(1.0))))
-    }
 }
 
 /// The table an art is of.
@@ -3672,14 +1496,9 @@ impl Entry {
         u32::from(self.level) + u32::from(self.bonus)
     }
 
-    /// The kind whose uses start its regeneration (`0x562470`): its table's, the spells' for
-    /// 1019 and 1085 to 1087.
+    /// The kind whose uses start its regeneration ([`kind_of`]).
     pub fn kind(&self) -> Table {
-        if matches!(self.art, 1019 | 1085..=1087) {
-            Table::Spells
-        } else {
-            self.table
-        }
+        kind_of(self.art, self.table)
     }
 
     /// Whether it regenerates at the spells' speed (`0x562730`): an art of the first table, and
@@ -3687,6 +1506,30 @@ impl Entry {
     fn at_spells_speed(&self) -> bool {
         self.table == Table::Spells || self.art == 1019
     }
+}
+
+/// The table an art of id `art` belongs to by id: spells below 1000, weapon arts from 1000 up.
+pub fn table_of(art: u16) -> Table {
+    if art < 1000 {
+        Table::Spells
+    } else {
+        Table::WeaponArts
+    }
+}
+
+/// The kind whose uses start the regeneration of `art` of `table` (`0x562470`): its table's, the
+/// spells' for 1019 and 1085 to 1087.
+pub fn kind_of(art: u16, table: Table) -> Table {
+    if matches!(art, 1019 | 1085..=1087) {
+        Table::Spells
+    } else {
+        table
+    }
+}
+
+/// The kind whose uses start the regeneration of `art` by its id alone ([`table_of`], [`kind_of`]).
+pub fn art_kind(art: u16) -> Table {
+    kind_of(art, table_of(art))
 }
 
 /// A creature as its arts take it.
@@ -3873,6 +1716,15 @@ pub fn time(tables: &Tables, art: u16, level: u32) -> Option<f64> {
     let record = tables.weapon_arts.iter().find(|a| a.id == art)?;
     let [base, step] = record.regeneration.map(f64::from);
     Some(f64::from(level).mul_add(step, base))
+}
+
+/// The record's regeneration time at base `level` with `bonus` (docs/re/arts.md, "The art's
+/// block"): [`time`] at `level`, and where `time(level + bonus)` is greater, half of what `bonus`
+/// adds, `t(l) + (t(l + b) − t(l))/2`.
+pub fn time_with_bonus(tables: &Tables, art: u16, level: u32, bonus: u32) -> Option<f64> {
+    let base = time(tables, art, level)?;
+    let with_bonus = time(tables, art, level + bonus)?;
+    Some((with_bonus - base).max(0.0).mul_add(0.5, base))
 }
 
 /// A float of the original's stores to an `f32`.
@@ -4151,7 +2003,7 @@ impl Arts {
     pub fn level_in_play(&self, art: u16, creature: Creature) -> Option<u32> {
         match self.get(own(art, creature.kind)) {
             Some(entry) => Some(entry.in_play()),
-            None if !creature.player => Some(creature.level / 5 + 1),
+            None if !creature.player => Some(crate::fight::creature_spell_base(creature.level)),
             None => None,
         }
     }
@@ -4328,25 +2180,15 @@ impl Arts {
 
     /// A use of an art of `kind` (`0x562470`, which its executor calls once, at its first strike
     /// or its cast): `time` is added to what is still to run of every art of the kind
-    /// ([`Entry::kind`]), 0.8 of it where `flags` (the stats' `+0x148`) has the kind's
-    /// [`QUICKER_SPELLS`] or [`QUICKER_WEAPON_ARTS`], each held within 0 and its time; with
-    /// `group`, an art its executor names, only the arts that share its start ([`shares`]).
-    /// While a combo runs the original runs the combos' instead, which are not here.
-    pub fn start(&mut self, time: f32, kind: Table, group: Option<u16>, flags: u32) {
-        let quicker = match kind {
-            Table::Spells => QUICKER_SPELLS,
-            Table::WeaponArts => QUICKER_WEAPON_ARTS,
-        };
-        let added = if flags & quicker != 0 {
-            time * 0.8
-        } else {
-            time
-        };
+    /// ([`Entry::kind`]), each held within 0 and its time; with `group`, an art its executor
+    /// names, only the arts that share its start ([`shares`]). While a combo runs the original
+    /// runs the combos' instead, which are not here.
+    pub fn start(&mut self, time: f32, kind: Table, group: Option<u16>) {
         for entry in &mut self.entries {
             if entry.kind() != kind || group.is_some_and(|group| !shares(entry.art, group)) {
                 continue;
             }
-            entry.remaining = (entry.remaining + added).min(entry.time).max(0.0);
+            entry.remaining = (entry.remaining + time).min(entry.time).max(0.0);
         }
     }
 
@@ -4369,5 +2211,13 @@ impl Arts {
 
 mod attacke;
 mod bolts;
+mod choices;
+mod clips;
+mod daemon;
+mod dark_elf;
+mod dwarf;
+mod gladiator;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+mod vampiress;
+mod wood_elf;

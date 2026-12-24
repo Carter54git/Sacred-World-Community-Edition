@@ -14,6 +14,7 @@
 use bevy::prelude::*;
 
 use crate::bar::{self, UiImages};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::HoldsControl;
 use crate::game::{AppState, FONT};
 use crate::hud::Pointer;
@@ -124,7 +125,7 @@ fn show(
     if asking.ask.asks() {
         lines.push(format!("{}: {} {}", said(PRICE), asking.price, said(GOLD)));
     }
-    let font: Handle<Font> = assets.load(FONT);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let root = commands
         .spawn((
             Root,

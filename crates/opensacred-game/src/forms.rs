@@ -55,6 +55,8 @@ pub struct Clips {
     pub defend: Option<String>,
     /// The hit clip, the slot 175, where the model has it (`hit_clips`, #3637).
     pub hit: Option<String>,
+    /// The talk clip, the slot 177 (`*_TALK_A`, `0x52AB70`), where the model has it.
+    pub talk: Option<String>,
     /// The Daemon's clips in the form of 1094, where the model has them (#3887).
     pub soaring: Option<Soaring>,
 }
@@ -145,6 +147,17 @@ impl Forms {
     /// Whether the hero wears its night's form (`+0x14` bit `0x2000`).
     pub fn by_night(&self) -> bool {
         self.by_night
+    }
+
+    /// Minimal day/night [`Forms`] for unit tests that only inspect [`Self::by_night`].
+    #[cfg(test)]
+    pub(crate) fn for_test(by_night: bool) -> Self {
+        Self {
+            day: tests::form(rules::VAMPIRESS_BY_DAY),
+            night: tests::form(rules::VAMPIRESS_BY_NIGHT),
+            by_night,
+            steps: Footsteps::silent(),
+        }
     }
 
     /// The form that the hero wears, its day's arms made anew as `day` (`arsenal::rearm`, #2532):
@@ -354,8 +367,11 @@ fn change(
             most,
             level,
         };
-        hero.pace = combat.pace_factor();
-        hero.speeds = form.speeds.map(|s| f32::from(s) * hero.pace * speed.0);
+        hero.set_speeds(
+            form.speeds,
+            speed.0,
+            combat.pace_factor_for(base.id, &list, &rules),
+        );
     }
 }
 
@@ -415,9 +431,7 @@ fn sunburn(
             .bypass_change_detection()
             .sun_marks(seconds.min(crate::effects::STEP_AT_MOST));
         let at = place.translation();
-        let by_day = clock
-            .as_ref()
-            .is_some_and(|clock| clock.phase() == crate::daynight::Phase::Day);
+        let by_day = clock.as_deref().is_some_and(crate::daynight::Clock::is_day);
         let dungeon = dungeons
             .as_ref()
             .is_some_and(|dungeons| dungeons.holds(at.x, at.z));
@@ -561,7 +575,7 @@ mod tests {
     }
 
     /// A form of the type `creature`, of no model's file and no clip.
-    fn form(creature: u32) -> Form {
+    pub(super) fn form(creature: u32) -> Form {
         Form {
             creature,
             model: "form.glb".to_owned(),

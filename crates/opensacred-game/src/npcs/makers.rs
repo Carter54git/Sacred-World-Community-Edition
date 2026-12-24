@@ -85,9 +85,9 @@ pub(super) struct Makers {
     pub(super) shadowless: HashSet<u32>,
 }
 
-/// The places that the scripts' `DefPos`s name, by their names lower-cased: a global cell, a
-/// radius and a level (`quests::Place`, #2442).
-pub(super) type Places = HashMap<String, quests::Place>;
+/// The places that the scripts' `DefPos`s name, shared with `opensacred_rules::quests::Positions`
+/// (`0x478780`, #2442).
+pub(super) type Places = quests::Positions;
 
 /// What the play's records placed ([`Npcs::add`]): how many creatures and objects, and the
 /// `RegionChange`s that the creatures in the world take ([`region_changes`]).
@@ -108,7 +108,18 @@ pub struct Added {
     /// ([`Npcs::add_triggers`], #3867), whose cells the play's run opens or closes at once, as a
     /// load's sectors close them as they come in.
     pub triggers: Vec<(String, bool)>,
+    /// Existing in-world creatures teleported by a duplicate-name `CreateNPC` (`0x4830E4`):
+    /// each creature's lower-cased script name, target cell and target layer.
+    pub teleported: Vec<(String, (u32, u32), i32)>,
 }
+
+/// The creature type whose `0x08` hostility `CreateNPC` clears at [`PEACEFUL_CREATURE_CELL`] on
+/// [`PEACEFUL_CREATURE_LAYER`] (`0x482DA2`).
+const PEACEFUL_CREATURE_TYPE: u32 = 86;
+/// The global cell of the creature whose `0x08` hostility `CreateNPC` clears (`0x482DA2`).
+const PEACEFUL_CREATURE_CELL: (u32, u32) = (3275, 4108);
+/// The layer of the creature whose `0x08` hostility `CreateNPC` clears (`0x482DA2`).
+const PEACEFUL_CREATURE_LAYER: i32 = 2;
 
 /// A placement's index and the items its creature held before a run's `EquipNPC`s and after them
 /// ([`Npcs::equip_made`], #2756).
@@ -144,11 +155,13 @@ pub struct Saved {
 }
 
 /// Where a record ran: in a sector's `Enter`, whose creatures and objects are made again at each
-/// coming, in the start, whose creatures take their levels as the game starts, and in a region's
-/// `Init`, whose creatures take theirs as the region first comes near ([`Placement::region`]).
+/// coming, in a sector's `Init` (`+0x13`, `0x4830EC`), in the start, whose creatures take their
+/// levels as the game starts, and in a region's `Init`, whose creatures take theirs as the region
+/// first comes near ([`Placement::region`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Origin {
     pub(super) enter: bool,
+    pub(super) sector_init: bool,
     pub(super) started: bool,
     pub(super) region: Option<u16>,
 }
@@ -163,7 +176,7 @@ impl Makers {
         record: &Record,
         ops: &[opensacred_data::netscript::Operand],
         origin: Origin,
-        (named, targets): (&Places, &HashMap<String, Spot>),
+        (named, targets): (&Places, &HashMap<String, (Spot, bool)>),
         model_slots: &mut HashMap<String, motions::Slots>,
     ) -> Result<Option<Placement>> {
         let mut items_named = ops.iter().filter_map(|o| match (o.tag, &o.value) {
@@ -177,12 +190,12 @@ impl Makers {
             Vec::new()
         };
         let arming = self.arming(&items, creature.unwrap_or(0));
-        // An NPC sent somewhere at the start walks there from where it was made.
-        let target = name_of(ops).and_then(|name| targets.get(&name).copied());
+        // An NPC sent somewhere at the start runs or walks there from where it was made.
+        let target = unique_name_of(ops).and_then(|name| targets.get(&name).copied());
         let (cell, spread) = match position(ops, named) {
             Some((cell, radius)) => (Some(cell), radius),
             None => (
-                target.or_else(|| {
+                target.map(|(spot, _)| spot).or_else(|| {
                     (record.kind == CREATE_OBJ)
                         .then(|| world_cell(ops))
                         .flatten()
@@ -303,14 +316,15 @@ impl Makers {
         } else {
             (ClipNames::default(), None)
         };
-        let walk_floor = target.map_or(0, |(.., layer)| usize::try_from(layer).unwrap_or(0));
+        let walk_floor = target.map_or(0, |((.., layer), _)| usize::try_from(layer).unwrap_or(0));
+        let walk_strolls = target.is_some_and(|(_, strolls)| strolls);
         let walk = target
             .filter(|_| record.kind == CREATE_NPC)
-            .and_then(|(tx, ty, _)| Some((u32::try_from(tx).ok()?, u32::try_from(ty).ok()?)))
+            .and_then(|((tx, ty, _), _)| Some((u32::try_from(tx).ok()?, u32::try_from(ty).ok()?)))
             .filter(|&to| to != (x, y))
             .map(|to| {
                 let [walking, running] = self.speeds.get(&creature).copied().unwrap_or_default();
-                let speed = if gait == Some(motions::Action::Run) {
+                let speed = if !walk_strolls || gait == Some(motions::Action::Run) {
                     running
                 } else {
                     walking
@@ -334,7 +348,16 @@ impl Makers {
         let sights = record.kind == CREATE_NPC && ops.iter().any(|op| op.tag == ON_SIGHT);
         let word = crowd::flags_word(markers()) | if sights { minds::SIGHT } else { 0 };
         let class = self.classes.get(&creature).copied().unwrap_or_default();
-        let hostility = minds::created_hostility(markers());
+        let mut hostility = minds::created_hostility(markers());
+        // `CreateNPC` clears `0x08` on creature 86 at `(3275, 4108)` on layer 2 (`0x482DA2`).
+        if record.kind == CREATE_NPC
+            && creature == PEACEFUL_CREATURE_TYPE
+            && (x, y) == PEACEFUL_CREATURE_CELL
+            && layer == PEACEFUL_CREATURE_LAYER
+            && hostility == Some(true)
+        {
+            hostility = None;
+        }
         let side = minds::created_side(class, creature, word, hostility);
         let trades = if record.kind == CREATE_NPC {
             markers().fold(0, |trades, tag| trades | trade(tag))
@@ -369,8 +392,11 @@ impl Makers {
                 None
             },
             home: None,
+            home_layer: 0,
+            butterflies: None,
             walk,
             walk_floor,
+            walk_strolls,
             speed: [walking, running].map(f32::from),
             class,
             base: self.bases.get(&creature).copied().unwrap_or_default(),
@@ -432,8 +458,8 @@ impl Makers {
                 word,
             ),
             side,
-            rises: record.kind == CREATE_NPC && rises(ops),
-            listed: record.kind == CREATE_NPC && listed(ops),
+            rises: record.kind == CREATE_NPC && rises_of(ops) == Some(true),
+            listed: record.kind == CREATE_NPC && rises_of(ops) == Some(false),
             hostility,
             emerges: record.kind == CREATE_NPC && markers().any(|tag| tag == EMERGES),
             called: None,
@@ -454,7 +480,7 @@ impl Makers {
             tag,
             clips,
             plain: false,
-            name: name_of(ops),
+            name: unique_name_of(ops),
             health_share: None,
             talk: (record.kind == CREATE_NPC)
                 .then(|| {
@@ -469,7 +495,9 @@ impl Makers {
             } else {
                 DeathFunctions::default()
             },
-            key: (record.kind == CREATE_OBJ).then(|| name_of(ops)).flatten(),
+            key: (record.kind == CREATE_OBJ)
+                .then(|| unique_name_of(ops))
+                .flatten(),
             lies: record.kind == CREATE_OBJ
                 && takeable(item)
                 && !ops.iter().any(|o| o.tag == QUEST_ITEM),
@@ -546,7 +574,8 @@ impl Makers {
     /// runs (`0x4ABFE0`, #1064): of the type that its pairs turn its type into ([`Self::remade`]),
     /// its items turned with it, the record's flags word and the side it gives; none where no
     /// pair turns its type, or the type has no item or no model. Its values are made anew of the
-    /// new type (**hypothesis**: the original keeps the creature's until they are made again).
+    /// new type (docs/decisions/netscript.md, "RegionChange reaches unloaded sectors and rebuilds
+    /// stats").
     pub(super) fn change(
         &self,
         placement: &Placement,
@@ -593,13 +622,55 @@ impl Makers {
         Ok(())
     }
 
+    /// Whether `0x54B0E0` (`0x54ACC0 != 0x13`) admits `item` onto a non-hero creature currently
+    /// holding `equipped`: torches `5632`–`5633`, weapons, shields, bridles, and equipment slots
+    /// (`opensacred_rules::equipment::takes`), checking amulet (`20`, 2 slots) and ring (`8`, 4
+    /// slots) capacity.
+    fn admits_equip(&self, equipped: &[u32], item: u32) -> bool {
+        const TORCH_A: u32 = 0x1600;
+        const TORCH_B: u32 = 0x1601;
+        const AMULET: u8 = 20;
+        const RING: u8 = 8;
+        if matches!(item, TORCH_A | TORCH_B) {
+            return true;
+        }
+        let Some(record) = self.record(item) else {
+            return false;
+        };
+        let cat = category(record);
+        if matches!(cat, WEAPON | SHIELD | crate::riding::BRIDLES) {
+            return true;
+        }
+        let count = |wanted: u8| {
+            equipped
+                .iter()
+                .filter(|&&held| self.record(held).is_some_and(|r| category(r) == wanted))
+                .count()
+        };
+        match cat {
+            AMULET => count(AMULET) < 2,
+            RING => count(RING) < 4,
+            _ => (0..opensacred_rules::equipment::SLOTS)
+                .any(|slot| opensacred_rules::equipment::takes(slot, cat)),
+        }
+    }
+
     /// The items that a creature holding `held` holds after an `EquipNPC` of `items` (`0x481D80`,
-    /// #2756): before each item, a weapon in a hand ([`hands`]) of the kinds 2, 3, 4, 7 or 12, or
-    /// of the types 4067 to 4072, is taken out of it (`0x5CECD0`, `0x556F10`), and the item goes
-    /// after the others (`0x54B130`, the hand by [`hands`]).
+    /// #2756; docs/decisions/netscript.md, "EquipNPC omits merchant stock and tags 0x7B and
+    /// 0x9E"): an empty `items` strips every equipped item (`0x54CCC0(1)`); otherwise each item
+    /// that [`Self::admits_equip`] (`0x54B0E0`, `0x54ACC0`) admits first takes out of the hands
+    /// ([`hands`]) any weapon of the kinds 2, 3, 4, 7 or 12, or of the fist types 4067 to 4072 by
+    /// its parent or its own type (`0x5CECD0`, `0x556F10`), and goes after the others
+    /// (`0x54B130`).
     pub(super) fn equipped(&self, held: &[u32], items: &[u32]) -> Vec<u32> {
+        if items.is_empty() {
+            return Vec::new();
+        }
         let mut equipped = held.to_vec();
         for &item in items {
+            if !self.admits_equip(&equipped, item) {
+                continue;
+            }
             let categories: Vec<(u8, Option<u8>)> = equipped
                 .iter()
                 .map(|held| {
@@ -612,7 +683,8 @@ impl Makers {
             let in_hands = hands(&categories);
             let mut kept = Vec::with_capacity(equipped.len());
             for ((held, (category, kind)), hand) in equipped.iter().zip(&categories).zip(in_hands) {
-                if hand.is_none() || !taken_out(*held, *category, *kind) {
+                let parent = self.parents.get(held).copied().unwrap_or(0);
+                if hand.is_none() || !taken_out(*held, parent, *category, *kind) {
                     kept.push(*held);
                 }
             }
@@ -623,9 +695,10 @@ impl Makers {
     }
 
     /// The placement `placement` of an NPC made of the type `creature` holding the items `items`:
-    /// its model, texture, size, speeds, `Creature.pak` values, class and flags, its shadow, what
-    /// it holds and its clips by them; its flags word, side, place and the rest kept. None where
-    /// the type has no item or no model.
+    /// its model, texture, size, speeds, class and flags, its shadow, what it holds and its clips
+    /// by them, and its `Creature.pak` values when the creature type changes (preserving `SetCV`
+    /// base attributes when re-equipping the same type, `0x48DF30`); its flags word, side, place
+    /// and the rest kept. None where the type has no item or no model.
     pub(super) fn remade(
         &self,
         placement: &Placement,
@@ -666,7 +739,9 @@ impl Makers {
             remade.walk = Some((to, f32::from(speed)));
         }
         remade.class = self.classes.get(&creature).copied().unwrap_or_default();
-        remade.base = self.bases.get(&creature).copied().unwrap_or_default();
+        if creature != placement.creature.0 {
+            remade.base = self.bases.get(&creature).copied().unwrap_or_default();
+        }
         remade.casts = !self.shadowless.contains(&creature);
         remade.clips = ClipNames::of(slots, arming.class);
         remade.held = arming.class;
@@ -787,17 +862,13 @@ impl Makers {
         })
     }
 
-    /// The `items.pak` record that an item of the type `item` shows: its own, or for a derived
-    /// type its nearest ancestor's that has one (`Weapon.pak +0x24`), as [`gear_table`] finds it.
+    /// The `items.pak` record that an item of the type `item` shows ([`shown`]).
     pub(super) fn record(&self, item: u32) -> Option<&Item> {
-        std::iter::successors(Some(item), |item| {
-            self.parents
-                .get(item)
-                .copied()
-                .filter(|&parent| parent != 0)
-        })
-        .take(8)
-        .find_map(|item| self.items.get(&item))
+        shown(
+            item,
+            |item| self.parents.get(&item).copied(),
+            |item| self.items.get(&item),
+        )
     }
 
     /// The placement `placement` of a `CreateNPC`'s creature made at the level `level`, each
@@ -870,6 +941,21 @@ impl Armoury<'_> {
         };
         self.catalogue.choose(wanted, self.hero, dice)
     }
+}
+
+/// The `items.pak` record that an item of the type `item` shows: its own, or for a derived type
+/// its nearest ancestor's that has one (`Weapon.pak +0x24`), as [`gear_table`] finds it; a type's
+/// parent by `parent`, 0 for none, and its own record by `record`.
+pub(crate) fn shown<'a>(
+    item: u32,
+    parent: impl Fn(u32) -> Option<u32>,
+    record: impl Fn(u32) -> Option<&'a Item>,
+) -> Option<&'a Item> {
+    std::iter::successors(Some(item), |&item| {
+        parent(item).filter(|&parent| parent != 0)
+    })
+    .take(8)
+    .find_map(record)
 }
 
 /// The shots of a model of the clips' slots `slots`: whether it has a crossbow's and a bow's.

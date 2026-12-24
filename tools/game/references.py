@@ -1,13 +1,16 @@
-"""The local reference frames of sizes.py (#5477, docs/10 §8): their store, approval, comparison and report.
+"""The local reference frames of sizes.py and scenario.py (#5477, #5770, docs/10 §8): their store, approval,
+comparison and report.
 
 Purpose: a change of the look in a scene and size seen without a person comparing by eye.
-The store lies outside the repository, by default `references/sizes` in the game's data directory
-(`%LOCALAPPDATA%\\OpenSacred` on Windows, `$XDG_DATA_HOME/OpenSacred` elsewhere), and holds a frame a file:
-`<store>/<mark>/<scene>/<width>x<height>/<frame>.png`.
+The store lies outside the repository, by default `references/sizes` (sizes.py's) and `references/scenarios`
+(scenario.py's) in the game's data directory (`%LOCALAPPDATA%\\OpenSacred` on Windows, `$XDG_DATA_HOME/OpenSacred`
+elsewhere), and holds a frame a file: `<store>/<mark>/<scene>/<width>x<height>/<frame>.png`, a scenario's scene its
+case's name.
 The mark names the converted assets the frames show: the hash of every archive's entries, their names, CRC-32s and
 sizes, read from the archives' central directories, so that it changes exactly when a converted file does and a
 conversion that rewrites the same files keeps it.
-A reference is approved only by sizes.py's `--approve`; the references of another mark are set aside, never compared.
+A reference is approved only by the tools' `--approve`; the references of another mark are set aside, never
+compared.
 The frames are pictures of the converted assets: the store, the runs and their report stay on the developer's
 machine, never in the repository, CI or a publication (docs/08 §3).
 """
@@ -31,8 +34,9 @@ DARK = bytes(value // 3 for value in range(256))
 HALF = bytes(value // 2 for value in range(256))
 
 
-def default_store():
-    """The store's directory in the game's data directory, or None where the environment names none."""
+def default_store(kind='sizes'):
+    """The store's directory of the tool `kind` (`sizes`, `scenarios`) in the game's data directory, or None where the
+    environment names none."""
     if os.name == 'nt':
         base = os.environ.get('LOCALAPPDATA')
     else:
@@ -40,7 +44,7 @@ def default_store():
             os.path.join(os.environ['HOME'], '.local', 'share') if os.environ.get('HOME') else None)
     if not base or not os.path.isabs(base):
         return None
-    return os.path.join(base, DIRECTORY, 'references', 'sizes')
+    return os.path.join(base, DIRECTORY, 'references', kind)
 
 
 def assets_mark(assets):
@@ -153,10 +157,11 @@ def marked(frame, blocks, block):
     return width, height, bytes(pixels)
 
 
-def report(out, rows, original):
-    """Writes the runs' report page into `out` and returns its path: for each row, `(scene, size, name, status,
-    frame, reference, diff)` with the paths of the game's frame, its reference and its differences, a gallery of
-    them beside the original's frame of the scene, `<original>/<scene>.png`, where `original` holds one."""
+def report(out, rows, original, tool='sizes.py'):
+    """Writes the runs' report page of the tool `tool` into `out` and returns its path: for each row, `(scene, size,
+    name, status, frame, reference, diff)` with the paths of the game's frame, its reference and its differences, a
+    gallery of them beside the original's frame of the scene, `<original>/<scene>.png`, where `original` holds
+    one."""
     def image(path, caption):
         if not path:
             return f'<figure><div class="none">no {html.escape(caption, quote=False)}</div></figure>'
@@ -164,11 +169,12 @@ def report(out, rows, original):
         return (f'<figure><a href="{html.escape(uri)}"><img src="{html.escape(uri)}" loading="lazy"></a>'
                 f'<figcaption>{html.escape(caption, quote=False)}</figcaption></figure>')
 
-    parts = ['<!DOCTYPE html>', '<html lang="en"><head><meta charset="utf-8"><title>sizes.py: the frames</title>',
+    title = html.escape(tool, quote=False)
+    parts = ['<!DOCTYPE html>', f'<html lang="en"><head><meta charset="utf-8"><title>{title}: the frames</title>',
              '<style>body{font-family:sans-serif;margin:1em}section{margin-bottom:2em}'
              '.row{display:flex;gap:8px;align-items:flex-start}figure{margin:0;flex:1}img{width:100%}'
              '.none{padding:2em;background:#eee;text-align:center}.changed{color:#b00}.same{color:#070}'
-             '.unknown{color:#777}</style></head><body>', '<h1>The frames of sizes.py</h1>']
+             '.unknown{color:#777}</style></head><body>', f'<h1>The frames of {title}</h1>']
     scene = None
     for name_of_scene, size, name, status, frame, ref, diff in rows:
         if name_of_scene != scene:

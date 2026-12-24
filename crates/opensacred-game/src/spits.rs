@@ -369,13 +369,19 @@ fn bear(world: &mut World, (place, layer): (Vec3, Level), count: u32, level: u32
         hostile: Some(true),
         immortal: false,
         roams: false,
+        heading: None,
+        items: Vec::new(),
     };
     match world.run_system_cached_with(crate::npcs::spawn_creatures, request) {
         Ok(Ok(made)) => {
             debug!("spits: young spiders {made:?}");
-            // Each woken, its sight running where it sees the hero (`0x4E58E4`, #3149).
+            // Each woken, its sight running where it sees the hero (`0x4E58E4`, `0x59F5AC`–
+            // `0x59F5CF`, #3149).
             for young in made {
                 if let Ok(mut young) = world.get_entity_mut(young) {
+                    if let Some(mut mind) = young.get_mut::<ai::Mind>() {
+                        mind.wake();
+                    }
                     young.insert(crate::ai::Woken);
                 }
             }
@@ -584,6 +590,7 @@ fn hit(spitter: Entity, target: Entity, damages: [f32; 4]) -> fight::Hit {
         word: fight::Word::None,
         ward: false,
         object: true,
+        weapon: None,
     }
 }
 

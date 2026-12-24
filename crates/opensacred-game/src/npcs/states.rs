@@ -8,6 +8,10 @@
 
 use super::*;
 
+/// Side assigned by `SetNPCState` tag `0x85` before any `0x08`/`0x0E` hostility tag (`0x46176A`,
+/// `0x48343C`; docs/re/netscript.md, "`SetNPCState`").
+pub(super) const RAISED_SIDE: u8 = 2;
+
 /// What a `SetNPCState` record changes in the creature its `01` names, of what the game keeps of a
 /// creature (`0x48BB40`, which reads the record's tags, and `0x461540`, which applies them;
 /// docs/re/netscript.md, "`SetNPCState`").
@@ -15,11 +19,6 @@ use super::*;
 pub(super) struct State {
     /// Its level tag ([`LEVEL`]), the last; 0 for none.
     pub(super) level: u32,
-    /// Whether it gives the creature a dialogue or takes its dialogue away: the last of a
-    /// dialogue's name (`0x09`) found in the dialogues' table at an index above 0, or not, and
-    /// of a dialogue's number (`0x0A`), which always takes it away, the table's entries keeping
-    /// none (`0x476A05`).
-    pub(super) dialogue: Option<bool>,
     /// The flags word that its operand-less tags make (`ways::state_word`), 0 for none.
     pub(super) word: u32,
     /// The last of `0x08` (hostile) and `0x0E` (peaceful).
@@ -28,10 +27,12 @@ pub(super) struct State {
     /// whether `0x64` stamps its trader's dialogue.
     pub(super) trades: u32,
     pub(super) stamped: bool,
-    /// Its home (`0x4D`, `+0x2B9`): the cell whose centre it goes home to.
-    pub(super) home: Option<(u32, u32)>,
-    /// The dialogue it gives the creature, by its name, or none where it takes its dialogue away
-    /// ([`Self::dialogue`]; #1028).
+    /// Its home (`0x4D`, `+0x2B9`): the cell `(x, y)` whose centre it goes home to and its floor
+    /// byte.
+    pub(super) home: Option<(u32, u32, u8)>,
+    /// The dialogue it gives the creature, by its name, or none where it takes its dialogue away:
+    /// the last of a dialogue's name (`0x09`) found in the dialogues' table at an index above 0,
+    /// or not, and of a dialogue's number (`0x0A`), which always takes it away (`0x476A05`; #1028).
     pub(super) talk: Option<Option<String>>,
     /// Its death's and sight functions, in their order: each `0x05`'s (`true`), which replaces
     /// those the creature has, and `0x60`'s, which adds a sight function (`0x461FBC`, `0x46204B`;
@@ -60,11 +61,14 @@ pub(super) struct State {
     /// The seconds of the white butterflies that its `0x7F` shows over the creature's head
     /// ([`BUTTERFLIES`]), the last of them above 0; none for none.
     pub(super) butterflies: Option<u32>,
+    /// The spell given by its last `0x67` operand (`0x461F23`–`0x461F83`, [`stated_spell`]).
+    pub(super) spell: Option<Given>,
 }
 
 impl State {
     /// The state of a `SetNPCState` of operands `ops`, its dialogues' names looked up in the
-    /// dialogues' table `dialogues` as it stands when the record runs.
+    /// dialogues' table `dialogues` as it stands when the record runs (docs/decisions/netscript.md,
+    /// "Tag 0x0A always clears creature dialogues").
     pub(super) fn of(ops: &[opensacred_data::netscript::Operand], dialogues: &[String]) -> Self {
         let markers = ops
             .iter()
@@ -75,26 +79,22 @@ impl State {
             word: ways::state_word(markers),
             group: script_group(ops),
             hire: hire_of(ops),
-            rises: if rises(ops) {
-                Some(true)
-            } else {
-                listed(ops).then_some(false)
-            },
+            rises: rises_of(ops),
             vision: ops.iter().any(|op| op.tag == VISION),
-            releases: ops.iter().any(|op| op.tag == RELEASES),
-            butterflies: butterflies(ops),
             ..Self::default()
         };
+        // `0x7F` and `0x80` share one field (`+0x14C`, default 0; `0x48BCD2`, `0x48BCC6`):
+        // last wins, `0x80` writing -1.
+        let mut effect_14c: i32 = 0;
+        let mut spell_val: Option<i32> = None;
         for op in ops {
             match (op.tag, &op.value) {
                 (DIALOGUE, Value::Str(name)) => {
                     let index = dialogues.iter().position(|d| d.eq_ignore_ascii_case(name));
                     let found = index.filter(|&i| i > 0).and_then(|i| dialogues.get(i));
-                    state.dialogue = Some(found.is_some());
                     state.talk = Some(found.cloned());
                 }
                 (DIALOGUE_NUMBER, _) => {
-                    state.dialogue = Some(false);
                     state.talk = Some(None);
                 }
                 (0x08, Value::Marker) => state.hostile = Some(true),
@@ -103,9 +103,9 @@ impl State {
                     state.trades |= trade(tag);
                     state.stamped |= tag == STAMPED;
                 }
-                (HOME, Value::I32x3([x, y, _])) => {
+                (HOME, Value::I32x3([x, y, floor])) => {
                     if let (Ok(x), Ok(y)) = (u32::try_from(*x), u32::try_from(*y)) {
-                        state.home = Some((x, y));
+                        state.home = Some((x, y, u8::try_from(*floor).unwrap_or(0)));
                     }
                 }
                 (ON_DEATH, Value::Str(name)) => state.deaths.push((true, name.clone())),
@@ -115,18 +115,30 @@ impl State {
                     state.stocked = true;
                     state.stock = trader_of(name);
                 }
+                (ART, Value::Str(name)) => spell_val = Some(script_spell(name)),
+                (BUTTERFLIES, Value::I32(n)) => effect_14c = *n,
+                (BUTTERFLIES, Value::U16(n)) => effect_14c = i32::from(*n),
+                (BUTTERFLIES, Value::U8(n)) => effect_14c = i32::from(*n),
+                (RELEASES, Value::Marker) => effect_14c = -1,
                 _ => {}
             }
         }
+        state.butterflies = u32::try_from(effect_14c).ok().filter(|&s| s > 0);
+        state.releases = effect_14c < 0;
+        state.spell = spell_val.and_then(stated_spell);
         state
     }
 
-    /// Whether it gives a creature made before what the game follows on one (#656, #658): its
-    /// flags word (#2426), its hostility, its death's functions, its heading, its group, a
-    /// trader's stock, a dialogue (#1028), a hire (#657), its rise (#2459) or a vision's mark
-    /// (#3064).
+    /// Whether it gives a creature made before what the game follows on one (`0x461540`): its
+    /// level (`0x1F`), flags word, trades (`0x23`–`0x25`, `0x64`), home (`0x4D`), hostility,
+    /// death's functions, heading, group, a trader's stock, a dialogue, a hire, its rise, a
+    /// vision's mark, body release (`0x80`), butterflies (`0x7F`) or spell (`0x67`).
     pub(super) fn restates(&self) -> bool {
-        self.word != 0
+        self.level > 0
+            || self.word != 0
+            || self.trades != 0
+            || self.stamped
+            || self.home.is_some()
             || !self.deaths.is_empty()
             || self.hostile.is_some()
             || self.heading.is_some()
@@ -138,6 +150,7 @@ impl State {
             || self.vision
             || self.releases
             || self.butterflies.is_some()
+            || self.spell.is_some()
     }
 
     /// The dialogue it leaves a creature that had `talk`: its own, or none for a horse it stocks.
@@ -167,43 +180,80 @@ impl State {
         if untrades {
             placement.trades = 0;
         }
+        // `0x85` sets side 2 before `0x08`/`0x0E` (`0x46176A`; docs/re/netscript.md,
+        // "`SetNPCState`"), so a same-record `0x0E` can turn it peaceful again.
+        if stated & crate::followers::RAISED != 0 {
+            placement.side = RAISED_SIDE;
+        }
         if let Some(hostile) = self.hostile {
             placement.side = minds::stated_side(placement.side, *creature, stated, hostile);
         }
     }
 
-    /// Gives `placement` its death's functions, its heading, its group, its stock's trader, its
-    /// dialogue (none for one joining a stock), its hire, its sight function's bit, its rise and
-    /// a vision's mark ([`Self::restates`]).
+    /// Gives `placement` its home, heading, dialogue, rise, death's functions, sight function's
+    /// bit, level, butterflies (`0x7F`), release (`0x80`), trades (`0x23`–`0x25`, `0x64`), stock,
+    /// group, vision mark and hire in the order of `0x461540` ([`Self::restates`]).
     pub(super) fn restate_placement(&self, placement: &mut Placement) {
-        self.restate(&mut placement.on_death);
+        if let Some((x, y, floor)) = self.home {
+            placement.home = Some((x, y));
+            placement.home_layer = floor;
+        }
         if let Some(heading) = self.heading {
             placement.heading = heading;
         }
-        if self.group.is_some() {
-            placement.group = self.group;
+        placement.talk = self.talk_of(placement.talk.take());
+        if let Some(talk) = &self.talk {
+            placement.dialogue = talk.is_some() && !self.stocked;
         }
+        if let Some(rises) = self.rises {
+            placement.rises = rises;
+        }
+        self.restate(&mut placement.on_death);
+        // A sight function sets its bit with its entry (`0x4620EA`, #2475).
+        if self.sights() {
+            placement.creature.2 |= minds::SIGHT;
+        }
+        if self.level > 0 {
+            placement.tag = self.level;
+            if self.level == fight::BOSS_TAG {
+                placement.rank = fight::Rank::Boss;
+            }
+        }
+        if let Some(seconds) = self.butterflies {
+            placement.butterflies = Some(seconds);
+        }
+        // `0x80` clears `LIES_ON` and takes the dialogue away (`0x462180`–`0x4622B6`).
+        if self.releases {
+            placement.creature.2 &= !opensacred_rules::undead::LIES_ON;
+            placement.dialogue = false;
+            placement.talk = None;
+            placement.butterflies = None;
+        }
+        placement.trades |= self.trades;
+        placement.dialogue |= self.stamped;
         if self.stocked {
             placement.dialogue = false;
         }
         if self.stock.is_some() {
             placement.stock.clone_from(&self.stock);
         }
-        placement.talk = self.talk_of(placement.talk.take());
-        if let Some(talk) = &self.talk {
-            placement.dialogue = talk.is_some() && !self.stocked;
+        if self.group.is_some() {
+            placement.group = self.group;
         }
+        placement.vision |= self.vision;
         if self.hire.is_some() {
             placement.hire = self.hire;
         }
-        // A sight function sets its bit with its entry (`0x4620EA`, #2475).
-        if self.sights() {
-            placement.creature.2 |= minds::SIGHT;
+        match self.spell {
+            Some(Given::Unmarked) => {
+                placement.unmarked = true;
+                placement.spell = 0;
+            }
+            Some(Given::Spell(spell)) => {
+                placement.spell = spell;
+            }
+            None => {}
         }
-        if let Some(rises) = self.rises {
-            placement.rises = rises;
-        }
-        placement.vision |= self.vision;
     }
 
     /// Whether it gives its creature a sight function (`0x60`), which sets the flags word's
@@ -212,44 +262,23 @@ impl State {
         self.deaths.iter().any(|(replaces, _)| !replaces)
     }
 
-    /// Gives `functions` its death's functions ([`Self::deaths`]).
+    /// Gives `functions` its death's functions ([`Self::deaths`]): `0x05` replacements run before
+    /// `0x60` sight additions (`0x461FBC`, `0x46204B`; docs/re/netscript.md, "`SetNPCState`"), so
+    /// a `0x05` after a `0x60` in the same record does not wipe the sight function.
     pub(super) fn restate(&self, functions: &mut DeathFunctions) {
-        for (replaces, name) in &self.deaths {
-            if *replaces {
-                functions.set(name);
-            } else {
-                functions.see(name);
-            }
+        for (_, name) in self.deaths.iter().filter(|(replaces, _)| *replaces) {
+            functions.set(name);
+        }
+        for (_, name) in self.deaths.iter().filter(|(replaces, _)| !*replaces) {
+            functions.see(name);
         }
     }
 
-    /// Applies it to `placement`, in the order of `0x461540`: the flags word, which takes a
-    /// trader's trade away with the mode `0x800`; the home; the side by the hostility; the
-    /// dialogue; the level, 1000 a boss; the trades, `0x64`'s dialogue last.
+    /// Applies it to `placement`, in the order of `0x461540`: flags word and hostility
+    /// ([`Self::restate_flags`]), then home, dialogue, level, butterflies/release, trades, stock,
+    /// group, vision and hire ([`Self::restate_placement`]).
     pub(super) fn apply(&self, placement: &mut Placement) {
-        let (creature, _, word) = &mut placement.creature;
-        let (flags, stated, untrades) = self.flags_of(*word, placement.trades);
-        *word = flags;
-        if untrades {
-            placement.trades = 0;
-        }
-        if self.home.is_some() {
-            placement.home = self.home;
-        }
-        if let Some(hostile) = self.hostile {
-            placement.side = minds::stated_side(placement.side, *creature, stated, hostile);
-        }
-        if let Some(dialogue) = self.dialogue {
-            placement.dialogue = dialogue;
-        }
-        if self.level > 0 {
-            placement.tag = self.level;
-            if self.level == fight::BOSS_TAG {
-                placement.rank = fight::Rank::Boss;
-            }
-        }
-        placement.trades |= self.trades;
-        placement.dialogue |= self.stamped;
+        self.restate_flags(placement);
         self.restate_placement(placement);
     }
 }
@@ -262,29 +291,81 @@ pub(super) fn trade(tag: u8) -> u32 {
         .map_or(0, |&(_, bit)| bit)
 }
 
-/// Whether the operands `ops` carry a `0x6B` other than 0 ([`RISES`]).
-pub(super) fn rises(ops: &[opensacred_data::netscript::Operand]) -> bool {
-    ops.iter().any(|op| {
-        op.tag == RISES
-            && !matches!(
-                op.value,
-                Value::I32(0) | Value::U16(0) | Value::U8(0) | Value::Marker
-            )
+/// The rise-again flag of the last `0x6B` operand in `ops` (`0x48BB40`, `0x461540`;
+/// docs/re/netscript.md, "`SetNPCState`"): `Some(true)` above 0, `Some(false)` for 0, and `None`
+/// when absent or negative (`-1` sentinel).
+pub(super) fn rises_of(ops: &[opensacred_data::netscript::Operand]) -> Option<bool> {
+    let mut value: i32 = -1;
+    for op in ops {
+        if op.tag != RISES {
+            continue;
+        }
+        match op.value {
+            Value::I32(n) => value = n,
+            Value::U16(n) => value = i32::from(n),
+            Value::U8(n) => value = i32::from(n),
+            Value::Marker => value = 0,
+            _ => {}
+        }
+    }
+    match value {
+        1.. => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+/// The heading in degrees of a `Teleport`'s `0x03` operand (`0x491D40`, `0x44DDC0`;
+/// docs/re/netscript.md, "Base triggers"), where present and non-negative.
+pub(super) fn teleport_heading(ops: &[opensacred_data::netscript::Operand]) -> Option<u16> {
+    ops.iter().rev().find_map(|o| match (o.tag, &o.value) {
+        (0x03, Value::U16(degrees)) => Some(*degrees),
+        (0x03, Value::I32(degrees)) => u16::try_from(*degrees).ok(),
+        (0x03, Value::U8(degrees)) => Some(u16::from(*degrees)),
+        _ => None,
     })
 }
 
-/// The seconds of the butterflies that the operands `ops` show ([`BUTTERFLIES`]): the last
-/// `0x7F` of a number above 0.
-pub(super) fn butterflies(ops: &[opensacred_data::netscript::Operand]) -> Option<u32> {
-    ops.iter()
-        .rev()
-        .find_map(|op| match (op.tag, &op.value) {
-            (BUTTERFLIES, Value::I32(n)) => u32::try_from(*n).ok(),
-            (BUTTERFLIES, Value::U16(n)) => Some(u32::from(*n)),
-            (BUTTERFLIES, Value::U8(n)) => Some(u32::from(*n)),
+/// The kind-13 `Partikel` payload `(at, [x, y, colour, variant, floor])` for a deferred
+/// `CreateObj`'s `0x79` sparks (`0x486FA1`, `0x4878CA`; docs/re/netscript.md, "The other kinds,
+/// the waits and the cinema"), requiring `0x54 >= 0`, `0x79` with `variant > 0`, and a valid
+/// `0x04` spot.
+pub(super) fn made_partikel(record: &Record, named: &Places) -> Option<(String, Vec<i32>)> {
+    if record.kind != CREATE_OBJ {
+        return None;
+    }
+    let Body::Operands(ops) = &record.body else {
+        return None;
+    };
+    let has_random = ops
+        .iter()
+        .find_map(|o| match (o.tag, &o.value) {
+            (0x54, Value::I32(n)) => Some(*n >= 0),
+            (0x54, Value::U16(_) | Value::U8(_)) => Some(true),
             _ => None,
         })
-        .filter(|&seconds| seconds > 0)
+        .unwrap_or(false);
+    if !has_random {
+        return None;
+    }
+    let (colour, variant) = ops.iter().find_map(|o| match (o.tag, &o.value) {
+        (0x79, Value::I32x2([c, v])) => Some((*c, *v)),
+        (0x79, Value::I32x3([c, v, _])) => Some((*c, *v)),
+        (0x79, Value::I32x4([c, v, _, _])) => Some((*c, *v)),
+        _ => None,
+    })?;
+    let variant = u8::try_from(variant).ok().filter(|&v| v > 0)?;
+    match whither(ops, 0x04, named)? {
+        Whither::Cell((x, y, layer)) => {
+            Some((String::new(), vec![x, y, colour, i32::from(variant), layer]))
+        }
+        Whither::Creature(None) => {
+            Some((HERO.to_owned(), vec![-1, -1, colour, i32::from(variant)]))
+        }
+        Whither::Creature(Some(creature)) => {
+            Some((creature, vec![-1, -1, colour, i32::from(variant)]))
+        }
+    }
 }
 
 /// Whether the operands `ops` carry a [`BY_RULES`] of 0 or more, the last of them counting.
@@ -292,17 +373,6 @@ pub(super) fn by_rules(ops: &[opensacred_data::netscript::Operand]) -> bool {
     ops.iter()
         .rfind(|op| op.tag == BY_RULES)
         .is_some_and(|op| matches!(op.value, Value::I32(v) if v >= 0))
-}
-
-/// Whether the operands `ops` carry a `0x6B` of 0 ([`RISES`]).
-pub(super) fn listed(ops: &[opensacred_data::netscript::Operand]) -> bool {
-    ops.iter().any(|op| {
-        op.tag == RISES
-            && matches!(
-                op.value,
-                Value::I32(0) | Value::U16(0) | Value::U8(0) | Value::Marker
-            )
-    })
 }
 
 /// The pair of the area `area`'s `RegionChange` list that a play's `CreateNPC` of the operands
@@ -352,6 +422,23 @@ pub(super) fn hire_of(
     } else {
         None
     }
+}
+
+/// The dialogues' table built from preloaded `Index::dialogues` `(name, icon)` pairs (`0x46F9B0`;
+/// docs/re/netscript.md, "The tree's load and its tables"): doubles the first entry with an empty
+/// name at index 0 so the n-th entry stands at index n.
+pub(super) fn dialogues_from_index(entries: &[(String, i32)]) -> (Vec<String>, Vec<i32>) {
+    let mut names = Vec::with_capacity(entries.len() + usize::from(!entries.is_empty()));
+    let mut icons = Vec::with_capacity(entries.len() + usize::from(!entries.is_empty()));
+    for (name, icon) in entries {
+        if names.is_empty() {
+            names.push(String::new());
+            icons.push(*icon);
+        }
+        names.push(name.clone());
+        icons.push(*icon);
+    }
+    (names, icons)
 }
 
 /// The dialogues' table of `records` by name, as the tree's load fills it before any record
@@ -416,7 +503,8 @@ pub(super) fn set_icons<'a>(records: impl IntoIterator<Item = &'a Record>) -> Ve
     icons
 }
 
-/// The dialogue of each creature type that `records`' `SetRgnDialog`s give (106, `0x465280`): its
+/// The dialogue of each creature type that `records`' `SetRgnDialog`s give (106, `0x465280`;
+/// docs/decisions/netscript.md, "SetRgnDialog read at load for global type dialogues alone"): its
 /// `0x02`'s type and its `0x09`'s name, a later one of the type replacing an earlier.
 pub(super) fn region_talks(records: &[&Record]) -> HashMap<u32, String> {
     let mut talks = HashMap::new();
@@ -440,7 +528,8 @@ pub(super) fn region_talks(records: &[&Record]) -> HashMap<u32, String> {
 }
 
 /// A `SetGroupState`'s change of its group's creatures (73, `0x49E760`; #1021,
-/// docs/re/netscript.md, "`SetGroupState`"): its group, whether it removes its living members
+/// docs/re/netscript.md, "`SetGroupState`"; docs/decisions/netscript.md, "Group states without
+/// carried bits"): its group, whether it removes its living members
 /// (`0x51`), and else the flags word of its operand-less tags ([`ways::state_word`]), its
 /// hostility, whether it gives a dialogue (an index above 0 by its `0x09`'s name; none, or a
 /// `0x0A`, takes the members' away), its death's and sight functions, its level, the key of a
@@ -468,7 +557,8 @@ pub(super) struct GroupState {
 
 impl GroupState {
     /// The change of a `SetGroupState` of operands `ops`, its dialogue looked up in the
-    /// dialogues' table `dialogues`.
+    /// dialogues' table `dialogues` (docs/decisions/netscript.md, "Tag 0x0A always clears creature
+    /// dialogues").
     pub(super) fn of(ops: &[opensacred_data::netscript::Operand], dialogues: &[String]) -> Self {
         let markers = ops
             .iter()
@@ -481,17 +571,24 @@ impl GroupState {
             key: ops
                 .iter()
                 .find_map(|o| match (o.tag, &o.value) {
+                    (0x01, Value::Str(s)) => {
+                        let text = if s
+                            .get(..4)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("res:"))
+                        {
+                            &s[4..]
+                        } else {
+                            s
+                        };
+                        text.parse().ok()
+                    }
                     (0x01, Value::I32(v)) => u32::try_from(*v).ok(),
                     (0x01, Value::U16(v)) => Some(u32::from(*v)),
                     (0x01, Value::U8(v)) => Some(u32::from(*v)),
                     _ => None,
                 })
                 .filter(|&key| key > 0),
-            rises: if rises(ops) {
-                Some(true)
-            } else {
-                listed(ops).then_some(false)
-            },
+            rises: rises_of(ops),
             ..Self::default()
         };
         for op in ops {
@@ -542,7 +639,9 @@ impl GroupState {
         if let Some(death) = &self.death {
             placement.on_death.set(death);
         }
+        // Type 7 has `items.pak +0x20 == 6 != 7` (`0x49F0F7`–`0x49F10E`).
         if let Some(key) = self.key
+            && *creature != 7
             && placement.name.is_none()
             && placement.called.is_none()
         {
@@ -578,29 +677,29 @@ impl GroupState {
     }
 }
 
-/// Puts the play's `CreateNPC`s and `CreateObj`s placed at a creature's place (`0x04` of
-/// `CPOS:HERO` or `CPOS:<name>`, the field reader at `0x474222`, `0x474295`; #1046) on that
-/// creature's cell and floor as the records run, as `at` finds them by the creature's name, the
-/// hero's for none, which `at` moves on the ground to a free point about the hero where another
-/// creature stands in its cell (`0x45FF80`, `paths::about_hero`, #2858); one whose creature is
-/// not found keeps its name, which places nothing.
+/// Resolves `CPOS:HERO` and `CPOS:<name>` across all record kinds and position tags (`0x04`,
+/// `0x0C`, `0x0D`, `0x3C`; the field reader at `0x474222`, `0x474295`; #1046) onto that hero's,
+/// creature's, or object's cell and floor as the records run, as `at` finds them by lower-case
+/// name (`None` the hero's, which `at` moves on the ground to a free point about the hero where
+/// another creature stands in its cell, `0x45FF80`, `paths::about_hero`, #2858); unresolved names
+/// keep their text.
 pub(super) fn locate(records: &mut [Record], at: impl Fn(Option<&str>) -> Option<(i32, i32, i32)>) {
-    for record in records
-        .iter_mut()
-        .filter(|record| record.kind == CREATE_NPC || record.kind == CREATE_OBJ)
-    {
+    for record in records.iter_mut() {
         let Body::Operands(ops) = &mut record.body else {
             continue;
         };
-        for op in ops.iter_mut().filter(|op| op.tag == 0x04) {
+        for op in ops
+            .iter_mut()
+            .filter(|op| matches!(op.tag, 0x04 | 0x0C | 0x0D | 0x3C))
+        {
             let (Value::Name(name) | Value::Str(name)) = &op.value else {
                 continue;
             };
             let lower = name.to_ascii_lowercase();
-            let Some(creature) = lower.strip_prefix(CREATURE_POSITION) else {
+            let Some(target) = lower.strip_prefix(CREATURE_POSITION) else {
                 continue;
             };
-            let found = at((creature != "hero").then_some(creature));
+            let found = at((target != "hero").then_some(target));
             if let Some((x, y, floor)) = found {
                 op.value = Value::I32x3([x, y, floor]);
             }
@@ -630,11 +729,13 @@ pub(super) struct Moved {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Act {
     /// `NPC_Goto` (a walk) or `Teleport`, to `whither`; a walk of the tag `0x66` at a walk
-    /// (`strolls`, [`Queued::Walk`]).
+    /// (`strolls`, [`Queued::Walk`]), and a `Teleport`'s optional `0x03` heading in degrees
+    /// (`0x491D40`).
     Go {
         whither: Whither,
         walks: bool,
         strolls: bool,
+        heading: Option<u16>,
     },
     /// `PlayAnim`: the slot of its clip, and how many times it plays outside the anim mode.
     Clip { slot: u16, loops: u32 },
@@ -706,13 +807,13 @@ pub(super) const HERO: &str = "hero";
 /// The slot of a `PlayAnim` that carries the creature of its second name ([`Act::Carry`]).
 pub(super) const CARRY_SLOT: u16 = 255;
 
-/// A `PlayAnim` of the operands `ops` (`0x4A2550`): the creature of its first `0x01`, the slot of
-/// its first `0x0B` and the count of its second, 1 by default; none for the hero, for no creature
-/// or slot above 0, or for the name `schmiede`, which opens the smith's window instead. Of another
-/// kind, what its record does to the creature it names, as told at each below: a deferred
-/// `CallFunktion`, a `PlaySound`, a `Partikel`, a `Morph`, an `ActObj` or a `Wait`; else, under the
-/// anim mode (`queued`), another record that waits its turn there and names a creature
-/// ([`QUEUED_OTHERS`]).
+/// A `PlayAnim` of the operands `ops` (`0x4A2550`): the creature of its first `0x01` (including
+/// `HERO`), the slot of its first `0x0B` and the count of its second, 1 by default; none for no
+/// creature or slot above 0, or for the name `schmiede`, which opens the smith's window instead.
+/// Of another kind, what its record does to the creature it names, as told at each below: a
+/// deferred `CallFunktion`, a `PlaySound`, a `Partikel`, a `Morph`, an `ActObj` or a `Wait`;
+/// else, under the anim mode (`queued`), another record that waits its turn there and names a
+/// creature ([`QUEUED_OTHERS`]).
 pub(super) fn played(
     kind: u16,
     ops: &[opensacred_data::netscript::Operand],
@@ -734,9 +835,11 @@ pub(super) fn played(
                 _ => None,
             })
             .collect();
+        // `schmiede` blacksmith shortcut omitted (docs/decisions/netscript.md, "PlayAnim schmiede
+        // blacksmith shortcut omitted").
         let name = names
             .first()
-            .filter(|name| *name != "hero" && *name != "schmiede")?;
+            .filter(|name| !name.is_empty() && *name != "schmiede")?;
         let slot = u16::try_from(*numbers.first()?).ok().filter(|&s| s > 0)?;
         let loops = numbers
             .get(1)
@@ -744,7 +847,8 @@ pub(super) fn played(
             .unwrap_or(1)
             .max(1);
         // Under the anim mode the slot 255 carries the creature of the second name, or puts it
-        // down (`0x59E151`, #3959).
+        // down (`0x59E151`, #3959; docs/decisions/netscript.md, "PlayAnim 255 without a second
+        // name does not pick up the hero").
         if queued
             && slot == CARRY_SLOT
             && let Some(other) = names.get(1)
@@ -853,10 +957,12 @@ pub(super) fn played(
             queued,
         });
     }
-    // A `Wait`, which outside the mode does nothing.
+    // A `Wait`, which outside the mode does nothing; accepts `HERO` as either waiter or target,
+    // and a missing second `0x01` is `None` (ends at once for `0x59`–`0x5C`), distinct from
+    // `HERO` (`Some("hero")`, `0x4A1F20`).
     if kind == WAIT {
-        let name = names.first().filter(|name| *name != "hero")?;
-        let other = names.get(1).filter(|other| *other != "hero").cloned();
+        let name = names.first().filter(|name| !name.is_empty())?;
+        let other = names.get(1).filter(|other| !other.is_empty()).cloned();
         let until = ops.iter().find_map(|o| {
             let n = match o.value {
                 Value::I32(n) => n,
@@ -931,12 +1037,12 @@ pub(super) fn whither(
     ops.iter().find_map(|o| match (o.tag, &o.value) {
         (t, Value::I32x3([x, y, layer])) if t == tag => Some(Whither::Cell((*x, *y, *layer))),
         (t, Value::Name(name) | Value::Str(name)) if t == tag => {
-            let name = name.to_ascii_lowercase();
-            match name.strip_prefix(CREATURE_POSITION) {
+            let lower = name.to_ascii_lowercase();
+            match lower.strip_prefix(CREATURE_POSITION) {
                 Some("hero") => Some(Whither::Creature(None)),
                 Some(creature) => Some(Whither::Creature(Some(creature.to_owned()))),
                 None => named
-                    .get(&name)
+                    .place(name)
                     .map(|place| Whither::Cell((place.cell.0, place.cell.1, place.level))),
             }
         }
@@ -976,32 +1082,38 @@ pub(super) fn set_value(ops: &[opensacred_data::netscript::Operand]) -> Option<(
     Some((attribute, value))
 }
 
-/// [`Npcs::revalue`] over the placements `placements`.
+/// [`Npcs::revalue`] over the placements `placements`, skipping placements created in the same
+/// batch (`born`) and any `SetCV` whose name was created earlier in `records` (which
+/// [`set_states`] already applied).
 pub(super) fn revalued(
     records: &[Record],
+    born: &[(usize, usize)],
     placements: &mut [Placement],
 ) -> Vec<(String, usize, u8)> {
-    let made: HashSet<String> = records
-        .iter()
-        .filter(|record| record.kind == CREATE_NPC)
-        .filter_map(|record| match &record.body {
-            Body::Operands(ops) => name_of(ops),
-            _ => None,
-        })
-        .collect();
+    let created_at: HashSet<usize> = born.iter().map(|&(pos, _)| pos).collect();
+    let batch: HashSet<usize> = born.iter().map(|&(_, index)| index).collect();
+    let mut made: HashSet<String> = HashSet::new();
     let mut values = Vec::new();
-    for record in records.iter().filter(|record| record.kind == SET_CV) {
+    for (pos, record) in records.iter().enumerate() {
         let Body::Operands(ops) = &record.body else {
             continue;
         };
-        let (Some(name), Some((attribute, value))) = (
-            name_of(ops).filter(|name| !made.contains(name)),
-            set_value(ops),
-        ) else {
+        let Some(name) = name_of(ops) else {
             continue;
         };
-        for placement in placements.iter_mut() {
-            if placement.name.as_ref() == Some(&name)
+        if record.kind == CREATE_NPC && created_at.contains(&pos) {
+            made.insert(name);
+            continue;
+        }
+        if record.kind != SET_CV || made.contains(&name) {
+            continue;
+        }
+        let Some((attribute, value)) = set_value(ops) else {
+            continue;
+        };
+        for (index, placement) in placements.iter_mut().enumerate() {
+            if !batch.contains(&index)
+                && placement.name.as_ref() == Some(&name)
                 && let Some(slot) = placement.base.0.attributes.get_mut(attribute)
             {
                 *slot = value;
@@ -1137,10 +1249,11 @@ pub(super) fn set_states(
     equips
 }
 
-/// Where the records' `NPC_Goto`s send the NPCs they name, by name: the global cell and the
-/// layer of the last that names each (`0x49E210`, which orders the creature to walk there), the
-/// creature of a record's last name ([`mover`], #3240).
-pub(super) fn goto_targets(records: &[&Record]) -> HashMap<String, (i32, i32, i32)> {
+/// Where the records' `NPC_Goto`s send the NPCs they name, by name: the global cell, the layer
+/// and whether tag `0x66` (`strolls`) holds of the last that names each (`0x49E210`, which orders
+/// the creature to run there by default and walk only with `0x66`), the creature of a record's
+/// last name ([`mover`], #3240).
+pub(super) fn goto_targets(records: &[&Record]) -> HashMap<String, ((i32, i32, i32), bool)> {
     records
         .iter()
         .filter(|r| r.kind == NPC_GOTO)
@@ -1150,20 +1263,50 @@ pub(super) fn goto_targets(records: &[&Record]) -> HashMap<String, (i32, i32, i3
             };
             let target = ops.iter().find_map(|o| match (o.tag, &o.value) {
                 (0x04, Value::I32x3([x, y, layer])) => Some((*x, *y, *layer)),
+                (WORLD_POSITION, Value::I32x3([x, y, layer])) => {
+                    Some(world_to_cell(*x, *y, *layer))
+                }
                 _ => None,
             })?;
-            Some((mover(NPC_GOTO, ops, true)?, target))
+            let strolls = ops.iter().any(|o| o.tag == STROLLS);
+            Some((mover(NPC_GOTO, ops, true)?, (target, strolls)))
+        })
+        .collect()
+}
+
+/// Every `(trigger_name_lowercase, (x, y, floor))` cell from `TriggerPatch` records in `records`
+/// (`0x496F20`), regardless of whether `CreateTrigger` appears in `records` (`0x46F9B0`).
+pub(super) fn all_trigger_patches(records: &[&Record]) -> Vec<(String, Spot)> {
+    records
+        .iter()
+        .filter(|r| r.kind == TRIGGER_PATCH)
+        .filter_map(|r| match &r.body {
+            Body::Operands(ops) => Some(ops),
+            _ => None,
+        })
+        .filter_map(|ops| {
+            let name = ops.iter().find_map(|o| match (o.tag, &o.value) {
+                (0x01, Value::Str(name)) => Some(name.to_lowercase()),
+                _ => None,
+            })?;
+            Some((name, ops))
+        })
+        .flat_map(|(name, ops)| {
+            ops.iter().filter_map(move |o| match (o.tag, &o.value) {
+                (0x2A, Value::I32x3([x, y, floor])) => Some((name.clone(), (*x, *y, *floor))),
+                _ => None,
+            })
         })
         .collect()
 }
 
 /// The cells, global and their floors, that the records' `TriggerPatch`es (`0x496F20`) put under
-/// a trigger that a `CreateTrigger` (`0x496520`) made closed: its tag [`CLOSED`] clears its
-/// state's open bit, [`OPEN`] sets it, the last of them counting (a trigger of neither is open,
-/// **hypothesis**, as the sector files' are). The client's cell test (`0x4EBCA0`) refuses such a
-/// cell to every creature, the chests' and the barrels' among them (docs/re/movement.md, "The
-/// objects in the way"); no script of the start opens them, but a door that names its trigger
-/// does as it opens (#372). Each with its trigger's name, lower case.
+/// every trigger made by `CreateTrigger` (`0x496520`, open or closed; callers filter open ones by
+/// `opened`): its tag [`CLOSED`] clears its state's open bit, [`OPEN`] sets it, the last of them
+/// counting. The client's cell test (`0x4EBCA0`) refuses a closed trigger's cell to every
+/// creature, the chests' and the barrels' among them (docs/re/movement.md, "The objects in the
+/// way"); a door that names its trigger opens it as it opens. Each with its trigger's name, lower
+/// case.
 pub(super) fn trigger_cells(records: &[&Record]) -> Vec<(String, Spot)> {
     let ops = |kind| {
         records
@@ -1205,6 +1348,7 @@ pub(super) fn trigger_cells(records: &[&Record]) -> Vec<(String, Spot)> {
 pub(super) fn take_triggers(
     records: &[&Record],
     side: u32,
+    loaded_patches: &HashMap<String, Vec<Spot>>,
     (triggers, closed, locked): (
         &mut HashMap<String, Vec<Spot>>,
         &mut HashMap<(u32, u32), Vec<(String, Spot)>>,
@@ -1219,21 +1363,33 @@ pub(super) fn take_triggers(
             locked.remove(name);
         }
     }
-    let patched = records
-        .iter()
-        .filter(|r| r.kind == TRIGGER_PATCH)
-        .filter_map(|r| match &r.body {
-            Body::Operands(ops) => Some(ops),
-            _ => None,
-        })
-        .filter_map(|ops| name_of(ops).map(|name| (name, ops)))
-        .filter(|(name, _)| made.contains_key(name) || triggers.contains_key(name))
-        .flat_map(|(name, ops)| {
-            ops.iter().filter_map(move |o| match (o.tag, &o.value) {
-                (0x2A, Value::I32x3([x, y, floor])) => Some((name.clone(), (*x, *y, *floor))),
-                _ => None,
-            })
-        })
+    let preloaded = made.keys().flat_map(|name| {
+        loaded_patches
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(move |&spot| (name.clone(), spot))
+    });
+    let patched = preloaded
+        .chain(
+            records
+                .iter()
+                .filter(|r| r.kind == TRIGGER_PATCH)
+                .filter_map(|r| match &r.body {
+                    Body::Operands(ops) => Some(ops),
+                    _ => None,
+                })
+                .filter_map(|ops| name_of(ops).map(|name| (name, ops)))
+                .filter(|(name, _)| made.contains_key(name) || triggers.contains_key(name))
+                .flat_map(|(name, ops)| {
+                    ops.iter().filter_map(move |o| match (o.tag, &o.value) {
+                        (0x2A, Value::I32x3([x, y, floor])) => {
+                            Some((name.clone(), (*x, *y, *floor)))
+                        }
+                        _ => None,
+                    })
+                }),
+        )
         .collect::<Vec<(String, Spot)>>();
     for (name, spot) in patched {
         let spots = triggers.entry(name.clone()).or_default();
@@ -1287,27 +1443,54 @@ pub(super) fn trigger_states(records: &[&Record]) -> HashMap<String, (bool, bool
         .collect()
 }
 
-/// The named positions of `records`: `DefPos` name and its place, of its first four numbers.
+/// Applies every `DefPos` record of `records` into `into` (`0x478780`), sharing
+/// [`quests::Positions`]: skips `-1` sentinels, copies the first three numbers on two-name
+/// records, and folds names with Unicode `.to_lowercase()`.
+pub(super) fn define_positions<'a>(
+    into: &mut Places,
+    records: impl IntoIterator<Item = &'a Record>,
+) {
+    for record in records.into_iter().filter(|r| r.kind == DEF_POS) {
+        let Body::Operands(ops) = &record.body else {
+            continue;
+        };
+        let names: Vec<&str> = ops
+            .iter()
+            .filter_map(|o| match (o.tag, &o.value) {
+                (0x01, Value::Str(name)) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        match names.as_slice() {
+            [] => {}
+            [name] => {
+                let numbers: Vec<i32> = ops
+                    .iter()
+                    .filter(|o| o.tag == 0x0B)
+                    .flat_map(|o| match &o.value {
+                        Value::I32(n) => vec![*n],
+                        Value::I32x2(n) => n.to_vec(),
+                        Value::I32x3(n) => n.to_vec(),
+                        Value::I32x4(n) => n.to_vec(),
+                        Value::U16(n) => vec![i32::from(*n)],
+                        Value::U8(n) => vec![i32::from(*n)],
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                into.define(name, &numbers);
+            }
+            [name, like, ..] => into.define_like(name, like),
+        }
+    }
+}
+
+/// The named positions of `records`: `DefPos` name and its place (`0x478780`), sharing
+/// [`quests::Positions`].
+#[cfg(test)]
 pub(super) fn positions<'a>(records: impl IntoIterator<Item = &'a Record>) -> Places {
-    records
-        .into_iter()
-        .filter(|r| r.kind == DEF_POS)
-        .filter_map(|r| {
-            let Body::Operands(ops) = &r.body else {
-                return None;
-            };
-            let Value::Str(name) = &ops.first()?.value else {
-                return None;
-            };
-            let numbers: Vec<i32> = ops
-                .iter()
-                .skip(1)
-                .map_while(|o| value_i32(&o.value))
-                .take(4)
-                .collect();
-            Some((name.to_ascii_lowercase(), quests::Place::of(&numbers)?))
-        })
-        .collect()
+    let mut places = Places::default();
+    define_positions(&mut places, records);
+    places
 }
 
 /// A record's position (`0x04`): the global cell and the layer given as `(x, y, layer)`, or of a
@@ -1319,7 +1502,7 @@ pub(super) fn position(
 ) -> Option<((i32, i32, i32), i32)> {
     ops.iter().find_map(|o| match (o.tag, &o.value) {
         (0x04, Value::Name(name)) => named
-            .get(&name.to_ascii_lowercase())
+            .place(name)
             .map(|place| ((place.cell.0, place.cell.1, place.level), place.radius)),
         (0x04, Value::I32x3([x, y, layer])) => Some(((*x, *y, *layer), 0)),
         _ => None,
@@ -1381,6 +1564,24 @@ mod tests {
         );
         // Made by earlier records and in the world, likewise.
         let mut npcs = super::super::tests::bare_npcs();
+        npcs.makers.items.insert(
+            1877,
+            Item {
+                slot: 1877,
+                kind: 2,
+                class: 0,
+                subclass: 0,
+                name: "staff.grn".into(),
+                texture: 0,
+                sprite: 0,
+                byte_03: 0,
+                words_08: [0; 2],
+                words_14: [0, 0, 0, 0, 0, 0, u32::from(WEAPON) << 16, 0],
+                bytes_34: [0; 3],
+                byte_57: 0,
+                words_58: [0; 10],
+            },
+        );
         for (name, trades) in [
             ("res:17298", quests::MERCHANT),
             ("res:17628", quests::SMITH),

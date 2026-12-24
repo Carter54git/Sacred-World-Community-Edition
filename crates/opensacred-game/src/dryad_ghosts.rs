@@ -338,7 +338,7 @@ fn fly(
         let mut next = here + step;
         if let Some(heights) = heights.as_deref() {
             // A cell it may not walk on turns it back where it was; the ground turns it up.
-            if !heights.walkable_at(crate::paths::cell_of(next.x, next.z), level) {
+            if !heights.walkable_on(crate::paths::cell_of(next.x, next.z), level) {
                 heading = Vec3::new(-heading.x, heading.y, -heading.z);
                 next = here;
             }
@@ -392,6 +392,7 @@ fn fly(
                 word: crate::fight::Word::None,
                 ward: false,
                 object: true,
+                weapon: None,
             });
         }
         ghost.cooldown = DRYAD_GHOST_BEAT;

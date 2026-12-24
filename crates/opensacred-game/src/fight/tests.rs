@@ -187,6 +187,7 @@ fn an_immortal_takes_the_hits_but_keeps_its_health() {
                 word: Word::None,
                 ward: false,
                 object: false,
+                weapon: None,
             });
         }
     }
@@ -196,6 +197,156 @@ fn an_immortal_takes_the_hits_but_keeps_its_health() {
     assert_eq!(current(immortal), health.current);
     assert_eq!(current(marked), health.current);
     assert!(app.world().get::<crate::npcs::RisesAgain>(marked).is_some());
+}
+
+/// One strike of fixed damage at a creature of 100 health (immortal where `immortal`), her bats by
+/// their types, their healths and whether they are hers, spawned in that order: her health after
+/// it, her bats', and the bursts at the bats that the guard passed.
+fn struck_with_bats(
+    bats: &[(u32, u32, bool)],
+    immortal: bool,
+) -> (Option<u32>, Vec<Option<u32>>, usize) {
+    let combat = Combat(opensacred_rules::fight::Combat {
+        attack: 200.0,
+        defence: 10.0,
+        damage: [[20.0, 30.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+        resistance: [0.0; 4],
+        damping: [0; 4],
+        speed: 140.0,
+        pace: 130.0,
+        multipliers: [1.0; 4],
+        resistance_factors: [1.0; 4],
+        spells: [1.0; 4],
+        cast: opensacred_rules::fight::CAST_SPEED,
+        attributes: [0.0; 6],
+        attack_factor: 1.0,
+        defence_factor: 1.0,
+    });
+    let health = |current| Health {
+        current,
+        most: 1000,
+        level: 1,
+    };
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_message::<Hit>()
+        .add_message::<Kill>()
+        .add_message::<Struck>()
+        .add_message::<SetBlow>()
+        .add_message::<crate::voices::Speak>()
+        .add_message::<crate::sfx::Blow>()
+        .add_message::<crate::remarks::Remark>()
+        .add_message::<crate::drops::PileFromHit>()
+        .add_message::<crate::sfx::Play>()
+        .add_message::<crate::hit_sparks::Guarded>()
+        .insert_resource(Dice(Rng::of(0, 0, 0)))
+        .init_resource::<Experience>()
+        .init_resource::<Rules>()
+        .add_systems(Update, resolve);
+    let world = app.world_mut();
+    let foe = world.spawn((combat, GlobalTransform::default())).id();
+    let her = world
+        .spawn((combat, health(100), GlobalTransform::default()))
+        .id();
+    if immortal {
+        world.entity_mut(her).insert(Immortal);
+    }
+    let another = world
+        .spawn((combat, health(100), GlobalTransform::default()))
+        .id();
+    let bats: Vec<Entity> = bats
+        .iter()
+        .map(|&(kind, current, hers)| {
+            let mut mind = crate::ai::Mind::new(
+                Vec3::ZERO,
+                opensacred_rules::minds::FOLLOWS,
+                (false, false),
+                None,
+                [10.0, 20.0],
+                (kind, 0),
+            );
+            mind.bat_marked(opensacred_rules::arts::bat_mark(kind));
+            let master = if hers { her } else { another };
+            world
+                .spawn((
+                    combat,
+                    health(current),
+                    GlobalTransform::default(),
+                    mind,
+                    crate::followers::Follower::of(master),
+                ))
+                .id()
+        })
+        .collect();
+    world.write_message(Hit {
+        attacker: foe,
+        target: her,
+        share: 1.0,
+        ranged: false,
+        art: None,
+        fixed: Some([30.0, 0.0, 0.0, 0.0]),
+        kind: Kind::Plain,
+        word: Word::None,
+        ward: false,
+        object: false,
+        weapon: None,
+    });
+    app.update();
+    let world = app.world();
+    let current = |entity| world.get::<Health>(entity).map(|health| health.current);
+    let bursts = world
+        .resource::<Messages<crate::hit_sparks::Guarded>>()
+        .iter_current_update_messages()
+        .count();
+    let held: Vec<Option<u32>> = bats.iter().map(|&bat| current(bat)).collect();
+    (current(her), held, bursts)
+}
+
+#[test]
+fn her_guarding_bat_takes_a_strike_at_her_on_itself_and_her_others_and_anothers_guard_nothing() {
+    // docs/re/arts.md, "The Vampiress's", the guard: each of her followers of the flags' bit
+    // `minds::FOLLOWS` and the mark's bit `arts::BAT_GUARDS`, with its burst: a damage below its
+    // health falls on that health; else its health is lifted from the damage, the bat losing
+    // nothing; her health rises by what was taken.
+    let (Some(alone), ..) = struck_with_bats(&[], false) else {
+        panic!("she has a health");
+    };
+    let damage = 100 - alone;
+    assert!(damage > 10, "{damage}");
+    assert_eq!(
+        struck_with_bats(&[(596, 1000, true)], false),
+        (Some(100), vec![Some(1000 - damage)], 1)
+    );
+    assert_eq!(
+        struck_with_bats(&[(596, 10, true)], false),
+        (Some(alone + 10), vec![Some(10)], 1)
+    );
+    // Her blood bat and another's guarding bat guard nothing.
+    assert_eq!(
+        struck_with_bats(&[(594, 1000, true), (596, 1000, false)], false),
+        (Some(alone), vec![Some(1000), Some(1000)], 0)
+    );
+    // Under god mode (Immortal), the guarding bat still takes its share and bursts (#5381).
+    assert_eq!(
+        struck_with_bats(&[(596, 1000, true)], true),
+        (Some(100 + damage), vec![Some(1000 - damage)], 1)
+    );
+}
+
+#[test]
+fn her_guarding_bats_take_a_strike_at_her_in_her_lists_order() {
+    let (Some(alone), ..) = struck_with_bats(&[], false) else {
+        panic!("she has a health");
+    };
+    let damage = 100 - alone;
+    assert_eq!(
+        struck_with_bats(&[(596, 10, true), (596, 1000, true)], false),
+        (
+            Some(100 - 10),
+            vec![Some(10), Some(1000 - (damage - 10))],
+            2
+        )
+    );
 }
 
 #[test]
@@ -241,7 +392,7 @@ fn a_whirlwinds_knock_holds_the_hero_before_its_bolts_strike_so_that_its_blow_is
     let hero = || (combat, health, GlobalTransform::default(), Body::standing());
     let (held, free) = (world.spawn(hero()).id(), world.spawn(hero()).id());
     // The bolt's knock, in the frame of its strike, before the strike is resolved.
-    crate::knock_down::hold(&mut world.commands(), held, Vec3::ZERO, 80.0);
+    crate::knock_down::hold(&mut world.commands(), held, mummy, 80.0);
     world.flush();
     assert!(world.get::<crate::knock_down::KnockHeld>(held).is_some());
     for target in [held, free] {
@@ -256,6 +407,7 @@ fn a_whirlwinds_knock_holds_the_hero_before_its_bolts_strike_so_that_its_blow_is
             word: Word::None,
             ward: false,
             object: true,
+            weapon: None,
         });
     }
     app.update();
@@ -470,6 +622,7 @@ fn a_split_blow_asks_its_flags_overlay_of_its_struck_one_unless_another_is_asked
             word: Word::None,
             ward: false,
             object: false,
+            weapon: None,
         });
         app.update();
         app.world()
@@ -568,6 +721,7 @@ fn a_creatures_items_give_its_strikes_their_critical_hit() {
                 word: Word::None,
                 ward: false,
                 object: false,
+                weapon: None,
             });
             app.update();
         }
@@ -651,6 +805,7 @@ fn an_objects_hit_plays_no_sound_at_its_target_and_calls_no_line() {
             word: Word::None,
             ward: false,
             object,
+            weapon: None,
         });
         app.update();
         let world = app.world();
@@ -737,10 +892,83 @@ fn after_a_hit_with(effect: u32, value: i16, poison: bool) -> (u32, u32) {
         word: if poison { Word::Tick } else { Word::None },
         ward: false,
         object: false,
+        weapon: None,
     });
     app.update();
     let current = |entity| app.world().get::<Health>(entity).unwrap().current;
     (current(hero), 1_000 - current(target))
+}
+
+/// What a creature `distance` off lost to a hit of 100 fixed damage of an attacker of a weapon of
+/// the family `family` in its right hand, making the art `art`, a shot where `ranged`.
+fn lost_to_a_gun(family: u8, distance: f32, art: Option<u16>, ranged: bool) -> u32 {
+    let mut app = resolving();
+    let world = app.world_mut();
+    let holding = Holding(Holds {
+        weapon: true,
+        gun: true,
+        hands: [
+            None,
+            Some(ItemValues {
+                family,
+                ..ItemValues::default()
+            }),
+        ],
+        ..Holds::default()
+    });
+    let target = world
+        .spawn((
+            fighter(10.0, 10.0, 0.0),
+            Health {
+                current: 1_000,
+                most: 1_000,
+                level: 1,
+            },
+            GlobalTransform::from_translation(Vec3::new(distance * 0.6, 3.0, distance * 0.8)),
+        ))
+        .id();
+    let mut attacker = world.spawn((
+        fighter(200.0, 10.0, 0.0),
+        holding,
+        GlobalTransform::default(),
+    ));
+    if let Some(art) = art {
+        attacker.insert(crate::making::Making {
+            art,
+            target,
+            point: None,
+            level: None,
+        });
+    }
+    let attacker = attacker.id();
+    world.write_message(Hit {
+        ranged,
+        kind: if art.is_some() {
+            Kind::Art
+        } else {
+            Kind::Plain
+        },
+        ..hit_of(attacker, target, Some([100.0, 0.0, 0.0, 0.0]))
+    });
+    app.update();
+    1_000 - app.world().get::<Health>(target).unwrap().current
+}
+
+#[test]
+fn a_guns_shot_falls_off_beyond_its_range() {
+    use opensacred_rules::fight::{MUSKETS_FAMILY, PISTOLS_FAMILY};
+    // docs/re/fight.md, "A strike's resolution": the musket whole within 450, 450/787.5 of
+    // its sum at 675; the pistol 300/1,050 there, on the distance along the ground.
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 143.0, None, true), 100);
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, None, true), 57);
+    assert_eq!(lost_to_a_gun(PISTOLS_FAMILY, 675.0, None, true), 29);
+    // The Dwarf's `Attacke` and `Rundum` with it fall off too, a kick does not.
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, Some(1080), false), 57);
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, Some(1078), false), 57);
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, Some(1093), false), 100);
+    // A strike of no shot, or with a weapon of another family, strikes whole.
+    assert_eq!(lost_to_a_gun(MUSKETS_FAMILY, 675.0, None, false), 100);
+    assert_eq!(lost_to_a_gun(0, 675.0, None, true), 100);
 }
 
 /// What a creature lost to the hero's sure hit of 100 fixed damage, two hours into the game,
@@ -805,6 +1033,7 @@ fn lost_two_hours_in(hurled: bool) -> u32 {
         word: Word::None,
         ward: false,
         object: false,
+        weapon: None,
     });
     app.update();
     1_000 - app.world().get::<Health>(target).unwrap().current
@@ -895,6 +1124,7 @@ fn a_followers_kill_gives_its_experience_to_the_hero_and_none_to_the_follower() 
         word: Word::None,
         ward: false,
         object: false,
+        weapon: None,
     });
     app.update();
     assert_eq!(app.world().get::<Health>(victim).unwrap().current, 0);
@@ -992,6 +1222,7 @@ fn an_undead_rises_at_90_from_a_strike_of_the_kind_0_and_at_45_from_any_other() 
         word: Word::None,
         ward: false,
         object,
+        weapon: None,
     };
     let chance = |hit: Hit| opensacred_rules::undead::chance(!hit.marks(), false);
     assert_eq!(chance(hit(false, false, Kind::Plain, false)), 90);
@@ -1076,6 +1307,7 @@ fn a_death_by_a_strike_of_a_kind_marks_the_struck_one() {
             word: Word::None,
             ward: false,
             object: false,
+            weapon: None,
         });
     }
     app.update();
@@ -1166,6 +1398,7 @@ fn a_creature_that_kills_a_raised_one_earns_nothing_and_tells_its_kill() {
             word: Word::None,
             ward: false,
             object: false,
+            weapon: None,
         });
         app.update();
         let world = app.world_mut();
@@ -1258,6 +1491,7 @@ fn a_trample_kill_is_the_horses_whose_creatures_kill_drops_and_records_nothing()
         word: Word::None,
         ward: false,
         object: false,
+        weapon: None,
     });
     app.update();
     let world = app.world_mut();
@@ -1337,6 +1571,7 @@ fn lost_to_eight_poison(poison: bool) -> u32 {
         word: if poison { Word::Tick } else { Word::None },
         ward: false,
         object: false,
+        weapon: None,
     });
     app.update();
     1_000 - app.world().get::<Health>(target).unwrap().current
@@ -1432,6 +1667,7 @@ fn lost_to_a_slot_against(side: u8) -> u32 {
         word: Word::None,
         ward: false,
         object: false,
+        weapon: None,
     });
     app.update();
     1_000 - app.world().get::<Health>(goblin).unwrap().current
@@ -1568,6 +1804,7 @@ fn after_ten_spells(ward: bool, value: i16) -> u32 {
             word: Word::None,
             ward,
             object: false,
+            weapon: None,
         });
     }
     app.update();
@@ -1668,14 +1905,63 @@ fn the_magic_defence_turns_a_spells_strike_aside_whole() {
 }
 
 #[test]
-fn a_number_rises_25_pixels_a_second_and_fades_from_its_start() {
+fn a_number_rises_25_pixels_a_second_and_fades_evenly_from_its_start() {
     assert_eq!(shown(NUMBER_SHOWS), (0.0, 1.0));
-    // 60 of the alpha's 255 a second: 135 of it 2 s on, 50 pixels risen, gone at 4.25 s.
+    // A line's 3 s: a third of its strength left 2 s on, 50 pixels risen.
     let (risen, strength) = shown(NUMBER_SHOWS - 2.0);
     assert!((risen - 50.0).abs() < 1e-3);
-    assert!((strength - 135.0 / 255.0).abs() < 1e-6);
-    assert!((NUMBER_SHOWS - 4.25).abs() < 1e-6);
+    assert!((strength - 1.0 / 3.0).abs() < 1e-6);
+    assert_eq!(NUMBER_SHOWS, crate::lines::SHOWS);
     assert_eq!(shown(0.0).1, 0.0);
+}
+
+#[test]
+fn a_number_rises_and_fades_on_the_real_time_while_the_world_is_paused() {
+    use std::time::Duration;
+
+    use bevy::time::TimeUpdateStrategy;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            100,
+        )))
+        .add_systems(Update, age);
+    app.world_mut().resource_mut::<Time<Virtual>>().pause();
+    let label = app.world_mut().spawn_empty().id();
+    let number = app
+        .world_mut()
+        .spawn(Number {
+            at: Vec3::ZERO,
+            left: NUMBER_SHOWS,
+            text: "7".into(),
+            color: NUMBER_COLOR,
+            label: Some(label),
+        })
+        .id();
+    app.update();
+    let left = |app: &App| app.world().get::<Number>(number).map(|number| number.left);
+    let first = left(&app).unwrap();
+    for _ in 0..10 {
+        app.update();
+    }
+    // A second of the real time taken in the pause, the world's none.
+    assert!((first - left(&app).unwrap() - 1.0).abs() < 1e-3);
+    assert_eq!(app.world().resource::<Time<Virtual>>().elapsed_secs(), 0.0);
+    for _ in 0..30 {
+        app.update();
+    }
+    // Its time out, it and its label are gone.
+    assert_eq!(left(&app), None);
+    assert!(app.world().get_entity(label).is_err());
+}
+
+#[test]
+fn a_number_starts_120_pixels_over_its_struck_one_at_the_zoom_1() {
+    let at = Vec3::new(10.0, 5.0, 20.0);
+    let start = number_start(at);
+    assert_eq!((start.x, start.z), (at.x, at.z));
+    assert!((crate::iso::pixels_of(start.y - at.y) - 120.0).abs() < 1e-3);
 }
 
 #[test]
@@ -1724,6 +2010,7 @@ fn each_kind_of_record_asks_its_own_roll_and_its_own_mark() {
         word: Word::None,
         ward: false,
         object: false,
+        weapon: None,
     };
     // Fixed damages land without a roll, whatever the kind (`0x56B939`); four that come to 0
     // leave the attacker's own strike (`0x56B1B9`).
@@ -1865,6 +2152,7 @@ fn hit_of(attacker: Entity, target: Entity, fixed: Option<[f32; 4]>) -> Hit {
         word: Word::None,
         ward: false,
         object: false,
+        weapon: None,
     }
 }
 
@@ -2394,6 +2682,63 @@ fn the_multi_shot_lowers_every_hit_of_its_bearer_with_a_bow_in_hand_once() {
 }
 
 #[test]
+fn lethal_and_non_lethal_hits_emit_speak_hit_using_pre_hit_health() {
+    let run = |current: u32, most: u32, dmg: f32| -> Vec<crate::voices::Speak> {
+        let mut app = resolving();
+        let world = app.world_mut();
+        let hero = world
+            .spawn((
+                fighter(200.0, 10.0, 20.0),
+                Holding::default(),
+                Body::standing(),
+                GlobalTransform::default(),
+            ))
+            .id();
+        let mut mind = crate::ai::Mind::new(
+            Vec3::ZERO,
+            0x1,
+            (false, false),
+            None,
+            [70.0, 180.0],
+            (76, 8),
+        );
+        mind.side = 8;
+        let target = world
+            .spawn((
+                fighter(10.0, 10.0, 20.0),
+                Health {
+                    current,
+                    most,
+                    level: 1,
+                },
+                mind,
+                GlobalTransform::default(),
+            ))
+            .id();
+        world.write_message(Hit {
+            ..hit_of(hero, target, Some([dmg, 0.0, 0.0, 0.0]))
+        });
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<crate::voices::Speak>>()
+            .drain()
+            .collect()
+    };
+    // 5/10 -> 0/10 (50% pre-hit): lethal hit still emits NORMAL_HIT (Sharifa, docs/re/sound.md).
+    let lethal_normal = run(5, 10, 50.0);
+    assert_eq!(lethal_normal.len(), 1);
+    assert_eq!(lethal_normal[0].group, crate::voices::NORMAL_HIT);
+    // 30/100 -> 20/100 (30% pre-hit, 20% post-hit): uses pre-hit 30% -> NORMAL_HIT.
+    let non_lethal = run(30, 100, 10.0);
+    assert_eq!(non_lethal.len(), 1);
+    assert_eq!(non_lethal[0].group, crate::voices::NORMAL_HIT);
+    // 25/100 -> 0/100 (25% pre-hit < 26%): lethal hit emits CRITICAL_HIT.
+    let lethal_crit = run(25, 100, 50.0);
+    assert_eq!(lethal_crit.len(), 1);
+    assert_eq!(lethal_crit[0].group, crate::voices::CRITICAL_HIT);
+}
+
+#[test]
 fn a_creature_of_the_class_10_that_kills_the_hero_earns_its_fixed_amount_and_a_goblin_nothing() {
     // docs/re/fight.md, "The hero's levels" (seen): on bronze a flying lizard 35 of level 4 that
     // killed the hero of level 1 earned 1,466; a goblin warrior 76 of level 4 nothing.
@@ -2468,6 +2813,7 @@ fn a_creature_of_the_class_10_that_kills_the_hero_earns_its_fixed_amount_and_a_g
             word: Word::None,
             ward: false,
             object: false,
+            weapon: None,
         });
         app.update();
         let world = app.world_mut();
@@ -2702,4 +3048,161 @@ fn the_tentacles_kill_of_an_undead_that_would_rise_is_its_last_death_its_rewards
     let (rises, points) = run(true);
     assert_eq!(rises, Some(false));
     assert!(points > 0);
+}
+
+#[test]
+fn a_creature_making_an_art_of_the_bit_0x10_is_spared_set_blows() {
+    // docs/re/fight.md, "A strike at a holder of the bit `0x10`" (#5482): `fight::spared` checks
+    // `creature_arts::Makes::bars_walks`, so an ice druid making 1018 is spared set blows where a
+    // plain creature or one making 1059 takes them.
+    let blows = |makes: Option<crate::creature_arts::Makes>| {
+        let mut app = resolving();
+        let world = app.world_mut();
+        let hero = hero_in(world);
+        let mut holding = opensacred_rules::fight::Holds::default();
+        holding.sets.flags = opensacred_rules::set_bonuses::FIREBALLS;
+        world.entity_mut(hero).insert(Holding(holding));
+        let druid = creatures_of(world, 5, 1)[0];
+        if let Some(makes) = makes {
+            world.entity_mut(druid).insert(makes);
+        }
+        world.write_message(hit_of(hero, druid, BLOW));
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<SetBlow>>()
+            .drain()
+            .count()
+    };
+    assert_eq!(
+        blows(Some(crate::creature_arts::Makes::for_test(
+            1018,
+            Entity::PLACEHOLDER,
+            true
+        ))),
+        0
+    );
+    assert_eq!(
+        blows(Some(crate::creature_arts::Makes::for_test(
+            1059,
+            Entity::PLACEHOLDER,
+            false
+        ))),
+        1
+    );
+    assert_eq!(blows(None), 1);
+}
+
+#[test]
+fn blow_target_reflects_zeroed_damage_from_shaddar_ward_and_knock_down() {
+    let resolve_blow = |setup: fn(&mut World) -> (Entity, Entity)| -> crate::sfx::Blow {
+        let mut app = resolving();
+        let (attacker, target) = setup(app.world_mut());
+        app.world_mut()
+            .write_message(hit_of(attacker, target, Some([50.0, 0.0, 0.0, 0.0])));
+        app.update();
+        let blows: Vec<crate::sfx::Blow> = app
+            .world_mut()
+            .resource_mut::<Messages<crate::sfx::Blow>>()
+            .drain()
+            .collect();
+        assert_eq!(blows.len(), 1, "{blows:?}");
+        blows[0]
+    };
+
+    // 1. Shaddar's ward zeroes damage from an unmarked attacker -> `landed == false`.
+    let shaddar = resolve_blow(|world| {
+        let hero = hero_in(world);
+        let shaddar = creatures_of(world, 5, 1)[0];
+        world.get_mut::<crate::ai::Mind>(shaddar).unwrap().creature =
+            opensacred_rules::shaddar::SHADDAR;
+        (hero, shaddar)
+    });
+    assert!(
+        matches!(shaddar, crate::sfx::Blow::Target { landed: false, .. }),
+        "{shaddar:?}"
+    );
+
+    // 2. A `Downed` hero takes zero damage -> `landed == false`.
+    let downed = resolve_blow(|world| {
+        let hero = hero_in(world);
+        world.entity_mut(hero).insert(Downed {
+            left: 2.0,
+            from: Vec3::ZERO,
+            thrown: 0.0,
+        });
+        let foe = creatures_of(world, 5, 1)[0];
+        (foe, hero)
+    });
+    assert!(
+        matches!(downed, crate::sfx::Blow::Target { landed: false, .. }),
+        "{downed:?}"
+    );
+
+    // 3. A normal living hero takes positive damage -> `landed == true`.
+    let normal = resolve_blow(|world| {
+        let hero = hero_in(world);
+        let foe = creatures_of(world, 5, 1)[0];
+        (foe, hero)
+    });
+    assert!(
+        matches!(normal, crate::sfx::Blow::Target { landed: true, .. }),
+        "{normal:?}"
+    );
+}
+
+#[test]
+fn bare_handed_blow_target_truncates_physical_damage_at_one() {
+    let resolve_fixed = |physical: f32, fire: f32| -> (crate::sfx::Blow, f32) {
+        let mut app = resolving();
+        let hero = hero_in(app.world_mut());
+        let foe = creatures_of(app.world_mut(), 5, 1)[0];
+        app.world_mut().get_mut::<Combat>(foe).unwrap().0.resistance = [0.0; 4];
+        app.world_mut()
+            .write_message(hit_of(hero, foe, Some([physical, fire, 0.0, 0.0])));
+        app.update();
+        let blows: Vec<crate::sfx::Blow> = app
+            .world_mut()
+            .resource_mut::<Messages<crate::sfx::Blow>>()
+            .drain()
+            .collect();
+        let struck: Vec<Struck> = app
+            .world_mut()
+            .resource_mut::<Messages<Struck>>()
+            .drain()
+            .collect();
+        assert_eq!(blows.len(), 1, "{blows:?}");
+        let through = struck[0].through.expect("landed strike")[0];
+        (blows[0], through)
+    };
+
+    // Physical < 1.0 (0.9999 after `weight` on 1.0 vs 0 resistance) truncates `+0x0C` to 0
+    // while fire damage still makes the hit land (`damage > 0`).
+    let (sub_unit, sub_through) = resolve_fixed(1.0, 5.0);
+    assert!(sub_through > 0.0 && sub_through < 1.0, "{sub_through}");
+    assert!(
+        matches!(
+            sub_unit,
+            crate::sfx::Blow::Target {
+                landed: true,
+                physical: false,
+                ..
+            }
+        ),
+        "{sub_unit:?}"
+    );
+
+    // Physical >= 1.0 (`2.0` -> `1.9998` after `weight`) sets `physical: true`.
+    let (whole_unit, whole_through) = resolve_fixed(2.0, 5.0);
+    assert!(whole_through >= 1.0, "{whole_through}");
+    assert!(
+        matches!(
+            whole_unit,
+            crate::sfx::Blow::Target {
+                landed: true,
+                physical: true,
+                ..
+            }
+        ),
+        "{whole_unit:?}"
+    );
 }

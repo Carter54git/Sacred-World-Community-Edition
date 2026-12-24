@@ -922,3 +922,77 @@ fn a_heros_small_fire_strikes_those_within_its_reach_on_its_level_once_a_second(
     assert!(strike(&mut world, 0.25).is_empty());
     assert_eq!(strike(&mut world, 0.25), first);
 }
+
+#[test]
+fn crackle_starts_at_most_one_loop_per_fire_across_four_nearest_fires() {
+    use std::collections::HashSet;
+    let mut app = App::new();
+    app.add_plugins((
+        bevy::prelude::MinimalPlugins,
+        bevy::asset::AssetPlugin::default(),
+    ))
+    .init_asset::<bevy_kira_audio::AudioSource>()
+    .init_asset::<bevy_kira_audio::AudioInstance>()
+    .init_resource::<bevy_kira_audio::Audio>()
+    .init_resource::<crate::events::Played>()
+    .init_resource::<Crackles>()
+    .insert_resource(crate::sfx::Listener::default())
+    .insert_resource(crate::sfx::Sfx::new(&opensacred_data::sound::Sound {
+        samples: vec![FIRE_LOOP],
+        profiles: Vec::new(),
+        music: Vec::new(),
+        names: Vec::new(),
+    }));
+
+    app.world_mut()
+        .spawn((crate::hero::Body::standing(), GlobalTransform::default()));
+
+    let spawn_fire = |world: &mut World, x: f32| {
+        world
+            .spawn((
+                StepFire {
+                    fire: Arc::new(small_fire()),
+                    system: System::new(1),
+                    dice: Rng::of(1, 2, 3),
+                    meshes: Vec::new(),
+                    ground: None,
+                    top_detail: false,
+                    level: None,
+                    caster: None,
+                    object: None,
+                    cooldown: 0.0,
+                },
+                GlobalTransform::from_xyz(x, 0.0, 0.0),
+            ))
+            .id()
+    };
+
+    // 1 fire within 300 over 5 ticks starts only 1 loop.
+    let f1 = spawn_fire(app.world_mut(), 50.0);
+    for _ in 0..5 {
+        app.world_mut().run_system_cached(crackle).unwrap();
+    }
+    let loops = &app.world().resource::<Crackles>().0;
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].0, f1);
+
+    // 4 more fires (total 5 within 300): at most 4 distinct nearest fires play, excluding farthest.
+    let f2 = spawn_fire(app.world_mut(), 20.0);
+    let f3 = spawn_fire(app.world_mut(), 40.0);
+    let f4 = spawn_fire(app.world_mut(), 80.0);
+    let farthest = spawn_fire(app.world_mut(), 200.0);
+    for _ in 0..5 {
+        app.world_mut().run_system_cached(crackle).unwrap();
+    }
+    let tracked: Vec<Entity> = app
+        .world()
+        .resource::<Crackles>()
+        .0
+        .iter()
+        .map(|(fire, ..)| *fire)
+        .collect();
+    assert_eq!(tracked.len(), 4);
+    let unique: HashSet<Entity> = tracked.iter().copied().collect();
+    assert_eq!(unique, HashSet::from([f1, f2, f3, f4]));
+    assert!(!unique.contains(&farthest));
+}

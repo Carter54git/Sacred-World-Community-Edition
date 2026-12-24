@@ -44,8 +44,8 @@ struct Material(Option<Option<Handle<Effect>>>);
 #[derive(Resource, Default)]
 struct Gates(HashSet<Entity>);
 
-/// A burning arrow's `TORCH_HIT01` at the creature whose head it sets burning, at
-/// `0.4 + (rand() % 20) / 90` of its rate (`0x5BCCF4`).
+/// A burning arrow's `TORCH_HIT01` at the creature whose head it sets burning, at a rate factor
+/// of `0.4 + (rand() % 20) / 90` (`0x5BCCF4`, `sfx::rate` adds 0.5).
 const BURNING_ARROW_SOUND: u32 = 708;
 const BURNING_ARROW_RATE: f32 = 0.4;
 

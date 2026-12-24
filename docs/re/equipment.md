@@ -126,14 +126,14 @@ The readers of the kind, and what the store changes for a type of the kinds that
 | Reader | What the kind decides | Changed by the store |
 |---|---|---|
 | `0x54ACC0` | an item's hand where `0x54B130` equips it: 7 and 12 the left, any other the right | nothing |
-| `0x5CEC00` | a weapon's grip for the sets' rule and a follower's (docs/re/inventory.md §5): 1 the left for 3, 7 and 12, 3 either hand for 0, 1, 5, 6 and 10, 2 the right for the rest | the grip 2 of the kinds 2 and 4 becomes 3 |
+| `0x5CEC00` | a weapon's grip for the sets' rule and a follower's (docs/re/inventory.md §5): 1 the left for 3, 7 and 12, 3 either hand for 0, 1, 5, 6 and 10, 2 the right for the rest, the pistols (13) and the muskets (14) among them | the grip 2 of the kinds 2 and 4 becomes 3 |
 | `0x5CECD0` | two hands, the kinds 2, 3, 4, 7 and 12: the sets' rule, a follower's, `EquipNPC` (`0x481D80`) and the weapon's line of two hands in its description (`0x5CF066`) | the kinds 2 and 4 lose it |
 | `0x5CEBE0` | the class of what a creature holds (`0x546F80`: its clips and its arts' slots, docs/re/motions.md), and a follower's test of its kind's first attack's slot (`0x6D6B90`) | the class becomes a one-handed weapon's |
 | `0x578ED0` | the skill of what is held: 6 for the kind 8, 24 (unarmed) for the kind 0 (docs/re/fight.md, "The attack speed") | 0 no longer names the skill 24 |
 | `0x5BF810` | who may use: the Dwarf not the kinds 4, 7 and 12, the Daemon not 7, the kind 3 the Gladiator's and the Dwarf's alone (docs/re/inventory.md, "Who may use an item (`0x54ABE0`, `0x5BF810`)") | the Dwarf may use a type of the kind 4 |
 | `0x47F8E0` at `0x4807F7` | the general maker's second item, only after a first of a kind other than 2, 3, 4, 7 and 12 (docs/re/spawning.md, "`MakeGroup`") | a type of the kind 2 or 4 takes a second item |
 | `0x5C3080`, `0x5C3130` | the made item's name's class (docs/re/items.md, "The made item's name (`0x5C3130`)") | an item made of the type takes a sword's or an axe's |
-| `0x43EFC0` | the equipment window's slot 12, which takes the kinds 12 and 14 | nothing |
+| `0x43EFC0` | the equipment window's slot 12, which takes the kinds 7, 12, 13 and 14 (docs/re/inventory.md §4) | nothing |
 | `0x6F3E90` at `0x6F4C55` | the motion of a figure of the choice of the hero, by its right hand's kind | the Battle Mage's figure's staff 1716 is one of the kind 4 below |
 | `0x427E30`, `0x427E80`, `0x427ED0`, `0x428000`, and the tests at `0x427F9A` and `0x427FEA` | the ranged kinds 7, 12, 13 and 14 | nothing |
 | `0x42A160`, `0x42B5C0` | listings of the types, which no code calls | nothing |

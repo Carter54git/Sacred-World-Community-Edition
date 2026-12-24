@@ -1,5 +1,6 @@
 ### The help screen's boxes over the windows (`help_boxes`): the texts that the game tells in
-### place of the original's, which tell otherwise than its code does (docs/decisions/interface.md).
+### place of the original's, which tell otherwise than its code does
+### (docs/decisions/interface.md, "Help's rune box tells its slot's buttons").
 
 ## The combat master's exchange page: the result's slot (the original's 9976)
 

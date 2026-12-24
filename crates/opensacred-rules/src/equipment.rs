@@ -538,6 +538,39 @@ pub fn slot_on_pickup(wearer: &Wearer, asks: &Asks, empty: impl Fn(u8) -> bool) 
 pub const LEFT_HAND: u8 = 12;
 pub const RIGHT_HAND: u8 = 13;
 
+/// The categories of the weapons and of the shields (`items.pak +0x2E`).
+const WEAPON: u8 = 5;
+const SHIELD: u8 = 13;
+/// The weapon kinds of `Weapon.pak +0x1E` that the rules ask by name: the bows and the
+/// crossbows.
+pub const BOW: u8 = 7;
+pub const CROSSBOW: u8 = 12;
+/// The guns' kinds (`0x54A340`): the pistols' 13 and the muskets' 14.
+pub const GUNS: [u8; 2] = [13, 14];
+/// The ranged weapons' kinds, the bows, the crossbows and the guns, with which a creature fights
+/// at range (`0x427ED0`, `0x54A2A0`; docs/re/fight.md, "Who fights") and which the skill 7 takes.
+pub const RANGED: [u8; 4] = [BOW, CROSSBOW, GUNS[0], GUNS[1]];
+
+/// The torches, which the left hand's slot takes whatever their kind (`0x43EFC0`), and so the
+/// left hand as a hero picks one up (`0x54ACC0`).
+pub const TORCHES: [u32; 2] = [5632, 5633];
+/// The weapon kinds that the left hand's slot takes (`0x43EFC0` by `0x427E30` and `0x427E80`):
+/// the bows, the crossbows, the pistols and the muskets.
+const LEFT_KINDS: [u8; 4] = [BOW, CROSSBOW, GUNS[0], GUNS[1]];
+
+/// The hand whose slot is the first of the 19 to take the item of the type `item`, of the
+/// category `category` and the weapon kind `kind` (`Weapon.pak +0x1E`), as `sdk_EQUIP` puts a
+/// follower's own item back on (`0x43EFC0`, `0x5563D0`): the left for a shield, a torch and a
+/// weapon of [`LEFT_KINDS`], the right for any other weapon; none for any other item.
+pub fn first_hand(category: u8, kind: u8, item: u32) -> Option<u8> {
+    match category {
+        SHIELD => Some(LEFT_HAND),
+        WEAPON if TORCHES.contains(&item) || LEFT_KINDS.contains(&kind) => Some(LEFT_HAND),
+        WEAPON => Some(RIGHT_HAND),
+        _ => None,
+    }
+}
+
 /// The types held as two-handed weapons of the right hand whatever their kind, by their record's
 /// parent, else their own type (`0x5CEC00`, `0x5CECD0`).
 const BOTH_HANDS: [u32; 6] = [4067, 4068, 4069, 4070, 4071, 4072];
@@ -727,6 +760,24 @@ pub fn armour_switch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_put_back_puts_shields_torches_and_guns_left_and_every_other_weapon_right() {
+        // docs/re/ai.md, "A hireling's own items" (`0x43EFC0`).
+        assert_eq!(first_hand(SHIELD, 0, 4000), Some(LEFT_HAND));
+        for kind in [7, 12, 13, 14] {
+            assert_eq!(first_hand(WEAPON, kind, 1700), Some(LEFT_HAND), "{kind}");
+        }
+        assert_eq!(first_hand(WEAPON, 0, 5632), Some(LEFT_HAND));
+        assert_eq!(first_hand(WEAPON, 0, 5633), Some(LEFT_HAND));
+        // A sword, and a weapon of both hands that a creature's grip holds in the left (3).
+        for kind in [0, 1, 3, 6, 11] {
+            assert_eq!(first_hand(WEAPON, kind, 1711), Some(RIGHT_HAND), "{kind}");
+        }
+        // A ring, a helmet.
+        assert_eq!(first_hand(8, 0, 5000), None);
+        assert_eq!(first_hand(17, 7, 5632), None);
+    }
 
     #[test]
     fn the_skill_of_two_weapons_at_a_level_above_0_lets_a_second_weapon_in() {

@@ -227,3 +227,42 @@ The claims it bears: docs/re/interface.md, "The bar's controls" and "The portrai
 - With the inventory's windows shown it listed the same, the belt's ten buttons and the two clips among them.
 
 The claims it bears: docs/re/interface.md, "The bar's controls".
+
+## The label of a hired follower
+
+**Seen** 2026-12-23 for #6103 under the driver (docs/03 §3.8): a new game of the Seraphim on bronze at her start, the nearby novice (id 694, type 679, at cell 3238,2518 floor 1) hired with `hire 694`, the cursor moved to (200, 200) and Alt held.
+- After hiring, `creatures 15` listed id 694 with `flags 0x100` and `master 1`, and `ui` listed `portrait1` at (941, 166) 64 × 74 under `UI_WND_MERC`.
+- In the frame with Alt held, the novice's portrait appeared in the followers' column below the hero's, and the label above the novice showed the novice's own name in white on a dark panel rather than the hero's name.
+
+The claims it bears: docs/re/interface.md, "The labels on Alt (`cWorldView_drawOverheadLabels`, `0x627180`)".
+
+## Hover glow measured on the inventory button and belt
+
+**Measured** 2026-11-01 in the original's frames, the pointer over the Inventory button: its mean red 41 → 72; over the belt's first slot 63 → 98 (the cursor's hand within both).
+
+The claims it bears: docs/re/interface.md, "The buttons (`cUI_Button2`, `0x72B700` draw, `0x72B560` input)".
+
+## Townsfolk doings 19, 20, 21 and 27 probed at the Seraphim's start
+
+The townsfolk's 19, 20, 21 and 27 were not reached in some ten minutes at the Seraphim's start and in the forest east of it (the stores at `0x4F3634`, `0x4F3798`, `0x4F37E4` and `0x4F332F` probed).
+
+The claims it bears: docs/re/interface.md, "The labels on Alt (`cWorldView_drawOverheadLabels`, `0x627180`)".
+
+## Info lines' pitch and font 3 scale measured on frames
+
+**Measured** 2026-11-22 for #3418 on the original's frames: two info lines 25 pixels apart, their capitals' tops on the rows 177 and 202; the capitals 16 pixels high, 17 with their antialiased top row, where GDI's own at 21 pixels an em stand 15.
+Against GDI's rendering of the face, the overview's difficulty's name and the first words of its region's line fit the 21-pixel glyphs scaled by 1.09 to 1.12 (a correlation of 0.97), and no unscaled size from 21 to 24 pixels as well (0.86 at most); so the glyphs show at about 23 pixels an em, the line stepping 25 (**hypothesis** for where the scale comes from: not read).
+
+The claims it bears: docs/re/interface.md, "The info lines (`cUI_TextLines`)".
+
+## Font glyph UV insets and overhead label height
+
+**Seen** 2026-12-24 for #6313 under the driver (docs/03 §3.8): a new game of the Seraphim on bronze at her start (3236,2511) with five items of type 1711 made at her feet (`item 1711`).
+Alt was held (`key Alt --hold 60`) with a trace at `0x6622D2` (`int@esi,int@edi,hex@ebp,int@esp+0x1c,int@esp+0x20`), followed by `script QIS_OnEnter9` with a trace at `0x650472` (`u16@edi+8,u16@edi+10,float@edi+12,float@edi+16,float@edi+20,float@edi+24`) and screenshots of both.
+
+- At `0x650472`, font 1 glyph records of size `(10, 22)` carried exact UVs `(0.001953125, 0.001953125, 0.037109375, 0.078125)` = `(0.5, 0.5, 9.5, 20.0) / 256`, confirming the `+0.5`, `-0.5`, and `-2.0` texel insets of `0x64E1D0` (`19.5` texels mapped over `22` vertical pixels).
+- On the plain orange info line frame of `QIS_OnEnter9` (`y = 170`, font 3), capitals spanned rows `176` (antialiased) through `192` (`16` full rows, `17` with top AA row) and descenders reached `196`.
+- At `0x6622D2`, every laid overhead label (chest, all five items, Seraphim, novice) passed height `0x14` (`20` pixels).
+- On the Alt screenshot, the Seraphim's `0xCF303030` panel (`y = 237`) covered exactly 20 rows (`237`–`256`), her font 1 capital spanned rows `240`–`253` (14 rows), and overlapping item labels displaced to `y = 316` (`-46` from `362`) and `y = 415` (`+50` from `365`, skipping `+46 = 411` where `391 + 20 = 411` touched under `<=`).
+
+The claims it bears: docs/re/interface.md, "The labels on Alt (`cWorldView_drawOverheadLabels`, `0x627180`)" and "The info lines (`cUI_TextLines`)"; docs/re/menus.md, "The buttons' words (`cUI_Button2`)"; docs/re/items.md, "On the ground".

@@ -3,6 +3,7 @@ use serde_json::json;
 
 use super::*;
 use crate::fight::Struck;
+use crate::fixed_step::LoadTracked as _;
 
 fn taking(kinds: &[Kind]) -> Events {
     let mut events = Events::default();
@@ -241,7 +242,8 @@ fn a_players_clips_are_told_as_they_begin_end_and_go_off_it() {
         .world_mut()
         .resource_mut::<Assets<AnimationGraph>>()
         .add(graph);
-    let root = app.world_mut().spawn_empty().id();
+    // A creature's player, its type told.
+    let root = app.world_mut().spawn(mind(567)).id();
     let player = app
         .world_mut()
         .spawn((
@@ -272,7 +274,7 @@ fn a_players_clips_are_told_as_they_begin_end_and_go_off_it() {
         step(&mut app, &|player| {
             player.play(node);
         }),
-        [json!({ "name": "begun", "length": 1.25 })]
+        [json!({ "name": "begun", "type": 567, "length": 1.25 })]
     );
     assert!(step(&mut app, &|_| {}).is_empty());
     assert_eq!(
@@ -292,11 +294,24 @@ fn a_players_clips_are_told_as_they_begin_end_and_go_off_it() {
         .is_empty(),
         "taken off after its end"
     );
+    // A creature that dies, its mind taken off and its corpse laid, tells its corpse's type.
+    app.world_mut()
+        .entity_mut(root)
+        .remove::<crate::ai::Mind>()
+        .insert(crate::npcs::Corpse {
+            creature: 76,
+            class: 2,
+            dialogue: false,
+            level: None,
+            hostile: true,
+            flags: 1,
+            spell: 0,
+        });
     assert_eq!(
         step(&mut app, &|player| {
             player.play(node);
         }),
-        [json!({ "name": "begun", "length": 1.25 })]
+        [json!({ "name": "begun", "type": 76, "length": 1.25 })]
     );
     assert_eq!(
         step(&mut app, &|player| {
@@ -311,4 +326,241 @@ fn a_players_clips_are_told_as_they_begin_end_and_go_off_it() {
         json!(root.to_string()),
         "the top of the hierarchy"
     );
+}
+
+/// The records from `after` on, without their times.
+fn records_after(app: &App, after: u64) -> Vec<Value> {
+    app.world()
+        .resource::<Events>()
+        .since(after, &[])
+        .map(|event| {
+            let mut record = event.json();
+            record.as_object_mut().unwrap().remove("time");
+            record.as_object_mut().unwrap().remove("seq");
+            record
+        })
+        .collect()
+}
+
+/// A creature's mind of the type `creature`.
+fn mind(creature: u32) -> crate::ai::Mind {
+    crate::ai::Mind::new(
+        Vec3::ZERO,
+        0x1,
+        (false, true),
+        None,
+        [70.0, 180.0],
+        (creature, 2),
+    )
+}
+
+#[test]
+fn an_art_made_is_told_with_its_maker_its_type_and_its_level() {
+    let mut app = app();
+    app.world_mut()
+        .resource_mut::<Events>()
+        .turn(&[Kind::Art], true);
+    let wolf = app.world_mut().spawn(mind(567)).id();
+    let nobody = app.world_mut().spawn_empty().id();
+    app.world_mut().write_message(Made {
+        maker: wolf,
+        art: 1032,
+        level: 4,
+    });
+    app.world_mut().write_message(Made {
+        maker: nobody,
+        art: 12,
+        level: 1,
+    });
+    app.update();
+    assert_eq!(
+        records_after(&app, 0),
+        [
+            json!({
+                "kind": "art", "name": "made",
+                "maker": wolf.to_string(), "type": 567, "art": 1032, "level": 4,
+            }),
+            json!({
+                "kind": "art", "name": "made",
+                "maker": nobody.to_string(), "type": null, "art": 12, "level": 1,
+            }),
+        ]
+    );
+}
+
+#[test]
+fn an_effect_is_told_as_a_creatures_list_holds_more_of_its_id_from_the_frame_before() {
+    use opensacred_rules::fight::Effect;
+
+    let mut app = app();
+    app.insert_resource(State::new(AppState::InGame));
+    app.world_mut()
+        .resource_mut::<Events>()
+        .turn(&[Kind::Effect], true);
+    let mut held = crate::effects::Effects::default();
+    held.add(Effect::new(3, 1.0), 10.0);
+    let wolf = app.world_mut().spawn((mind(567), held)).id();
+    app.update();
+    assert!(
+        records_after(&app, 0).is_empty(),
+        "what a list holds as the kind turns on is not given"
+    );
+    let add = |app: &mut App, id| {
+        app.world_mut()
+            .get_mut::<crate::effects::Effects>(wolf)
+            .unwrap()
+            .add(Effect::new(id, 1.0), 10.0);
+        app.update();
+    };
+    add(&mut app, 7);
+    add(&mut app, 3);
+    app.update();
+    assert_eq!(
+        records_after(&app, 0),
+        [
+            json!({
+                "kind": "effect", "name": "given",
+                "creature": wolf.to_string(), "type": 567, "effect": 7,
+            }),
+            json!({
+                "kind": "effect", "name": "given",
+                "creature": wolf.to_string(), "type": 567, "effect": 3,
+            }),
+        ]
+    );
+}
+
+#[test]
+fn the_heros_items_are_told_as_it_picks_up_uses_and_wears_them() {
+    let mut app = app();
+    app.insert_resource(State::new(AppState::InGame))
+        .init_resource::<Pack>();
+    app.world_mut()
+        .resource_mut::<Events>()
+        .turn(&[Kind::Item], true);
+    app.update();
+    app.world_mut().write_message(Taken(500));
+    app.world_mut().write_message(Spent(501));
+    let worn = opensacred_rules::drops::Dropped {
+        kind: opensacred_rules::drops::Kind::Weapon,
+        item: 7919,
+        level: 1,
+        key: 0,
+        quality: 0,
+        amount: 1,
+        values: None,
+        named: None,
+        socketed: Vec::new(),
+        name_key: 0,
+        script: None,
+    };
+    app.world_mut().resource_mut::<Pack>().worn[3] = Some((1, worn));
+    app.update();
+    app.update();
+    assert_eq!(
+        records_after(&app, 0),
+        [
+            json!({ "kind": "item", "name": "picked", "item": 500, "category": null }),
+            json!({ "kind": "item", "name": "used", "item": 501, "category": null }),
+            json!({ "kind": "item", "name": "worn", "item": 7919, "category": null, "slot": 3 }),
+        ]
+    );
+}
+
+#[test]
+fn a_window_is_told_by_its_name_as_it_shows_and_hides_and_its_controls_are_not() {
+    let mut app = app();
+    app.world_mut()
+        .resource_mut::<Events>()
+        .turn(&[Kind::Window], true);
+    let sized = || ComputedNode {
+        size: Vec2::splat(10.0),
+        ..default()
+    };
+    let shown = InheritedVisibility::VISIBLE;
+    // What shows as the kind turns on is its start.
+    app.world_mut()
+        .spawn((UiName::new(crate::ui_tree::TASKBAR), shown, sized()));
+    app.update();
+    let inventory = app
+        .world_mut()
+        .spawn((UiName::new(crate::ui_tree::INVENTORY), shown, sized()))
+        .id();
+    app.world_mut().spawn((
+        UiName::new("UI_TABSHEET_INVENTORY"),
+        shown,
+        sized(),
+        ChildOf(inventory),
+    ));
+    // A window laid out to no size shows not.
+    app.world_mut().spawn((
+        UiName::new(crate::ui_tree::EQUIPMENT),
+        shown,
+        ComputedNode::default(),
+    ));
+    app.update();
+    *app.world_mut()
+        .get_mut::<InheritedVisibility>(inventory)
+        .unwrap() = InheritedVisibility::HIDDEN;
+    app.update();
+    assert_eq!(
+        records_after(&app, 0),
+        [
+            json!({ "kind": "window", "name": "shown", "window": "UI_WND_INVENTORY" }),
+            json!({ "kind": "window", "name": "hidden", "window": "UI_WND_INVENTORY" }),
+        ]
+    );
+}
+
+#[test]
+fn a_sound_is_told_by_its_file_as_a_channel_plays_it_and_none_before_the_kind_is_on() {
+    use bevy_kira_audio::{AudioChannel, AudioSource, MainTrack};
+    let mut app = app();
+    app.add_plugins(AssetPlugin::default())
+        .init_asset::<AudioSource>();
+    let load = |app: &App, file: &str| {
+        app.world()
+            .resource::<AssetServer>()
+            .load_tracked::<AudioSource>(file.to_owned())
+    };
+    let (step, music) = (
+        load(&app, "sound/samples/00100.opus"),
+        load(&app, "sound/music/MUSIC_WOOD01.opus"),
+    );
+    let channel = AudioChannel::<MainTrack>::default();
+    // A play before the kind turns on is taken, and not told.
+    channel.play_noted(step.clone(), app.world().resource::<Played>());
+    app.update();
+    app.world_mut()
+        .resource_mut::<Events>()
+        .turn(&[Kind::Sound], true);
+    channel.play_noted(music, app.world().resource::<Played>());
+    channel.play_noted(step, app.world().resource::<Played>());
+    app.update();
+    assert_eq!(
+        records_after(&app, 0),
+        [
+            json!({ "kind": "sound", "name": "played", "file": "sound/music/MUSIC_WOOD01.opus" }),
+            json!({ "kind": "sound", "name": "played", "file": "sound/samples/00100.opus" }),
+        ]
+    );
+}
+
+#[test]
+fn a_new_games_quests_are_told_from_none_and_a_loaded_ones_from_what_it_holds() {
+    let set_up = seen(&[(12, quests::SET_UP)], &[]);
+    let from = |seen: Seen<QuestsSeen>, turn, begun| {
+        quests_before(seen, turn, begun).map(|before| before.changes(&set_up))
+    };
+    // A new game that the kind saw begin: its load's quest set up.
+    assert_eq!(from(None, 1, (true, false)), Some(vec![("set-up", 12)]));
+    // A loaded save's, or a game the kind was turned on in, starts from what it holds.
+    assert_eq!(from(None, 1, (true, true)), None);
+    assert_eq!(from(None, 1, (false, false)), None);
+    // The frame before's, of the same turning on; of another, the frame's are the start.
+    assert_eq!(
+        from(Some((1, seen(&[], &[]))), 1, (false, false)),
+        Some(vec![("set-up", 12)])
+    );
+    assert_eq!(from(Some((1, seen(&[], &[]))), 2, (false, false)), None);
 }

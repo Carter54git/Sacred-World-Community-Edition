@@ -1,7 +1,7 @@
 //! The scripts' state (#724, part of #720; docs/re/netscript.md, "Quests" and "`SetNPCState`"),
 //! apart from Luau and from the engine: the quests' flags and the transitions of `SetUpQuest`,
 //! `TriggerQuest`, `ExitQuest`, `LoseQuest` and `UnTriggerQuest`, the variables by name, the
-//! dialogues' table that the tree's records of type 40 fill at its load, the regions that have run
+//! regions that have run
 //! their `Region<n>Init` and those entered ([`Entered`]), each of a sector's area ([`region`]), the places that `DefPos` names,
 //! the icons over the creatures of a dialogue or a trade ([`icon`]), the base triggers' boxes,
 //! which run their functions as the hero steps on them (#1002), the timers, which run theirs as
@@ -73,11 +73,20 @@ pub const SIDE_FROM: u32 = 100;
 pub const COMPASS_RADIUS: u32 = 1200;
 
 /// Where a quest's compass points (the log entry's `+0x10` and `+0x14`, docs/re/interface.md,
-/// "The compass"): a cell, or an object of the world by its name, which the game finds.
+/// "The markers (`sdk_MARKER_RESOLVE`, `0x4A5980`)"): a cell, or an object of the world by its
+/// name, which the game finds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     Cell(i32, i32),
     Named(String),
+}
+
+impl Target {
+    /// Whether this target clears the marker (`(0, 0)` hides the marker in `sdk_MARKER_RESOLVE`,
+    /// `0x4A5980`).
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Cell(0, 0))
+    }
 }
 
 /// A quest's compass: its target and its radius (`+0x20`), of which the resolver makes the side
@@ -100,10 +109,10 @@ pub enum Marker {
 /// The lines of a quest log entry (`+0x28`, ten).
 pub const LINES: usize = 10;
 
-/// Whether the compass's inner pin may follow the side quest `quest`: all but 9000 to 9499,
-/// which the markers' resolver gives none (`sdk_MARKER_RESOLVE`, `0x4A5980`).
+/// Whether the compass's inner pin may follow the side quest `quest`: `quest >= SIDE_FROM`
+/// outside 9000 to 9499, which the markers' resolver gives none (`sdk_MARKER_RESOLVE`, `0x4A5980`).
 pub fn pinned(quest: u32) -> bool {
-    !(9000..9500).contains(&quest)
+    quest >= SIDE_FROM && !(9000..9500).contains(&quest)
 }
 
 /// How a quest log entry stands (`+4`): entered (2, `0x46C160`), won (100) or lost (101), as
@@ -258,9 +267,9 @@ impl Quests {
                     });
                 }
                 *self.flags.entry(quest).or_default() |= ENTERED;
-                // The newest main or side quest, and the compass that waited for it, a main
-                // quest's a new marker.
-                let main = quest < SIDE_FROM;
+                // The newest main (`1..SIDE_FROM`, `0x46C160`) or side quest, and the compass that
+                // waited for it, a main quest's a new marker.
+                let main = (1..SIDE_FROM).contains(&quest);
                 self.newest[usize::from(!main)] = Some(quest);
                 if let Some(compass) = self.pending.take() {
                     self.compasses.insert(quest, compass);
@@ -327,15 +336,16 @@ impl Quests {
             self.pending = Some(compass);
             return;
         };
-        let shown = quest < SIDE_FROM || self.newest.contains(&Some(quest));
+        let shown =
+            (1..SIDE_FROM).contains(&quest) || (pinned(quest) && self.newest[1] == Some(quest));
         let changed = self.compasses.get(&quest).map(|old| &old.target) != Some(&compass.target);
-        self.fresh |= shown && changed;
+        self.fresh |= shown && changed && !compass.target.is_empty();
         self.compasses.insert(quest, compass);
     }
 
     /// The compass that the marker `marker` shows (`sdk_MARKER_RESOLVE`, `0x4A5980`): the newest
     /// main quest's, or the newest side quest's but those of 9000 to 9499; none for a quest out of
-    /// the log or finished (**hypothesis**: the entry's `+0x4` from 100), or without a compass.
+    /// the log or finished (the entry's `+0x4` from 100), without a compass, or with `(0, 0)`.
     pub fn marker(&self, marker: Marker) -> Option<&Compass> {
         let quest = match marker {
             Marker::Main => self.newest[0],
@@ -344,6 +354,7 @@ impl Quests {
         (self.log.contains(&quest) && self.flags(quest) & FINISHED == 0)
             .then(|| self.compasses.get(&quest))
             .flatten()
+            .filter(|compass| !compass.target.is_empty())
     }
 
     /// The quest of the marker `marker` with its compass, as [`Quests::marker`] gives it.
@@ -443,8 +454,8 @@ impl Variables {
         name[..end].to_ascii_lowercase()
     }
 
-    /// The value of the variable `name`, if one was set (**hypothesis**: a condition on a
-    /// variable never set reads 0, [`Self::value`]).
+    /// The value of the variable `name`, if one was set (an `IF` condition on a variable never set
+    /// is false, `0x4987B0`; docs/re/netscript.md, "Variables and groups").
     pub fn get(&self, name: &str) -> Option<i32> {
         self.0.get(&Self::key(name)).copied()
     }
@@ -460,78 +471,6 @@ impl Variables {
     }
 }
 
-/// An entry of the dialogues' table (`this+0x755C`): its name, its number (`+0`, −1 in every
-/// entry of the scripts), and the creature it is stamped on (`+0x4C`), if any.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Dialogue {
-    pub name: String,
-    pub number: i32,
-    pub creature: Option<u32>,
-}
-
-/// The dialogues' table that the tree's records of type 40 fill, in their order, its first entry
-/// added twice with the first copy's name cleared (`0x476A05`; docs/re/netscript.md, "The tree's
-/// load and its tables"), so that the `n`-th dialogue from 1 stands at the index `n` (seen: the
-/// captain's `auftrag22` at 958) and no name finds the index 0.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Dialogues(Vec<Dialogue>);
-
-impl Dialogues {
-    /// Adds the dialogue `name` of the number `number` at the table's end, the first one twice,
-    /// its first copy's name cleared.
-    pub fn add(&mut self, name: &str, number: i32) {
-        let entry = Dialogue {
-            name: name.to_owned(),
-            number,
-            creature: None,
-        };
-        if self.0.is_empty() {
-            self.0.push(Dialogue {
-                name: String::new(),
-                ..entry.clone()
-            });
-        }
-        self.0.push(entry);
-    }
-
-    /// The index of the first entry named `name`, case aside (`0x859690`).
-    pub fn by_name(&self, name: &str) -> Option<usize> {
-        self.0
-            .iter()
-            .position(|entry| entry.name.eq_ignore_ascii_case(name))
-    }
-
-    /// The index of the first entry of the number `number`.
-    pub fn by_number(&self, number: i32) -> Option<usize> {
-        self.0.iter().position(|entry| entry.number == number)
-    }
-
-    /// The dialogue a creature takes for an entry found at `index` (`SetNPCState`'s `0x09` and
-    /// `0x0A`): an index above 0, which takes the creature, `creature`; the index 0, as only the
-    /// cleared name finds, or none found takes its dialogue away.
-    pub fn stamp(&mut self, index: Option<usize>, creature: u32) -> Option<usize> {
-        let index = index.filter(|&index| index > 0)?;
-        let entry = self.0.get_mut(index)?;
-        entry.creature = Some(creature);
-        Some(index)
-    }
-
-    /// The entry at `index`.
-    pub fn get(&self, index: usize) -> Option<&Dialogue> {
-        self.0.get(index)
-    }
-
-    /// How many entries the table holds, the first counted twice.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether the table holds none.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
 /// The trades of a creature (`+0x200`, docs/re/ai.md, "The roll"): a smith (`CreateNPC`'s tag
 /// `0x23`), a merchant (`0x24`), a wizard (`0x25`) and the trader of the tag `0x64`, whose talk
 /// the tag stamps [`TRADER_TALK`] (`0x4843AF`, `SetNPCState`'s `0x462487`).
@@ -544,7 +483,7 @@ pub const TRADER_TALK: u32 = 180_000;
 /// The icon over a creature of a talk `talk` (`+0x245`, a dialogue's index or a stamp), of the
 /// trades `trades`, whose dialogue's entry holds the icon `entry` (`+0x48`, the type-40 body's
 /// second value, as `SetIcon` changes it), `0x499E90`: 4 for a stamp of 160,000 or more (the
-/// trader of the tag `0x64`, the scripts' hires), else a trade's own (`0x20` to `0x23`), else the
+/// trader of the tag `0x64`, the stables' horses), else a trade's own (`0x20` to `0x23`), else the
 /// entry's, else 0.
 pub fn icon(talk: u32, trades: u32, entry: Option<i32>) -> i32 {
     if talk >= 160_000 {
@@ -600,8 +539,9 @@ fn line(group: &str, dice: &mut impl Dice) -> String {
 }
 
 /// The generic line that a townsperson of the kind `kind` in the region `region` of the
-/// Underworld says, of the regions' atmospheres `atmosphere` (the interpreter's `+0x7750`, which
-/// `IncVar`, `DecVar`, `SetVar` and `RndVar` of a variable `atmo_rg<n>` keep, `0x49CAB8`), drawn
+/// Underworld says, of the regions' atmospheres `atmosphere` (the interpreter's `+0x7750`, kept
+/// strictly for `atmo_rg<n>` rather than the original's inverted `_strnicmp` at `0x49CAB8`:
+/// docs/decisions/sound.md, "Underworld atmospheres keep to atmo_rg alone"), drawn
 /// by `dice`, which the original seeds with the creature's id at each query so that it says the
 /// same line while the atmospheres stand (`0x549920`, docs/re/netscript.md, "Dialogues"): none
 /// outside the regions 50 to 69. In a case of 3 a line of the chapter, the first of the regions
@@ -797,8 +737,9 @@ pub fn enters_first(from: (i32, i32), to: (i32, i32)) -> Option<bool> {
 /// The entries of the areas' table (`0x61D450`, 256 of 24 bytes) that stand pacified, `+2` above
 /// `+3` (`0x61DB10`): those that the scripts' `RegionFrei` (124, `0x475C70`) set to 100
 /// (`0x61D540(N, 1, 100.0, 1)`), by their number, which the hero's remark at an area's border
-/// looks up by the sector's area (docs/re/sound.md, "The hero's comments"; **hypothesis**: `+3`,
-/// which nothing is found to write, is 0).
+/// looks up by the sector's region (docs/decisions/sound.md, "Pacified land told by its region";
+/// docs/re/sound.md, "The hero's comments"; **hypothesis**: `+3`, which nothing is found to write,
+/// is 0).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pacified(BTreeSet<u8>);
 
@@ -892,9 +833,9 @@ fn kept(numbers: &[i32]) -> Option<Vec<i32>> {
 }
 
 /// A `DefPos`'s place as the field reader takes it for a record's cell by its name (`0x04`,
-/// `0x0C`, `0x0D`; `0x472BC0` at `0x474528` to `0x47463A`, read 2026-11-10 for #2442): its cell,
-/// its third number a radius in cells about it, and its fourth the level, 0 for one below 0 or
-/// none.
+/// `0x0C`, `0x0D`; `0x472BC0` at `0x474528` to `0x47463A`; docs/decisions/netscript.md, "Places'
+/// cells drawn by their records"): its cell, its third number a radius in cells about it, and its
+/// fourth the level, 0 for one below 0 or none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     pub cell: (i32, i32),
@@ -980,8 +921,8 @@ pub struct Triggers(BTreeMap<(i32, i32), Vec<TriggerBox>>);
 impl Triggers {
     /// `SetBaseTrigger`: the trigger `name` on the box from the corner `first`, a global cell and
     /// a layer, to the cell `second`, one cell where it is missing; the corners ordered, the
-    /// layer held to 0..16, and the box split at the sectors' edges, each sector's part appended
-    /// to its list.
+    /// layer in 0..=16 else 0, and the box split at the sectors' edges, each sector's part
+    /// appended to its list.
     pub fn set(&mut self, name: &str, first: (i32, i32, i32), second: Option<(i32, i32)>) {
         let (x0, y0, layer) = first;
         let (x1, y1) = second.unwrap_or((x0, y0));
@@ -1028,12 +969,14 @@ impl Triggers {
         }
     }
 
-    /// The trigger of the global cell `cell` on the layer `layer`: the first of its sector's
-    /// boxes that holds it on its layer, the layers 0 and 1 alike (`0x6230C0`).
-    pub fn at(&self, (x, y): (i32, i32), layer: u8) -> Option<&str> {
+    /// The trigger of the global cell `cell` on the layer `layer` in `sector`'s trigger list
+    /// (`0x6230C0`): the first box of `sector` that holds `cell` on `layer`, the layers 0 and 1
+    /// alike. Used by the first-step placement guard (`0x593CE0`), which searches the walker's
+    /// sector before the step (`+0x18`) rather than `cell`'s sector.
+    pub fn at_in_sector(&self, sector: (i32, i32), (x, y): (i32, i32), layer: u8) -> Option<&str> {
         let layer = trigger_layer(layer);
         self.0
-            .get(&(x.div_euclid(SIDE), y.div_euclid(SIDE)))?
+            .get(&sector)?
             .iter()
             .find(|b| {
                 trigger_layer(b.layer) == layer
@@ -1041,6 +984,12 @@ impl Triggers {
                     && (b.from.1..=b.to.1).contains(&y)
             })
             .map(|b| b.name.as_str())
+    }
+
+    /// The trigger of the global cell `cell` on the layer `layer`: the first of its sector's
+    /// boxes that holds it on its layer, the layers 0 and 1 alike (`0x6230C0`).
+    pub fn at(&self, (x, y): (i32, i32), layer: u8) -> Option<&str> {
+        self.at_in_sector((x.div_euclid(SIDE), y.div_euclid(SIDE)), (x, y), layer)
     }
 
     /// Each sector that holds a part of a base trigger's box, and its parts in their order.
@@ -1331,7 +1280,14 @@ impl Counts {
     /// Counts one of the type `kind` on the first entry of that type (`0x4AA630`, `0x4AAAE0`);
     /// none where no entry counts it.
     pub fn count(&mut self, kind: u32) -> Option<Counted> {
-        let at = self.0.iter().position(|c| c.kind == kind)?;
+        self.count_matching(|entry| entry == kind)
+    }
+
+    /// Counts one on the first entry whose stored type satisfies `matches`, decrementing it and
+    /// removing it at 0 (`0x4AA630`, `0x4AAAE0`): used by `SetOnCollect` so a creature-typed entry
+    /// matches every active `SetDrop` item of that creature without overwriting its stored type.
+    pub fn count_matching(&mut self, mut matches: impl FnMut(u32) -> bool) -> Option<Counted> {
+        let at = self.0.iter().position(|c| matches(c.kind))?;
         let entry = &mut self.0[at];
         entry.left = entry.left.saturating_sub(1);
         if entry.left > 0 {
@@ -1343,14 +1299,9 @@ impl Counts {
         Some(Counted::Done(self.0.remove(at).function))
     }
 
-    /// Gives each entry whose type `item` maps its item's type in its place: `SetOnCollect`'s
-    /// entries of a creature's type count the item of its `SetDrop` (`0x4AAAE0`).
-    pub fn retype(&mut self, item: impl Fn(u32) -> Option<u32>) {
-        for entry in &mut self.0 {
-            if let Some(item) = item(entry.kind) {
-                entry.kind = item;
-            }
-        }
+    /// The active counts as `(kind, left)` pairs, in the order set.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.0.iter().map(|c| (c.kind, c.left))
     }
 }
 
@@ -1369,8 +1320,8 @@ pub struct Replacement {
 
 /// The flags word of a `ReplaceSpawn` record of the tags `tags` (`0x4A7B1D`–`0x4A7B8B`): each tag's
 /// bit OR'd in, `0x46` the guards' mode `0x4000` and `0x12` 1 among them, the only two that the
-/// trees' records carry; `0x14`, which clears the bits of the low half taken before it, the tags'
-/// order unknown here, is left out, as no record carries it (docs/re/netscript.md, #3073).
+/// trees' records carry; `0x14`, which clears the bits of the low half taken before it, is left
+/// out (docs/decisions/netscript.md, "ReplaceSpawn ignores tags 0x14, 0x04 and 0x19").
 pub fn spawn_word(tags: impl IntoIterator<Item = u8>) -> u32 {
     tags.into_iter()
         .map(|tag| match tag {
@@ -1396,8 +1347,9 @@ pub fn spawn_word(tags: impl IntoIterator<Item = u8>) -> u32 {
 }
 
 /// The tags whose bits [`spawn_word`] takes.
-pub const SPAWN_WORD_TAGS: [u8; 16] = [
+pub const SPAWN_WORD_TAGS: [u8; 17] = [
     0x12, 0x13, 0x2B, 0x2E, 0x30, 0x2F, 0x31, 0x32, 0x42, 0x43, 0x44, 0x45, 0x46, 0x4C, 0x50, 0x85,
+    0x74,
 ];
 
 /// The entries of the scripts' `ReplaceSpawn`s, in order (the interpreter's vector `+0x394`),
@@ -1691,7 +1643,6 @@ impl AreaChange {
 pub struct Scripts {
     pub quests: Quests,
     pub variables: Variables,
-    pub dialogues: Dialogues,
     pub regions: Regions,
     /// The regions entered (#5146).
     #[serde(default)]

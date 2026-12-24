@@ -39,6 +39,12 @@ impl Burns {
         self.burns.push((target, burn));
         true
     }
+
+    /// Its burns, each with its target, for the other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn burning(&self) -> &[(Entity, Burn)] {
+        &self.burns
+    }
 }
 
 /// Sets each target of a burn in fire just added ablaze, where it is a creature
@@ -85,6 +91,7 @@ fn burn(
                     word: fight::Word::None,
                     ward: false,
                     object: false,
+                    weapon: None,
                 });
             }
             !burn.over()

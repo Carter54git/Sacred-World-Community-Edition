@@ -176,6 +176,7 @@ pub(super) fn chain(
             word: fight::Word::None,
             ward: true,
             object: true,
+            weapon: None,
         });
         chain.last = target;
         chain.impact = Some(end);

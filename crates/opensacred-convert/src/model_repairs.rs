@@ -1,5 +1,5 @@
 //! Repairs of the models' data (docs/02 §4.2, §4.6) that `models` makes as it writes the records
-//! they name, each as narrow as its defect (CLAUDE.md, "Code conventions"). A named record whose
+//! they name, each as narrow as its defect (AGENTS.md, "Code conventions"). A named record whose
 //! data is not what its repair expects is left as it is, with a warning.
 
 use opensacred_formats::grn::{Bone, Influence, Mesh, Model, Skeleton};

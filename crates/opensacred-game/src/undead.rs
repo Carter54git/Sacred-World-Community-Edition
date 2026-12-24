@@ -371,6 +371,8 @@ impl Remade {
             hostile: Some(hostile),
             immortal: false,
             roams: false,
+            heading: None,
+            items: Vec::new(),
         };
         Some(Self {
             old,
@@ -515,6 +517,7 @@ fn stand(world: &mut World, corpse: Entity, hostile: bool) {
         };
         if let Some(mut mind) = risen.get_mut::<Mind>() {
             mind.flags |= RISEN;
+            mind.wake();
         }
         // Woken as it rises, its sight running where it sees the hero (`0x541A8F`, #3149).
         risen.insert(crate::ai::Woken);
@@ -615,7 +618,12 @@ fn last(
             &Corpse,
             &Dies,
             &GlobalTransform,
-            (Has<Bursts>, Option<&crate::bodies::PutBack>),
+            (
+                Has<Bursts>,
+                Option<&crate::bodies::PutBack>,
+                Option<&OnDeath>,
+                Has<Talk>,
+            ),
         ),
         Added<Corpse>,
     >,
@@ -626,7 +634,8 @@ fn last(
         MessageWriter<crate::body_parts::Burst>,
     ),
 ) {
-    for (entity, corpse, dies, at, (bursts, put_back)) in &lying {
+    for (entity, corpse, dies, at, (bursts, put_back, on_death, talks)) in &lying {
+        let held = talks || on_death.is_some_and(|on_death| on_death.0.holds());
         if bursts {
             let set = gibs.as_ref().map_or(0, |gibs| gibs.of(corpse.creature));
             burst(
@@ -634,6 +643,7 @@ fn last(
                 (&mut sounds, &mut thrown),
                 (entity, corpse, at),
                 (set, 2),
+                held,
             );
             continue;
         }
@@ -646,7 +656,14 @@ fn last(
                 - crate::bodies::PutBack::of(put_back),
         );
         if corpse.creature == undead::FIRE_GHOUL {
-            commands.entity(entity).insert((BurnsAfterClip, destroyed));
+            // A fire ghoul kept by `LIES_ON` (`0x2000`, `0x53ECA0`, `0x542A14`) lies on without
+            // burning away.
+            if corpse.flags & LIES_ON != 0 {
+                commands.entity(entity).insert(destroyed);
+                debug!("undead: {entity}, a fire ghoul, lies on");
+            } else {
+                commands.entity(entity).insert((BurnsAfterClip, destroyed));
+            }
             continue;
         }
         if corpse.class != undead::CLASS {
@@ -673,6 +690,7 @@ fn last(
                     (&mut sounds, &mut thrown),
                     (entity, corpse, at),
                     (set, 1),
+                    held,
                 );
             }
             End::Vanishes => {
@@ -712,8 +730,10 @@ fn sparks_from(
 }
 
 /// Bursts a corpse at once (`0x4E8DA0`): its cloud in its gib set `set`'s colour (809) and
-/// `CHAR_SPLASH` at it, its body gone and destroyed at once, never to rise, and under the violence
-/// its `parts` and its blood decal (`body_parts`).
+/// `CHAR_SPLASH` at it, and under the violence its `parts` and its blood decal (`body_parts`).
+/// Where `held` (a dialogue or a script holds it, `0x4E9869`), the body stays visible and lies on,
+/// rising where a rise was rolled; else it is hidden and destroyed at once (`0x4E989D`), never to
+/// rise.
 fn burst(
     commands: &mut Commands,
     (sounds, bursts): (
@@ -722,6 +742,7 @@ fn burst(
     ),
     (entity, corpse, at): (Entity, &Corpse, &GlobalTransform),
     (set, parts): (u8, u8),
+    held: bool,
 ) {
     debug!("undead: {entity}, a {}, bursts", corpse.creature);
     bursts.write(crate::body_parts::Burst {
@@ -741,6 +762,10 @@ fn burst(
         at: Some(entity),
         rate: (0.5, Roll::None),
     });
+    if held {
+        commands.entity(entity).remove::<Bursts>();
+        return;
+    }
     gone(commands, entity);
     commands
         .entity(entity)
@@ -899,7 +924,7 @@ fn burn_after_clip(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
 )]
-fn destroy(
+pub(crate) fn destroy(
     mut commands: Commands,
     mut hidden: Query<
         (
@@ -1083,6 +1108,7 @@ mod tests {
             level: None,
             hostile: true,
             flags,
+            spell: 0,
         };
         let mut spawn = |bundle| {
             app.world_mut()
@@ -1143,6 +1169,7 @@ mod tests {
                     level: None,
                     hostile: true,
                     flags: 0,
+                    spell: 0,
                 },
                 dies,
                 GlobalTransform::default(),
@@ -1199,5 +1226,132 @@ mod tests {
         }
         // The last of the warriors' changes, 115, has no part left to lose.
         assert!(!ever_rises(115, Rank::Boss));
+    }
+
+    #[test]
+    fn a_held_body_that_bursts_makes_its_cloud_and_lies_on_and_a_held_undead_rises() {
+        // docs/re/fight.md, "The burst" (`0x4E9869`, #5607): a body held by a dialogue or a
+        // script's death function makes its cloud, sound and parts, stays visible and lies on; a
+        // held undead whose rise was rolled keeps its rise.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Messages<Play>>();
+        world.init_resource::<Messages<crate::body_parts::Burst>>();
+        let corpse = |creature, class| Corpse {
+            creature,
+            class,
+            dialogue: false,
+            level: None,
+            hostile: true,
+            flags: 0,
+            spell: 0,
+        };
+        let talker = world
+            .spawn((
+                corpse(76, 2),
+                Dies::default(),
+                GlobalTransform::default(),
+                Talk("quest".into()),
+                Bursts,
+            ))
+            .id();
+        let mut deaths = opensacred_rules::quests::DeathFunctions::default();
+        deaths.add("on_kill");
+        let mut rising_dies = Dies::default();
+        rising_dies.rises = true;
+        let held_undead = world
+            .spawn((
+                corpse(48, undead::CLASS),
+                rising_dies,
+                GlobalTransform::default(),
+                OnDeath(deaths),
+                Rises::of(None),
+                Bursts,
+            ))
+            .id();
+        let plain = world
+            .spawn((
+                corpse(76, 2),
+                Dies::default(),
+                GlobalTransform::default(),
+                Bursts,
+            ))
+            .id();
+        world.run_system_once(last).expect("last deaths run");
+        // All three made their splash sound and burst parts/cloud.
+        assert_eq!(world.resource::<Messages<Play>>().len(), 3);
+        assert_eq!(
+            world.resource::<Messages<crate::body_parts::Burst>>().len(),
+            3
+        );
+        // The two held bodies stay visible and keep their Corpse (and Rises for the undead).
+        for kept in [talker, held_undead] {
+            assert!(world.get::<Corpse>(kept).is_some());
+            assert!(world.get::<Visibility>(kept).is_none());
+            assert!(world.get::<Destroyed>(kept).is_none());
+            assert!(world.get::<Bursts>(kept).is_none());
+        }
+        assert!(world.get::<Rises>(held_undead).is_some());
+        // The unheld body is hidden and destroyed.
+        assert!(world.get::<Corpse>(plain).is_none());
+        assert_eq!(world.get::<Visibility>(plain), Some(&Visibility::Hidden));
+        assert_eq!(world.get::<Destroyed>(plain).map(|d| d.0), Some(0.0));
+    }
+
+    #[test]
+    fn fire_ghoul_with_lies_on_flag_does_not_burn_after_clip() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Messages<Play>>();
+        world.init_resource::<Messages<crate::body_parts::Burst>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>();
+        world.insert_resource(Dice(crate::seed::dice(0)));
+        let corpse = |flags| Corpse {
+            creature: undead::FIRE_GHOUL,
+            class: 2,
+            dialogue: false,
+            level: None,
+            hostile: true,
+            flags,
+            spell: 0,
+        };
+        let clipless = || {
+            let mut dies = Dies::default();
+            dies.clipless = true;
+            dies
+        };
+        let kept = world
+            .spawn((
+                corpse(LIES_ON),
+                clipless(),
+                GlobalTransform::default(),
+                Npc::with_player(Entity::PLACEHOLDER),
+            ))
+            .id();
+        let burns = world
+            .spawn((
+                corpse(0),
+                clipless(),
+                GlobalTransform::default(),
+                Npc::with_player(Entity::PLACEHOLDER),
+            ))
+            .id();
+        world.run_system_once(last).expect("last deaths run");
+        assert!(world.get::<BurnsAfterClip>(kept).is_none());
+        assert!(world.get::<Destroyed>(kept).is_some());
+        assert!(world.get::<BurnsAfterClip>(burns).is_some());
+
+        world
+            .run_system_once(burn_after_clip)
+            .expect("burn_after_clip runs");
+        let played: Vec<_> = world
+            .resource_mut::<Messages<Play>>()
+            .drain()
+            .map(|p| (p.sound, p.at))
+            .collect();
+        assert_eq!(played, [(Of::Id(DIES_IN_FLAMES), Some(burns))]);
+        assert!(world.get::<Corpse>(kept).is_some());
+        assert!(world.get::<Corpse>(burns).is_none());
     }
 }

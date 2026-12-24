@@ -13,12 +13,12 @@ use std::fs::File;
 
 #[cfg(target_arch = "wasm32")]
 pub mod web;
-#[cfg(target_arch = "wasm32")]
-use web::WebFile as InputFile;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::File as InputFile;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(target_arch = "wasm32")]
+use web::WebFile as InputFile;
 
 /// The overlay archives' directory under the assets (HD packs, mods).
 pub const OVERLAYS: &str = "overlays";
@@ -261,6 +261,32 @@ impl Archive {
             }
             Ok(inflated)
         }))
+    }
+
+    /// Where the entry `name` lies in the archive's file, its local header's names and padding
+    /// among it: its offset, and its length or a little more.
+    #[cfg(target_arch = "wasm32")]
+    fn span(&self, name: &str) -> Option<(u64, u64)> {
+        /// The local header, and more than its padding field takes.
+        const HEADER: u64 = 30 + 64;
+        let entry = self.entries.get(name)?;
+        let named = u64::try_from(name.len()).ok()?;
+        Some((entry.header, HEADER + named + entry.compressed))
+    }
+
+    /// Whether the page holds the data of `name`, so that [`Archive::read`] asks no network; it
+    /// starts to load it where it does not. None where the archive has no such file.
+    #[cfg(target_arch = "wasm32")]
+    pub fn ready(&self, name: &str) -> Option<bool> {
+        let (at, length) = self.span(name)?;
+        Some(self.file.ready(at, length))
+    }
+
+    /// Waits until the page holds the data of `name`, the frames going on, if the archive has it.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn load(&self, name: &str) -> Option<io::Result<()>> {
+        let (at, length) = self.span(name)?;
+        Some(self.file.load(at, length).await)
     }
 
     /// The file `name` as the archive holds it, to copy into another, if the archive has it.

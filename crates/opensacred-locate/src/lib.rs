@@ -35,6 +35,119 @@ fn checkout_of(run: Option<std::ffi::OsString>) -> PathBuf {
         .map_or_else(|| manifest.clone(), Path::to_path_buf)
 }
 
+/// Makes `path` absolute and collapses `.` and `..` components without adding Windows verbatim
+/// (`\\?\`) prefixes, so Unix and Windows resolve relative Git metadata (`gitdir:`, `commondir`)
+/// identically.
+fn normalize_path(path: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(path).ok()?;
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Some(normalized)
+}
+
+/// The root of the Git checkout or linked worktree containing `dir`, found by walking ancestors
+/// for a `.git` directory or file.
+#[must_use]
+pub fn worktree_root(dir: &Path) -> Option<PathBuf> {
+    let abs = normalize_path(dir)?;
+    abs.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Resolves the `.git` directory of `worktree`: `worktree/.git` when it is a directory, or the
+/// `gitdir:` target read from the `.git` file of a linked worktree.
+fn git_dir(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return normalize_path(&dot_git);
+    }
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if target.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(target);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        worktree.join(path)
+    };
+    normalize_path(&resolved)
+}
+
+/// The main repository checkout for `worktree`: `worktree` itself for a main checkout, or the
+/// parent of the shared `.git` directory (`commondir`) for a linked worktree.
+#[must_use]
+pub fn main_checkout(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return normalize_path(worktree);
+    }
+    let dir = git_dir(worktree)?;
+    let common = std::fs::read_to_string(dir.join("commondir"))
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .map(|rel| {
+            let path = PathBuf::from(rel);
+            if path.is_absolute() {
+                path
+            } else {
+                dir.join(path)
+            }
+        })
+        .and_then(|path| normalize_path(&path))
+        .or_else(|| {
+            // Fallback for `<main>/.git/worktrees/<name>` if `commondir` is absent.
+            dir.ancestors().nth(2).map(Path::to_path_buf)
+        })?;
+    common.parent().map(Path::to_path_buf)
+}
+
+/// The current Git branch name of `worktree` read from `HEAD`, or the short commit hash when
+/// detached.
+#[must_use]
+pub fn git_branch(worktree: &Path) -> Option<String> {
+    let dir = git_dir(worktree)?;
+    let head = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+    let line = head.trim();
+    if let Some(reference) = line.strip_prefix("ref:") {
+        let reference = reference.trim();
+        return Some(
+            reference
+                .strip_prefix("refs/heads/")
+                .unwrap_or(reference)
+                .to_owned(),
+        );
+    }
+    (!line.is_empty()).then(|| line.chars().take(10).collect())
+}
+
+/// The main checkout's `assets/` directory when `from` lies inside a linked worktree whose main
+/// checkout holds `assets/`.
+#[must_use]
+pub fn main_assets(from: &Path) -> Option<PathBuf> {
+    let worktree = worktree_root(from)?;
+    let main = main_checkout(&worktree)?;
+    let assets = main.join("assets");
+    assets.is_dir().then_some(assets)
+}
+
 /// The developer's installation, for the development tools and the tests on the game files: the
 /// repository's `OriginalGame/` where it holds a `Sacred.exe`, else the first GOG installation
 /// that the registry names and that holds one, else `OriginalGame/` still, which the tools then
@@ -574,5 +687,60 @@ mod tests {
                 gog.unwrap_or_else(|| PathBuf::from(DEFAULT_GAME_DIR))
             );
         }
+    }
+
+    /// `worktree_root`, `main_checkout`, `git_branch` and `main_assets` resolve both a main
+    /// checkout and a linked worktree without invoking `git`.
+    #[test]
+    fn worktree_and_main_checkout_are_resolved_from_git_metadata() {
+        let root = scratch_dir("worktree");
+        let main = root.join("main");
+        let main_git = main.join(".git");
+        let wt_git = main_git.join("worktrees").join("5873");
+        let wt = main.join("worktrees").join("5873");
+        let nested = wt.join("crates").join("opensacred-game");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(main.join("assets")).unwrap();
+        std::fs::write(main_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_git.join("HEAD"),
+            "ref: refs/heads/infra/5873-session-isolation\n",
+        )
+        .unwrap();
+
+        assert_eq!(worktree_root(&nested).as_deref(), Some(wt.as_path()));
+        assert_eq!(worktree_root(&main).as_deref(), Some(main.as_path()));
+        assert_eq!(worktree_root(&root), None);
+        assert_eq!(main_checkout(&wt).as_deref(), Some(main.as_path()));
+        assert_eq!(main_checkout(&main).as_deref(), Some(main.as_path()));
+        assert_eq!(
+            git_branch(&wt).as_deref(),
+            Some("infra/5873-session-isolation")
+        );
+        assert_eq!(git_branch(&main).as_deref(), Some("main"));
+        assert_eq!(
+            main_assets(&nested).as_deref(),
+            Some(main.join("assets").as_path())
+        );
+
+        // Relative `gitdir:` with `..` components must resolve identically on Unix and Windows.
+        std::fs::write(wt.join(".git"), "gitdir: ../../.git/worktrees/5873\n").unwrap();
+        assert_eq!(main_checkout(&wt).as_deref(), Some(main.as_path()));
+        assert_eq!(
+            git_branch(&wt).as_deref(),
+            Some("infra/5873-session-isolation")
+        );
+
+        std::fs::write(
+            wt_git.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(git_branch(&wt).as_deref(), Some("0123456789"));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

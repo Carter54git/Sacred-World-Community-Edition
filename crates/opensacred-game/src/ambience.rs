@@ -3,8 +3,8 @@
 //!
 //! Every 0.5 s (`0x69B770`, `+0xB7D0`) a roll of `rand() % 10`: on 1 one of the ten
 //! `IDLEFX_GLOBAL`, on 2 and a `rand() % 3` of 0 one of the region's by its music and the phase
-//! of the day; each unless its id waits, in the middle at a pan, a rate and a volume of their own
-//! rolls, the id then waiting 5 s (60 s for `IDLEFX_TOWN03`, 120 s for `IDLEFX_WOOD10`).
+//! of the day; each unless its id waits, at a pan, a rate and a volume of their own rolls, the
+//! id then waiting 5 s (60 s for `IDLEFX_TOWN03`, 120 s for `IDLEFX_WOOD10`).
 //!
 //! The water (`0x6906C0`): the count `c` of the liquid cells on the screen, any material, while
 //! one of them is of a clear water, makes `d = c + 2c·((v + 0.5)³ − 1)` at the listener's volume
@@ -21,6 +21,7 @@ use bevy_kira_audio::prelude::{AudioApp, AudioChannel, AudioControl};
 use opensacred_rules::spawning::Rng;
 
 use crate::daynight::{Clock, Phase};
+use crate::events::{PlayNoted, Played};
 use crate::frame::{Playing, Unpaused};
 use crate::game::AppState;
 use crate::game::Data;
@@ -54,17 +55,33 @@ pub(crate) struct Normal;
 #[derive(Resource)]
 pub(crate) struct Big;
 
+/// Cached [`waters_seen`] result for a hero cell, camera zoom, and [`Heights`] generation.
+struct WaterCache {
+    /// Hero's ground cell `(x, y)`.
+    cell: (i32, i32),
+    /// Camera zoom bits (`f32::to_bits`).
+    zoom: u32,
+    /// Loaded [`Heights`] generation.
+    generation: u64,
+    /// Liquid cell count and clear-water midpoint.
+    seen: (u32, Option<Vec3>),
+}
+
 /// The ambience's clock, the sectors' music, the region's music last heard, the ids that wait,
 /// and the dice.
 #[derive(Resource)]
 struct Ambience {
     since: f32,
-    sectors: HashMap<(u32, u32), u32>,
+    sectors: HashMap<(u32, u32), (u32, u8)>,
     region: u32,
     waits: HashMap<u32, f64>,
     dice: Rng,
     /// Which of the water's loops play.
     waters: [bool; 3],
+    /// Last applied `(volume, pan)` per water loop channel to avoid redundant per-frame commands.
+    water_applied: [Option<(f32, f32)>; 3],
+    /// Cached [`waters_seen`] result.
+    water_cache: Option<WaterCache>,
 }
 
 impl Ambience {
@@ -76,12 +93,14 @@ impl Ambience {
                 .sectors
                 .iter()
                 .filter(|sector| sector.music != 0)
-                .map(|sector| ((sector.x, sector.y), sector.music))
+                .map(|sector| ((sector.x, sector.y), (sector.music, sector.area)))
                 .collect(),
             region: 0,
             waits: HashMap::new(),
             dice: crate::seed::dice(SEED),
             waters: [false; 3],
+            water_applied: [None; 3],
+            water_cache: None,
         }
     }
 
@@ -148,13 +167,11 @@ fn water_volumes(d: f32) -> [Option<f32>; 3] {
 
 /// Plays the idle effects at each tick of 0.5 s.
 fn idle(
-    time: Res<Time>,
-    mut ambience: ResMut<Ambience>,
-    mut sfx: ResMut<Sfx>,
-    clock: Option<Res<Clock>>,
-    heroes: Query<&Transform, With<Body>>,
-    assets: Res<AssetServer>,
-    audio: Res<bevy_kira_audio::Audio>,
+    (time, heroes): (Res<Time>, Query<&Transform, With<Body>>),
+    (mut ambience, mut sfx): (ResMut<Ambience>, ResMut<Sfx>),
+    (clock, music): (Option<Res<Clock>>, Option<Res<music::Music>>),
+    scripts: Option<NonSend<crate::scripts::Live>>,
+    (assets, audio, played): (Res<AssetServer>, Res<bevy_kira_audio::Audio>, Res<Played>),
 ) {
     let ambience = &mut *ambience;
     ambience.since += time.delta_secs();
@@ -164,13 +181,24 @@ fn idle(
     ambience.since = 0.0;
     let now = time.elapsed_secs_f64();
     ambience.waits.retain(|_, until| *until > now);
-    // The region's music, the last sector's of a music of its own (`+0x692`, which a sector
-    // without music leaves, `0x626915`).
-    if let Some(at) = heroes.iter().next()
-        && let Some(&id) = ambience
-            .sectors
-            .get(&music::sector_of(at.translation.x, at.translation.z))
-    {
+    // The region's music, siege overrides applied (`+0x692`, which a sector without music leaves,
+    // `0x626915`, `0x67A7A0`).
+    let resolved = music.as_deref().and_then(music::Music::region).or_else(|| {
+        let at = heroes.iter().next()?;
+        let sector = music::sector_of(at.translation.x, at.translation.z);
+        let &(id, area) = ambience.sectors.get(&sector)?;
+        let bits = |name: &str| {
+            let value = scripts.as_ref().map_or(0, |scripts| scripts.variable(name));
+            u32::from_le_bytes(value.to_le_bytes())
+        };
+        Some(music::music_of(
+            music::sector_music(sector, id),
+            area,
+            bits(music::SIEGES),
+            bits(music::CHANGES),
+        ))
+    });
+    if let Some(id) = resolved {
         if ambience.region != id {
             debug!("ambience: the region's music {id}");
         }
@@ -186,7 +214,7 @@ fn idle(
         };
         let sample = sfx.sample(id, file, &assets);
         audio
-            .play(sample)
+            .play_noted(sample, &played)
             .miles(volume, pan * 2.0 - 1.0)
             .with_playback_rate(f64::from(rate));
         ambience.waits.insert(id, now + wait);
@@ -256,7 +284,8 @@ type WaterChannels<'w> = (
     Res<'w, AudioChannel<Big>>,
 );
 
-/// Plays the water's loops by the liquid cells on the screen.
+/// Plays the water's loops by the liquid cells on the screen, at every detail level (`0x62DD00`;
+/// docs/decisions/sound.md, "Water loops update at every detail level").
 fn water(
     mut ambience: ResMut<Ambience>,
     mut sfx: ResMut<Sfx>,
@@ -266,7 +295,7 @@ fn water(
         Query<&Projection, crate::iso::Eye<With<Camera>>>,
         Res<sfx::Listener>,
     ),
-    channels: WaterChannels,
+    (channels, played): (WaterChannels, Res<Played>),
     (assets, settings): (Res<AssetServer>, Option<Res<crate::settings::Settings>>),
 ) {
     let Some(at) = heroes.iter().next().map(|t| t.translation) else {
@@ -279,7 +308,27 @@ fn water(
             _ => None,
         })
         .unwrap_or(1.0);
-    let (count, middle) = waters_seen(&heights, at, zoom);
+    let cell = paths::cell_of(at.x, at.z);
+    let zoom_bits = zoom.to_bits();
+    let generation = heights.generation();
+    let (count, middle) = match ambience.water_cache {
+        Some(WaterCache {
+            cell: c,
+            zoom: z,
+            generation: g,
+            seen,
+        }) if (c, z, g) == (cell, zoom_bits, generation) => seen,
+        _ => {
+            let seen = waters_seen(&heights, at, zoom);
+            ambience.water_cache = Some(WaterCache {
+                cell,
+                zoom: zoom_bits,
+                generation,
+                seen,
+            });
+            seen
+        }
+    };
     // Without a clear water on the screen the manager hears a count of 0 (`0x62E093`).
     // And none at the lowest sound quality (`0x6906E4`, `0x690690`).
     let count = if middle.is_some() && !crate::settings::low_sound(settings.as_deref()) {
@@ -301,19 +350,26 @@ fn water(
                         continue;
                     };
                     let rate = 0.4 + 0.2 * ambience.share() + 0.5;
-                    channel.start(sfx.sample(id, file, &assets), rate);
+                    channel.start(sfx.sample(id, file, &assets), rate, &played);
                     ambience.waters[k] = true;
+                    ambience.water_applied[k] = None;
                     debug!(
                         "ambience: the water's loop {id} starts, d {:.0}",
                         spread(count, heard.0)
                     );
                 }
-                channel.set(volume, pan);
+                if ambience.water_applied[k]
+                    .is_none_or(|(v, p)| (v - volume).abs() > 1e-4 || (p - pan).abs() > 1e-4)
+                {
+                    channel.set(volume, pan);
+                    ambience.water_applied[k] = Some((volume, pan));
+                }
             }
             None => {
                 if ambience.waters[k] {
                     channel.silence();
                     ambience.waters[k] = false;
+                    ambience.water_applied[k] = None;
                 }
             }
         }
@@ -322,14 +378,14 @@ fn water(
 
 /// One of the water's loops' channels.
 trait WaterChannel {
-    fn start(&self, sample: Handle<bevy_kira_audio::AudioSource>, rate: f32);
+    fn start(&self, sample: Handle<bevy_kira_audio::AudioSource>, rate: f32, played: &Played);
     fn set(&self, volume: f32, pan: f32);
     fn silence(&self);
 }
 
 impl<T: Resource> WaterChannel for AudioChannel<T> {
-    fn start(&self, sample: Handle<bevy_kira_audio::AudioSource>, rate: f32) {
-        self.play(sample)
+    fn start(&self, sample: Handle<bevy_kira_audio::AudioSource>, rate: f32, played: &Played) {
+        self.play_noted(sample, played)
             .looped()
             .with_volume(sfx::decibels(0.0))
             .with_playback_rate(f64::from(rate));
@@ -369,6 +425,7 @@ pub struct AmbiencePlugin;
 
 impl Plugin for AmbiencePlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         app.add_audio_channel::<Tiny>()
             .add_audio_channel::<Normal>()
             .add_audio_channel::<Big>()
@@ -376,7 +433,7 @@ impl Plugin for AmbiencePlugin {
             .add_systems(OnExit(AppState::InGame), leave)
             .add_systems(
                 Update,
-                (idle, water)
+                (idle.after(music::alternate), water)
                     .run_if(resource_exists::<Ambience>)
                     .in_set(Playing)
                     .in_set(Unpaused),
@@ -410,5 +467,73 @@ mod tests {
         assert_eq!(water_volumes(20.0), [None, None, None]);
         let [tiny, normal, big] = water_volumes(1_500.0);
         assert_eq!((tiny, normal, big), (Some(0.4), Some(0.4), Some(1.0)));
+    }
+
+    #[test]
+    fn idle_applies_siege_overrides_to_region_music() {
+        use bevy::asset::AssetApp;
+        use opensacred_data::sound::Sound;
+        use opensacred_data::world::{SectorEntry, World};
+        let world = World {
+            sectors: vec![SectorEntry {
+                x: 50,
+                y: 39,
+                id: 1,
+                file: String::new(),
+                // Area 2 maps to region 2 (eligible for both military and undead siege overrides).
+                area: 2,
+                music: 0x1996,
+                dungeon: false,
+                weather: Vec::new(),
+                nature: 0x40,
+                reach: None,
+            }],
+            sheets: Vec::new(),
+            atlases: Vec::new(),
+            assembled_from: Vec::new(),
+        };
+        let sound = Sound {
+            samples: Vec::new(),
+            profiles: Vec::new(),
+            music: Vec::new(),
+            names: Vec::new(),
+        };
+        let run = |lua: &str| {
+            let mut app = App::new();
+            app.add_plugins((
+                bevy::prelude::MinimalPlugins,
+                bevy::asset::AssetPlugin::default(),
+            ))
+            .init_asset::<bevy_kira_audio::prelude::AudioSource>()
+            .insert_resource(bevy_kira_audio::Audio::default())
+            .insert_resource(Sfx::new(&sound))
+            .insert_resource(Ambience::new(&world))
+            .insert_resource(Clock::at(12, 0))
+            .init_resource::<Played>()
+            .insert_non_send(crate::scripts::live_of(&[("global.luau", lua)]));
+            app.world_mut()
+                .non_send_mut::<crate::scripts::Live>()
+                .run_named("setup");
+            let start = iso::ground(50.0 * 64.0 + 10.0, 39.0 * 64.0 + 10.0);
+            app.world_mut()
+                .spawn((Body::standing(), Transform::from_translation(start)));
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs(1));
+            app.world_mut().run_system_cached(idle).unwrap();
+            app.world().resource::<Ambience>().region
+        };
+        // Undead siege on region 2 (`RegionChange` bit 2 -> 6552, no regional effect).
+        let undead = run(
+            "local F = {}\nF[\"setup\"] = function()\n  set_var { _01 = \"RegionChange\", _0B = 4 }\nend\nreturn F",
+        );
+        assert_eq!(undead, 6552);
+        assert_eq!(regional(undead, Phase::Day, |_| 0), None);
+        // Military siege (`Globalchange1` bit 1 -> 6551, town regional effect).
+        let military = run(
+            "local F = {}\nF[\"setup\"] = function()\n  set_var { _01 = \"Globalchange1\", _0B = 2 }\nend\nreturn F",
+        );
+        assert_eq!(military, 6551);
+        assert_eq!(regional(military, Phase::Day, |_| 0), Some(16_200));
     }
 }

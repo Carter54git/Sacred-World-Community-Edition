@@ -42,7 +42,7 @@ pub(super) fn turn_on_attackers(
             (
                 Has<crate::creature_casts::Casting>,
                 Has<crate::creature_arts::Ordered>,
-                Has<crate::creature_arts::Makes>,
+                Option<&crate::creature_arts::Makes>,
                 Option<&crate::npcs::ScriptQueue>,
             ),
             Option<&mut crate::npcs::Strikes>,
@@ -90,7 +90,10 @@ pub(super) fn turn_on_attackers(
         };
         // A holder of its `+0x200` bit `0x10` is spared the tail: the handler returns at its test
         // (`0x534FB2`; docs/re/fight.md, "A strike at a holder of the bit `0x10`").
-        if casting || mind.thinks.deaf() {
+        if casting
+            || makes.is_some_and(crate::creature_arts::Makes::bars_walks)
+            || mind.thinks.deaf()
+        {
             continue;
         }
         // The hero's follower (`+0x251` the local player).
@@ -106,7 +109,7 @@ pub(super) fn turn_on_attackers(
             mind.thinks.struck();
             continue;
         }
-        let busy = ordered || makes || queue.is_some_and(|queue| !queue.is_empty());
+        let busy = ordered || makes.is_some() || queue.is_some_and(|queue| !queue.is_empty());
         let breaks = attacker
             .as_ref()
             .is_some_and(|(_, mark)| mark & TURNS_STRIKERS != 0);

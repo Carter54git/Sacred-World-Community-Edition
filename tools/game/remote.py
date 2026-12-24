@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Remote control of a running opensacred-game: the client of its Remote Protocol (docs/10 §8).
 
-Purpose: Claude Code and scripts drive a game started with `--remote`: run its commands, read its state, log and
+Purpose: agent sessions and scripts drive a game started with `--remote`: run its commands, read its state, log and
 events, send the player's keys, text and clicks, take screenshots. The game listens on 127.0.0.1 only (Bevy's Remote
 Protocol, JSON-RPC 2.0 over HTTP, port 15702 by default); this client calls the game's own methods
 (`opensacred/exec`, `opensacred/state`, `opensacred/input`, `opensacred/screenshot`, `opensacred/logs`,
 `opensacred/events`) or any other.
 With `--port 15703` it drives the original Sacred.exe under `tools/original/host.py`, which serves the same methods
-(docs/03 §3.8). Under a Claude Code session, a game started with `--remote` and no port listens on a port of the
-session's own, which it records under the session and its working directory (#1397); without `--port` this client
-finds it there, so that two sessions, or two worktrees of one, never drive each other's games.
+(docs/03 §3.8). Inside a Git checkout or worktree, a game started with `--remote` and no port listens on a port of
+that worktree's own, recorded under its canonical root (#1397, #5873); without `--port` this client finds it there (or
+via `--worktree` / `OPENSACRED_WORKTREE` when run from another directory), ignoring stale records whose process has
+exited, so parallel worktrees never drive each other's games.
 
 Example
   cargo run --release -p opensacred-game -- --remote --hidden --mute --settings <scratch>/settings.toml --log-file <scratch>/game.log
@@ -17,6 +18,7 @@ Example
   uv run python -I tools/game/remote.py exec "new-game --class mage"
   uv run python -I tools/game/remote.py wait-ready                 # loaded, the hero animating, the sectors in place
   uv run python -I tools/game/remote.py exec "go +6,+2"
+  uv run python -I tools/game/remote.py exec --json "creatures 10"   # the creatures as JSON (docs/12 §2)
   uv run python -I tools/game/remote.py click 960 540              # as the player clicks the ground there
   uv run python -I tools/game/remote.py key Escape                 # the pause's menu
   uv run python -I tools/game/remote.py screenshot <scratch>/shot.png
@@ -28,39 +30,83 @@ Example
   uv run python -I tools/game/remote.py exec quit
   uv run python -I tools/game/remote.py --port 15703 shell         # a line a command: "cell 3296,2528", ":state", ":quit"
 
-Expected output: `exec` prints the command's lines; `state` the overlay's lines (`--json` the snapshot); `logs` a
+Expected output: `exec` prints the command's lines (`--json` its JSON output, a command without one its lines as
+a JSON array); `state` the overlay's lines (`--json` the snapshot); `logs` a
 record a line, `sequence seconds LEVEL target: message`; `events` an event a line, `seq time kind name {fields}`, the
 time the game's in seconds; `wait-ready` and `wait-state` print the state they waited for, `wait-log` and
 `wait-event` their record; an error goes to the standard error with the exit code 1. `shell` reads lines until
 `:quit` or the input's end: a line is a command of the game, a line starting with `:` one of this client's own
-(`:help` lists them), and an error ends the line rather than the shell. Dependencies: the standard library.
+(`:help` lists them; `:json on` prints the commands' JSON from then on), and an error ends the line rather than the
+shell. Dependencies: the standard library.
 """
-import argparse, glob, json, os, re, shlex, sys, tempfile, time, urllib.error, urllib.request
+import argparse, json, os, re, shlex, sys, tempfile, time, urllib.error, urllib.request
+from pathlib import Path
 
 HOST = '127.0.0.1'
 PORT = 15702
-# Where the games of Claude Code sessions record their ports (#1397), as crates/opensacred-game's remote.rs writes them:
-# `<session>-<directory>.port`, the game's port, pid and working directory in JSON.
+# Where worktree games record their ports (#1397, #5873), as crates/opensacred-game's remote.rs writes them:
+# `wt-<hash>.port`, the game's port, pid and worktree root in JSON.
 RECORDS = os.path.join(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir(), 'OpenSacred', 'remote')
-SESSION = re.compile(r'[A-Za-z0-9-]+')
 # The kinds of the game's events (crates/opensacred-game's events.rs).
-EVENT_KINDS = ['fight', 'quest', 'clip', 'streaming']
+EVENT_KINDS = ['fight', 'quest', 'clip', 'streaming', 'command']
 
 
 def fnv1a(data):
-    """FNV-1a of 64 bits, as the game hashes a working directory."""
+    """FNV-1a of 64 bits, as the game hashes a worktree root."""
     value = 0xcbf29ce484222325
     for byte in data:
         value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
     return value
 
 
-def record_key(session, directory):
-    """The name of a session's record for a game started in `directory`: the session, then the hash of the directory,
-    in lower case with backslashes on Windows, as the game makes it."""
+def record_key(worktree):
+    """The name of a worktree's record for a game started in `worktree`: `wt-` followed by the hash of the normalized
+    worktree root, in lower case with backslashes and no trailing separator on Windows, as the game makes it."""
+    text = str(worktree)
     if os.name == 'nt':
-        directory = directory.replace('/', '\\').lower()
-    return f'{session}-{fnv1a(directory.encode("utf-8")):016x}'
+        text = text.replace('/', '\\').lower()
+        trimmed = text.rstrip('\\')
+        text = trimmed + '\\' if trimmed.endswith(':') else trimmed
+    else:
+        trimmed = text.rstrip('/')
+        text = '/' if not trimmed and text.startswith('/') else trimmed
+    return f'wt-{fnv1a(text.encode("utf-8")):016x}'
+
+
+def worktree_root(directory=None):
+    """The root of the Git checkout or linked worktree containing `directory` (or `OPENSACRED_WORKTREE`, else cwd),
+    found by walking ancestors for `.git`; None outside any Git checkout."""
+    start = directory or os.environ.get('OPENSACRED_WORKTREE') or os.getcwd()
+    path = Path(os.path.abspath(start))
+    for candidate in (path, *path.parents):
+        if (candidate / '.git').exists():
+            return str(candidate)
+    return None
+
+
+def pid_alive(pid):
+    """Whether a process with `pid` is still running."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name != 'nt':
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def read_record(path):
@@ -73,23 +119,31 @@ def read_record(path):
     return record if isinstance(record, dict) and isinstance(record.get('port'), int) else None
 
 
-def game_port(session=None, directory=None, records=RECORDS):
-    """The port of the game to drive when no --port is given, and where it was found: the record of the game that this
-    Claude Code session started in the working directory, else this session's only record, else 15702 (outside a
-    session, or for a game given its port)."""
-    session = os.environ.get('CLAUDE_CODE_SESSION_ID') if session is None else session
-    if not session or not SESSION.fullmatch(session):
+def game_port(directory=None, records=RECORDS, alive=pid_alive):
+    """The port of the game to drive when no --port is given, and where it was found: the live record of the game
+    started in `directory`'s worktree (or `OPENSACRED_WORKTREE`, else cwd's worktree), else 15702. A stale record
+    whose process has exited is removed."""
+    if directory is None:
+        env_dir = os.environ.get('OPENSACRED_WORKTREE')
+        target = worktree_root(env_dir) if env_dir else worktree_root()
+        if target is None and env_dir:
+            target = os.path.abspath(env_dir)
+    else:
+        target = worktree_root(directory) or str(directory)
+    if not target:
         return PORT, None
-    own = os.path.join(records, record_key(session, directory or os.getcwd()) + '.port')
-    paths = [own] if os.path.exists(own) else sorted(glob.glob(os.path.join(records, f'{session}-*.port')))
-    found = [(path, record) for path, record in ((p, read_record(p)) for p in paths) if record]
-    if len(found) > 1:
-        listed = ', '.join(f"{record['port']} ({record.get('dir')})" for _, record in found)
-        raise ConnectionError(f"this session's games listen on {listed}, none started here: pass --port")
-    if found:
-        record = found[0][1]
-        return record['port'], f"this session's game started in {record.get('dir')} (pid {record.get('pid')})"
-    return PORT, None
+    own = os.path.join(records, record_key(target) + '.port')
+    record = read_record(own)
+    if not record:
+        return PORT, None
+    pid = record.get('pid')
+    if isinstance(pid, int) and not alive(pid):
+        try:
+            os.remove(own)
+        except OSError:
+            pass
+        return PORT, None
+    return record['port'], f"this worktree's game in {record.get('dir')} (pid {pid})"
 
 
 def call(port, method, params=None):
@@ -277,10 +331,21 @@ def screenshot(port, path, timeout):
     raise TimeoutError(f'{path} not written in {timeout:g} s')
 
 
+def execute(port, line, as_json=False):
+    """Runs a command of the game and prints its lines, or with `as_json` its JSON output (docs/10 §8), which for a
+    command without one of its own is its lines as a JSON array."""
+    if as_json:
+        print(json.dumps(call(port, 'opensacred/exec', {'line': line, 'format': 'json'})['output'], indent=2))
+    else:
+        print('\n'.join(call(port, 'opensacred/exec', {'line': line})['output']))
+
+
 def add_commands(sub):
     """The client's commands, for the command line and for the shell's lines that start with `:`."""
     p = sub.add_parser('exec', help='run a command of the game (help lists them)')
     p.add_argument('line')
+    p.add_argument('--json', action='store_true',
+                   help="its JSON output, whose fields the command's help names; a command without one its lines")
     p = sub.add_parser('state', help="the game's state: the overlay's values")
     p.add_argument('--json', action='store_true', help='the snapshot as JSON')
     p = sub.add_parser('wait-ready', help='wait for a game played, its hero animating, its sectors in place')
@@ -317,15 +382,16 @@ def add_commands(sub):
     p.add_argument('--after', type=int, help='from this sequence number on (0; in the shell, from the last shown)')
     p.add_argument('--timeout', type=float, default=60)
     p = sub.add_parser('events', help="the game's events (docs/10 §8): fight, quest and streaming as remote control "
-                                      "starts, clip after the game's command `events on clip`")
+                                      "starts, clip and command after the game's command `events on clip` or "
+                                      "`events on command`")
     p.add_argument('--after', type=int, default=0, help='from this number on (0)')
     p.add_argument('--kinds', type=lambda text: text.split(','), default=[],
-                   help='the kinds, comma-separated: fight, quest, clip, streaming (all)')
+                   help='the kinds, comma-separated: fight, quest, clip, streaming, command (all)')
     p = sub.add_parser('wait-event', help="wait for an event of the game of a kind and a name whose fields are those "
                                           "given, and print it")
     p.add_argument('kind', choices=EVENT_KINDS)
     p.add_argument('name', help='strike, hit, death, experience; set-up, triggered, won, lost, finished; begun, '
-                                'ended; spawned, dropped')
+                                'ended; spawned, dropped; ran, failed')
     p.add_argument('fields', nargs='*', metavar='FIELD=VALUE', help='a field and its value as JSON writes it, a '
                                                                     "string's without its quotes")
     p.add_argument('--after', type=int, help='from this number on (the next event)')
@@ -351,7 +417,7 @@ def run(port, args, after=0, waited=None):
     `after`."""
     waited = port if waited is None else waited
     if args.what == 'exec':
-        print('\n'.join(call(port, 'opensacred/exec', {'line': args.line})['output']))
+        execute(port, args.line, args.json)
     elif args.what == 'state':
         snapshot = call(port, 'opensacred/state')
         print(json.dumps(snapshot, indent=2) if args.json else '\n'.join(lines(snapshot)))
@@ -419,6 +485,9 @@ def shell_parser():
     p = sub.add_parser('follow', help="print the log's records after each line, from now on: on or off (off at the "
                                       "start)")
     p.add_argument('switch', choices=['on', 'off'])
+    p = sub.add_parser('json', help="print the commands' JSON output rather than their lines, from now on: on or "
+                                    "off (off at the start)")
+    p.add_argument('switch', choices=['on', 'off'])
     sub.add_parser('help', help="these commands; a line without ':' is a command of the game, whose own help lists "
                                 "them")
     sub.add_parser('quit', aliases=['exit'], help='end the shell, leaving the game running (also Ctrl+Z or Ctrl+D)')
@@ -462,7 +531,7 @@ def shell(port):
     if interactive:
         print(f"{name} on {HOST}:{port}: a line runs a command of the game (help lists them), "
               f"':help' the shell's own, ':quit' ends the shell")
-    after, follow = last_record(port), False
+    after, follow, as_json = last_record(port), False, False
     while True:
         try:
             line = input(f'{name}> ' if interactive else '').strip()
@@ -477,7 +546,7 @@ def shell(port):
             print(f'> {line}', flush=True)
         try:
             if not line.startswith(':'):
-                print('\n'.join(call(port, 'opensacred/exec', {'line': line})['output']))
+                execute(port, line, as_json)
             else:
                 args = parser.parse_args(words(line[1:]))
                 if args.what in ('quit', 'exit'):
@@ -488,6 +557,8 @@ def shell(port):
                     follow = args.switch == 'on'
                     if follow:
                         after = last_record(port)
+                elif args.what == 'json':
+                    as_json = args.switch == 'on'
                 else:
                     after = run(port, args, after)
             if follow:
@@ -508,7 +579,9 @@ def shell(port):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--port', type=int,
-                        help=f"the game's port: by default this Claude Code session's game's (#1397), else {PORT}")
+                        help=f"the game's port: by default this worktree's game's (#1397, #5873), else {PORT}")
+    parser.add_argument('--worktree', default=os.environ.get('OPENSACRED_WORKTREE'),
+                        help="worktree directory whose game to drive (else OPENSACRED_WORKTREE or cwd's worktree)")
     sub = parser.add_subparsers(dest='what', required=True)
     add_commands(sub)
     sub.add_parser('shell', help="read lines until ':quit': a command of the game each, or with ':' one of this "
@@ -518,13 +591,13 @@ def main():
     given = args.port is not None
     try:
         if not given:
-            args.port, found = game_port()
+            args.port, found = game_port(args.worktree)
         if args.what == 'shell':
             shell(args.port)
             return
-        # A session's game that has not recorded its port yet, as it starts, is looked for anew at each poll of a
+        # A worktree's game that has not recorded its port yet, as it starts, is looked for anew at each poll of a
         # wait (#1442).
-        waited = None if given or found else (lambda: game_port()[0])
+        waited = None if given or found else (lambda: game_port(args.worktree)[0])
         run(args.port, args, waited=waited)
     except ConnectionError as e:
         stale = f' (the record of {found}: a game ended by force leaves it)' if found else ''

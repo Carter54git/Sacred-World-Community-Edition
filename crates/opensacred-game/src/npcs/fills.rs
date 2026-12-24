@@ -535,6 +535,117 @@ pub(super) fn fill_of(ops: &[opensacred_data::netscript::Operand]) -> Option<spa
     })
 }
 
+/// Parses a `FillRegion` (35, `0x47C610`) record: its cell rectangle (`0x04`/`0x0C` and `0x0D`,
+/// resolving `DefPos` names through `named`, or sector `0x34`), density `0x35`, optional `0x33`
+/// level range, creature entries (`0x19`/`0x02`), hostility (`0x08`/`0x0E`) and flags word.
+/// Returns `None` when the weight sum is at most 1 (`0x47D17E`: `CMP EDI, 1; JLE`), matching the
+/// original's early exit on single-weight-1 records.
+pub(super) fn fill_region_of(
+    ops: &[opensacred_data::netscript::Operand],
+    named: &Places,
+) -> Option<RegionFill> {
+    let mut fill = fill_of(ops)?;
+    let total_weight: u64 = fill.entries.iter().map(|e| u64::from(e.weight)).sum();
+    if total_weight <= 1 {
+        return None;
+    }
+    fill.word = quests::spawn_word(
+        ops.iter()
+            .filter(|o| matches!(o.value, Value::Marker))
+            .map(|o| o.tag),
+    );
+    let corner = |value: &Value| match value {
+        Value::I32x3([x, y, _]) => Some((*x, *y)),
+        Value::Str(name) => named.place(name).map(|place| place.cell),
+        _ => None,
+    };
+    let mut c1: Option<(i32, i32)> = None;
+    let mut c2: Option<(i32, i32)> = None;
+    let mut levels: Option<(u32, u32)> = None;
+    for op in ops {
+        match (op.tag, &op.value) {
+            (0x04 | 0x0C, value) => {
+                if let Some(cell) = corner(value) {
+                    c1 = Some(cell);
+                    if c2.is_none() {
+                        c2 = Some(cell);
+                    }
+                }
+            }
+            (0x0D, value) => {
+                if let Some(cell) = corner(value) {
+                    c2 = Some(cell);
+                }
+            }
+            (0x34, Value::I32x2([sx, sy])) => {
+                let (x0, y0) = (sx.saturating_mul(64), sy.saturating_mul(64));
+                c1 = Some((x0, y0));
+                c2 = Some((x0.saturating_add(63), y0.saturating_add(63)));
+            }
+            (0x33, Value::I32x2([lo, hi])) => {
+                if let (Ok(lo), Ok(hi)) = (u32::try_from(*lo), u32::try_from(*hi)) {
+                    levels = Some((lo.min(hi), lo.max(hi)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let ((x0, y0), (x1, y1)) = (c1?, c2?);
+    let (min_x, max_x) = (x0.min(x1), x0.max(x1));
+    let (min_y, max_y) = (y0.min(y1), y0.max(y1));
+    if min_x < 0 || min_y < 0 {
+        return None;
+    }
+    let width = u32::try_from(max_x.checked_sub(min_x)?.checked_add(1)?).ok()?;
+    let height = u32::try_from(max_y.checked_sub(min_y)?.checked_add(1)?).ok()?;
+    Some(RegionFill {
+        origin: (min_x, min_y),
+        size: (width, height),
+        levels,
+        fill,
+    })
+}
+
+/// Clips a [`RegionFill`]'s cell rectangle into one slice per overlapping 64 × 64 sector.
+pub(super) fn clip_region_fill(region: &RegionFill) -> Vec<((u32, u32), RegionFill)> {
+    let (Ok(w), Ok(h)) = (i32::try_from(region.size.0), i32::try_from(region.size.1)) else {
+        return Vec::new();
+    };
+    if w <= 0 || h <= 0 || region.origin.0 < 0 || region.origin.1 < 0 {
+        return Vec::new();
+    }
+    let (min_x, max_x) = (region.origin.0, region.origin.0 + w - 1);
+    let (min_y, max_y) = (region.origin.1, region.origin.1 + h - 1);
+    let (sx0, sx1) = (min_x / 64, max_x / 64);
+    let (sy0, sy1) = (min_y / 64, max_y / 64);
+    let mut slices = Vec::new();
+    for sy in sy0..=sy1 {
+        for sx in sx0..=sx1 {
+            let (Ok(usx), Ok(usy)) = (u32::try_from(sx), u32::try_from(sy)) else {
+                continue;
+            };
+            let cx0 = min_x.max(sx * 64);
+            let cx1 = max_x.min(sx * 64 + 63);
+            let cy0 = min_y.max(sy * 64);
+            let cy1 = max_y.min(sy * 64 + 63);
+            let (Ok(cw), Ok(ch)) = (u32::try_from(cx1 - cx0 + 1), u32::try_from(cy1 - cy0 + 1))
+            else {
+                continue;
+            };
+            slices.push((
+                (usx, usy),
+                RegionFill {
+                    origin: (cx0, cy0),
+                    size: (cw, ch),
+                    levels: region.levels,
+                    fill: region.fill.clone(),
+                },
+            ));
+        }
+    }
+    slices
+}
+
 /// The balance's factors of the fills' density (`SpawnAnimalsSP`, `SpawnEnemysSP`), 0.8 and 1.2
 /// where `tables/balance.ron` lacks them.
 pub(super) fn factors(balance: Option<&opensacred_data::tables::Balance>) -> spawning::Factors {
@@ -562,6 +673,31 @@ impl Npcs {
                     texture: None,
                     counts,
                     sound: 0,
+                    size: opensacred_rules::arrows::SIZE,
+                    group: 0,
+                    ogre: false,
+                };
+                (item, gear)
+            })
+            .collect();
+        npcs
+    }
+
+    /// The tables of no placement and no record of the tests with the items `gear` alone, each
+    /// its type, its category and its sound profile, of no model.
+    pub(crate) fn with_weapon_sounds(gear: &[(u32, u8, u32)]) -> Self {
+        let mut npcs = super::tests::bare_npcs();
+        npcs.gear = gear
+            .iter()
+            .map(|&(item, category, sound)| {
+                let gear = Gear {
+                    category,
+                    kind: None,
+                    parent: 0,
+                    model: None,
+                    texture: None,
+                    counts: true,
+                    sound,
                     size: opensacred_rules::arrows::SIZE,
                     group: 0,
                     ogre: false,

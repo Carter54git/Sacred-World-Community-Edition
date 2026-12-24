@@ -1,0 +1,10 @@
+// The content that the coverage of the content run cannot reach (`coverage`, #5756), each with
+// its category, its id as `coverage` names it, and the reason, as `.cargo/mutants.toml` excludes a
+// mutant: the report counts them apart and lists them with their reasons.
+[
+    (
+        category: effects,
+        id: "37",
+        reason: "a network game's alone: the recomputation gives it there (docs/re/arts.md, \"The givers off a game of one player\")",
+    ),
+]

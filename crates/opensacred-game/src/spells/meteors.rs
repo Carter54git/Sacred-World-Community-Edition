@@ -161,6 +161,7 @@ pub(super) fn meteor(
                 word: fight::Word::None,
                 ward: true,
                 object: true,
+                weapon: None,
             });
         }
         commands.entity(entity).despawn();

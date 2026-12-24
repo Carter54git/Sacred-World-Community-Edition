@@ -1,14 +1,13 @@
-//! The hero's way around what blocks it (docs/re/movement.md). The client finds a way from the
-//! hero's cell to the target's by a search of the fewest steps over the walkable cells of a
-//! 64 × 64 window (`0x421B90`), on the hero's layer and, through the doors, the others; the game
-//! does the same (`opensacred_rules::ways`), at each order and again as the walker moves
-//! ([`Planned`]), and heads for the farthest cell of the way on its layer that it reaches in a
-//! straight line over the way's own cells, so that the hero does not zigzag from cell centre to
-//! cell centre. The creatures' ways are searched and walked the same (`npcs`), a far target's a leg
-//! at a time ([`leg`]), and the straight lines' tests ([`straight`], [`clear`], [`laser_reaches`])
-//! serve the other modules.
+//! The hero's way around what blocks it (docs/re/movement.md). The game searches a way of the
+//! fewest steps over the walkable cells of a 64 × 64 window (`opensacred_rules::ways`, departing
+//! from the original's weighted 55 × 55 search `0x4F8AF0`; docs/decisions/movement.md, "Way
+//! searched by the fewest steps"), on the walker's layer and through the doors onto the others,
+//! at each order and again as the walker moves ([`Planned`]), and heads for the farthest cell of
+//! the way on its layer that it reaches in a straight line over the way's own cells
+//! (docs/decisions/movement.md, "Walking the way by straight lines"). The creatures' ways are
+//! searched and walked the same (`npcs`), a far target's a leg at a time ([`leg`]), and the
+//! straight lines' tests ([`straight`], [`clear`], [`laser_reaches`]) serve the other modules.
 
-use std::collections::HashSet;
 use std::hash::Hash;
 
 use bevy::math::{Vec2, Vec3, Vec3Swizzles};
@@ -35,22 +34,18 @@ pub fn cell_of(x: f32, z: f32) -> Cell {
 /// `crowd` has no creature but the hero standing in it, where the original's test takes the first
 /// object of the cell, of any kind (`0x634AF0`'s `+8`; docs/decisions/netscript.md, "Places at the
 /// hero freed of creatures alone").
-pub fn about_hero(
-    (hero, at, level): (bevy::prelude::Entity, Vec3, crate::terrain::Level),
+pub(crate) fn about_hero(
+    (pass, at, level): (crate::hero::HeroPass, Vec3, crate::terrain::Level),
     (heights, crowd): (&crate::terrain::Heights, Option<&crate::crowd::Crowd>),
     asked: bool,
 ) -> (Cell, i32) {
     let floor = heights.floor(level).map(|(_, floor)| i32::from(floor));
     let point = |[x, y]: [i32; 2]| Vec2::new(to_world(x), to_world(y));
-    // The line's cells walkable and free of the creatures that stop the hero (`0x4FCC80` of the
-    // id 0, #3360).
+    // The line's cells walkable and free of the creatures that stop the hero (`0x4FCC80` of id 0).
     let free = |whole: [i32; 2]| {
         let to = point(whole);
-        crowd.is_none_or(|crowd| !crowd.crowded(cell_of(to.x, to.y), level, hero))
-            && straight(at.xz(), to, |cell| {
-                heights.walkable_on(cell, level)
-                    && crowd.is_none_or(|crowd| !crowd.stops(cell, level, hero, true))
-            })
+        crowd.is_none_or(|crowd| !crowd.crowded(cell_of(to.x, to.y), level, pass.entity))
+            && straight(at.xz(), to, |cell| pass.passes(heights, crowd, cell, level))
     };
     let own = [whole(at.x), whole(at.z)];
     let place = ways::about_hero(own, floor.is_none(), asked.then_some(own), free);
@@ -173,6 +168,9 @@ pub enum Course<L> {
     Straight(Vec2),
     /// Along these places, the walker's own first, and what it heads for on them since it took it.
     Way(Vec<(Cell, L)>, Option<Aim>),
+    /// No way was found at the last search: the walker steps straight toward its target until the
+    /// next tick-paced re-search ([`Planned::due`]) or an obstacle stops it.
+    Unreachable,
 }
 
 /// What a walker heads for on its way ([`follow`]): the place of index `to`, the places' count for
@@ -196,6 +194,9 @@ pub struct Planned<L> {
     /// where it may not step into the point's own cell ([`course_beside`]).
     pub leg: Vec3,
     pub course: Course<L>,
+    /// Whether this plan is a no-way fallback (`0x4FB44A` or [`Course::Unreachable`]): arriving at
+    /// `leg` does not immediately chain a fresh leg search, and re-searches wait for `every`.
+    pub fallback: bool,
     /// The cell it was searched from.
     from: Cell,
     /// The seconds of the game since it was searched.
@@ -217,9 +218,40 @@ impl<L: Copy + PartialEq> Planned<L> {
             sought,
             leg,
             course,
+            fallback: false,
             from: cell_of(position.x, position.z),
             age: 0.0,
         }
+    }
+
+    /// A narrow fallback way (`0x4FB44A`) from `position` toward `leg` on `course`.
+    pub fn fallback(sought: Vec3, leg: Vec3, course: Course<L>, position: Vec3) -> Self {
+        Self {
+            sought,
+            leg,
+            course,
+            fallback: true,
+            from: cell_of(position.x, position.z),
+            age: 0.0,
+        }
+    }
+
+    /// Records a failed search from `position` toward `sought` so the walker steps straight until
+    /// [`Self::due`] expires instead of repeating the search every frame.
+    pub fn unreachable(sought: Vec3, position: Vec3) -> Self {
+        Self {
+            sought,
+            leg: sought,
+            course: Course::Unreachable,
+            fallback: true,
+            from: cell_of(position.x, position.z),
+            age: 0.0,
+        }
+    }
+
+    /// Whether the last search found no way ([`Course::Unreachable`]).
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self.course, Course::Unreachable)
     }
 
     /// Whether the way is searched again at a tick of the world `seconds` long, the walker
@@ -227,12 +259,13 @@ impl<L: Copy + PartialEq> Planned<L> {
     /// original's moving action tests it at each tick (`0x4F4770`, `0x4F5EFF` to `0x4F5FF7`):
     /// once `every` has passed (the third test), and a way of cells once the walker has stepped
     /// off the cell it was searched from, where the original's walker searches again as it
-    /// passes its way's first point, a cell on (the fourth), about once a cell (seen, #2014). A
-    /// straight course, the original's way of two points, the walker and its target, which the
-    /// fourth test never takes, by the time alone.
+    /// passes its way's first point, a cell on (the fourth; docs/decisions/movement.md, "Walking
+    /// the way by straight lines"). A straight course, the original's way of two points, the
+    /// walker and its target, which the fourth test never takes, by the time alone.
     pub fn due(&mut self, here: Cell, seconds: f32, every: f32) -> bool {
         self.age += seconds;
-        self.age >= every || matches!(self.course, Course::Way(..)) && here != self.from
+        self.age >= every
+            || (!self.fallback && matches!(self.course, Course::Way(..)) && here != self.from)
     }
 
     /// Whether its search again tries no straight line: the original searches a way of three
@@ -240,6 +273,18 @@ impl<L: Copy + PartialEq> Planned<L> {
     /// argument 1, where `+0x175` is `0x7B`, `0x4F6408`).
     pub fn searched(&self) -> bool {
         matches!(&self.course, Course::Way(way, _) if way.len() >= 3)
+    }
+
+    /// The way's point 1, the first point after the place it searched from (docs/re/movement.md,
+    /// "Searching again"; `0x4DAB44`), or [`Self::leg`] for a straight course or a single-cell way.
+    pub fn next_point(&self) -> Vec3 {
+        match &self.course {
+            Course::Way(way, _) => way.get(1).map_or(self.leg, |&(cell, _)| {
+                let point = centre(cell);
+                Vec3::new(point.x, self.leg.y, point.y)
+            }),
+            Course::Straight(_) | Course::Unreachable => self.leg,
+        }
     }
 
     /// The way a walker on this one takes as it is searched again from `position` on `layer`,
@@ -251,7 +296,8 @@ impl<L: Copy + PartialEq> Planned<L> {
     /// cell to cell (`0x4F4770`); ours, which heads for the farthest place of its way that it
     /// sees ([`follow`]), so does not turn between two ways of as many steps, nor off a straight
     /// line onto a way whose first step from where it stands is to its cell's centre, and turns
-    /// where something has stepped into its way or a shorter way has opened.
+    /// where something has stepped into its way or a shorter way has opened
+    /// (docs/decisions/movement.md, "Walking the way by straight lines").
     pub fn again<K: PartialEq>(
         self,
         found: Option<Self>,
@@ -263,6 +309,7 @@ impl<L: Copy + PartialEq> Planned<L> {
     ) -> Option<Self> {
         let here = cell_of(position.x, position.z);
         let way = match &self.course {
+            Course::Unreachable => return found,
             Course::Straight(_) => {
                 return if clear(position.xz(), self.leg.xz(), |cell| walkable(cell, layer)) {
                     Some(Self {
@@ -289,7 +336,7 @@ impl<L: Copy + PartialEq> Planned<L> {
         let shorter = match found.as_ref().map(|found| &found.course) {
             Some(Course::Way(way, _)) => way.len() < left.len(),
             Some(Course::Straight(_)) => true,
-            None => false,
+            Some(Course::Unreachable) | None => false,
         };
         if open && !shorter {
             Some(Self {
@@ -305,8 +352,9 @@ impl<L: Copy + PartialEq> Planned<L> {
 
 /// The course of a walker at `position` on `layer` ordered to `target`, on level `onto` when
 /// given: straight when `line` and the line to the target is clear on its layer and the target is
-/// on it, else the way that the search finds; `None` when the target cannot be reached. A place's
-/// layer is `level` of its `L`, which may carry more than the layer.
+/// on it (docs/decisions/movement.md, "Straight line kept to the target's floor", "Walking the way
+/// by straight lines"), else the way that the search finds; `None` when the target cannot be
+/// reached. A place's layer is `level` of its `L`, which may carry more than the layer.
 ///
 /// The original's line runs from cell to cell (`0x4FABE0`'s first loop, each cell and, where it
 /// steps diagonally, the cells beside the corner through `0x4FAA60`), so that a walker standing
@@ -327,19 +375,17 @@ pub fn course<L: Copy + Eq + Hash, K: PartialEq>(
     level: impl Fn(L) -> K,
 ) -> Option<Course<L>> {
     let (from, to) = (position.xz(), target.xz());
+    let (from_cell, to_cell) = (cell_of(from.x, from.y), cell_of(to.x, to.y));
+    if !ways::in_world(from_cell) || !ways::in_world(to_cell) {
+        return None;
+    }
     let arrives = |at: L| onto.as_ref().is_none_or(|onto| level(at) == *onto);
     let on = |cell| walkable(cell, layer);
-    let centres = (centre(cell_of(from.x, from.y)), centre(cell_of(to.x, to.y)));
+    let centres = (centre(from_cell), centre(to_cell));
     if line && arrives(layer) && clear(from, to, on) && clear(centres.0, centres.1, on) {
         return Some(Course::Straight(from));
     }
-    path_onto(
-        (cell_of(from.x, from.y), layer),
-        cell_of(to.x, to.y),
-        arrives,
-        neighbours,
-    )
-    .map(|way| Course::Way(way, None))
+    path_onto((from_cell, layer), to_cell, arrives, neighbours).map(|way| Course::Way(way, None))
 }
 
 /// The course of a walker at `position` on `layer` ordered to `target`, whose cell it may not
@@ -354,13 +400,13 @@ pub fn course_beside<L: Copy + Eq + Hash, K: PartialEq>(
     neighbours: impl Fn((Cell, L)) -> Vec<(Cell, L)>,
     level: impl Fn(L) -> K,
 ) -> Option<(Vec3, Course<L>)> {
+    let from_cell = cell_of(position.x, position.z);
+    let to_cell = cell_of(target.x, target.z);
+    if !ways::in_world(from_cell) || !ways::in_world(to_cell) {
+        return None;
+    }
     let arrives = |at: L| onto.as_ref().is_none_or(|onto| level(at) == *onto);
-    let way = path_beside(
-        (cell_of(position.x, position.z), layer),
-        cell_of(target.x, target.z),
-        arrives,
-        neighbours,
-    )?;
+    let way = path_beside((from_cell, layer), to_cell, arrives, neighbours)?;
     let end = way.last()?.0;
     let point = centre(end);
     Some((
@@ -369,7 +415,8 @@ pub fn course_beside<L: Copy + Eq + Hash, K: PartialEq>(
     ))
 }
 
-/// What a walker at `position` on `layer` does next on its `course` to `target`: straight on;
+/// What a walker at `position` on `layer` does next on its `course` to `target`
+/// (docs/decisions/movement.md, "Walking the way by straight lines"): straight on;
 /// or along its way, through the door it stands on onto the way's next layer, else for the
 /// farthest place of the way on its layer that it reaches in a straight line over the way's own
 /// cells, past corners between cells it may step on (`walkable`), and for the target itself once
@@ -399,6 +446,7 @@ pub fn follow<L: Copy, K: PartialEq>(
             return (off(start, target.xz(), from) <= ON_LINE)
                 .then_some(Step::Toward(start, target));
         }
+        Course::Unreachable => return None,
         Course::Way(way, aim) => (way, aim),
     };
     let here = cell_of(from.x, from.y);
@@ -424,26 +472,23 @@ pub fn follow<L: Copy, K: PartialEq>(
         None => target,
     };
     let beside = |cell| walkable(cell, layer);
-    // The way's cells on this layer from the place of index `first`.
-    let cells =
-        |first: usize| -> HashSet<Cell> { way[first..end].iter().map(|&(cell, _)| cell).collect() };
     // Kept while ahead of it on this layer, the line from where it took it clear and the walker
     // on it.
     let kept = aim.filter(|aim| {
         if aim.from > at || !(at + 1..=last).contains(&aim.to) {
             return false;
         }
-        let (along, to) = (cells(aim.from), point(aim.to).xz());
-        off(aim.at, to, from) <= ON_LINE && clear_by(aim.at, to, |c| along.contains(&c), beside)
+        let (along, to) = (WayCells::of(&way[aim.from..end]), point(aim.to).xz());
+        off(aim.at, to, from) <= ON_LINE && clear_by(aim.at, to, |c| along.contains(c), beside)
     });
     // At its cell's centre, from the centre itself, which the rounding of where it stands does
     // not move: the step of the way to the next place, along a diagonal, passes the corner there.
     let on_centre = (centre(here) - from).length() <= ON_CENTRE;
     let start = if on_centre { centre(here) } else { from };
-    let along = cells(at);
+    let along = WayCells::of(&way[at..end]);
     let farther = (kept.map_or(at + 1, |aim| aim.to + 1)..=last)
         .rev()
-        .find(|&to| clear_by(start, point(to).xz(), |c| along.contains(&c), beside))
+        .find(|&to| clear_by(start, point(to).xz(), |c| along.contains(c), beside))
         .map(|to| Aim {
             to,
             from: at,
@@ -457,6 +502,65 @@ pub fn follow<L: Copy, K: PartialEq>(
         None if !on_centre => Step::Toward(from, point(at)),
         None => Step::Blocked,
     })
+}
+
+/// Stack-allocated cell membership for a slice of a way inside [`follow`], avoiding per-frame
+/// `HashSet` heap allocations.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack bitset for long ways avoids a per-frame heap allocation in follow"
+)]
+enum WayCells<'a, L> {
+    /// Short slice or out-of-window span scanned directly.
+    Slice(&'a [(Cell, L)]),
+    /// 64 × 64 bitset anchored at `(min_x, min_y)` for longer ways inside a search window.
+    Bits { origin: Cell, rows: [u64; 64] },
+}
+
+impl<'a, L> WayCells<'a, L> {
+    fn of(slice: &'a [(Cell, L)]) -> Self {
+        if slice.len() <= 8 {
+            return Self::Slice(slice);
+        }
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        for &((x, y), _) in slice {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        if max_x.saturating_sub(min_x) >= 64 || max_y.saturating_sub(min_y) >= 64 {
+            return Self::Slice(slice);
+        }
+        let mut rows = [0u64; 64];
+        for &((x, y), _) in slice {
+            if let (Ok(dx), Ok(dy)) = (u32::try_from(x - min_x), usize::try_from(y - min_y)) {
+                rows[dy] |= 1u64 << dx;
+            }
+        }
+        Self::Bits {
+            origin: (min_x, min_y),
+            rows,
+        }
+    }
+
+    fn contains(&self, cell: Cell) -> bool {
+        match self {
+            Self::Slice(slice) => slice.iter().any(|&(c, _)| c == cell),
+            Self::Bits { origin, rows } => {
+                let (Ok(dx), Ok(dy)) = (
+                    u32::try_from(cell.0 - origin.0),
+                    usize::try_from(cell.1 - origin.1),
+                ) else {
+                    return false;
+                };
+                dx < 64 && dy < 64 && (rows[dy] & (1u64 << dx)) != 0
+            }
+        }
+    }
 }
 
 /// How far, in world units, `p` stands off the line through `from` and `to`.
@@ -501,6 +605,8 @@ const ON_CENTRE: f32 = 0.1;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -514,8 +620,13 @@ mod tests {
         let at = Vec3::new(1.5 * iso::CELL, 0.0, 1.5 * iso::CELL);
         let mut crowd = Crowd::default();
         crowd.add((1, 1), hero, InTheWay::of(0, 0, None));
-        let place =
-            |crowd: &Crowd, asked| about_hero((hero, at, None), (&heights, Some(crowd)), asked);
+        let place = |crowd: &Crowd, asked| {
+            about_hero(
+                (crate::hero::HeroPass::on_foot(hero), at, None),
+                (&heights, Some(crowd)),
+                asked,
+            )
+        };
         assert_eq!(place(&crowd, true), ((1, 1), 0));
         // Another creature in its cell: the point 60 along x, in the cell beside it.
         crowd.add((1, 1), other, InTheWay::of(0, 0, None));
@@ -1267,5 +1378,57 @@ mod tests {
         // At its end, there.
         assert_eq!(advance(from.xz(), to, to - along, 2.0), to);
         assert_eq!(advance(to.xz(), to, to, 2.0), to);
+    }
+
+    #[test]
+    fn follow_uses_stack_bitset_on_long_ways_and_unreachable_due_waits_for_every() {
+        // #6111: ways longer than 8 cells exercise `WayCells::Bits` identically to short slices,
+        // and `Planned::unreachable` only becomes due after `every` seconds rather than per cell.
+        let way: Vec<(Cell, ())> = (0..15).map(|x| ((x, 5), ())).collect();
+        let mut course = Course::Way(way, None);
+        let step = follow(
+            &mut course,
+            at(0.5, 5.5),
+            (),
+            at(14.5, 5.5),
+            |_, ()| true,
+            |()| (),
+        );
+        assert_eq!(step, Some(Step::Toward(at(0.5, 5.5).xz(), at(14.5, 5.5))));
+        let mut failed = Planned::<()>::unreachable(at(14.5, 5.5), at(0.5, 5.5));
+        assert!(failed.is_unreachable());
+        assert!(!failed.due((1, 5), 0.1, OTHERS_AGAIN));
+        assert!(failed.due((1, 5), OTHERS_AGAIN, OTHERS_AGAIN));
+    }
+
+    #[test]
+    fn straight_starting_at_shared_cell_is_not_blocked_by_occupant_in_own_cell() {
+        use crate::crowd::{Crowd, InTheWay, flags_word};
+        let mut world = bevy::prelude::World::new();
+        let (hero, hostile) = (world.spawn_empty().id(), world.spawn_empty().id());
+        let mut crowd = Crowd::default();
+        crowd.add((5, 5), hero, InTheWay::of(0, 0, None));
+        crowd.add((5, 5), hostile, InTheWay::of(0, flags_word([0x12]), None));
+        assert!(straight(centre((5, 5)), centre((8, 5)), |cell| {
+            !crowd.stops(cell, None, hero, true)
+        }));
+    }
+
+    #[test]
+    fn out_of_world_cells_return_no_course() {
+        let open = |_, ()| true;
+        let neighbours = |(cell, ())| around(cell, |_| true).map(|c| (c, ())).collect();
+        let inside = Vec3::new(centre((10, 10)).x, 0.0, centre((10, 10)).y);
+        let negative = Vec3::new(centre((-1, 10)).x, 0.0, centre((-1, 10)).y);
+        let past_max = Vec3::new(
+            centre((ways::WORLD_CELLS, 10)).x,
+            0.0,
+            centre((ways::WORLD_CELLS, 10)).y,
+        );
+        assert!(course(inside, (), negative, None, true, open, neighbours, |()| ()).is_none());
+        assert!(course(negative, (), inside, None, true, open, neighbours, |()| ()).is_none());
+        assert!(course(inside, (), past_max, None, true, open, neighbours, |()| ()).is_none());
+        assert!(course_beside(inside, (), negative, None, neighbours, |()| ()).is_none());
+        assert!(course_beside(past_max, (), inside, None, neighbours, |()| ()).is_none());
     }
 }

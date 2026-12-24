@@ -12,12 +12,20 @@ extern "C" {
     fn length_js(path: &str) -> Result<u32, JsValue>;
     #[wasm_bindgen(catch, js_name = sacredRange)]
     fn range_js(path: &str, offset: u32, length: u32) -> Result<Vec<u8>, JsValue>;
+    #[wasm_bindgen(js_name = sacredReady)]
+    fn ready_js(path: &str, offset: u32, length: u32) -> bool;
+    #[wasm_bindgen(catch, js_name = sacredLoad)]
+    async fn load_js(path: &str, offset: u32, length: u32) -> Result<JsValue, JsValue>;
 }
 fn error(e: JsValue) -> io::Error {
     io::Error::other(format!("archive request: {e:?}"))
 }
 pub fn paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    Ok(paths_js(&dir.to_string_lossy()).map_err(error)?.lines().map(PathBuf::from).collect())
+    Ok(paths_js(&dir.to_string_lossy())
+        .map_err(error)?
+        .lines()
+        .map(PathBuf::from)
+        .collect())
 }
 #[derive(Debug)]
 pub(super) struct WebFile {
@@ -29,34 +37,63 @@ impl WebFile {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let name = path.to_string_lossy().into_owned();
         let length = length_js(&name).map_err(error)?.into();
-        Ok(Self { name, length, pos: 0 })
+        Ok(Self {
+            name,
+            length,
+            pos: 0,
+        })
     }
     pub(super) fn read_range(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
-        if buf.is_empty() {return Ok(());}
-        if at > self.length || buf.len() as u64 > self.length-at {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if at > self.length || buf.len() as u64 > self.length - at {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let bytes = range_js(&self.name, at as u32, buf.len() as u32).map_err(error)?;
-        if bytes.len()!=buf.len() {return Err(io::ErrorKind::UnexpectedEof.into());}
+        if bytes.len() != buf.len() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         buf.copy_from_slice(&bytes);
+        Ok(())
+    }
+}
+impl WebFile {
+    /// The part of the file from `at`, of `length` bytes at most, as the page's functions take it.
+    fn span(&self, at: u64, length: u64) -> io::Result<(u32, u32)> {
+        let length = length.min(self.length.saturating_sub(at));
+        let whole = |n| u32::try_from(n).map_err(io::Error::other);
+        Ok((whole(at)?, whole(length)?))
+    }
+    /// Whether the page holds the bytes, which [`WebFile::read_range`] then answers at once; it
+    /// starts to load them where it does not.
+    pub(super) fn ready(&self, at: u64, length: u64) -> bool {
+        self.span(at, length)
+            .is_ok_and(|(at, length)| ready_js(&self.name, at, length))
+    }
+    /// Waits until the page holds the bytes, the frames going on.
+    pub(super) async fn load(&self, at: u64, length: u64) -> io::Result<()> {
+        let (at, length) = self.span(at, length)?;
+        load_js(&self.name, at, length).await.map_err(error)?;
         Ok(())
     }
 }
 impl Read for WebFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n=buf.len().min(self.length.saturating_sub(self.pos) as usize);
+        let n = buf.len().min(self.length.saturating_sub(self.pos) as usize);
         self.read_range(self.pos, &mut buf[..n])?;
-        self.pos+=n as u64;
+        self.pos += n as u64;
         Ok(n)
     }
 }
 impl Seek for WebFile {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        self.pos=match from {
-            SeekFrom::Start(n)=>Some(n),
-            SeekFrom::End(n)=>self.length.checked_add_signed(n),
-            SeekFrom::Current(n)=>self.pos.checked_add_signed(n),
-        }.ok_or(io::ErrorKind::InvalidInput)?;
+        self.pos = match from {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.length.checked_add_signed(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+        }
+        .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.pos)
     }
 }
@@ -88,9 +125,15 @@ pub fn read_to_string(path: &Path) -> io::Result<String> {
 pub fn exists(path: &Path) -> bool {
     length_js(&path.to_string_lossy()).is_ok()
 }
-pub fn create_dir_all(_: &Path) -> io::Result<()> { Ok(()) }
+pub fn create_dir_all(_: &Path) -> io::Result<()> {
+    Ok(())
+}
 pub struct Entry(PathBuf);
-impl Entry { pub fn path(self) -> PathBuf { self.0 } }
+impl Entry {
+    pub fn path(self) -> PathBuf {
+        self.0
+    }
+}
 pub fn read_dir(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<Entry>>> {
     Ok(paths(dir)?.into_iter().map(|p| Ok(Entry(p))))
 }

@@ -5,6 +5,10 @@
 
 use super::*;
 
+/// The Daemon's 1103 bolt count above which its executor plays a second `DEMON_CAST` (2122) at its
+/// objects (`0x51B262`; docs/re/sound.md, "Spells and arts").
+const DEMON_SECOND_CAST_ABOVE: usize = 9;
+
 /// A spell's cast: once the share of its clip still to play falls below the spell's it acts
 /// once, and it ends with less than 0.3 s of its clip after (`0x521D60`, `0x522480`), or under a
 /// combo with its clip ([`cast_ends`]).
@@ -14,6 +18,7 @@ pub(super) fn cast(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let combo = around.combo_runs();
     let Around {
         commands,
+        experience,
         creatures,
         acts,
         ..
@@ -51,12 +56,27 @@ pub(super) fn cast(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 transform.rotation = hero::facing(toward);
             }
         }
+        // The spell's level in play is read at its act (`0x522480`, `0x580A10`), or the combo
+        // step's level (`making.level`, `0x56ABE0`; docs/re/arts.md, "The spells' cast").
+        let level = making
+            .level
+            .or_else(|| {
+                arts.arts.level_in_play(
+                    making.art,
+                    Creature {
+                        kind: arts.kind,
+                        level: experience.level,
+                        player: true,
+                    },
+                )
+            })
+            .unwrap_or(playing.level);
         acts.write(crate::spells::Acts {
             caster: hero,
             spell: making.art,
             target: playing.target,
             point: playing.point,
-            level: playing.level,
+            level,
         });
     }
     let left = (1.0 - done) * playing.seconds;
@@ -146,8 +166,10 @@ pub(super) fn ring_fan_breath(around: &mut Around, parts: &mut Parts, act: &mut 
         creatures,
         sizes,
         launches,
+        ways,
         heights,
         rings,
+        points,
         ..
     } = around;
     let Parts {
@@ -201,12 +223,14 @@ pub(super) fn ring_fan_breath(around: &mut Around, parts: &mut Parts, act: &mut 
         } else if playing.style == Style::Ring {
             let seconds = to_f32(arts::daemon_ratio(record, playing.level));
             let poison = arts::ring_poison(record, playing.level, multipliers[3]);
+            let level = body.level();
             let burned: Vec<Entity> = creatures
                 .iter()
                 .filter(|&(entity, at, mind, health)| {
                     let size = sizes.get(entity).map_or(crate::arrows::size(0), |s| s.0);
                     mind.hostile()
                         && health.current > 0
+                        && ways.get(entity).ok().and_then(|way| way.level) == level
                         && (at.translation() - here).xz().length() < arts::RING_REACH + size
                 })
                 .map(|(entity, ..)| entity)
@@ -238,7 +262,8 @@ pub(super) fn ring_fan_breath(around: &mut Around, parts: &mut Parts, act: &mut 
                 .filter(|(.., health)| health.current > 0)
                 .map_or(playing.point, |(_, at, ..)| at.translation());
             let n = arts::daemon_ratio(record, playing.level);
-            let physical = arts::ring_poison(record, playing.level, multipliers[0]);
+            // `0x4D22E0` answers 1.0 for every creature, the Daemon's type included.
+            let physical = arts::ring_poison(record, playing.level, 1.0);
             let magic = arts::fan_magic(record, playing.level, multipliers[2]);
             // The line, its length with its height and its turns in the effects'
             // frame, the bolts' directions brought to the ground (`0x51AF2B`; #4228).
@@ -250,6 +275,19 @@ pub(super) fn ring_fan_breath(around: &mut Around, parts: &mut Parts, act: &mut 
                 making.art,
                 fan.len()
             );
+            // Daemon's 1103 calls `DEMON_CAST` once (`0x51B233`) and a second time when the fan
+            // count exceeds 9 (`0x51B262`; docs/re/sound.md, "Spells and arts").
+            let plays = 1 + usize::from(fan.len() > DEMON_SECOND_CAST_ABOVE);
+            for _ in 0..plays {
+                for &id in crate::art_sounds::objects(making.art).1 {
+                    points.write(crate::sfx::PlayAt {
+                        sound: crate::sfx::Of::Id(id),
+                        point: here,
+                        rate: (0.5, crate::sfx::Roll::None),
+                        factor: 1.0,
+                    });
+                }
+            }
             for direction in fan {
                 launches.write(crate::bolts::Launch {
                     shooter: hero,

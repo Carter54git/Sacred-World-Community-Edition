@@ -3,13 +3,13 @@
 //! `cEngine_receiveEvent`, `0x618090`), the game's own tools on the keys it leaves free (#1536).
 //!
 //! The file has a section for each place the keys work, `[world]`, `[interface]`, `[tools]` and
-//! `[movie]`,
-//! and in it an action to the list of its keys, each a key by its place on the keyboard (`I`, `1`,
-//! `F1`, `Space`, `NumpadEnter`, …) with the modifiers held with it (`Shift+Space`). A key with
-//! modifiers asks for them and lets the others be held too, but a key of more modifiers that are
-//! held wins over it in its section. The file is written with the defaults where there is none;
-//! an action it lacks takes its default, and a name it does not know is a warning, the default
-//! kept. The editing of a line of text (the console's and the hero's name's) is not in it.
+//! `[movie]`, and in it an action to the list of its keys, each a key by its place on the keyboard
+//! (`I`, `1`, `F1`, `Space`, `NumpadEnter`, …; docs/decisions/interface.md, "Keys by their place
+//! on any layout") with the modifiers held with it (`Shift+Space`). A key with modifiers asks for
+//! them and lets the others be held too, but a key of more modifiers that are held wins over it in
+//! its section. The file is written with the defaults where there is none; an action it lacks
+//! takes its default, and a name it does not know is a warning, the default kept. The editing of a
+//! line of text (the console's and the hero's name's) is not in it.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

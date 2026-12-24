@@ -205,13 +205,19 @@ fn a_script_that_changes_a_kept_creature_away_drops_its_doing_and_keeps_its_queu
     }
     // A `SetNPCState` that turns the farmer hostile, a `SetCV` of the farmhand's strength and a
     // teleport of the maid each drop what it did; the herdsman, named by none, keeps it.
-    npcs.restate(&[named(SET_NPC_STATE, "bauer", &[op(0x08, Value::Marker)])]);
-    npcs.revalue(&[named(
-        SET_CV,
-        "knecht",
-        &[op(0x0B, Value::I32(0)), op(0x0B, Value::I32(50))],
-    )]);
-    assert!(npcs.put_away("magd", (3400, 20), 0));
+    npcs.restate(
+        &[named(SET_NPC_STATE, "bauer", &[op(0x08, Value::Marker)])],
+        &[],
+    );
+    npcs.revalue(
+        &[named(
+            SET_CV,
+            "knecht",
+            &[op(0x0B, Value::I32(0)), op(0x0B, Value::I32(50))],
+        )],
+        &[],
+    );
+    assert!(npcs.put_away("magd", (3400, 20), 0, None));
     assert_eq!(npcs.left.keys().collect::<Vec<_>>(), [&3]);
     assert_eq!(npcs.queues.len(), 4);
     // A `DelNPC` drops both.

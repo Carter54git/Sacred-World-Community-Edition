@@ -7,8 +7,9 @@
 //! 9961 with the experience into the level and the level's span, six wide each, centred 24 left of
 //! the bar's corner (`0x6D7B80`).
 //!
-//! The buttons' and the belt's texts end in the original's fixed key in brackets; since #1980 it
-//! names the action's keys of `controls.toml` instead (`controls::Controls::keyed`).
+//! The buttons' and the belt's texts name the action's keys of `controls.toml` instead of the
+//! original's fixed keys (`controls::Controls::keyed`; docs/decisions/interface.md, "Tooltips name
+//! the keys in force").
 //!
 //! Since #1698 the column's "+" shows the hero's list of bonuses (`bonus_list`).
 //!
@@ -32,7 +33,10 @@ use crate::hero::Body;
 use crate::hud::Pointer;
 use crate::inventory::screen_point;
 use crate::lines::Texts;
-use crate::tooltip::{Frame, Rest, TipRoot, spawn_tip_in};
+use crate::tooltip::{
+    Frame, Line, LiveTip, Rest, Tip, TipRoot, spawn_live_lines_tip_in, spawn_live_tip_in,
+    spawn_live_tip_right_in, update_live_lines_tip, update_live_tip_text,
+};
 
 /// The bar's buttons' texts, in the order of `bar::BUTTONS`: Inventory, Options, Map, Book and
 /// Collect, each ending in its key, which the action's keys replace (#1980).
@@ -163,7 +167,23 @@ fn experience_line(text: &str, experience: &opensacred_rules::fight::Experience)
     )
 }
 
-/// Shows the tooltip of the control that the pointer rests on, and takes it away as it leaves.
+/// A tooltip currently shown by [`tips`], kept so live controls refresh in place without hiding
+/// or respawning their panel (`0x6E8876`, `0x6D7B80`).
+struct ShownTip {
+    control: Control,
+    tip: LiveTip,
+    content: ShownContent,
+}
+
+/// The rendered payload of a [`ShownTip`], compared each frame to skip unchanged updates.
+#[derive(PartialEq)]
+enum ShownContent {
+    Text(String),
+    Lines(Vec<Line>),
+}
+
+/// Shows the tooltip of the control that the pointer rests on, refreshes dynamic tooltips each
+/// frame while hovered (`0x6E8876`, `0x6D7B80`), and takes the tooltip away as the pointer leaves.
 #[expect(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -177,16 +197,17 @@ fn tips(
     (entries, experience, keys): (Option<Res<bar::Entries>>, Res<Experience>, Keys),
     bars: Query<(), With<bar::BarRoot>>,
     (heroes, healths): (Query<&Health, With<Body>>, Query<&Health>),
-    (holding, arts, data, rules): (
+    (holding, arts, data, rules, difficulty): (
         Query<&crate::fight::Holding, With<Body>>,
         Option<Res<crate::arts::HeroArts>>,
         Option<Res<crate::game::Data>>,
         Option<Res<crate::fight::Rules>>,
+        Option<Res<crate::game::Difficulty>>,
     ),
     (owned, sheet): (Option<Res<crate::riding::Owned>>, crate::riding::HorseSheet),
-    tips: Query<Entity, With<TipRoot>>,
+    (tips, mut tip_nodes): (Query<Entity, With<TipRoot>>, Query<&mut Node, With<Tip>>),
     mut rest: Local<Rest>,
-    mut showing: Local<Option<Control>>,
+    mut shown: Local<Option<ShownTip>>,
 ) {
     let entries = entries.as_deref().map_or(&[][..], |entries| &entries.0[..]);
     let over = if bars.is_empty() {
@@ -200,63 +221,60 @@ fn tips(
                 column_control(&images, at, entries.len() + 1, horse)
             })
     };
-    let (gone, due) = rest.step(over.map(Control::number), time.elapsed_secs());
-    if gone && showing.take().is_some() {
-        for tip in &tips {
-            commands.entity(tip).despawn();
-        }
+    if shown
+        .as_ref()
+        .is_some_and(|prev| !tips.contains(prev.tip.root))
+    {
+        *shown = None;
     }
-    let (Some(control), Some(_)) = (over, due) else {
+    let (gone, _) = rest.step(over.map(Control::number), time.elapsed_secs());
+    if gone && let Some(prev) = shown.take() {
+        commands.entity(prev.tip.root).despawn();
+    }
+    let Some(control) = over.filter(|control| rest.showing() == Some(control.number())) else {
         return;
     };
     let texts = texts.as_deref();
-    if control == Control::HorseButton {
-        let Some(text) = texts.and_then(|texts| texts.id(HORSE_BUTTON_TEXT)) else {
-            return;
-        };
-        let corner = bar::HORSE_BUTTON.1 + HORSE_TEXT_AT;
-        crate::tooltip::spawn_tip_right_in(&mut commands, &assets, (text, corner), Frame::Column);
-        *showing = Some(control);
-        return;
-    }
-    if control == Control::Mount {
-        let Some(lines) = owned
+    let wanted = match control {
+        Control::HorseButton => texts
+            .and_then(|texts| texts.id(HORSE_BUTTON_TEXT))
+            .map(|text| {
+                (
+                    ShownContent::Text(text.to_owned()),
+                    bar::HORSE_BUTTON.1 + HORSE_TEXT_AT,
+                    Frame::Column,
+                )
+            }),
+        Control::Mount => owned
             .as_ref()
             .and_then(|owned| owned.0)
             .and_then(|horse| sheet.lines(horse, texts))
-        else {
-            return;
-        };
-        let centre = bar::MOUNT_FRAME.1 - HORSE_BESIDE;
-        crate::tooltip::spawn_lines_tip_in(
-            &mut commands,
-            (&images, &assets),
-            (&lines, centre),
-            Frame::Column,
-        );
-        *showing = Some(control);
-        return;
-    }
-    let (text, centre, frame) = match control {
+            .map(|lines| {
+                (
+                    ShownContent::Lines(lines),
+                    bar::MOUNT_FRAME.1 - HORSE_BESIDE,
+                    Frame::Column,
+                )
+            }),
         Control::Button(i) => {
             let (index, corner) = bar::BUTTONS[i];
             let size = images.size(index);
             let (name, action) = BUTTON_TEXTS[i];
-            (
-                keys.controls().keyed(named(texts, name), action),
+            Some((
+                ShownContent::Text(keys.controls().keyed(named(texts, name), action)),
                 Vec2::new(corner.x + size.x / 2.0, corner.y - ABOVE),
                 Frame::Screen,
-            )
+            ))
         }
         Control::Belt(slot) => {
             let index = usize::from(slot.saturating_sub(1));
             let corner = bar::BELT[index.min(bar::BELT.len() - 1)];
             let (name, action) = BELT_TEXTS[index.min(BELT_TEXTS.len() - 1)];
-            (
-                keys.controls().keyed(named(texts, name), action),
+            Some((
+                ShownContent::Text(keys.controls().keyed(named(texts, name), action)),
                 Vec2::new(corner.x + bar::BELT_SIDE / 2.0, corner.y - ABOVE),
                 Frame::Screen,
-            )
+            ))
         }
         Control::Health(k) => {
             let health = match k {
@@ -265,26 +283,23 @@ fn tips(
                     .get(k - 1)
                     .and_then(|&entity| healths.get(entity).ok()),
             };
-            let Some(health) = health else {
-                return;
-            };
-            let step = bar::ENTRY_STEP * f32::from(u8::try_from(k).unwrap_or(0));
-            (
-                health_line(named(texts, HEALTH), health),
-                bar::RING_AT + Vec2::new(-HEALTH_LEFT, step),
-                Frame::Column,
-            )
+            health.map(|health| {
+                let step = bar::ENTRY_STEP * f32::from(u8::try_from(k).unwrap_or(0));
+                (
+                    ShownContent::Text(health_line(named(texts, HEALTH), health)),
+                    bar::RING_AT + Vec2::new(-HEALTH_LEFT, step),
+                    Frame::Column,
+                )
+            })
         }
         Control::Experience => {
             let (_, corner) = bar::EXPERIENCE_FRAME;
-            (
-                experience_line(named(texts, EXPERIENCE), &experience.0),
+            Some((
+                ShownContent::Text(experience_line(named(texts, EXPERIENCE), &experience.0)),
                 corner - Vec2::new(EXPERIENCE_LEFT, 0.0),
                 Frame::Column,
-            )
+            ))
         }
-        // Drawn above, of its lines with images.
-        Control::HorseButton | Control::Mount => return,
         Control::Bonuses => {
             let items = holding
                 .iter()
@@ -329,19 +344,67 @@ fn tips(
                 .as_deref()
                 .and_then(|data| data.0.tables.balance().ok());
             let chances = balance.map_or(&[][..], |balance| &balance.effect_chances[..]);
-            let list = crate::bonus_list::text(&list, &words, chances);
-            if list.is_empty() {
-                return;
-            }
-            (list, BONUSES_AT, Frame::Screen)
+            let leech = difficulty.as_deref().map_or(1.0, |d| d.0.leech());
+            let list = crate::bonus_list::text(&list, leech, &words, chances);
+            (!list.is_empty()).then_some((ShownContent::Text(list), BONUSES_AT, Frame::Screen))
         }
     };
-    let panel = spawn_tip_in(&mut commands, &assets, (&text, centre), frame);
-    // The bonuses' list's style 9 has the border that the bar's `0x209` leaves out (seen).
-    if control == Control::Bonuses {
-        crate::tooltip::add_border(&mut commands, (&images, &assets), panel);
+    let Some((content, at, frame)) = wanted else {
+        if let Some(prev) = shown.take() {
+            commands.entity(prev.tip.root).despawn();
+        }
+        return;
+    };
+    let shrink = control == Control::Bonuses;
+    if let Some(prev) = shown.as_mut()
+        && prev.control == control
+    {
+        if prev.content != content {
+            match &content {
+                ShownContent::Text(text) => {
+                    if let Ok(mut node) = tip_nodes.get_mut(prev.tip.panel) {
+                        update_live_tip_text(
+                            &mut commands,
+                            &assets,
+                            &prev.tip,
+                            &mut node,
+                            text,
+                            shrink,
+                        );
+                    }
+                }
+                ShownContent::Lines(lines) => {
+                    update_live_lines_tip(&mut commands, (&images, &assets), &prev.tip, lines);
+                }
+            }
+            prev.content = content;
+        }
+        return;
     }
-    *showing = Some(control);
+    if let Some(prev) = shown.take() {
+        commands.entity(prev.tip.root).despawn();
+    }
+    let tip = match &content {
+        ShownContent::Text(text) if control == Control::HorseButton => {
+            spawn_live_tip_right_in(&mut commands, &assets, (text, at), frame)
+        }
+        ShownContent::Text(text) => {
+            let tip = spawn_live_tip_in(&mut commands, &assets, (text, at), frame, shrink);
+            // The bonuses' list's style `0x8009` has the border that the bar's `0x209` leaves out (seen).
+            if control == Control::Bonuses {
+                crate::tooltip::add_border(&mut commands, (&images, &assets), tip.panel);
+            }
+            tip
+        }
+        ShownContent::Lines(lines) => {
+            spawn_live_lines_tip_in(&mut commands, (&images, &assets), (lines, at), frame)
+        }
+    };
+    *shown = Some(ShownTip {
+        control,
+        tip,
+        content,
+    });
 }
 
 /// The tooltips of the bar and the portraits' column.
@@ -410,5 +473,80 @@ mod tests {
             column_control(&images, button, 1, false),
             Some(Control::Health(0))
         );
+    }
+
+    #[test]
+    fn hovered_health_tooltip_refreshes_in_place_as_health_changes() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Font>();
+        app.init_resource::<UiScale>()
+            .init_resource::<UiImages>()
+            .init_resource::<Experience>()
+            .init_resource::<crate::controls::Controls>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .insert_resource(Pointer(Some(Vec2::new(940.0, 20.0))));
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        app.world_mut().spawn(bar::BarRoot);
+        let hero = app
+            .world_mut()
+            .spawn((
+                Body::standing(),
+                Health {
+                    current: 100,
+                    most: 120,
+                    level: 1,
+                },
+            ))
+            .id();
+        app.add_systems(Update, tips);
+
+        let advance = |app: &mut App, secs: f32| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(std::time::Duration::from_secs_f32(secs));
+            app.update();
+        };
+        let shown_text = |app: &mut App| -> Vec<String> {
+            app.world_mut()
+                .query::<&TextSpan>()
+                .iter(app.world())
+                .map(|span| span.0.clone())
+                .collect()
+        };
+
+        // Start hover at t = 0, then pass TIP_AFTER (1/3 s).
+        advance(&mut app, 0.01);
+        assert!(shown_text(&mut app).is_empty());
+        advance(&mut app, 0.4);
+        assert_eq!(shown_text(&mut app), ["9960: 100/ 120"]);
+
+        // Simulate `centre_tips` showing the panel once laid out, then change health while hovered.
+        let panel = app
+            .world_mut()
+            .query_filtered::<Entity, With<Tip>>()
+            .single(app.world())
+            .unwrap();
+        *app.world_mut().get_mut::<Visibility>(panel).unwrap() = Visibility::Inherited;
+        app.world_mut().get_mut::<Health>(hero).unwrap().current = 115;
+        advance(&mut app, 0.05);
+
+        // Same panel entity stays visible with updated text.
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<Tip>>()
+                .single(app.world())
+                .unwrap(),
+            panel
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(panel),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(shown_text(&mut app), ["9960: 115/ 120"]);
     }
 }

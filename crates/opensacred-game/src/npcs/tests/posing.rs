@@ -19,6 +19,7 @@ fn an_npc_shows_from_the_frame_after_its_animation_player_takes_its_graph() {
             share: 1.0,
         },
         pace: 1.0,
+        time: 1.0,
         stilled: None,
     };
     let world = app.world_mut();

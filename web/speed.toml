@@ -1,6 +1,8 @@
+# The browser build's profile: optimized across the crates; wasm-opt follows (release.ps1).
 [profile.release]
 incremental = false
 opt-level = 3
-codegen-units = 32
+codegen-units = 16
+lto = "thin"
 [profile.release.build-override]
 opt-level = 0

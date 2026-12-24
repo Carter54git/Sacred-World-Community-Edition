@@ -37,6 +37,27 @@ pub struct Picked {
     pub level: Level,
 }
 
+/// Where `ray` crosses the horizontal plane at `height`.
+pub fn at_height(ray: Ray3d, height: f32) -> Vec3 {
+    let along = (height - ray.origin.y) / ray.direction.y;
+    ray.origin + ray.direction.as_vec3() * along
+}
+
+/// The order's point on the ground or a floor under `ray` for a hero at `(y, level)` ([`pick`]),
+/// falling back to [`at_height`] at height `0.0` (`0x617030`) where no walkable cell is picked or
+/// the world is absent.
+pub fn order_point(
+    ray: Ray3d,
+    heights: Option<&Heights>,
+    buildings: Option<&Buildings>,
+    (y, level): (f32, Level),
+) -> Vec3 {
+    heights
+        .zip(buildings)
+        .and_then(|(heights, buildings)| pick(ray, heights, buildings, (y, level)))
+        .map_or_else(|| at_height(ray, 0.0), |picked| picked.point)
+}
+
 /// The cell under `ray`, the line of sight of a point of the screen, for a hero standing at
 /// height `y` on `level`: of the cells the walk passes, on the ground and on each floor of a
 /// building there that counts, the walkable one whose point at its height lies near the
@@ -101,7 +122,7 @@ pub fn pick(
                     }
                     _ => continue,
                 };
-                if !heights.walkable_at(cell, at) {
+                if !heights.walkable_on(cell, at) {
                     continue;
                 }
                 let Some(height) = heights.standing(centre.x, centre.z, at) else {
@@ -261,5 +282,40 @@ mod tests {
             picked_cell(pick(ray, &closed, &buildings, (up, second))),
             Some(((31, 31), second))
         );
+    }
+
+    #[test]
+    fn a_closed_trigger_cell_is_skipped_by_pick() {
+        let mut heights = world(&[], false);
+        let buildings = Buildings::default();
+        let ray = sight(20.5, 20.5, 0.0);
+        assert_eq!(
+            picked_cell(pick(ray, &heights, &buildings, (0.0, None))),
+            Some(((20, 20), None))
+        );
+        heights.occupy((20, 20), None);
+        assert_ne!(
+            picked_cell(pick(ray, &heights, &buildings, (0.0, None))),
+            Some(((20, 20), None))
+        );
+    }
+
+    #[test]
+    fn order_point_falls_back_to_ground_height_zero() {
+        let buildings = Buildings::default();
+        let heights = Heights::default();
+        let ray = sight(12.5, 8.5, 0.0);
+        let point = order_point(
+            ray,
+            Some(&heights),
+            Some(&buildings),
+            (200.0, Some((0, 0, 1))),
+        );
+        let expected = at_height(ray, 0.0);
+        assert!(
+            (point - expected).length() < 1e-3,
+            "{point:?} != {expected:?}"
+        );
+        assert!(point.y.abs() < 1e-3, "{point:?}");
     }
 }

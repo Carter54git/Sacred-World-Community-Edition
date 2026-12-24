@@ -106,6 +106,8 @@ pub(crate) struct Arrow {
     wait: f32,
     /// The trail it leaves, the explosive arrow's and the homing blades' (#3131).
     trail: Option<Trail>,
+    /// The weapon item type that fired this arrow (`+0x20C`, `0x5BD2D0`).
+    weapon: Option<u32>,
 }
 
 /// An arrow's trail (`0x5BB7FA`–`0x5BBA6B`): the length of its way since its last piece
@@ -175,6 +177,8 @@ pub struct SavedArrow {
     homing: Option<Homing>,
     wait: f32,
     trail: Option<Trail>,
+    #[serde(default)]
+    weapon: Option<u32>,
     kind: u32,
     element: Option<crate::arrow_elements::Elemental>,
     at: Vec3,
@@ -230,6 +234,7 @@ pub fn saved(world: &mut World) -> (Vec<SavedArrow>, Vec<SavedStuck>) {
             homing: arrow.homing,
             wait: arrow.wait,
             trail: arrow.trail,
+            weapon: arrow.weapon,
             kind: kind.0,
             element: element.copied(),
             at: at.translation,
@@ -296,6 +301,7 @@ pub fn again(world: &mut World, (arrows, stuck): (Vec<SavedArrow>, Vec<SavedStuc
                 homing: saved.homing,
                 wait: saved.wait,
                 trail: saved.trail,
+                weapon: saved.weapon,
             },
             Projectile(saved.kind),
             DespawnOnExit(AppState::InGame),
@@ -334,8 +340,8 @@ pub fn again(world: &mut World, (arrows, stuck): (Vec<SavedArrow>, Vec<SavedStuc
     );
 }
 
-/// The spider arrow's `HELF_SPINNENPFEIL` at the creature it hits, at half its rate (`0x5BBF1A`,
-/// a hero's arrow alone, docs/re/sound.md).
+/// The spider arrow's `HELF_SPINNENPFEIL` at the creature it hits, at a rate factor of 0.5
+/// (`0x5BBF1A`, docs/re/sound.md).
 const SPIDER_ARROW_SOUND: u32 = 2070;
 const SPIDER_ARROW_RATE: f32 = 0.5;
 /// The explosive arrow and the club arrow, whose hits show their sights (#3129).
@@ -502,10 +508,9 @@ fn loose(
         Res<crate::crowd::Nearest>,
         Res<Heights>,
     ),
-    (mut hero_arts, heroes): (
-        Option<ResMut<crate::arts::HeroArts>>,
-        Query<(), With<crate::hero::Body>>,
-    ),
+    mut hero_arts: Option<ResMut<crate::arts::HeroArts>>,
+    heroes: Query<(), With<crate::hero::Body>>,
+    hero: Option<Res<crate::hero::Hero>>,
 ) {
     let Some(npcs) = npcs else {
         shots.clear();
@@ -636,6 +641,10 @@ fn loose(
                 arts.start_with(opensacred_rules::arts::BOW_RUNDUM, 1.0, None);
             }
         }
+        // The weapon item type that fired this arrow (`+0x20C`, `0x5BD2D0`), kept across weapon
+        // swaps while the arrow is in flight.
+        let weapon =
+            crate::sfx::armed_of(shot.shooter, hero.as_deref(), &heroes, &arms, Some(&*npcs)).kind;
         for i in 0..count {
             // The `Rundum`'s arrow `i` after the first flies at the hero's `i`-th hostile, nearest
             // first, at its neck, while the list holds one (`0x4DEAA3`); else fanned.
@@ -682,6 +691,7 @@ fn loose(
                         }),
                         _ => None,
                     },
+                    weapon,
                 },
                 Projectile(kind),
                 DespawnOnExit(AppState::InGame),
@@ -1070,6 +1080,7 @@ fn fly(
             word: fight::Word::None,
             ward: false,
             object: false,
+            weapon: arrow.weapon,
             attacker: arrow.shooter,
             target: on,
             share: arrow.share,
@@ -1130,22 +1141,17 @@ fn fly(
                                 )
                         })
                     })
-                    .map(|(e, at, ..)| (e, at.translation))
+                    .map(|(e, at, ..)| (e, crate::followers::spot(at.translation)))
                     .chain(
                         hero.filter(|&(_, _, body, health)| {
                             body.level() == level
                                 && health.current > 0
                                 && shooter.is_some_and(minds::Mind::hostile)
                         })
-                        .map(|(e, at, ..)| (e, at.translation)),
+                        .map(|(e, at, ..)| (e, crate::followers::spot(at.translation))),
                     );
-                let next = foes
-                    .filter(|&(e, _)| e != current)
-                    .map(|(e, at)| (e, (at - struck).xz().length()))
-                    .filter(|&(_, distance)| distance < arrows::BLADE_NEXT_WITHIN)
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(e, _)| e);
-                arrow.target = next.unwrap_or(current);
+                let struck = crate::followers::spot(struck);
+                arrow.target = arrows::blade_next(current, struck, foes);
             }
             continue;
         }
@@ -1421,6 +1427,7 @@ mod tests {
                 homing: None,
                 wait: 0.0,
                 trail: None,
+                weapon: None,
             },
             Transform::from_xyz(120.0, 10.0, 0.0),
             Projectile(3),
@@ -1651,6 +1658,7 @@ mod tests {
                     homing: None,
                     wait: 0.0,
                     trail: None,
+                    weapon: None,
                 },
                 Transform::from_translation(start),
             ))
@@ -1758,6 +1766,7 @@ mod tests {
                     homing: Some(Homing::default()),
                     wait: 0.0,
                     trail: None,
+                    weapon: None,
                 },
                 Transform::from_translation(start),
             ))
@@ -1863,5 +1872,134 @@ mod tests {
             "{up}"
         );
         assert_eq!(pointing(Point::default()), Quat::IDENTITY);
+    }
+
+    #[test]
+    fn a_bow_rundums_arrows_after_the_first_fly_at_the_heros_hostiles_by_their_entries() {
+        // docs/re/arts.md, "The `Rundum` with a bow (1061)": the first flies at the target, and
+        // the arrow `i` after it, counted from 0 the target's, at the entry `i` of the hero's
+        // hostiles counted from 0, nearest first, while the list holds one, else fanned; so the
+        // nearest takes no arrow but the target's, and a target that is the second nearest two.
+        use bevy::asset::AssetApp;
+        use opensacred_rules::arts::BOW_RUNDUM;
+        let rundum = arrows::projectile(Some(BOW_RUNDUM));
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .add_message::<Loose>()
+            .insert_resource(Heights::row(&[]))
+            .init_resource::<crate::crowd::Nearest>()
+            .insert_resource(Npcs::bare(&[rundum]))
+            .add_systems(Update, loose);
+        let world = app.world_mut();
+        let here = Vec3::new(300.0, 0.0, 300.0);
+        let shooter = world.spawn(GlobalTransform::from_translation(here)).id();
+        let places = [
+            Vec3::new(400.0, 0.0, 300.0),
+            Vec3::new(300.0, 0.0, 450.0),
+            Vec3::new(150.0, 0.0, 300.0),
+        ];
+        let foes: Vec<Entity> = places
+            .iter()
+            .map(|&place| world.spawn(GlobalTransform::from_translation(place)).id())
+            .collect();
+        world.resource_mut::<crate::crowd::Nearest>().hostiles = foes.clone();
+        world.write_message(Loose {
+            shooter,
+            target: foes[1],
+            at: None,
+            special: Some(Special {
+                art: BOW_RUNDUM,
+                level: 3,
+                factor: 1.0,
+                seconds: None,
+                count: 4,
+            }),
+        });
+        app.update();
+        // Each arrow's way along the ground, in the order loosed.
+        let flights: Vec<Vec2> = app
+            .world_mut()
+            .query::<&Arrow>()
+            .iter(app.world())
+            .map(|arrow| iso::from_point(arrow.flight.velocity()).xz().normalize())
+            .collect();
+        let at = |flight: Vec2| {
+            places
+                .iter()
+                .position(|place| flight.distance((*place - here).xz().normalize()) < 1e-3)
+        };
+        let aimed: Vec<Option<usize>> = flights.into_iter().map(at).collect();
+        assert_eq!(aimed, [Some(1), Some(1), Some(2), None]);
+    }
+
+    #[test]
+    fn arrow_keeps_firing_weapon_across_mid_flight_swap_and_save_roundtrip() {
+        use bevy::asset::AssetApp;
+        let plain = arrows::projectile(None);
+        let mut hero_res = crate::hero::Hero::new(
+            String::new(),
+            [String::new(), String::new(), String::new()],
+            Vec3::ZERO,
+        );
+        hero_res.armed = crate::sfx::Armed {
+            class: 4,
+            weapon: Some(501),
+            kind: Some(7902),
+            gun: false,
+        };
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .add_message::<Loose>()
+            .insert_resource(Heights::row(&[]))
+            .init_resource::<crate::crowd::Nearest>()
+            .insert_resource(Npcs::bare(&[plain]))
+            .insert_resource(hero_res)
+            .add_systems(Update, loose);
+        let world = app.world_mut();
+        let shooter = world
+            .spawn((
+                crate::hero::Body::standing(),
+                GlobalTransform::from_xyz(100.0, 0.0, 100.0),
+            ))
+            .id();
+        let target = world
+            .spawn(GlobalTransform::from_xyz(300.0, 0.0, 100.0))
+            .id();
+        world.write_message(Loose {
+            shooter,
+            target,
+            at: None,
+            special: None,
+        });
+        app.update();
+
+        // Swap the hero's held weapon mid-flight to a sword (7900); the arrow retains bow 7902.
+        app.world_mut().resource_mut::<crate::hero::Hero>().armed = crate::sfx::Armed {
+            class: 1,
+            weapon: Some(500),
+            kind: Some(7900),
+            gun: false,
+        };
+        let weapons: Vec<Option<u32>> = app
+            .world_mut()
+            .query::<&Arrow>()
+            .iter(app.world())
+            .map(|arrow| arrow.weapon)
+            .collect();
+        assert_eq!(weapons, [Some(7902)]);
+
+        // Save/load round-trip preserves `weapon`, and legacy SavedArrow JSON without `weapon`
+        // defaults to `None`.
+        let (saved_arrows, _) = saved(app.world_mut());
+        assert_eq!(saved_arrows.len(), 1);
+        assert_eq!(saved_arrows[0].weapon, Some(7902));
+        let mut json = serde_json::to_value(saved_arrows[0]).expect("SavedArrow as JSON");
+        json.as_object_mut().unwrap().remove("weapon");
+        let legacy: SavedArrow = serde_json::from_value(json).expect("legacy SavedArrow");
+        assert_eq!(legacy.weapon, None);
     }
 }

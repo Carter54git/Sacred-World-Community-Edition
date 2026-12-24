@@ -6,7 +6,8 @@
 //!
 //! A script is lines of commands: `--exec "A; B"`, `--script FILE` or the command `exec`. Its
 //! `wait` holds the next line until a game is ready, the hero has arrived, or some frames or
-//! seconds have passed; its output goes to the log.
+//! seconds have passed; its output goes to the log, and with each line's to the events' channel
+//! ([`record`]).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use opensacred_rules::weather::Event;
 use crate::benchmark::Benchmark;
 use crate::console::Console;
 use crate::daynight::{self, Clock};
+use crate::events::{Events, Kind};
 use crate::fixed_step::{Stepping, Steps, on_step};
 use crate::game::{AppState, Data, NewGame, Request, Shows};
 use crate::help::Help;
@@ -65,6 +67,9 @@ enum Command {
     /// the town stash, the merchants' stock, the map and the weather.
     Load { name: String },
     /// The saves, the newest first: each its name, its hero, class, level and difficulty
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `saves`, each of `file`,
+    /// `name`, `hero`, `class`, `level` and `difficulty`.
     Saves,
     /// End the process
     Quit,
@@ -84,6 +89,15 @@ enum Command {
     },
     /// What a cell of the loaded sectors is, the hero's by default (X,Y or +DX,+DY): its
     /// ground, the floors over it, what stands in it, and whether it is a pocket
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `cell`, `sector` and
+    /// `in_sector` (each [x, y]), `ground` (its nature), `ground_byte`, `flags`, `walkable`,
+    /// `flown_over`, `entrance`, `bridged`, `closed`, `heights` and `standing` (each the four
+    /// corners), `building` ([x, y], or null), `inside` (each of `layer`, `floor` (`building` and
+    /// `floor`, or null), `walkable`, `room`, `exit`, `stair` (`floors` and `by`, or null),
+    /// `flown_over` and `closed`), `pocket` (its places, or null) and `occupants` (each of `id`
+    /// (null for the hero), `hero`, `type`, `level` and `hostile` (or nulls), `object`, `health`
+    /// ([current, most], or null), `door` (open, closed or null), `place` and `model`).
     CellInfo {
         #[arg(value_parser = parse_at, value_name = "X,Y", allow_hyphen_values = true)]
         at: Option<At>,
@@ -179,6 +193,53 @@ enum Command {
         #[arg(value_name = "KIND")]
         kinds: Vec<crate::events::Kind>,
     },
+    /// The coverage of the content run: turn its counting on or off, then report each category's
+    /// ids run of all the assets' tables name, those excluded, and those not run (#5756)
+    ///
+    /// The counting reads the events' channel, whose kinds fight, streaming, art, effect, item,
+    /// window, script, clip, quest and sound it takes as it turns on; the categories are the
+    /// creature types killed, the sectors spawned, the arts and the spells made, the effects given,
+    /// of the ids that the original's content gives, the items' kinds picked up, worn
+    /// or used, the equipment's slots worn, the interface's windows shown, the scripts' functions
+    /// run, those of the tree played, the clips that each creature type began, of its model's (as
+    /// `stage list TYPE` lists them), the stages that the quests of the tree played reached, set
+    /// up, triggered and won, and lost where a quest has its `OnLose`, and the sounds' files played,
+    /// of the sound index's samples and music that the assets hold. A content that cannot be
+    /// reached is excluded with its reason in `coverage-exclusions.ron`. Under `--coverage FILE` the counting is on from the start and
+    /// the ids run are those that FILE held as the game started with the run's, which the game
+    /// merges into FILE as it ends. In the remote protocol's format `json` (docs/10 §8) an object
+    /// of `on` and `categories`, each of `category`, `run` (its ids), `all` (their count),
+    /// `not_run` (its ids) and `excluded` (each of `id` and `reason`).
+    Coverage { on: Option<Switch> },
+    /// The stand of the animations (#5748): end the game played, if any, and start a bare one,
+    /// with no script, sector, music or interface, held still on a backdrop of its own, the hero
+    /// hidden at its centre; with a TYPE, a creature of that type on it, playing a clip and
+    /// holding the weapons asked; or what an action does
+    ///
+    /// The creature stands at the stand's centre, peaceful and common, turned to the heading,
+    /// and plays the clip CLIP looping, its standing clip without one, by the real time, the
+    /// game's speed and its motion's own factor; on a stand already up it takes the place of the
+    /// one shown, with no load. Each `--weapon` puts a weapon or a shield in its hands, in their
+    /// order, as a script's `CreateNPC` gives a creature its items: its clips then those of what
+    /// it holds. A clip that `stage list TYPE` does not list goes to the events' channel as
+    /// `clip missing` (its `creature` and `clip`), and the stand shows nothing; `wait staged`
+    /// waits until the creature is drawn.
+    #[command(args_conflicts_with_subcommands = true)]
+    Stage {
+        #[arg(value_name = "TYPE")]
+        creature: Option<u32>,
+        /// The clip, by its name in the model as `stage list` gives it, case aside
+        #[arg(long)]
+        clip: Option<String>,
+        /// The heading that the creature faces, in degrees on the screen: 0 to the right, 90 down
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        heading: f32,
+        /// A weapon or a shield that the creature holds, by its item type; again for another
+        #[arg(long = "weapon", value_name = "ITEM")]
+        weapons: Vec<u32>,
+        #[command(subcommand)]
+        action: Option<StageAction>,
+    },
     /// Borderless full screen, or a window of WIDTH x HEIGHT; kept in the settings
     Window {
         mode: Mode,
@@ -202,6 +263,9 @@ enum Command {
     },
     /// The state of the process, the game, the hero, the clock and the frames, the drops nearest
     /// the hero and the compass's targets: the overlay's values
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) the object that `opensacred/state`
+    /// gives.
     State,
     /// The seed of the run's rolls, which --seed gives again, and the game's
     Seed,
@@ -209,10 +273,21 @@ enum Command {
     /// original's driver lists them: each one's id, type, cell (and floor inside), health and
     /// level, and whether it is hostile or peaceful, awake, fighting, a champion or a boss, dying,
     /// or of a dialogue
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `radius` and `creatures`,
+    /// the nearest first, each of `id` (as the lines print it), `type`, `cell` ([x, y]), `inside`
+    /// (the floor or the inside layer, or null), `health` ([current, most], or null), `level`,
+    /// `hostile`, `awake`, `fighting`, `rank` (common, champion, boss or levelled), `dying`,
+    /// `dialogue` and `target` (an id, or null).
     Creatures { radius: Option<u32> },
     /// The named creatures within RADIUS cells of the hero (20 by default), the nearest first, each
     /// with its id, the name a save refers to it by, its distance in cells and what it is doing as
     /// a save keeps it (#3756)
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `creatures`, the nearest
+    /// first, each of `id` (as the lines print it), `name` (`"Hero"`, or `{"Placed": N}`,
+    /// `{"Born": N}`), `cells` and `doing` (null, or its fields as a save writes them, its
+    /// entities as their bits).
     Doings { radius: Option<u32> },
     /// The named creatures within RADIUS cells of the hero (20 by default), the nearest first,
     /// each with the components of the game that neither a save keeps nor a load makes again
@@ -221,12 +296,24 @@ enum Command {
     /// The hidden stashes and the scripts' mouse events within RADIUS cells of the hero (20 by
     /// default), the nearest first: each its cell, its function, its text's name, its uses and its
     /// look, and their count in all
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `radius`, `total` and
+    /// `stashes`, the nearest first, each of `cell` ([x, y]), `function`, `text`, `uses`,
+    /// `endless` and `look` (blink, sparks or hidden).
     Stashes { radius: Option<u32> },
     /// A creature's fight values, the hero's by default; ID as `creatures` prints it, or its index
     ///
     /// Its type, level and health, the hero's base attributes, its attack and defence values, each
     /// kind's least and most damage, its resistances and its attack speed, each already multiplied
     /// where the original's driver prints them raw with their multipliers.
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `id` (null for the hero),
+    /// `type`, `level`, `health` ([current, most]), `rank` (as `creatures` gives it), `attributes`
+    /// (the six base ones, or null), `combat` (null where it has no fight values: else `attack`,
+    /// `defence`, `damage` (each kind's [least, most]), `resistances`, `multipliers` (`damage`,
+    /// `resistances` and `spells`, each kind's) and `speed`) and `effects` (each of `id`,
+    /// `value`, `whole`, `art` and `left`, its seconds), the values unrounded and the kinds in
+    /// the lines' order.
     Stats { id: Option<String> },
     /// Make COUNT creatures of type TYPE (as `creatures` prints it) on a cell and the rings about
     /// it, whatever the cells are but the hero's, as the original's driver makes them, the hero's
@@ -235,6 +322,10 @@ enum Command {
     ///
     /// They stand on the hero's floor, row by row, made as `CreateNPC` makes them, awake when
     /// hostile; their sectors keep them as a fill's creatures.
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `made` (their ids, as the
+    /// line prints them and `creatures` lists them), `type`, `cell` (the middle's [x, y]) and
+    /// `levels` (each one's, in the order of `made`).
     Spawn {
         #[arg(value_name = "TYPE")]
         creature: u32,
@@ -297,6 +388,10 @@ enum Command {
     /// set, that hand tried first, else the other, as a drop on the bar's slot puts it, what it
     /// replaced put into the backpack, and the hero holds it from the next frame; --off 12 or 13
     /// takes a hand's item out of the set (#5063).
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `did` (the lines of what
+    /// it did), `worn` (each of `slot`, `key` (null for a weapon set's half held), `held` and
+    /// `type`) and `stats` (the hero's `stats` after a change, or null).
     Wear {
         item: Option<u32>,
         /// The slot, 0 to 18, that the item goes into
@@ -433,12 +528,20 @@ enum Command {
     /// Each prints its table, `spell` or `art`, `learnt` where it is new to the spells page, and
     /// its shortcut's slot; what is still to run runs down in steps of the world's tick, about
     /// 0.1 s, as the original's.
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `made` (the line of what
+    /// `make` made, or null), `arts` and `selected` (the art selected, or null); `arts` each of
+    /// `table` (spell or art), `art`, `level`, `bonus`, `learnt`, `slot` (or null), `time`,
+    /// `factor` and `to_run`, its seconds, unrounded.
     Arts {
         #[command(subcommand)]
         action: Option<ArtsAction>,
     },
     /// The hero's skills, as the original's driver lists them: each slot's skill, base and the
     /// items' bonus, the skill points and the skills to learn
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `skills`, each slot that
+    /// holds one of `slot` (from 0), `skill`, `base` and `bonus`, then `points` and `to_learn`.
     Skills {
         #[command(subcommand)]
         action: Option<SkillsAction>,
@@ -446,6 +549,11 @@ enum Command {
     /// The hero's four combos: the combo that runs, its step and the mark of its uses, then each
     /// one's steps, its time, its speed, what of it has regenerated, and the time its tooltip
     /// gives, its time over its speed
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `run` (`running`, the
+    /// combo 1 to 4 that runs, and its `step`, or nulls, and `mark`) and `combos`, each of
+    /// `combo` (1 to 4), `id`, `steps` (each an art and its level), `time`, `speed`,
+    /// `regenerated` and `shown`, the tooltip's time, unrounded.
     Combos {
         #[command(subcommand)]
         action: Option<CombosAction>,
@@ -504,6 +612,108 @@ enum ExportsAction {
     Restore,
 }
 
+/// What the stand of the animations does.
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+enum StageAction {
+    /// The clips of the creature type TYPE's model, with no game played: each one's name, its
+    /// motion slots, its length in seconds and its motion's own factor of speed where it is not 1,
+    /// by their lowest slot; without a TYPE, the creature types that have a model, each with its
+    /// model's file
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `creature`, `model` (its
+    /// file in the assets) and `clips`, each of `name`, `slots`, `length` and `factor`, unrounded;
+    /// without a TYPE, an object of `creatures`, each of `creature` and `model`. `stage list hero
+    /// CLASS` lists the class's hero's clips by its weapon sets.
+    #[command(args_conflicts_with_subcommands = true)]
+    List {
+        #[arg(value_name = "TYPE")]
+        creature: Option<u32>,
+        #[command(subcommand)]
+        of: Option<StageListed>,
+    },
+    /// The class CLASS's hero alone on the stand, a creature of its type, holding the weapons of
+    /// its weapon set N and playing the clip CLIP, the set's standing clip without one
+    ///
+    /// The weapon sets are the classes of what a hero holds, by which its model picks its clips:
+    /// 0 bare hands, 8 a one-handed weapon in each hand, another a weapon of that kind. The stand
+    /// puts in its hands the first weapon of the set's kind that it can show, as `stage list hero
+    /// CLASS` lists them, and refuses a set that no such weapon holds, taking down what it showed.
+    /// The set's standing clip is the one that the game's hero stands in, its own cases among
+    /// them. A clip that its model has not goes to the events' channel as `clip missing`, and the
+    /// stand shows nothing; `stage sheet` and `stage poses` take the hero as they take a creature.
+    Hero {
+        #[arg(value_name = "CLASS")]
+        class: crate::game::Class,
+        /// The weapon set
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 0,
+            value_parser = clap::value_parser!(u8).range(0..=i64::from(crate::stage::LAST_SET))
+        )]
+        set: u8,
+        /// The clip, by its name in the model as `stage list TYPE` gives it, case aside
+        #[arg(long)]
+        clip: Option<String>,
+        /// The heading that the hero faces, in degrees on the screen: 0 to the right, 90 down
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        heading: f32,
+    },
+    /// N frames of the stand's clip at equal times from its start, drawn into one PNG at FILE
+    /// in rows, each cropped to the creature's box over them all
+    ///
+    /// The frames are posed and captured one at a time once the creature is drawn, whatever the
+    /// clock and the pause, so that two sheets of one creature and clip are the same bytes on
+    /// one machine. The rows hold as many frames as the fewest that make a square. A script
+    /// waits until the sheet is written, as it waits for a screenshot, and `wait staged` waits
+    /// for it too; the log tells its end (`stage: the sheet FILE written`).
+    Sheet {
+        file: PathBuf,
+        /// The frames, the first at the clip's start
+        #[arg(long, value_name = "N")]
+        frames: u32,
+    },
+    /// The poses of the stand's clip at N equal times from its start to its end, both of them:
+    /// each node of the creature's model that its animation moves, and each item that it holds,
+    /// placed in its model
+    ///
+    /// Each pose is set and read at once, whatever the clock and the pause, once the creature is
+    /// drawn with what it holds, which `wait staged` waits for; until then the command is
+    /// refused. A place leaves the creature's own placement out: it is the product of the
+    /// transforms from the model's root, in the model's units. The lines give the clip's length,
+    /// then a line a pose of its time and the place of each item held. In the remote protocol's
+    /// format `json` (docs/10 §8) an object of `creature`, `clip`, `length` (in seconds, as its
+    /// animation gives it) and `poses`, each of `time` (in seconds from the clip's start), `bones`,
+    /// each of `name`, `translation` (`x`, `y`, `z`) and `rotation` (a quaternion's `x`, `y`, `z`,
+    /// `w`), and `held`, each of `item` (its type), `on` (`left`, `right` or `back`), `bone` (the
+    /// creature's node that it hangs from), `translation` and `rotation` (its model's root's),
+    /// unrounded; `tools/game/clips.py` checks the clips by them.
+    Poses {
+        /// The poses, the first at the clip's start and the last at its end
+        #[arg(long, value_name = "N")]
+        frames: u32,
+    },
+    /// End the stand's bare game, to the main menu
+    Off,
+}
+
+/// What `stage list` lists besides a creature type's clips.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum StageListed {
+    /// The clips of the class CLASS's hero by its weapon sets, with no game played: for each set,
+    /// the weapons that the stand puts in its hands (`stage hero --set N`), and its standing
+    /// clip, its fight stance's, its walk's, its run's, its attacks' and its defending clip, as
+    /// the game's hero picks them, `none` for one that its model has not
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `class`, `creature`,
+    /// `model` and `sets`, each of `set`, `items` (null where no weapon is of its kind), `stand`,
+    /// `stance`, `walk`, `run`, `attacks` and `defend`, null for a clip that its model has not.
+    Hero {
+        #[arg(value_name = "CLASS")]
+        class: crate::game::Class,
+    },
+}
+
 /// What `combos` does before it lists the hero's combos.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 enum CombosAction {
@@ -543,6 +753,9 @@ pub enum Wait {
     /// N steps: frames on which the game's time ran, as a paused game's do not, nor under
     /// --fixed-step those that wait for what loads
     Steps { n: u32 },
+    /// The stand's subject drawn, its clip's pose on a frame shown, what it holds attached and the
+    /// models about it drawn, and its sheet written, or nothing left to show (`stage TYPE`)
+    Staged,
 }
 
 /// The seconds that `hold` holds a creature by default: no hold lasts longer than these and a
@@ -648,18 +861,37 @@ fn parse_position(text: &str) -> Result<(u32, u32), String> {
     Ok((number(x)?, number(y)?))
 }
 
-/// What a command gave: its lines, and for `wait` what a script waits for.
+/// What a command gave: its lines, for `wait` what a script waits for, and for a command whose
+/// output is data its JSON value too, which remote control's `"format": "json"` gives.
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
     pub lines: Vec<String>,
     pub wait: Option<Wait>,
+    /// The output as one JSON value, made of the structure that its lines are made of, so that
+    /// the two cannot part; none for a command whose output is its lines alone.
+    pub json: Option<serde_json::Value>,
 }
 
 impl Outcome {
     fn say(line: impl Into<String>) -> Self {
+        Self::of(vec![line.into()])
+    }
+
+    /// Its lines `lines` alone.
+    fn of(lines: Vec<String>) -> Self {
         Self {
-            lines: vec![line.into()],
+            lines,
             wait: None,
+            json: None,
+        }
+    }
+
+    /// The lines `lines` and the JSON value `json`, both of one structure.
+    fn made(lines: Vec<String>, json: serde_json::Value) -> Self {
+        Self {
+            lines,
+            wait: None,
+            json: Some(json),
         }
     }
 }
@@ -699,18 +931,51 @@ pub fn run(world: &mut World, line: &str) -> Result<Outcome, String> {
     match Line::try_parse_from(&words) {
         Ok(parsed) => execute(world, parsed.command),
         Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
-            Ok(Outcome {
-                lines: e
-                    .render()
+            Ok(Outcome::of(
+                e.render()
                     .to_string()
                     .trim_end()
                     .lines()
                     .map(Into::into)
                     .collect(),
-                wait: None,
-            })
+            ))
         }
         Err(e) => Err(e.render().to_string().trim_end().to_owned()),
+    }
+}
+
+/// Records in the events' channel, where it takes the kind `command`, the line `line` run and
+/// what it gave: `ran` with its `output`, the command's JSON where it made one, else its lines;
+/// or `failed` with its `error`.
+pub fn record(world: &mut World, line: &str, result: &Result<Outcome, String>) {
+    let time = world
+        .get_resource::<Time<Virtual>>()
+        .map_or(0.0, Time::elapsed_secs_f64);
+    let Some(mut events) = world.get_resource_mut::<Events>() else {
+        return;
+    };
+    if !events.takes(Kind::Command) {
+        return;
+    }
+    match result {
+        Ok(outcome) => {
+            let output = outcome
+                .json
+                .clone()
+                .unwrap_or_else(|| serde_json::json!(outcome.lines));
+            events.push(
+                Kind::Command,
+                "ran",
+                time,
+                serde_json::json!({ "line": line, "output": output }),
+            );
+        }
+        Err(error) => events.push(
+            Kind::Command,
+            "failed",
+            time,
+            serde_json::json!({ "line": line, "error": error }),
+        ),
     }
 }
 
@@ -737,6 +1002,38 @@ fn set_state(world: &mut World, state: AppState) {
     world.resource_mut::<NextState<AppState>>().set(state);
 }
 
+/// What the stand shows of `subject`, as `stage` tells it: its type, its clip and what it holds.
+fn shown_on_stand(subject: &crate::stage::Subject) -> String {
+    let crate::stage::Subject::Creature {
+        creature,
+        clip,
+        items,
+        ..
+    } = subject;
+    let held: Vec<String> = items.iter().map(u32::to_string).collect();
+    format!(
+        "creature {creature} playing {}{}",
+        clip.as_deref().unwrap_or("its standing clip"),
+        if held.is_empty() {
+            String::new()
+        } else {
+            format!(", holding {}", held.join(", "))
+        }
+    )
+}
+
+/// Asks the stand to show `subject` next, told as `shown`: on the stand up, in the place of the
+/// one shown, else as the stand's bare game loads.
+fn stage_show(world: &mut World, subject: crate::stage::Subject, shown: String) -> Outcome {
+    world.insert_resource(crate::stage::Next(subject));
+    if world.contains_resource::<crate::stage::Stand>() {
+        return Outcome::say(format!("the stand shows {shown}"));
+    }
+    world.insert_resource(Request(crate::stage::bare_game()));
+    set_state(world, AppState::Loading);
+    Outcome::say(format!("the stand loads, to show {shown}"))
+}
+
 /// Puts the hero at world point `position`: it lands on the cell there as `arrival` says once
 /// the sectors about it are in (`hero::land`).
 pub(crate) fn teleport(
@@ -761,30 +1058,49 @@ pub(crate) fn teleport(
 }
 
 /// Sets the hero's experience to `points`, or adds them to it where `add`, its level and points
-/// as its kills would give them (`Experience::add`); `fight::level_up` then rebuilds its health
-/// and values. A rise adds the difference, so that the points spent stay spent (#1522); a fall
-/// starts again from none. A line of what it has.
+/// as its kills would give them (`Experience::add`), then applies [`fight::level_up`] at once so
+/// consecutive commands in one frame (`stats`, `skills`, `arts`) read the new level and derived
+/// values. A rise adds the difference, so that the points spent stay spent (#1522); a fall
+/// starts again from none, the skills it holds kept (`Experience::restarted`). A line of what it
+/// has.
 fn experience(world: &mut World, points: u64, add: bool) -> Result<String, String> {
     let rules = world
         .get_resource::<fight::Rules>()
         .ok_or("no fight is played")?
         .clone();
-    let mut experience = world
-        .get_resource_mut::<fight::Experience>()
-        .ok_or("no fight is played")?;
-    let points = match points.checked_sub(experience.points) {
-        _ if add => points,
-        Some(more) => more,
-        None => {
-            *experience = fight::Experience::default();
-            points
-        }
+    let base = world
+        .query_filtered::<&fight::Base, With<Body>>()
+        .iter(world)
+        .next()
+        .map(|base| base.0);
+    let summary = {
+        let mut experience = world
+            .get_resource_mut::<fight::Experience>()
+            .ok_or("no fight is played")?;
+        let points = match points.checked_sub(experience.points) {
+            _ if add => points,
+            Some(more) => more,
+            None => {
+                *experience = fight::Experience(match &base {
+                    Some(base) => {
+                        opensacred_rules::fight::Experience::restarted(rules.skills(), base)
+                    }
+                    None => opensacred_rules::fight::Experience::starting(rules.skills()),
+                });
+                points
+            }
+        };
+        experience.add(points, &rules);
+        format!(
+            "the hero is level {} with {} experience, {} attribute and {} skill points",
+            experience.level,
+            experience.points,
+            experience.attribute_points,
+            experience.skill_points
+        )
     };
-    experience.add(points, &rules);
-    Ok(format!(
-        "the hero is level {} with {} experience, {} attribute and {} skill points",
-        experience.level, experience.points, experience.attribute_points, experience.skill_points
-    ))
+    let _ = world.run_system_cached(fight::level_up);
+    Ok(summary)
 }
 
 /// The hero makes `art` on the hostile creature nearest it (`making::Making`), or a boon on
@@ -927,15 +1243,21 @@ fn make_art(world: &mut World, art: u16) -> Result<String, String> {
 }
 
 /// The hero's attack on the hostile creature `id`, or the nearest alive, as a left click on it
-/// orders it (`attack::Attack::ordered`).
+/// orders it (`attack::Attack::ordered`); refused while the hero is [`crate::hero::Deaf`]
+/// (`0x52FB88`, matching `attack::aim`).
 fn attack(world: &mut World, id: Option<Entity>) -> Result<String, String> {
-    let mut heroes =
-        world.query_filtered::<(Entity, &Transform), (With<Body>, Without<npcs::Dies>)>();
-    let (hero, at) = heroes
+    let mut heroes = world.query_filtered::<
+        (Entity, &Transform, Has<crate::hero::Deaf>),
+        (With<Body>, Without<npcs::Dies>),
+    >();
+    let (hero, at, deaf) = heroes
         .iter(world)
         .next()
-        .map(|(hero, transform)| (hero, transform.translation))
+        .map(|(hero, transform, deaf)| (hero, transform.translation, deaf))
         .ok_or("the hero is not in the world yet")?;
+    if deaf {
+        return Err("the hero is deaf to attacks right now".to_owned());
+    }
     let mut creatures = world.query_filtered::<
         (Entity, &GlobalTransform, &ai::Mind, &fight::Health),
         Without<npcs::Dies>,
@@ -1032,116 +1354,305 @@ fn not_loaded((x, y): (i32, i32)) -> String {
 }
 
 /// The building at its anchor, as the lines name it.
+/// The line of `saves` of the save `file` of the header `header`.
+fn save_line(file: &str, header: &crate::saves::Header) -> String {
+    // A slot's file holds a name of its own (#1989).
+    let named = if header.name == file {
+        String::new()
+    } else {
+        format!(" \"{}\"", header.name)
+    };
+    format!(
+        "{file}{named}: {} the {}, level {}, {:?}",
+        header.hero,
+        header.class.name(),
+        header.level,
+        header.difficulty
+    )
+}
+
+/// The line of `spawn` of the creatures `made` of the type `creature` about the cell `centre`.
+fn spawn_line(made: &[Entity], creature: u32, centre: (i32, i32)) -> String {
+    let ids: Vec<String> = made.iter().map(ToString::to_string).collect();
+    format!(
+        "{} creatures of type {creature} about {},{}: {}",
+        made.len(),
+        centre.0,
+        centre.1,
+        ids.join(" ")
+    )
+}
+
+/// The JSON object of `spawn`, of the values of its line ([`spawn_line`]) and the creatures'
+/// `levels`, in the order of `made`.
+fn spawn_json(
+    made: &[Entity],
+    creature: u32,
+    centre: (i32, i32),
+    levels: &[Option<u32>],
+) -> serde_json::Value {
+    let ids: Vec<String> = made.iter().map(ToString::to_string).collect();
+    serde_json::json!({
+        "made": ids,
+        "type": creature,
+        "cell": [centre.0, centre.1],
+        "levels": levels,
+    })
+}
+
+/// The JSON object of `saves` of the save `file` of the header `header`, of the values of its
+/// line ([`save_line`]).
+fn save_json(file: &str, header: &crate::saves::Header) -> serde_json::Value {
+    serde_json::json!({
+        "file": file,
+        "name": header.name,
+        "hero": header.hero,
+        "class": header.class.name(),
+        "level": header.level,
+        "difficulty": format!("{:?}", header.difficulty),
+    })
+}
+
 fn building((x, y): crate::buildings::Anchor) -> String {
     format!("the building at {x},{y}")
 }
 
-/// The lines of `cell-info` for `cell`, which is `about`, a pocket of `pocket` places or none,
-/// with `occupants` standing in it.
-fn describe(
-    (x, y): (i32, i32),
-    about: &About,
+/// What `cell-info` tells of a cell of the loaded sectors.
+#[derive(Clone, Debug, PartialEq)]
+struct CellInfo {
+    /// The cell.
+    cell: (i32, i32),
+    /// What it is.
+    about: About,
+    /// The places reached from it where it is a pocket, else none.
     pocket: Option<usize>,
-    occupants: Vec<String>,
-) -> Vec<String> {
-    let side = i32::try_from(opensacred_data::world::SIDE).unwrap_or(64);
-    let mut lines = vec![format!(
-        "cell {x},{y}  sector {},{}  cell {},{} of it",
-        x / side,
-        y / side,
-        x % side,
-        y % side
-    )];
-    let corners = |values: [f32; 4]| {
-        values
-            .iter()
-            .map(|v| format!("{v:.0}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let mut ground = vec![
-        format!(
-            "ground {} (0x{:02X}, flags 0x{:02X})",
-            NATURES[usize::from(about.ground >> 4)],
-            about.ground,
-            about.flags
-        ),
-        if about.walkable {
-            "walkable"
-        } else {
-            "not walkable"
-        }
-        .to_owned(),
-    ];
-    for (holds, what) in [
-        (about.flown_over, "flown over"),
-        (about.entrance, "an entrance"),
-        (about.bridged, "a bridge"),
-        (about.closed, "closed by a trigger"),
-    ] {
-        if holds {
-            ground.push(what.to_owned());
-        }
-    }
-    lines.push(ground.join(", "));
-    lines.push(format!(
-        "heights {}  standing {}",
-        corners(about.heights),
-        corners(about.standing)
-    ));
-    lines.push(match about.building {
-        Some(anchor) => format!("of {}", building(anchor)),
-        None => "of no building".into(),
-    });
-    for inside in &about.inside {
-        let mut line = vec![format!(
-            "{}{}",
-            crate::overlay::place(Some(inside.level)),
-            match inside.floor {
-                Some((anchor, floor)) => format!(", floor {floor} of {}", building(anchor)),
-                None => String::new(),
-            }
+    /// What stands in it, in the order of their lines.
+    occupants: Vec<Occupant>,
+}
+
+impl CellInfo {
+    /// Its lines: the cell and its sector, its ground, its heights, its building, a line each of the
+    /// inside layers' cells over it, its pocket and what stands in it.
+    fn lines(&self) -> Vec<String> {
+        let (x, y) = self.cell;
+        let (about, pocket) = (&self.about, self.pocket);
+        let side = i32::try_from(opensacred_data::world::SIDE).unwrap_or(64);
+        let mut lines = vec![format!(
+            "cell {x},{y}  sector {},{}  cell {},{} of it",
+            x / side,
+            y / side,
+            x % side,
+            y % side
         )];
-        line.push(
-            if inside.walkable {
+        let corners = |values: [f32; 4]| {
+            values
+                .iter()
+                .map(|v| format!("{v:.0}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut ground = vec![
+            format!(
+                "ground {} (0x{:02X}, flags 0x{:02X})",
+                NATURES[usize::from(about.ground >> 4)],
+                about.ground,
+                about.flags
+            ),
+            if about.walkable {
                 "walkable"
             } else {
                 "not walkable"
             }
             .to_owned(),
-        );
-        if inside.room {
-            line.push("a room".into());
+        ];
+        for (holds, what) in [
+            (about.flown_over, "flown over"),
+            (about.entrance, "an entrance"),
+            (about.bridged, "a bridge"),
+            (about.closed, "closed by a trigger"),
+        ] {
+            if holds {
+                ground.push(what.to_owned());
+            }
         }
-        if inside.exit {
-            line.push("an exit".into());
+        lines.push(ground.join(", "));
+        lines.push(format!(
+            "heights {}  standing {}",
+            corners(about.heights),
+            corners(about.standing)
+        ));
+        lines.push(match about.building {
+            Some(anchor) => format!("of {}", building(anchor)),
+            None => "of no building".into(),
+        });
+        for inside in &about.inside {
+            let mut line = vec![format!(
+                "{}{}",
+                crate::overlay::place(Some(inside.level)),
+                match inside.floor {
+                    Some((anchor, floor)) => format!(", floor {floor} of {}", building(anchor)),
+                    None => String::new(),
+                }
+            )];
+            line.push(
+                if inside.walkable {
+                    "walkable"
+                } else {
+                    "not walkable"
+                }
+                .to_owned(),
+            );
+            if inside.room {
+                line.push("a room".into());
+            }
+            if inside.exit {
+                line.push("an exit".into());
+            }
+            if let Some((floors, [dx, dy])) = inside.stair {
+                let way = if floors > 0 { "up" } else { "down" };
+                line.push(format!("a stair {way} {} by {dx:+},{dy:+}", floors.abs()));
+            }
+            if inside.flown_over {
+                line.push("flown over".into());
+            }
+            if inside.closed {
+                line.push("closed by a trigger".into());
+            }
+            lines.push(line.join(", "));
         }
-        if let Some((floors, [dx, dy])) = inside.stair {
-            let way = if floors > 0 { "up" } else { "down" };
-            line.push(format!("a stair {way} {} by {dx:+},{dy:+}", floors.abs()));
+        lines.push(match pocket {
+            Some(places) => format!("a pocket: {places} places reached from it"),
+            None => "no pocket: the hero walks on from it".into(),
+        });
+        if self.occupants.is_empty() {
+            lines.push("nothing stands in it".into());
+        } else {
+            lines.extend(
+                self.occupants
+                    .iter()
+                    .map(|occupant| format!("in it: {}", occupant.line())),
+            );
         }
-        if inside.flown_over {
-            line.push("flown over".into());
-        }
-        if inside.closed {
-            line.push("closed by a trigger".into());
-        }
-        lines.push(line.join(", "));
+        lines
     }
-    lines.push(match pocket {
-        Some(places) => format!("a pocket: {places} places reached from it"),
-        None => "no pocket: the hero walks on from it".into(),
-    });
-    if occupants.is_empty() {
-        lines.push("nothing stands in it".into());
-    } else {
-        lines.extend(occupants.into_iter().map(|line| format!("in it: {line}")));
+
+    /// Its JSON, of the values of its lines ([`Self::lines`]).
+    fn json(&self) -> serde_json::Value {
+        let side = i32::try_from(opensacred_data::world::SIDE).unwrap_or(64);
+        let (x, y) = self.cell;
+        let about = &self.about;
+        let inside: Vec<serde_json::Value> = about
+            .inside
+            .iter()
+            .map(|inside| {
+                serde_json::json!({
+                    "layer": [inside.level.0, inside.level.1, inside.level.2],
+                    "floor": inside.floor.map(|((bx, by), floor)| {
+                        serde_json::json!({ "building": [bx, by], "floor": floor })
+                    }),
+                    "walkable": inside.walkable,
+                    "room": inside.room,
+                    "exit": inside.exit,
+                    "stair": inside.stair.map(|(floors, [dx, dy])| {
+                        serde_json::json!({ "floors": floors, "by": [dx, dy] })
+                    }),
+                    "flown_over": inside.flown_over,
+                    "closed": inside.closed,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "cell": [x, y],
+            "sector": [x / side, y / side],
+            "in_sector": [x % side, y % side],
+            "ground": NATURES[usize::from(about.ground >> 4)],
+            "ground_byte": about.ground,
+            "flags": about.flags,
+            "walkable": about.walkable,
+            "flown_over": about.flown_over,
+            "entrance": about.entrance,
+            "bridged": about.bridged,
+            "closed": about.closed,
+            "heights": about.heights,
+            "standing": about.standing,
+            "building": about.building.map(|(bx, by)| [bx, by]),
+            "inside": inside,
+            "pocket": self.pocket,
+            "occupants": self.occupants.iter().map(Occupant::json).collect::<Vec<_>>(),
+        })
     }
-    lines
 }
 
-/// What stands in `cell`: the hero, the creatures and the objects there, a line each.
-fn occupants(world: &mut World, cell: (i32, i32)) -> Vec<String> {
+/// The hero, a creature or an object standing in a cell, as `cell-info` tells it.
+#[derive(Clone, Debug, PartialEq)]
+struct Occupant {
+    /// Its id, none for the hero.
+    id: Option<Entity>,
+    /// A creature's type, level and whether it is hostile.
+    creature: Option<(u32, u32, bool)>,
+    /// Whether it is an object.
+    object: bool,
+    /// Its health and its most.
+    health: Option<(u32, u32)>,
+    /// A door's: whether it is open.
+    door: Option<bool>,
+    /// The inside layer where it stands in the way, by its name.
+    place: Option<String>,
+    /// Its model's file's stem.
+    model: Option<String>,
+}
+
+impl Occupant {
+    /// Its line: the hero or its id, then what it is.
+    fn line(&self) -> String {
+        let mut line = vec![match self.id {
+            Some(id) => id.to_string(),
+            None => "the hero".to_owned(),
+        }];
+        if let Some((creature, level, hostile)) = self.creature {
+            line.push(format!("type {creature} level {level}"));
+            line.push(if hostile { "hostile" } else { "peaceful" }.to_owned());
+        } else if self.object {
+            line.push("an object".into());
+        }
+        if let Some((current, most)) = self.health {
+            line.push(format!("health {current}/{most}"));
+        }
+        if let Some(open) = self.door {
+            line.push(
+                if open {
+                    "an open door"
+                } else {
+                    "a closed door"
+                }
+                .to_owned(),
+            );
+        }
+        line.extend(self.place.iter().cloned());
+        line.extend(self.model.iter().cloned());
+        line.join("  ")
+    }
+
+    /// Its JSON, of the values of its line ([`Self::line`]).
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id.map(|id| id.to_string()),
+            "hero": self.id.is_none(),
+            "type": self.creature.map(|(creature, _, _)| creature),
+            "level": self.creature.map(|(_, level, _)| level),
+            "hostile": self.creature.map(|(_, _, hostile)| hostile),
+            "object": self.object,
+            "health": self.health.map(|(current, most)| [current, most]),
+            "door": self.door.map(|open| if open { "open" } else { "closed" }),
+            "place": self.place,
+            "model": self.model,
+        })
+    }
+}
+
+/// What stands in `cell`: the hero, the creatures and the objects there, in the order of their
+/// lines.
+fn occupants(world: &mut World, cell: (i32, i32)) -> Vec<Occupant> {
     let server = world.get_resource::<AssetServer>().cloned();
     let mut found = world.query::<(
         Entity,
@@ -1154,47 +1665,11 @@ fn occupants(world: &mut World, cell: (i32, i32)) -> Vec<String> {
         Option<&crowd::InTheWay>,
         Option<&WorldAssetRoot>,
     )>();
-    let mut lines = Vec::new();
+    let mut listed = Vec::new();
     for (entity, transform, hero, mind, health, object, door, way, root) in found.iter(world) {
         let at = object.map_or(transform.translation, |object| object.at);
         if paths::cell_of(at.x, at.z) != cell || !(hero || mind.is_some() || object.is_some()) {
             continue;
-        }
-        let mut line = vec![if hero {
-            "the hero".to_owned()
-        } else {
-            entity.to_string()
-        }];
-        if let Some(mind) = mind {
-            line.push(format!("type {} level {}", mind.creature, mind.level));
-            line.push(
-                if mind.hostile() {
-                    "hostile"
-                } else {
-                    "peaceful"
-                }
-                .to_owned(),
-            );
-        } else if object.is_some() {
-            line.push("an object".into());
-        }
-        if let Some(health) = health {
-            line.push(format!("health {}/{}", health.current, health.most));
-        }
-        if let Some(door) = door {
-            line.push(
-                if door.open {
-                    "an open door"
-                } else {
-                    "a closed door"
-                }
-                .to_owned(),
-            );
-        }
-        if let Some(way) = way
-            && way.level.is_some()
-        {
-            line.push(crate::overlay::place(way.level));
         }
         let model = root
             .zip(server.as_ref())
@@ -1204,13 +1679,20 @@ fn occupants(world: &mut World, cell: (i32, i32)) -> Vec<String> {
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
             });
-        if let Some(model) = model {
-            line.push(model);
-        }
-        lines.push(line.join("  "));
+        listed.push(Occupant {
+            id: (!hero).then_some(entity),
+            creature: mind.map(|mind| (mind.creature, mind.level, mind.hostile())),
+            object: object.is_some(),
+            health: health.map(|health| (health.current, health.most)),
+            door: door.map(|door| door.open),
+            place: way
+                .filter(|way| way.level.is_some())
+                .map(|way| crate::overlay::place(way.level)),
+            model,
+        });
     }
-    lines.sort();
-    lines
+    listed.sort_by_key(Occupant::line);
+    listed
 }
 
 /// Saves `keys` of the settings, as they are now.
@@ -1284,30 +1766,22 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
             )))
         }
         Command::Saves => {
-            let lines: Vec<String> = crate::saves::saves(world)
-                .into_iter()
-                .map(|(file, header)| {
-                    // A slot's file holds a name of its own (#1989).
-                    let named = if header.name == file {
-                        String::new()
-                    } else {
-                        format!(" \"{}\"", header.name)
-                    };
-                    format!(
-                        "{file}{named}: {} the {}, level {}, {:?}",
-                        header.hero,
-                        header.class.name(),
-                        header.level,
-                        header.difficulty
-                    )
-                })
+            let saves = crate::saves::saves(world);
+            let mut lines: Vec<String> = saves
+                .iter()
+                .map(|(file, header)| save_line(file, header))
                 .collect();
             if lines.is_empty() {
-                return Ok(Outcome::say("no saves"));
+                lines.push("no saves".into());
             }
-            Ok(Outcome { lines, wait: None })
+            let listed: Vec<serde_json::Value> = saves
+                .iter()
+                .map(|(file, header)| save_json(file, header))
+                .collect();
+            Ok(Outcome::made(lines, serde_json::json!({ "saves": listed })))
         }
         Command::Quit => {
+            crate::coverage::keep(world);
             world.write_message(AppExit::Success);
             Ok(Outcome::say("quitting"))
         }
@@ -1357,11 +1831,13 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 heights.level_of(cell)
             };
             let pocket = heights.pocket(cell, level);
-            let occupants = occupants(world, cell);
-            Ok(Outcome {
-                lines: describe(cell, &about, pocket, occupants),
-                wait: None,
-            })
+            let info = CellInfo {
+                cell,
+                about,
+                pocket,
+                occupants: occupants(world, cell),
+            };
+            Ok(Outcome::made(info.lines(), info.json()))
         }
         Command::Nearest { at } => {
             in_game(world)?;
@@ -1509,6 +1985,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
             Ok(Outcome {
                 lines: vec![format!("{n} steps")],
                 wait: Some(Wait::Steps { n }),
+                json: None,
             })
         }
         Command::Screenshot { file } => {
@@ -1567,11 +2044,153 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 format!("taking {}", taken.join(", "))
             }))
         }
+        Command::Coverage { on } => {
+            let report = crate::coverage::command(world, on.map(|on| on == Switch::On))?;
+            Ok(Outcome::made(report.lines(), report.json()))
+        }
+        Command::Stage {
+            creature: None,
+            action: None,
+            ..
+        } => {
+            world.remove_resource::<crate::stage::Next>();
+            world.insert_resource(Request(crate::stage::bare_game()));
+            set_state(world, AppState::Loading);
+            Ok(Outcome::say("the stand loads"))
+        }
+        Command::Stage {
+            creature: Some(creature),
+            clip,
+            heading,
+            weapons,
+            action: None,
+        } => {
+            let data = world
+                .get_resource::<crate::game::Data>()
+                .ok_or("the assets are not read yet")?;
+            let listing = crate::stage::list(&data.0, creature)?;
+            if let Some(item) = crate::stage::unheld(&data.0, &weapons)? {
+                return Err(format!("item {item} is neither a weapon nor a shield"));
+            }
+            let clip = match clip {
+                None => None,
+                Some(asked) => match listing.clip(&asked) {
+                    Some(name) => Some(name.to_owned()),
+                    None => {
+                        crate::stage::missing(world, creature, &asked);
+                        return Err(format!("creature {creature} has no clip {asked}"));
+                    }
+                },
+            };
+            let subject = crate::stage::Subject::Creature {
+                creature,
+                clip,
+                heading,
+                items: weapons,
+            };
+            let shown = shown_on_stand(&subject);
+            Ok(stage_show(world, subject, shown))
+        }
+        Command::Stage {
+            action:
+                Some(StageAction::Hero {
+                    class,
+                    set,
+                    clip,
+                    heading,
+                }),
+            ..
+        } => {
+            let data = world
+                .get_resource::<crate::game::Data>()
+                .ok_or("the assets are not read yet")?;
+            let subject = match crate::stage::hero(&data.0, class, set, clip.as_deref(), heading) {
+                Ok(subject) => subject,
+                Err(crate::stage::Unshown::Missing(clip)) => {
+                    let creature = class.creature();
+                    crate::stage::missing(world, creature, &clip);
+                    return Err(if clip.is_empty() {
+                        format!("creature {creature} has no standing clip in the set {set}")
+                    } else {
+                        format!("creature {creature} has no clip {clip}")
+                    });
+                }
+                Err(crate::stage::Unshown::Refused(why)) => {
+                    crate::stage::clear(world);
+                    return Err(why);
+                }
+            };
+            let shown = format!(
+                "the {} in its weapon set {set}: {}",
+                class.name(),
+                shown_on_stand(&subject)
+            );
+            Ok(stage_show(world, subject, shown))
+        }
+        Command::Stage {
+            action: Some(StageAction::Sheet { file, frames }),
+            ..
+        } => Ok(Outcome::say(crate::stage::sheet(world, file, frames)?)),
+        Command::Stage {
+            action: Some(StageAction::Poses { frames }),
+            ..
+        } => {
+            let poses = crate::stage::poses(world, frames)?;
+            Ok(Outcome::made(poses.lines(), poses.json()))
+        }
+        Command::Stage {
+            action: Some(StageAction::Off),
+            ..
+        } => {
+            if !world.contains_resource::<crate::stage::Stand>() {
+                return Err("no stand stands".into());
+            }
+            set_state(world, AppState::Menu);
+            Ok(Outcome::say("to the main menu"))
+        }
+        Command::Stage {
+            action:
+                Some(StageAction::List {
+                    of: Some(StageListed::Hero { class }),
+                    ..
+                }),
+            ..
+        } => {
+            let data = world
+                .get_resource::<crate::game::Data>()
+                .ok_or("the assets are not read yet")?;
+            let listing = crate::stage::list_hero(&data.0, class)?;
+            Ok(Outcome::made(listing.lines(), listing.json()))
+        }
+        Command::Stage {
+            action: Some(StageAction::List { creature, of: None }),
+            ..
+        } => {
+            let data = world
+                .get_resource::<crate::game::Data>()
+                .ok_or("the assets are not read yet")?;
+            let Some(creature) = creature else {
+                let types = crate::stage::types(&data.0)?;
+                let lines = types
+                    .iter()
+                    .map(|(creature, model)| format!("creature {creature}: {model}"))
+                    .collect();
+                let json = serde_json::json!({
+                    "creatures": types
+                        .iter()
+                        .map(|(creature, model)| serde_json::json!({
+                            "creature": creature,
+                            "model": model,
+                        }))
+                        .collect::<Vec<_>>(),
+                });
+                return Ok(Outcome::made(lines, json));
+            };
+            let listing = crate::stage::list(&data.0, creature)?;
+            Ok(Outcome::made(listing.lines(), listing.json()))
+        }
         Command::Ui { action } => Ok(match action {
-            None => Outcome {
-                lines: crate::ui_tree::list(world),
-                wait: None,
-            },
+            None => Outcome::of(crate::ui_tree::list(world)),
             Some(UiAction::Press {
                 window,
                 control,
@@ -1583,10 +2202,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 };
                 Outcome::say(crate::ui_tree::press(world, &window, &control, button)?)
             }
-            Some(UiAction::Dump) => Outcome {
-                lines: crate::ui_tree::dump(world),
-                wait: None,
-            },
+            Some(UiAction::Dump) => Outcome::of(crate::ui_tree::dump(world)),
         }),
         Command::Keys { on } => {
             let mut help = world.get_resource_mut::<Help>().ok_or("no help")?;
@@ -1609,39 +2225,39 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
         }
         Command::Creatures { radius } => {
             in_game(world)?;
-            Ok(Outcome {
-                lines: debug::creatures(world, radius.unwrap_or(20))?,
-                wait: None,
-            })
+            let creatures = debug::creatures(world, radius.unwrap_or(20))?;
+            Ok(Outcome::made(creatures.lines(), creatures.json()))
         }
         Command::Doings { radius } => {
             in_game(world)?;
-            Ok(Outcome {
-                lines: crate::doings::dump(world, radius.unwrap_or(20)),
-                wait: None,
-            })
+            let listed = crate::doings::dump(world, radius.unwrap_or(20));
+            let lines = listed.iter().map(crate::doings::Listed::line).collect();
+            let creatures = listed
+                .iter()
+                .map(crate::doings::Listed::json)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Outcome::made(
+                lines,
+                serde_json::json!({ "creatures": creatures }),
+            ))
         }
         Command::Unsaved { radius } => {
             in_game(world)?;
-            Ok(Outcome {
-                lines: crate::doings::unsaved(world, radius.unwrap_or(20)),
-                wait: None,
-            })
+            Ok(Outcome::of(crate::doings::unsaved(
+                world,
+                radius.unwrap_or(20),
+            )))
         }
         Command::Stashes { radius } => {
             in_game(world)?;
-            Ok(Outcome {
-                lines: crate::stashes::near(world, radius.unwrap_or(20))?,
-                wait: None,
-            })
+            let near = crate::stashes::near(world, radius.unwrap_or(20))?;
+            Ok(Outcome::made(near.lines(), near.json()))
         }
         Command::Stats { id } => {
             in_game(world)?;
             let id = id.map(|id| debug::creature(world, &id)).transpose()?;
-            Ok(Outcome {
-                lines: debug::stats(world, id)?,
-                wait: None,
-            })
+            let stats = debug::stats(world, id)?;
+            Ok(Outcome::made(stats.lines(), stats.json()))
         }
         Command::Spawn {
             creature,
@@ -1688,18 +2304,27 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 },
                 immortal,
                 roams: false,
+                heading: None,
+                items: Vec::new(),
             };
             let made = world
                 .run_system_cached_with(npcs::spawn_creatures, request)
                 .map_err(|e| e.to_string())??;
-            let ids: Vec<String> = made.iter().map(ToString::to_string).collect();
-            Ok(Outcome::say(format!(
-                "{} creatures of type {creature} about {},{}: {}",
-                made.len(),
-                centre.0,
-                centre.1,
-                ids.join(" ")
-            )))
+            // Each one's level as `creatures` gives it: a cell's sector levels its own.
+            let levels: Vec<Option<u32>> = made
+                .iter()
+                .map(|&id| {
+                    let entity = world.get_entity(id).ok()?;
+                    entity
+                        .get::<fight::Health>()
+                        .map(|health| health.level)
+                        .or_else(|| entity.get::<crate::ai::Mind>().map(|mind| mind.level))
+                })
+                .collect();
+            Ok(Outcome::made(
+                vec![spawn_line(&made, creature, centre)],
+                spawn_json(&made, creature, centre, &levels),
+            ))
         }
         Command::Kill { radius } => {
             in_game(world)?;
@@ -1707,7 +2332,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
             let lines = world
                 .run_system_cached_with(fight::kill, radius.unwrap_or(5))
                 .map_err(|e| e.to_string())??;
-            Ok(Outcome { lines, wait: None })
+            Ok(Outcome::of(lines))
         }
         Command::Item {
             item,
@@ -1752,14 +2377,22 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 (None, Some(slot)) => crate::equipment::Dress::Off(slot),
                 (None, None) => crate::equipment::Dress::List,
             };
-            let mut lines = world
+            let wear = world
                 .run_system_cached_with(crate::equipment::dress_by_command, dress)
                 .map_err(|e| e.to_string())??;
-            if dress != crate::equipment::Dress::List {
+            let stats = if dress == crate::equipment::Dress::List {
+                None
+            } else {
                 crate::equipment::refit_now(world)?;
-                lines.extend(debug::stats(world, None)?);
-            }
-            Ok(Outcome { lines, wait: None })
+                Some(debug::stats(world, None)?)
+            };
+            let mut lines = wear.lines();
+            lines.extend(stats.iter().flat_map(debug::Stats::lines));
+            let mut json = wear.json();
+            json["stats"] = stats
+                .as_ref()
+                .map_or(serde_json::Value::Null, debug::Stats::json);
+            Ok(Outcome::made(lines, json))
         }
         Command::Export { slot } => {
             in_game(world)?;
@@ -1794,7 +2427,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                     character.wins.0
                 ));
             }
-            Ok(Outcome { lines, wait: None })
+            Ok(Outcome::of(lines))
         }
         Command::Win => {
             in_game(world)?;
@@ -1919,10 +2552,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
         }
         Command::Script { function } => {
             in_game(world)?;
-            Ok(Outcome {
-                lines: crate::scripts::run_function(world, &function)?,
-                wait: None,
-            })
+            Ok(Outcome::of(crate::scripts::run_function(world, &function)?))
         }
         Command::Quest { action, quest } => {
             in_game(world)?;
@@ -1932,14 +2562,13 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 QuestAction::Exit => opensacred_rules::quests::Transition::Exit,
                 QuestAction::Lose => opensacred_rules::quests::Transition::Lose,
             };
-            Ok(Outcome {
-                lines: crate::scripts::run_transition(world, transition, quest)?,
-                wait: None,
-            })
+            Ok(Outcome::of(crate::scripts::run_transition(
+                world, transition, quest,
+            )?))
         }
         Command::Arts { action } => {
             in_game(world)?;
-            let mut first = Vec::new();
+            let mut made = None;
             {
                 let mut arts = world
                     .get_resource_mut::<crate::arts::HeroArts>()
@@ -1974,13 +2603,14 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                         &Body,
                     ), With<Body>>();
                     let heights = world.get_resource::<Heights>();
-                    let (effects, riding, standing) = heroes
+                    let (effects, riding, class, standing) = heroes
                         .iter(world)
                         .next()
                         .map(|(effects, seat, holding, transform, body)| {
                             (
                                 effects.cloned(),
                                 crate::riding::riding_with(seat, holding),
+                                holding.map_or(0, |holding| holding.class),
                                 heights.map(|heights| {
                                     crate::making::standing(
                                         heights,
@@ -2007,7 +2637,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                     });
                     if tramples {
                         world.write_message(crate::trample::Start);
-                        first.push(format!("{art} reaches the horse, whose trample it starts"));
+                        made = Some(format!("{art} reaches the horse, whose trample it starts"));
                     } else {
                         // The hero's own effects for the lock too: the target is chosen by
                         // `make_art` after the test.
@@ -2017,30 +2647,32 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                             (
                                 effects.as_ref(),
                                 effects.as_ref(),
-                                world.get_resource::<crate::pickup::Pack>(),
+                                (world.get_resource::<crate::pickup::Pack>(), class),
                                 riding,
                             ),
                             standing,
                         )?;
-                        first.push(make_art(world, art)?);
+                        made = Some(make_art(world, art)?);
                     }
                 }
                 _ => {}
             }
-            let mut lines = first;
-            lines.extend(world.resource::<crate::arts::HeroArts>().lines());
-            if let Some(art) = world.resource::<crate::making::Selected>().0 {
+            let mut lines: Vec<String> = made.iter().cloned().collect();
+            let arts = world.resource::<crate::arts::HeroArts>();
+            lines.extend(arts.lines());
+            let listed = arts.json();
+            let selected = world.resource::<crate::making::Selected>().0;
+            if let Some(art) = selected {
                 lines.push(format!("selected {art}"));
             }
-            Ok(Outcome { lines, wait: None })
+            let json = serde_json::json!({ "made": made, "arts": listed, "selected": selected });
+            Ok(Outcome::made(lines, json))
         }
         Command::Skills { action } => {
             in_game(world)?;
             let give = action.map(|SkillsAction::Learn { skill, base }| (skill, base.unwrap_or(1)));
-            Ok(Outcome {
-                lines: crate::statistics::skills_command(world, give)?,
-                wait: None,
-            })
+            let skills = crate::statistics::skills_command(world, give)?;
+            Ok(Outcome::made(skills.lines(), skills.json()))
         }
         Command::Combos { action } => {
             in_game(world)?;
@@ -2078,18 +2710,19 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 }
                 None => {}
             }
-            let mut lines = vec![world.resource::<crate::combos::ComboRun>().line()];
-            lines.extend(world.resource::<crate::combos::HeroCombos>().lines());
-            Ok(Outcome { lines, wait: None })
+            let run = world.resource::<crate::combos::ComboRun>();
+            let combos = world.resource::<crate::combos::HeroCombos>();
+            let mut lines = vec![run.line()];
+            lines.extend(combos.lines());
+            let json = serde_json::json!({ "run": run.json(), "combos": combos.json() });
+            Ok(Outcome::made(lines, json))
         }
         Command::State => {
             let snapshot = world
                 .run_system_cached(|probe: Probe| probe.snapshot())
                 .map_err(|e| e.to_string())?;
-            Ok(Outcome {
-                lines: snapshot.lines(),
-                wait: None,
-            })
+            let json = serde_json::to_value(&snapshot).map_err(|e| e.to_string())?;
+            Ok(Outcome::made(snapshot.lines(), json))
         }
         Command::Seed => {
             let game = world.get_resource::<crate::seed::Game>().copied();
@@ -2103,8 +2736,8 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
             }))
         }
         Command::Wait { until } => Ok(Outcome {
-            lines: Vec::new(),
             wait: Some(until),
+            ..Outcome::default()
         }),
         Command::Exec { file } => {
             let text = std::fs::read_to_string(&file)
@@ -2208,6 +2841,8 @@ pub fn exec_lines(text: &str) -> Vec<String> {
 enum Waiting {
     Ready,
     Arrived,
+    /// Until the stand has drawn what it was asked to show ([`crate::stage::staged`]).
+    Staged,
     Frames(u32),
     /// Until the real time is this far on.
     Until(Duration),
@@ -2231,13 +2866,14 @@ impl Script {
 
 /// Whether what the script waits for has come; it counts a frame of a wait for frames. A script
 /// also waits for the screenshots it asked for to be written, so that a `quit` or a teleport
-/// after a `screenshot` cannot come before its frame (#202), and for a save that waits for its
-/// picture to be written (#4019).
+/// after a `screenshot` cannot come before its frame (#202), for a save that waits for its
+/// picture to be written (#4019), and for the stand's sheet (`stage sheet`).
 fn waited(world: &mut World) -> bool {
     if world
         .get_resource::<screenshot::Saving>()
         .is_some_and(screenshot::Saving::pending)
         || crate::saves::saving(world)
+        || world.contains_resource::<crate::stage::Sheet>()
     {
         return false;
     }
@@ -2267,6 +2903,7 @@ fn waited(world: &mut World) -> bool {
                 body.target().is_none() && !body.ordered() && body.moving().is_none()
             })
         }
+        Some(Waiting::Staged) => crate::stage::staged(world),
         Some(Waiting::Frames(n)) => *n == 0,
         Some(Waiting::Until(at)) => world.resource::<Time<Real>>().elapsed() >= *at,
         Some(Waiting::Steps(at)) => world.get_resource::<Steps>().map_or(0, Steps::ran) >= *at,
@@ -2291,7 +2928,9 @@ fn script(world: &mut World) {
             return;
         };
         info!("> {line}");
-        match run(world, &line) {
+        let result = run(world, &line);
+        record(world, &line, &result);
+        match result {
             Ok(outcome) => {
                 for line in &outcome.lines {
                     info!("{line}");
@@ -2309,6 +2948,7 @@ fn script(world: &mut World) {
                         Waiting::Until(elapsed + Duration::from_secs_f32(s.max(0.0)))
                     }
                     Wait::Steps { n } => Waiting::Steps(ran + u64::from(n)),
+                    Wait::Staged => Waiting::Staged,
                 });
                 // The wait starts with the next frame: `wait frames 3` lets three render.
                 return;
@@ -2337,6 +2977,129 @@ mod tests {
 
     fn parse(line: &str) -> Result<Command, clap::Error> {
         Line::try_parse_from(words(line).unwrap()).map(|line| line.command)
+    }
+
+    #[test]
+    fn the_stand_takes_a_type_its_clip_and_its_heading_or_an_action_alone() {
+        let staged = |line| match parse(line) {
+            Ok(Command::Stage {
+                creature,
+                clip,
+                heading,
+                weapons,
+                action,
+            }) => (creature, clip, heading, weapons, action),
+            other => panic!("not stage: {other:?}"),
+        };
+        assert_eq!(staged("stage"), (None, None, 0.0, Vec::new(), None));
+        assert_eq!(
+            staged("stage 76 --clip GBWR_IDLE_1H --heading -45"),
+            (
+                Some(76),
+                Some("GBWR_IDLE_1H".to_owned()),
+                -45.0,
+                Vec::new(),
+                None
+            )
+        );
+        // A weapon each time, in their order.
+        assert_eq!(
+            staged("stage 76 --weapon 1729 --weapon 1200"),
+            (Some(76), None, 0.0, vec![1729, 1200], None)
+        );
+        assert_eq!(
+            staged("stage list 76"),
+            (
+                None,
+                None,
+                0.0,
+                Vec::new(),
+                Some(StageAction::List {
+                    creature: Some(76),
+                    of: None
+                })
+            )
+        );
+        assert_eq!(
+            staged("stage list").4,
+            Some(StageAction::List {
+                creature: None,
+                of: None
+            })
+        );
+        assert_eq!(
+            staged("stage poses --frames 9").4,
+            Some(StageAction::Poses { frames: 9 })
+        );
+        // The poses name their count.
+        assert!(parse("stage poses").is_err());
+        assert_eq!(
+            staged("stage off"),
+            (None, None, 0.0, Vec::new(), Some(StageAction::Off))
+        );
+        assert_eq!(
+            staged("stage sheet C:/sheets/76.png --frames 12").4,
+            Some(StageAction::Sheet {
+                file: PathBuf::from("C:/sheets/76.png"),
+                frames: 12
+            })
+        );
+        // A sheet names its frames.
+        assert!(parse("stage sheet C:/sheets/76.png").is_err());
+        // A type goes with no action, and an action takes no clip.
+        assert!(parse("stage 76 off").is_err());
+        assert!(parse("stage list 76 --clip GBWR_IDLE_1H").is_err());
+    }
+
+    #[test]
+    fn the_stand_takes_a_hero_by_its_class_its_weapon_set_and_its_clip() {
+        let action = |line| match parse(line) {
+            Ok(Command::Stage { action, .. }) => action,
+            other => panic!("not stage: {other:?}"),
+        };
+        assert_eq!(
+            action("stage hero dwarf"),
+            Some(StageAction::Hero {
+                class: Class::Dwarf,
+                set: 0,
+                clip: None,
+                heading: 0.0
+            })
+        );
+        assert_eq!(
+            action("stage hero wood-elf --set 7 --clip WELF_IDLE_BOGEN --heading -90"),
+            Some(StageAction::Hero {
+                class: Class::WoodElf,
+                set: 7,
+                clip: Some("WELF_IDLE_BOGEN".to_owned()),
+                heading: -90.0
+            })
+        );
+        assert_eq!(
+            action("stage hero daemon --set 13"),
+            Some(StageAction::Hero {
+                class: Class::Daemon,
+                set: crate::stage::LAST_SET,
+                clip: None,
+                heading: 0.0
+            })
+        );
+        // The sets end at the last, and a hero needs its class.
+        assert!(parse("stage hero dwarf --set 14").is_err());
+        assert!(parse("stage hero").is_err());
+        assert!(parse("stage hero gnome").is_err());
+        // The listing of a hero's sets, beside a type's.
+        assert_eq!(
+            action("stage list hero vampiress"),
+            Some(StageAction::List {
+                creature: None,
+                of: Some(StageListed::Hero {
+                    class: Class::Vampiress
+                })
+            })
+        );
+        assert!(parse("stage list 76 hero dwarf").is_err());
+        assert!(parse("stage list hero").is_err());
     }
 
     #[test]
@@ -2407,6 +3170,12 @@ mod tests {
                 until: Wait::Steps { n: 5 }
             })
         ));
+        assert!(matches!(
+            parse("wait staged"),
+            Ok(Command::Wait {
+                until: Wait::Staged
+            })
+        ));
         assert!(matches!(parse("step 3"), Ok(Command::Step { n: 3 })));
         assert!(parse("step 0").is_err());
         assert!(matches!(
@@ -2451,6 +3220,7 @@ mod tests {
                 "setsnow",
                 "skills",
                 "spawn",
+                "stage",
                 "stashes",
                 "state",
                 "stats",
@@ -2505,14 +3275,23 @@ mod tests {
                 room: true,
             }],
         };
-        let lines = describe(
-            (3253, 2867),
-            &about,
-            Some(37),
-            vec!["464v1  hostile".into()],
-        );
+        let hero = Occupant {
+            id: None,
+            creature: None,
+            object: false,
+            health: Some((50, 60)),
+            door: None,
+            place: Some("inside 50,44:2".into()),
+            model: Some("hero".into()),
+        };
+        let info = CellInfo {
+            cell: (3253, 2867),
+            about: about.clone(),
+            pocket: Some(37),
+            occupants: vec![hero.clone()],
+        };
         assert_eq!(
-            lines,
+            info.lines(),
             [
                 "cell 3253,2867  sector 50,44  cell 53,51 of it",
                 "ground GRASS (0x41, flags 0x03), not walkable",
@@ -2521,19 +3300,69 @@ mod tests {
                 "inside 50,44:2, floor 1 of the building at 3250,2860, walkable, a room, a stair up \
                  1 by +2,-1, closed by a trigger",
                 "a pocket: 37 places reached from it",
-                "in it: 464v1  hostile",
+                "in it: the hero  health 50/60  inside 50,44:2  hero",
             ]
         );
-        let open = describe(
-            (1, 1),
-            &About {
+        let json = info.json();
+        assert_eq!(json["cell"], serde_json::json!([3253, 2867]));
+        assert_eq!(json["sector"], serde_json::json!([50, 44]));
+        assert_eq!(json["in_sector"], serde_json::json!([53, 51]));
+        assert_eq!(json["ground"], "GRASS");
+        assert_eq!(json["ground_byte"], 0x41);
+        assert_eq!(json["flags"], 0x03);
+        assert_eq!(json["walkable"], false);
+        assert_eq!(
+            json["heights"],
+            serde_json::json!([10.0, 12.399999618530273, 11.0, 9.0])
+        );
+        assert_eq!(json["building"], serde_json::json!([3250, 2860]));
+        assert_eq!(
+            json["inside"],
+            serde_json::json!([{
+                "layer": [50, 44, 2],
+                "floor": { "building": [3250, 2860], "floor": 1 },
+                "walkable": true, "room": true, "exit": false,
+                "stair": { "floors": 1, "by": [2, -1] },
+                "flown_over": false, "closed": true,
+            }])
+        );
+        assert_eq!(json["pocket"], 37);
+        assert_eq!(
+            json["occupants"],
+            serde_json::json!([{
+                "id": null, "hero": true, "type": null, "level": null, "hostile": null,
+                "object": false, "health": [50, 60], "door": null, "place": "inside 50,44:2",
+                "model": "hero",
+            }])
+        );
+        let entity = Entity::from_raw_u32(464).unwrap();
+        let goblin = Occupant {
+            id: Some(entity),
+            creature: Some((76, 4, true)),
+            door: Some(false),
+            place: None,
+            model: None,
+            ..hero
+        };
+        assert_eq!(
+            goblin.line(),
+            format!("{entity}  type 76 level 4  hostile  health 50/60  a closed door")
+        );
+        assert_eq!(goblin.json()["door"], "closed");
+        assert_eq!(goblin.json()["id"], entity.to_string());
+        let open = CellInfo {
+            cell: (1, 1),
+            about: About {
                 inside: Vec::new(),
                 building: None,
                 ..about
             },
-            None,
-            Vec::new(),
-        );
+            pocket: None,
+            occupants: Vec::new(),
+        };
+        assert_eq!(open.json()["building"], serde_json::Value::Null);
+        assert_eq!(open.json()["pocket"], serde_json::Value::Null);
+        let open = open.lines();
         assert_eq!(open[3], "of no building");
         assert_eq!(
             open[4..],
@@ -2541,6 +3370,48 @@ mod tests {
                 "no pocket: the hero walks on from it",
                 "nothing stands in it"
             ]
+        );
+    }
+
+    #[test]
+    fn a_spawn_prints_its_line_and_gives_the_same_ids_as_json_with_their_levels() {
+        let made = [
+            Entity::from_raw_u32(7).unwrap(),
+            Entity::from_raw_u32(9).unwrap(),
+        ];
+        assert_eq!(
+            spawn_line(&made, 76, (3470, -2)),
+            format!(
+                "2 creatures of type 76 about 3470,-2: {} {}",
+                made[0], made[1]
+            )
+        );
+        assert_eq!(
+            spawn_json(&made, 76, (3470, -2), &[Some(5), None]),
+            serde_json::json!({
+                "made": [made[0].to_string(), made[1].to_string()],
+                "type": 76, "cell": [3470, -2], "levels": [5, null],
+            })
+        );
+    }
+
+    #[test]
+    fn a_save_prints_its_line_and_gives_the_same_values_as_json() {
+        let header = crate::saves::tests::header("Autumn", 1);
+        assert_eq!(
+            save_line("slot-1", &header),
+            "slot-1 \"Autumn\": Dwarf the Dwarf, level 7, Silver"
+        );
+        assert_eq!(
+            save_line("Autumn", &header),
+            "Autumn: Dwarf the Dwarf, level 7, Silver"
+        );
+        assert_eq!(
+            save_json("slot-1", &header),
+            serde_json::json!({
+                "file": "slot-1", "name": "Autumn", "hero": "Dwarf", "class": "Dwarf",
+                "level": 7, "difficulty": "Silver",
+            })
         );
     }
 
@@ -2702,6 +3573,65 @@ mod tests {
     }
 
     #[test]
+    fn stats_reads_the_new_level_and_values_right_after_level_in_one_frame() {
+        let mut app = app("level-stats");
+        let world = app.world_mut();
+        let rules = fight::Rules::default();
+        let base = fight::Base(opensacred_rules::fight::Base {
+            id: 8,
+            attributes: [20, 20, 20, 20, 20, 20],
+            ..Default::default()
+        });
+        let health = fight::Health {
+            current: 100,
+            most: 100,
+            level: 1,
+        };
+        let combat = fight::Combat(opensacred_rules::fight::combat_with(
+            &base,
+            1,
+            opensacred_rules::fight::Holds::default(),
+            &[],
+            &[],
+            &rules,
+        ));
+        let attack_at_1 = combat.attack;
+        world.insert_resource(rules);
+        world.insert_resource(fight::Experience::default());
+        world.insert_resource(crate::arts::HeroArts::new_game(
+            std::path::Path::new("no assets"),
+            8,
+            &[],
+            Vec::new(),
+            None,
+        ));
+        world.spawn((
+            Body::standing(),
+            base,
+            health,
+            combat,
+            fight::Regenerates::new(0.0),
+        ));
+
+        // Consecutive commands in the same frame see the new level and recomputed values at once.
+        run(world, "level 10").unwrap();
+        let stats = run(world, "stats").unwrap().json.unwrap();
+        assert_eq!(stats["level"], 10);
+        assert!(
+            stats["health"][1].as_u64().unwrap() > 100,
+            "most health rises with level: {stats}"
+        );
+        assert!(
+            stats["combat"]["attack"].as_f64().unwrap() > f64::from(attack_at_1),
+            "attack rises with level: {stats}"
+        );
+        let skills = run(world, "skills").unwrap().json.unwrap();
+        let expected_skill_points = world.resource::<fight::Experience>().skill_points;
+        assert!(expected_skill_points > 0);
+        assert_eq!(skills["points"], expected_skill_points);
+    }
+
+    #[test]
     fn the_masters_bite_is_refused_at_a_creature_above_its_bound_of_levels() {
         // docs/re/arts.md, "The spells' lock and their objects' tables": 1031, of the launch
         // type 1, is refused at its target above `0.4·l + 5·L`, 14 at the Vampiress's level 10
@@ -2798,5 +3728,68 @@ mod tests {
         }
         app.update();
         assert_eq!(zoom(&mut app), 0.5);
+    }
+
+    #[test]
+    fn a_scripts_commands_go_to_the_events_channel_with_their_output_once_it_takes_them() {
+        let mut app = app("record");
+        app.init_resource::<Events>();
+        app.world_mut().resource_mut::<Script>().push(exec_lines(
+            "zoom 2; events on command; zoom 0.5; nonsense; state",
+        ));
+        app.update();
+        let events = app.world().resource::<Events>();
+        let records: Vec<_> = events.since(1, &[Kind::Command]).collect();
+        let named: Vec<(&str, &str)> = records
+            .iter()
+            .map(|event| (event.name, event.fields["line"].as_str().unwrap()))
+            .collect();
+        // The zoom before the kind was taken is not recorded; the turning on itself is.
+        assert_eq!(
+            named,
+            [
+                ("ran", "events on command"),
+                ("ran", "zoom 0.5"),
+                ("failed", "nonsense"),
+                ("ran", "state"),
+            ]
+        );
+        assert!(records[1].fields["output"].is_array());
+        assert!(records[2].fields["error"].as_str().is_some());
+        // The state's output is its JSON, the object opensacred/state gives.
+        assert!(records[3].fields["output"]["version"].is_string());
+    }
+
+    #[test]
+    fn attack_is_refused_while_the_hero_is_deaf() {
+        // docs/re/arts.md, "A click during the cast" (#5489): console `attack` drops the order
+        // while the hero is `hero::Deaf`, matching `attack::aim`.
+        let mut world = World::new();
+        let hero = world
+            .spawn((Transform::default(), Body::standing(), crate::hero::Deaf))
+            .id();
+        let mut mind = ai::Mind::new(Vec3::ZERO, 0x1, (false, true), None, [70.0, 180.0], (76, 2));
+        mind.side = 2;
+        let goblin = world
+            .spawn((
+                GlobalTransform::from_translation(Vec3::X * 50.0),
+                mind,
+                fight::Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+            ))
+            .id();
+        assert!(attack(&mut world, None).is_err());
+        assert!(world.get::<crate::attack::Attack>(hero).is_none());
+        world.entity_mut(hero).remove::<crate::hero::Deaf>();
+        assert!(attack(&mut world, None).is_ok());
+        assert_eq!(
+            world
+                .get::<crate::attack::Attack>(hero)
+                .and_then(|ordered| ordered.target()),
+            Some(goblin)
+        );
     }
 }

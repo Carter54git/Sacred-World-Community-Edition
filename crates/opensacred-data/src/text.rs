@@ -11,6 +11,11 @@ pub const GLOBAL: &str = "text/en-US/global.ftl";
 /// applies").
 pub const SET_POTIONS: &str = "OPENSACRED_SET_POTIONS";
 
+/// The name of the project's own line for set 23's fiery steps at six pieces, which no string of
+/// `global.res` tells: `opensacred-convert text` adds it, and the equipment window's list of the
+/// sets shows it (#6312; docs/decisions/interface.md, "Set list of what the code applies").
+pub const SET_FIERY_STEPS: &str = "OPENSACRED_SET_FIERY_STEPS";
+
 /// The id of the string named `name` (`FUN_0080E780`, per sacred-sdk, MIT): its [`sacred_key`]
 /// without the top bit (docs/02 §8). A numeric reference `res:N` hashes the text of `N`.
 pub fn sacred_hash(name: &[u8]) -> u32 {

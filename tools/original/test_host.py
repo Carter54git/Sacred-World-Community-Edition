@@ -17,7 +17,7 @@ import host  # noqa: E402
 
 
 def record(pid, holder='opensacred-test'):
-    return {'holder': holder, 'session': None, 'branch': 'infra/1398-original-holder', 'worktree': 'C:/w',
+    return {'holder': holder, 'branch': 'infra/1398-original-holder', 'worktree': 'C:/w',
             'pid': pid, 'since': time.time()}
 
 
@@ -82,8 +82,10 @@ class Holder(unittest.TestCase):
     def test_the_holder_reads_as_words(self):
         words = host.holding(record(1234))
         self.assertEqual(words, 'opensacred-test (branch infra/1398-original-holder, worktree C:/w, host pid 1234)')
-        unnamed = dict(record(1234), holder=None, session='57b5a8bd')
-        self.assertTrue(host.holding(unnamed).startswith('the Claude Code session 57b5a8bd ('))
+        unnamed = dict(record(1234), holder=None)
+        self.assertEqual(host.holding(unnamed), 'branch infra/1398-original-holder (worktree C:/w, host pid 1234)')
+        detached = dict(record(1234), holder=None, branch=None)
+        self.assertEqual(host.holding(detached), 'a host given no --holder (worktree C:/w, host pid 1234)')
 
 
 class NewGame(unittest.TestCase):

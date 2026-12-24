@@ -8,8 +8,8 @@
 use super::*;
 
 /// The item categories of `items.pak +0x2E` that go in a hand (docs/02 §6.1).
-pub(super) const WEAPON: u8 = 5;
-pub(super) const SHIELD: u8 = 13;
+pub(crate) const WEAPON: u8 = 5;
+pub(crate) const SHIELD: u8 = 13;
 /// The category of the other items a hand holds by its bone (`0x401AE0`): the jugglers'
 /// instruments.
 pub(super) const HELD: u8 = 7;
@@ -26,16 +26,7 @@ pub(super) const GUARDS_BY_HAND: u32 = 207;
 pub(super) const ATTACHED: [u8; 5] = [WEAPON, SHIELD, 8, 20, 25];
 /// The flag of a creature that casts no shadow (`Creature.pak +0x06`, `0x426D30`).
 pub(super) const NO_SHADOW: u8 = 0x10;
-/// A `Creature.pak` record's flag of a big type (`0x426CB0`).
-pub(super) const BIG: u8 = 0x02;
-/// The weapon kinds of `Weapon.pak +0x1E` held in the left hand: bows and crossbows.
-pub(super) const BOW: u8 = 7;
-pub(super) const CROSSBOW: u8 = 12;
-/// The weapon kinds of the guns (`0x54A340`): 13, the pistols, and 14, the muskets.
-pub(super) const GUNS: [u8; 2] = [13, 14];
-/// The weapon kinds of the ranged weapons, with which a creature fights at range (`0x427ED0`;
-/// docs/re/fight.md, "Who fights"): the bows, the crossbows and the guns.
-pub(super) const RANGED: [u8; 4] = [BOW, CROSSBOW, GUNS[0], GUNS[1]];
+pub(super) use opensacred_rules::equipment::{BOW, CROSSBOW, GUNS, RANGED};
 /// The arrows' types: the archers' shots' `ARROW_LONG.GRN` (`0x4EB700`) and the Wood Elf's
 /// special arrows' and the bow arts' (`opensacred_rules::arrows::projectile`).
 pub(super) const ARROWS: [u32; 8] = [
@@ -252,13 +243,14 @@ pub(super) fn two_weapons_of(holding: &[InHand], class: u8) -> bool {
         || (holds(Hand::Right, None) && holds(Hand::Left, Some(false)))
 }
 
-/// Whether an `EquipNPC` takes the item `item` of the category `category` and the kind `kind`
-/// out of a hand before it equips another (`0x5CECD0`): a weapon of the kinds 2, 3, 4, 7 or 12,
-/// or of the types 4067 to 4072.
-pub(super) fn taken_out(item: u32, category: u8, kind: Option<u8>) -> bool {
+/// Whether an `EquipNPC` takes the item `item` (whose `Weapon.pak` parent is `parent`, 0 for
+/// none) of the category `category` and the kind `kind` out of a hand before it equips another
+/// (`0x5CECD0`): a weapon of the kinds 2, 3, 4, 7 or 12, or of the fist types 4067 to 4072 by its
+/// parent or its own type (`opensacred_rules::sets::grip_type`; docs/re/inventory.md §5).
+pub(super) fn taken_out(item: u32, parent: u32, category: u8, kind: Option<u8>) -> bool {
     category == WEAPON
         && (kind.is_some_and(|kind| matches!(kind, 2 | 3 | 4 | 7 | 12))
-            || (4067..=4072).contains(&item))
+            || (4067..=4072).contains(&opensacred_rules::sets::grip_type(item, parent)))
 }
 
 /// The values of the items of a creature's hands `holding`, its left's (slot 12) and its right's

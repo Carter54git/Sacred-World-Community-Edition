@@ -1,10 +1,11 @@
 const hex = bytes => Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')
 
-export async function install(worldSize,readCached,revision) {
+// `revision` is the world archive's SHA-256 where known. `load`, where given, waits for the bytes that `readCached` then answers.
+export async function install(worldSize,readCached,revision,load) {
  const stats=globalThis.sacredAtlasStats={ready:false,begun:0,completed:0,pages:0,cold:0,mismatch:0,cancelled:0,errors:0}
  const [table,hash]=await Promise.all([
   fetch(new URL('atlas-index.bin',import.meta.url)).then(r=>r.arrayBuffer()),
-  fetch('assets/world.sha256').then(async r=>{
+  /^[a-f0-9]{64}$/.test(revision)?revision:fetch('assets/world.sha256').then(async r=>{
    if(r.status===404 && /^[a-f0-9-]+$/.test(revision)){
     r=await fetch(new URL(revision+'.sha256',import.meta.url))
    }
@@ -60,12 +61,17 @@ export async function install(worldSize,readCached,revision) {
   job.pixels=data.pixels
  }
  // Only one page may be queued. Never trigger a synchronous archive request.
- function send(current){
+ async function send(current){
   if(current!==job)return
   try {
    const {height,entries,size}=current.pages[current.page]
    const pack=new Uint8Array(size),sprites=[]
    let pos=0
+   if(load){
+    await Promise.all(entries.map(([id])=>load(index[id*2],index[id*2+1])))
+    if(current!==job)return
+    current.start=performance.now()
+   }
    for(const [id,x,y] of entries){
     const length=index[id*2+1],src=readCached(index[id*2],length)
     if(!src){stats.cold++;job=null;return}

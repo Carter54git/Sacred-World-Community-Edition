@@ -28,11 +28,10 @@ const ALSO_WITH_RINGS: [u8; 3] = [RUNES, 7, 15];
 const MISSES: u32 = 5;
 /// The potions below which a page of them is topped up (`0x6DB71F`).
 const POTIONS_KEPT: usize = 8;
-/// The weapon skill whose list the Dwarf takes only its guns of (`0x6DA7C2`), the Dwarf's type
-/// and the guns' weapon kinds (`0x428000`).
+/// The weapon skill whose list the Dwarf takes only its guns of (`0x6DA7C2`), and the Dwarf's
+/// type; the guns by their kinds (`0x428000`, [`crate::equipment::GUNS`]).
 const RANGED: u32 = 7;
 const DWARF: u32 = 8;
-const GUNS: [u8; 2] = [13, 14];
 
 /// A page of the merchant's window (`UI_TABPAGE_WEAPONS`, `_ARMORS`, `_VARIOUS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -333,7 +332,7 @@ impl Shelf {
             let item = list[index];
             if skill != RANGED
                 || buyer.hero.creature != DWARF
-                || GUNS.contains(&supply.weapon_kind(item))
+                || crate::equipment::GUNS.contains(&supply.weapon_kind(item))
             {
                 let key = between(keys.0, keys.1, dice);
                 self.add(item, key_of(key), buyer.hero, supply, dice);

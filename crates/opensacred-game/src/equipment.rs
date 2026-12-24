@@ -32,7 +32,6 @@
 use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use bevy::ui_render::prelude::MaterialNode;
-use opensacred_rules::drops::Dropped;
 use opensacred_rules::equipment::{
     Glow, LEFT_HAND, RIGHT_HAND, Refusal, Wearer, frames, glow, refusal, slot_for, takes,
 };
@@ -66,9 +65,10 @@ const WORN: usize = 12;
 #[derive(Component)]
 pub(crate) struct SlotFrame(u8, Rect);
 
-/// The container of the worn items' sockets' icons, over their picture ([`lay_icons`]).
-#[derive(Component)]
-struct WornIcons;
+/// The container of the worn items' sockets' icons, over their picture ([`lay_icons`]); remembers
+/// the icons last laid out so unrelated `Pack` mutations (such as gold pickups) skip rebuilding.
+#[derive(Component, Default)]
+struct WornIcons(Option<Vec<(u32, Vec2)>>);
 
 /// The hero as the use's test of an item weighs it (`0x54ABE0`, #2410): its type, its level, its
 /// attributes with its items' bonuses and its skills' levels with theirs.
@@ -78,6 +78,7 @@ pub(crate) struct Wearing<'w, 's> {
     experience: Res<'w, Experience>,
     arts: Option<Res<'w, crate::arts::HeroArts>>,
     combats: Query<'w, 's, &'static Combat, With<Body>>,
+    changed_combats: Query<'w, 's, (), (With<Body>, Changed<Combat>)>,
 }
 
 impl Wearing<'_, '_> {
@@ -90,6 +91,14 @@ impl Wearing<'_, '_> {
             self.combats.iter().next(),
             self.arts.as_deref(),
         ))
+    }
+
+    /// Whether any input to [`Self::wearer`] changed this frame.
+    pub(crate) fn is_changed(&self) -> bool {
+        self.hero.as_ref().is_some_and(|hero| hero.is_changed())
+            || self.experience.is_changed()
+            || self.arts.as_ref().is_some_and(|arts| arts.is_changed())
+            || !self.changed_combats.is_empty()
     }
 }
 
@@ -276,7 +285,11 @@ fn show(
             .id();
         commands.entity(equipment).add_child(picture);
         let icons = commands
-            .spawn((WornIcons, bar::placed(Vec2::ZERO, size), Pickable::IGNORE))
+            .spawn((
+                WornIcons::default(),
+                bar::placed(Vec2::ZERO, size),
+                Pickable::IGNORE,
+            ))
             .id();
         commands.entity(equipment).add_child(icons);
         commands.spawn((
@@ -377,16 +390,16 @@ fn lay_icons(
     pack: Res<Pack>,
     (tables, images, assets): (Option<Res<Tables>>, Res<UiImages>, Res<AssetServer>),
     frames: Query<&SlotFrame>,
-    icons: Query<(Entity, Ref<WornIcons>)>,
+    mut icons: Query<(Entity, &mut WornIcons)>,
 ) {
     let Some(tables) = tables else {
         return;
     };
-    for (container, made) in &icons {
-        if !(made.is_added() || pack.is_changed()) {
+    for (container, mut state) in &mut icons {
+        if !(state.is_added() || pack.is_changed()) {
             continue;
         }
-        commands.entity(container).despawn_children();
+        let mut next = Vec::new();
         for (slot, worn) in (0_u8..).zip(&pack.worn) {
             let Some((_, dropped)) = worn else {
                 continue;
@@ -394,13 +407,25 @@ fn lay_icons(
             let Some(frame) = frames.iter().find(|frame| frame.0 == slot) else {
                 continue;
             };
-            backpack::spawn_item_icons(
-                &mut commands,
-                (&tables, &images, &assets),
-                (dropped, frame.1),
-                container,
-            );
+            let kinds = tables.own_values(dropped).sockets;
+            next.extend(backpack::item_icons(dropped, kinds, frame.1, |index| {
+                images.size(index)
+            }));
         }
+        if state.0.as_deref() == Some(next.as_slice()) {
+            continue;
+        }
+        commands.entity(container).despawn_children();
+        for &(index, at) in &next {
+            let icon = commands
+                .spawn((
+                    crate::bar::piece(&images, &assets, index, at, Vec2::ZERO),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(container).add_child(icon);
+        }
+        state.0 = Some(next);
     }
 }
 
@@ -583,17 +608,18 @@ pub(crate) enum Dress {
 
 /// The command `wear` (#4110), as the original's driver's (#973): an item of a type as
 /// `item --plain` makes it ([`Tables::plain`]) put on in the slot asked where the class has it
-/// and it takes the item, else in the slot that the right button sends it to from the grid
-/// ([`slot_for`]), the class's and the level's refusals kept and what the slot held put into the
-/// backpack, a hand's slot asked filling the selected weapon set ([`hold`]); or the item of a
-/// slot put into the backpack ([`unhold`] of a hand). Its lines tell what it did, then what the
-/// hero holds and wears by the original's slots ([`dressed`]).
+/// and it takes the item, else in a hand of the selected weapon set ([`hold`]) for a weapon or a
+/// shield (`opensacred_rules::equipment::first_hand`, #5807) or in the slot that the right button
+/// sends it to from the grid ([`slot_for`]), the class's and the level's refusals kept and what
+/// the slot held put into the backpack, a hand's slot asked filling the selected weapon set
+/// ([`hold`]); or the item of a slot put into the backpack ([`unhold`] of a hand). Its lines tell
+/// what it did, then what the hero holds and wears by the original's slots ([`dressed`]).
 pub(crate) fn dress_by_command(
     In(dress): In<Dress>,
     mut pack: ResMut<Pack>,
     (wearing, rules, tables): (Wearing, Res<Rules>, Option<Res<Tables>>),
     mut weapon_sets: Option<ResMut<crate::sets::WeaponSets>>,
-) -> Result<Vec<String>, String> {
+) -> Result<Wear, String> {
     let tables = tables.ok_or("the items' tables are not read yet")?;
     let wearer = wearing.wearer().ok_or("no hero")?;
     let class: Vec<u8> = frames(wearer.creature)
@@ -641,41 +667,122 @@ pub(crate) fn dress_by_command(
                 .plain(item)
                 .ok_or_else(|| format!("item {item} is not in the items' table"))?;
             let asks = tables.asks(&dropped, &rules);
-            let fits = |slot: u8| class.contains(&slot) && takes(slot, asks.category);
-            let slot = match slot {
-                Some(slot) if fits(slot) => slot,
-                Some(slot) => return Err(format!("slot {slot} of the class takes no item {item}")),
-                None => slot_for(asks.category, |slot| {
-                    class.contains(&slot) && worn(&pack, slot).is_none()
-                })
-                .filter(|&slot| fits(slot))
-                .ok_or_else(|| format!("no slot of the class takes item {item}"))?,
-            };
-            if let Some(why) = refusal(&wearer, &asks) {
-                return Err(format!("the hero may not use item {item}: {why:?}"));
-            }
-            if let Some((key, old)) = worn(&pack, slot) {
-                if !pack.unwear(slot, tables.size(old.item)) {
-                    return Err(format!(
-                        "no room in the backpack for {key} type {}",
+            if slot.is_none()
+                && let Some(hand) =
+                    opensacred_rules::equipment::first_hand(asks.category, asks.kind, item)
+            {
+                let sets = weapon_sets.as_deref_mut().ok_or("no weapon sets")?;
+                lines.extend(hold(
+                    sets,
+                    &mut pack,
+                    &tables,
+                    (&wearer, &rules),
+                    item,
+                    hand,
+                )?);
+            } else {
+                let fits = |slot: u8| class.contains(&slot) && takes(slot, asks.category);
+                let slot = match slot {
+                    Some(slot) if fits(slot) => slot,
+                    Some(slot) => {
+                        return Err(format!("slot {slot} of the class takes no item {item}"));
+                    }
+                    None => slot_for(asks.category, |slot| {
+                        class.contains(&slot) && worn(&pack, slot).is_none()
+                    })
+                    .filter(|&slot| fits(slot))
+                    .ok_or_else(|| format!("no slot of the class takes item {item}"))?,
+                };
+                if let Some(why) = refusal(&wearer, &asks) {
+                    return Err(format!("the hero may not use item {item}: {why:?}"));
+                }
+                if let Some((key, old)) = worn(&pack, slot) {
+                    if !pack.unwear(slot, tables.size(old.item)) {
+                        return Err(format!(
+                            "no room in the backpack for {key} type {}",
+                            old.item
+                        ));
+                    }
+                    lines.push(format!(
+                        "took {key} type {} off slot {slot} into the backpack",
                         old.item
                     ));
                 }
-                lines.push(format!(
-                    "took {key} type {} off slot {slot} into the backpack",
-                    old.item
-                ));
-            }
-            if !pack.wear_picked(dropped, slot) {
-                return Err(format!("slot {slot} takes nothing"));
-            }
-            if let Some((key, _)) = worn(&pack, slot) {
-                lines.push(format!("put {key} type {item} into slot {slot}"));
+                if !pack.wear_picked(dropped, slot) {
+                    return Err(format!("slot {slot} takes nothing"));
+                }
+                if let Some((key, _)) = worn(&pack, slot) {
+                    lines.push(format!("put {key} type {item} into slot {slot}"));
+                }
             }
         }
     }
-    lines.extend(dressed(&pack, weapon_sets.as_deref()));
-    Ok(lines)
+    Ok(Wear {
+        did: lines,
+        worn: dressed(&pack, weapon_sets.as_deref()),
+    })
+}
+
+/// What the command `wear` did and what the hero then holds and wears.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Wear {
+    /// A line each of what it did: the items taken off and put on.
+    pub did: Vec<String>,
+    /// What the hero holds and wears by the original's slots ([`dressed`]).
+    pub worn: Vec<Dressed>,
+}
+
+impl Wear {
+    /// Its lines: what it did, then a line each of what the hero holds and wears, or that it
+    /// wears nothing.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = self.did.clone();
+        if self.worn.is_empty() {
+            lines.push("nothing worn".to_owned());
+        }
+        lines.extend(self.worn.iter().map(Dressed::line));
+        lines
+    }
+
+    /// Its JSON, of the values of its lines ([`Self::lines`]).
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "did": self.did,
+            "worn": self.worn.iter().map(Dressed::json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// An item that the hero holds or wears in one of the original's slots, as `wear` lists it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Dressed {
+    /// The original's slot, 0 to 18.
+    pub slot: u8,
+    /// Its key in the pack, none for the selected weapon set's half held.
+    pub key: Option<u32>,
+    /// Its type.
+    pub item: u32,
+}
+
+impl Dressed {
+    /// Its line, as the original's driver's `wear` prints it: `slot N: KEY type T`, or
+    /// `slot N: held type T` for a weapon set's half.
+    pub fn line(&self) -> String {
+        match self.key {
+            Some(key) => format!("slot {}: {key} type {}", self.slot, self.item),
+            None => format!("slot {}: held type {}", self.slot, self.item),
+        }
+    }
+
+    /// Its JSON, of the values of its line ([`Self::line`]).
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "slot": self.slot,
+            "key": self.key,
+            "held": self.key.is_none(),
+            "type": self.item,
+        })
+    }
 }
 
 /// The command `wear`'s item of the type `item` put into the hand `slot` (#5063): the selected
@@ -746,32 +853,24 @@ fn unhold(
     )])
 }
 
-/// What the hero holds and wears by the original's slots 0 to 18 (docs/re/equipment.md), as the
-/// driver's `wear` prints them: `slot N: KEY type T` of each item worn in the window, its key in
-/// the pack, and `slot N: held type T` of the selected weapon set's halves, the left hand's in
-/// 12 and the right's in 13.
-fn dressed(pack: &Pack, weapon_sets: Option<&crate::sets::WeaponSets>) -> Vec<String> {
+/// What the hero holds and wears by the original's slots 0 to 18 (docs/re/equipment.md): each
+/// item worn in the window by its key in the pack, and the selected weapon set's halves held,
+/// the left hand's in 12 and the right's in 13.
+fn dressed(pack: &Pack, weapon_sets: Option<&crate::sets::WeaponSets>) -> Vec<Dressed> {
     let hands = weapon_sets.and_then(|sets| sets.halves.get(sets.selected));
-    let mut lines: Vec<String> = (0_u8..)
+    (0_u8..)
         .zip(&pack.worn)
         .filter_map(|(slot, worn)| {
-            let item = match (slot, worn, hands) {
-                (_, Some((key, dropped)), _) => format!("{key} type {}", dropped.item),
+            let (key, item) = match (slot, worn, hands) {
+                (_, Some((key, dropped)), _) => (Some(*key), dropped.item),
                 (12 | 13, None, Some(hands)) => {
-                    format!(
-                        "held type {}",
-                        hands.get(usize::from(slot - 12))?.as_ref()?.item
-                    )
+                    (None, hands.get(usize::from(slot - 12))?.as_ref()?.item)
                 }
                 _ => return None,
             };
-            Some(format!("slot {slot}: {item}"))
+            Some(Dressed { slot, key, item })
         })
-        .collect();
-    if lines.is_empty() {
-        lines.push("nothing worn".to_owned());
-    }
-    lines
+        .collect()
 }
 
 /// Makes the hero's fight anew at once with the items it wears ([`refit`]), as the next frame
@@ -813,7 +912,12 @@ fn refit(
         ),
         With<Body>,
     >,
-    (bridles, mut seen): (Query<&crate::riding::Bridle>, Local<Vec<(u32, usize)>>),
+    (bridles, mut seen, mut carried, mut scratch): (
+        Query<&crate::riding::Bridle>,
+        Local<Vec<(u32, usize)>>,
+        Local<Vec<u32>>,
+        Local<Vec<(u32, usize)>>,
+    ),
 ) {
     let Some(tables) = tables else {
         return;
@@ -830,41 +934,41 @@ fn refit(
     });
     let bridle = ridden
         .and_then(|horse| bridles.get(horse).ok())
-        .map(|bridle| bridle.0.clone());
+        .map(|bridle| &bridle.0);
     // The items in the hands, the selected weapon set's halves, whose sets count (#1727).
-    let hands: Vec<Dropped> = weapon_sets
-        .as_deref()
-        .and_then(|sets| sets.halves.get(sets.selected))
-        .map(|halves| halves.iter().flatten().cloned().collect())
-        .unwrap_or_default();
+    let hands_iter = || {
+        weapon_sets
+            .as_deref()
+            .and_then(|sets| sets.halves.get(sets.selected))
+            .into_iter()
+            .flat_map(|halves| halves.iter().flatten())
+    };
     // Set 23's statues carried in the pack, each once (`0x57AD5B`, #1808).
-    let mut carried: Vec<u32> = pack
-        .items
-        .iter()
-        .map(|(_, d)| d.item)
-        .chain(pack.quest.iter().map(|d| d.item))
-        .filter(|item| set_bonuses::CARRIED.contains(item))
-        .collect();
+    carried.clear();
+    carried.extend(
+        pack.items
+            .iter()
+            .map(|(_, d)| d.item)
+            .chain(pack.quest.iter().map(|d| d.item))
+            .filter(|item| set_bonuses::CARRIED.contains(item)),
+    );
     carried.sort_unstable();
     carried.dedup();
     // The worn items by their keys and their sockets filled, the hands' items, the statues
     // carried, the ridden horse's bridle and the ride itself, which a change of any makes anew.
-    let worn: Vec<(u32, usize)> = pack
-        .worn
-        .iter()
-        .flatten()
-        .map(|(key, d)| (*key, d.socketed.len()))
-        .chain(
-            hands
-                .iter()
-                .map(|d| (d.item, usize::MAX - d.socketed.len())),
-        )
-        .chain(carried.iter().map(|&item| (item, usize::MAX - 1)))
-        .chain(bridle.iter().map(|d| (d.item, usize::MAX - 2)))
-        .chain(ridden.map(|_| (0, usize::MAX - 3)))
-        .chain(night.then_some((0, usize::MAX - 4)))
-        .collect();
-    if *seen == worn {
+    scratch.clear();
+    scratch.extend(
+        pack.worn
+            .iter()
+            .flatten()
+            .map(|(key, d)| (*key, d.socketed.len()))
+            .chain(hands_iter().map(|d| (d.item, usize::MAX - d.socketed.len())))
+            .chain(carried.iter().map(|&item| (item, usize::MAX - 1)))
+            .chain(bridle.iter().map(|d| (d.item, usize::MAX - 2)))
+            .chain(ridden.map(|_| (0, usize::MAX - 3)))
+            .chain(night.then_some((0, usize::MAX - 4))),
+    );
+    if *seen == *scratch {
         return;
     }
     // What the sets of the pieces worn and held give the hero, the items in their sockets pieces
@@ -872,9 +976,9 @@ fn refit(
     // `0x571710`; #2813).
     let set_of = |item: u32| tables.set_of(item).unwrap_or(0);
     let items = bridle
-        .iter()
+        .into_iter()
         .chain(pack.worn.iter().flatten().map(|(_, d)| d))
-        .chain(hands.iter())
+        .chain(hands_iter())
         .map(|d| {
             let sockets: Vec<(u32, u8)> = d
                 .socketed
@@ -893,9 +997,9 @@ fn refit(
     // The dominance bonus of the items themselves (`0x57A1A7`, #2931): the ridden horse's bridle,
     // the worn ones and those in the hands, each with what its sockets' items add to it.
     let own: Vec<fight::ItemValues> = bridle
-        .iter()
+        .into_iter()
         .chain(pack.worn.iter().flatten().map(|(_, d)| d))
-        .chain(hands.iter())
+        .chain(hands_iter())
         .map(|d| tables.values(d))
         .collect();
     set_stats.dominance = set_bonuses::dominance(&own);
@@ -906,7 +1010,7 @@ fn refit(
         // Each item's level its tooltip's, its own raised to its sockets', by which the speeds
         // fall; its sockets' bonus slots of none (#3080).
         let (values, levels): (Vec<fight::ItemValues>, Vec<u32>) = bridle
-            .iter()
+            .into_iter()
             .chain(pack.worn.iter().flatten().map(|(_, d)| d))
             .flat_map(|d| {
                 std::iter::once((tables.values(d), tables.item_level(d, &rules.0)))
@@ -939,17 +1043,17 @@ fn refit(
         regenerates.value = regeneration_with(base, level, &skills, &list, &rules);
         holding.0 = holds;
         if let Some(hero) = hero.as_mut() {
-            hero.pace = combat.pace_factor();
+            hero.set_pace(combat.pace_factor_for(base.id, &list, &rules));
         }
         info!(
             "equipment: the hero wears {} items: attack {:.2}, defence {:.2}, resistances {:?}",
-            worn.len(),
+            scratch.len(),
             combat.attack,
             combat.defence,
             combat.resistance
         );
     }
-    *seen = worn;
+    seen.clone_from(&scratch);
 }
 
 /// Whether the hero shows the item worn in the slot `slot` of its equipment (#1307): those of
@@ -1048,8 +1152,8 @@ mod tests {
         assert!(!(8..=13).any(shows) && !shows(18));
     }
 
-    fn plain(item: u32) -> Dropped {
-        Dropped {
+    fn plain(item: u32) -> opensacred_rules::drops::Dropped {
+        opensacred_rules::drops::Dropped {
             kind: opensacred_rules::drops::Kind::Other,
             item,
             level: 0,
@@ -1067,7 +1171,14 @@ mod tests {
     #[test]
     fn the_listing_tells_the_worn_items_by_their_keys_and_the_hands_by_the_set() {
         let mut pack = Pack::default();
-        assert_eq!(dressed(&pack, None), ["nothing worn"]);
+        let listed = |pack: &Pack, sets| {
+            Wear {
+                did: Vec::new(),
+                worn: dressed(pack, sets),
+            }
+            .lines()
+        };
+        assert_eq!(listed(&pack, None), ["nothing worn"]);
         assert!(pack.wear_picked(plain(3847), 1));
         let mut sets = crate::sets::WeaponSets {
             selected: 1,
@@ -1076,8 +1187,103 @@ mod tests {
         sets.halves[0][0] = Some(plain(7902));
         sets.halves[1][1] = Some(plain(7900));
         assert_eq!(
-            dressed(&pack, Some(&sets)),
+            listed(&pack, Some(&sets)),
             ["slot 1: 0 type 3847", "slot 13: held type 7900"]
+        );
+        let wear = Wear {
+            did: vec!["put 0 type 3847 into slot 1".into()],
+            worn: dressed(&pack, Some(&sets)),
+        };
+        assert_eq!(
+            wear.json(),
+            serde_json::json!({
+                "did": ["put 0 type 3847 into slot 1"],
+                "worn": [
+                    { "slot": 1, "key": 0, "held": false, "type": 3847 },
+                    { "slot": 13, "key": null, "held": true, "type": 7900 },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn wear_without_a_slot_puts_weapons_and_shields_into_the_selected_weapon_set() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(Pack::default());
+        world.insert_resource(Rules::default());
+        world.insert_resource(Experience::default());
+        world.insert_resource(crate::sets::WeaponSets::default());
+        world.insert_resource(
+            Tables::of_items(&[
+                (1853, 5, 0),  // musket (kind 14)
+                (1855, 5, 0),  // pistol (kind 13)
+                (1204, 13, 0), // shield
+                (7909, 5, 0),  // one-handed weapon (kind 1)
+            ])
+            .with_weapon_kinds(&[(1853, 14), (1855, 13), (7909, 1)]),
+        );
+        let mut hero = crate::hero::Hero::new(
+            String::new(),
+            [String::new(), String::new(), String::new()],
+            Vec3::ZERO,
+        );
+        hero.creature = 8;
+        world.insert_resource(hero);
+        let wear = |world: &mut World, item| {
+            world
+                .run_system_once_with(dress_by_command, Dress::On { item, slot: None })
+                .unwrap()
+        };
+        let musket = wear(&mut world, 1853).expect("wear 1853 without --slot succeeds");
+        assert_eq!(
+            musket.worn,
+            [Dressed {
+                slot: RIGHT_HAND,
+                key: None,
+                item: 1853,
+            }]
+        );
+        let shield = wear(&mut world, 1204).expect("wear 1204 without --slot replaces musket");
+        assert_eq!(
+            shield.worn,
+            [Dressed {
+                slot: LEFT_HAND,
+                key: None,
+                item: 1204,
+            }]
+        );
+        let pistol = wear(&mut world, 1855).expect("wear 1855 without --slot goes into right hand");
+        assert_eq!(
+            pistol.worn,
+            [
+                Dressed {
+                    slot: LEFT_HAND,
+                    key: None,
+                    item: 1204,
+                },
+                Dressed {
+                    slot: RIGHT_HAND,
+                    key: None,
+                    item: 1855,
+                },
+            ]
+        );
+        let sword = wear(&mut world, 7909).expect("wear 7909 without --slot replaces right hand");
+        assert_eq!(
+            sword.worn,
+            [
+                Dressed {
+                    slot: LEFT_HAND,
+                    key: None,
+                    item: 1204,
+                },
+                Dressed {
+                    slot: RIGHT_HAND,
+                    key: None,
+                    item: 7909,
+                },
+            ]
         );
     }
 }

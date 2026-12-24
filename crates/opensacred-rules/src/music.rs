@@ -175,11 +175,9 @@ impl Stream {
         if holds || self.timer <= TURN {
             return None;
         }
-        if crossfading {
+        if crossfading && self.timer - WAITS < TURN {
             self.timer -= WAITS;
-            if self.timer <= TURN {
-                return None;
-            }
+            return None;
         }
         // A switch that the control refuses, tried again at each frame (`0x694616`).
         if self.controlled() {
@@ -434,6 +432,13 @@ impl Fight {
         self.mark = MARKED;
     }
 
+    /// Marks a fight's music as playing (`+0xAF4A = 1`, `0x695E70` called from `0x694FE0` in
+    /// `ATMOSPOT_ARENA_OUTDOOR` near type 689), so that leaving the fight (`Cue::End`) later ends
+    /// it.
+    pub fn start_playing(&mut self) {
+        self.playing = true;
+    }
+
     /// The end of its music that the scripts ask (`0x697710`: a `SetScriptSoundControle` of 1 and a
     /// jingle but the fanfares, outside the indoor arena; docs/re/sound.md, "Scripts and notices",
     /// #2912): whether one played, which no longer plays, the next held off as at its own end.
@@ -447,10 +452,10 @@ impl Fight {
     }
 
     /// Whether a fight's music may cut in now (`0x695E70`): not while one is held off or the
-    /// once-stream plays; the caller refuses it also in the indoor arena and under the scripts'
-    /// control.
-    fn may_cut_in(&self, scene: &Scene) -> bool {
-        self.held <= 0.0 && !scene.once
+    /// once-stream plays (`busy`); the caller refuses it also in the indoor arena and under the
+    /// scripts' control.
+    fn may_cut_in(&self, busy: bool) -> bool {
+        self.held <= 0.0 && !busy
     }
 
     /// An update of `seconds` (`0x69BC16`, `0x68BEA0`): the timers fall, the strikes' mark with
@@ -498,7 +503,7 @@ impl Fight {
             }
         }
         let ambient = scene.phase == Phase::Ambient;
-        let busy = scene.once;
+        let mut busy = scene.once;
         let n = scene.engaged;
         // After a quiet minute, a jingle as foes engage again.
         if n == 0 {
@@ -511,6 +516,7 @@ impl Fight {
                     _ => (Jingle::Hard, 60.0),
                 };
                 jingle(&mut cues, kind);
+                busy = true;
                 match kind {
                     Jingle::Easy => self.danger = timer,
                     Jingle::Normal => self.normal = timer,
@@ -522,7 +528,7 @@ impl Fight {
         self.clock += seconds;
         if !self.playing && self.clock > WEIGHED {
             self.clock = 0.0;
-            self.weigh(scene, refused, dice, &mut cues, profile);
+            self.weigh(scene, refused, dice, &mut cues, profile, busy);
         }
         // Out of the fight: calm again, and the fight's music ends, but at a silent music, where
         // the end returns at once and the music goes on until a level above it (`0x697736`).
@@ -538,7 +544,8 @@ impl Fight {
     }
 
     /// The danger's jingle in the music's phase: the alternation asked for the ambient loop, the
-    /// danger's timer `timer` and the watch.
+    /// danger's jingle (`0x68BEA0`; docs/decisions/sound.md, "Danger jingle plays during music
+    /// phase"), the danger's timer `timer` and the watch.
     fn warn(&mut self, cues: &mut Vec<Cue>, timer: f64, profile: u8) {
         cues.push(Cue::Now);
         cues.push(Cue::Jingle(Jingle::Danger, profile));
@@ -547,8 +554,8 @@ impl Fight {
     }
 
     /// A fight's music of `kind` at once, where it may cut in.
-    fn cut_in(&mut self, cues: &mut Vec<Cue>, kind: u8, scene: &Scene, refused: bool) {
-        if !refused && self.may_cut_in(scene) {
+    fn cut_in(&mut self, cues: &mut Vec<Cue>, kind: u8, busy: bool, refused: bool) {
+        if !refused && self.may_cut_in(busy) {
             cues.push(Cue::Fight(kind));
             self.playing = true;
         }
@@ -562,6 +569,7 @@ impl Fight {
         dice: &mut impl Dice,
         cues: &mut Vec<Cue>,
         profile: u8,
+        mut busy: bool,
     ) {
         let near: Vec<&Foe> = scene
             .foes
@@ -577,7 +585,6 @@ impl Fight {
         };
         let n = scene.engaged;
         let ambient = scene.phase == Phase::Ambient;
-        let busy = scene.once;
         let jingle = |cues: &mut Vec<Cue>, jingle: Jingle| cues.push(Cue::Jingle(jingle, profile));
         // The strongest foes, at least 4 levels above the hero.
         if scene.hero + 4 <= highest && n > 0 {
@@ -585,21 +592,24 @@ impl Fight {
                 if foe.walks > 50 || foe.stands > 50 {
                     if ambient && self.danger <= 0.0 && self.calm && !busy {
                         jingle(cues, Jingle::Danger);
+                        busy = true;
                         self.danger = 45.0;
                     }
                 } else if foe.runs > 50 || foe.strikes > 30 {
                     if ambient && self.calm {
                         if self.hard <= 0.0 && !busy {
                             jingle(cues, Jingle::Hard);
+                            busy = true;
                             self.hard = 45.0;
                         }
                     } else if !ambient && self.calm {
                         if !busy && !scene.siege {
                             self.warn(cues, 5.0, profile);
+                            busy = true;
                         }
                     } else if !busy && foe.distance < CUTS_IN_WITHIN && scene.hero + 5 < highest {
                         self.held = 0.0;
-                        self.cut_in(cues, 2, scene, refused);
+                        self.cut_in(cues, 2, busy, refused);
                     }
                 }
                 if self.playing {
@@ -626,7 +636,7 @@ impl Fight {
             fight.held = 0.0;
             let allowed = WRONG_LEVEL[scene.difficulty.min(5)];
             if measure <= allowed {
-                fight.cut_in(cues, 2, scene, refused);
+                fight.cut_in(cues, 2, busy, refused);
             } else if !refused {
                 cues.push(Cue::WrongLevel);
                 fight.playing = true;
@@ -652,17 +662,17 @@ impl Fight {
             if odd(dice) || n < 4 {
                 normal(self, cues);
             } else {
-                self.cut_in(cues, 0, scene, refused);
+                self.cut_in(cues, 0, busy, refused);
             }
         } else if n <= 5 && measure <= 10.0 {
             if odd(dice) {
-                self.cut_in(cues, 1, scene, refused);
+                self.cut_in(cues, 1, busy, refused);
             } else {
                 normal(self, cues);
             }
         } else if n <= 7 && measure <= 10.0 {
             if !odd(dice) {
-                self.cut_in(cues, 1, scene, refused);
+                self.cut_in(cues, 1, busy, refused);
             } else if ambient {
                 if self.hard <= 0.0 && !busy {
                     jingle(cues, Jingle::Hard);
@@ -670,10 +680,10 @@ impl Fight {
                 }
             } else {
                 self.held = 0.0;
-                self.cut_in(cues, 2, scene, refused);
+                self.cut_in(cues, 2, busy, refused);
             }
         } else if n > 7 {
-            self.cut_in(cues, 2, scene, refused);
+            self.cut_in(cues, 2, busy, refused);
         } else {
             level_test(self, cues);
         }
@@ -1132,11 +1142,16 @@ mod tests {
         let mut fight = Fight::default();
         let cues = second(&mut fight, &scene(&foes, 2, Phase::Ambient), &mut dice);
         assert!(cues.contains(&Cue::WrongLevel));
-        // Gold allows 20: the kind 2 instead.
+        // Gold allows 20: first tick emits the strongest-foe jingle alone, second tick cuts in
+        // kind 2 once the once-stream is free.
         let mut fight = Fight::default();
         let near = [striking(15); 2];
         let mut gold = scene(&near, 2, Phase::Ambient);
         gold.difficulty = 2;
+        assert_eq!(
+            second(&mut fight, &gold, &mut dice),
+            [Cue::Jingle(Jingle::Hard, 1)]
+        );
         let cues = second(&mut fight, &gold, &mut dice);
         assert!(cues.contains(&Cue::Fight(2)), "{cues:?}");
     }
@@ -1279,26 +1294,52 @@ mod tests {
     fn a_switch_waits_for_a_crossfade_and_a_place_without_music() {
         let mut stream = Stream::default();
         stream.begin(0);
-        stream.now();
-        // A crossfade running: 20 s off, the switch where the timer is still past 180 s.
+        // A timer-driven switch past 180 s during a crossfade loses 20 s and waits.
         assert_eq!(
-            stream.frame(0.0, (true, false), (true, true, true), false),
+            stream.frame(181.0, (true, false), (true, true, true), false),
             None
         );
-        assert!((stream.timer() - (NOW - WAITS)).abs() < 1e-9);
+        assert!((stream.timer() - (181.0 - WAITS)).abs() < 1e-9);
         assert_eq!(
             stream.frame(0.0, (true, false), (false, true, true), false),
             None
         );
         assert_eq!(
-            stream.frame(0.5, (true, false), (false, true, true), false),
+            stream.frame(20.0, (true, false), (false, true, true), false),
+            Some(Phase::Ambient)
+        );
+        // A `now()` switch at 200 s goes through within a crossfade, even at dusk/night
+        // (`counts == false`) with no timer increment.
+        let mut stream = Stream::default();
+        stream.begin(0);
+        stream.now();
+        assert_eq!(
+            stream.frame(0.016, (false, false), (true, true, true), false),
+            Some(Phase::Ambient)
+        );
+        // If control or a missing ambient loop refuses a `now()` switch during a crossfade at
+        // dusk/night, the timer stays at 200 s instead of stalling at 180 s.
+        let mut stream = Stream::default();
+        stream.begin(0);
+        stream.control(true);
+        assert_eq!(
+            stream.frame(0.016, (false, false), (true, true, true), false),
+            None
+        );
+        stream.control(false);
+        assert_eq!(
+            stream.frame(0.016, (false, false), (false, true, true), false),
             Some(Phase::Ambient)
         );
         let mut stream = Stream::default();
         stream.begin(0);
         stream.now();
         assert_eq!(
-            stream.frame(0.5, (true, false), (true, true, true), false),
+            stream.frame(0.016, (false, false), (true, true, false), false),
+            None
+        );
+        assert_eq!(
+            stream.frame(0.016, (false, false), (false, true, true), false),
             Some(Phase::Ambient)
         );
         // No music where the hero stands: the loop stays, tried again at each frame.
@@ -1394,5 +1435,107 @@ mod tests {
         assert!(fight.playing());
         calm.silent = false;
         assert_eq!(second(&mut fight, &calm, &mut dice), [Cue::End]);
+    }
+
+    #[test]
+    fn one_tick_emits_at_most_one_jingle_and_no_simultaneous_fight_cut_in() {
+        // 1. Quiet-minute jingle blocks both a second `weigh` jingle and a same-tick `Cue::Fight`.
+        let mut dice = Script::new(vec![0, 0]);
+        let mut fight = Fight::default();
+        fight.update(61.0, &scene(&[], 0, Phase::Ambient), false, &mut dice);
+        let many = [striking(1); 8];
+        let cues = fight.update(1.1, &scene(&many, 8, Phase::Ambient), false, &mut dice);
+        assert_eq!(cues, [Cue::Jingle(Jingle::Hard, 1)]);
+        assert!(!fight.playing());
+
+        // Quiet-minute Easy jingle (`n = 1`) also blocks `n < 3` weigh jingle in the same tick.
+        let mut dice = Script::new(vec![0]);
+        let mut fight = Fight::default();
+        fight.update(61.0, &scene(&[], 0, Phase::Ambient), false, &mut dice);
+        let one = [striking(1)];
+        let cues = fight.update(1.1, &scene(&one, 1, Phase::Ambient), false, &mut dice);
+        assert_eq!(cues, [Cue::Jingle(Jingle::Easy, 1)]);
+
+        // 2. Two tied strongest walking foes in Ambient + calm emit only one Danger jingle
+        // (and block the `n`-branch normal jingle too).
+        let mut dice = Script::new(vec![0, 1]);
+        let mut fight = Fight::default();
+        let walker = Foe {
+            distance: 100,
+            level: 5,
+            walks: 100,
+            ..Foe::default()
+        };
+        let foes = [walker, walker, striking(1), striking(1)];
+        let cues = fight.update(1.1, &scene(&foes, 4, Phase::Ambient), false, &mut dice);
+        assert_eq!(cues, [Cue::Jingle(Jingle::Danger, 1)]);
+
+        // 3. Two tied strongest running foes in Ambient + calm emit only one Hard jingle and no
+        // `Cue::Fight` from the `n > 7` branch.
+        let mut dice = Script::new(vec![0]);
+        let mut fight = Fight::default();
+        let runner = Foe {
+            distance: 100,
+            level: 5,
+            runs: 100,
+            ..Foe::default()
+        };
+        let foes = [
+            runner,
+            runner,
+            striking(1),
+            striking(1),
+            striking(1),
+            striking(1),
+            striking(1),
+            striking(1),
+        ];
+        let cues = fight.update(1.1, &scene(&foes, 8, Phase::Ambient), false, &mut dice);
+        assert_eq!(cues, [Cue::Jingle(Jingle::Hard, 1)]);
+        assert!(!fight.playing());
+
+        // 4. Strongest running foe in Music + calm emits one `warn` (`Cue::Now` + Danger) and
+        // blocks both a second tied strongest `warn` and `n > 7` `Cue::Fight`.
+        let mut dice = Script::new(vec![0]);
+        let mut fight = Fight::default();
+        let cues = fight.update(1.1, &scene(&foes, 8, Phase::Music), false, &mut dice);
+        assert_eq!(cues, [Cue::Now, Cue::Jingle(Jingle::Danger, 1)]);
+        assert!(!fight.playing());
+    }
+
+    #[test]
+    fn six_and_seven_foes_branch_on_parity_and_level_test() {
+        // 6 foes with `measure <= 10.0` in Ambient: even (`!odd`) cuts in kind 1; odd plays Hard.
+        let six = [striking(1); 6];
+        let mut even_dice = Script::new(vec![0, 0]);
+        let mut fight = Fight::default();
+        assert_eq!(
+            second(&mut fight, &scene(&six, 6, Phase::Ambient), &mut even_dice),
+            [Cue::Fight(1)]
+        );
+        let mut odd_dice = Script::new(vec![0, 1]);
+        let mut fight = Fight::default();
+        assert_eq!(
+            second(&mut fight, &scene(&six, 6, Phase::Ambient), &mut odd_dice),
+            [Cue::Jingle(Jingle::Hard, 1)]
+        );
+
+        // 7 foes with `measure > 10.0` fall through `n > 7` to `level_test`, emitting WrongLevel.
+        let seven_high = [striking(20); 7];
+        let mut high = scene(&seven_high, 7, Phase::Music);
+        high.siege = true;
+        let mut dice = Script::new(Vec::new());
+        let mut fight = Fight::default();
+        assert_eq!(second(&mut fight, &high, &mut dice), [Cue::WrongLevel]);
+    }
+
+    #[test]
+    fn start_playing_marks_fight_active_for_later_end() {
+        let mut fight = Fight::default();
+        assert!(!fight.playing());
+        fight.start_playing();
+        assert!(fight.playing());
+        assert!(fight.end());
+        assert!(!fight.playing());
     }
 }

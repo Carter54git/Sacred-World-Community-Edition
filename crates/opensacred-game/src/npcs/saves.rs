@@ -222,12 +222,28 @@ pub(super) fn entered_again(entered: &mut HashMap<usize, Option<Stood>>, index: 
     }
 }
 
+/// A saved follower's dialogue (`Talk`, #5903): absent in saves older than version 141
+/// ([`Self::Placement`], keeping its placement's), else the dialogue it bore or none where the
+/// scripts cleared it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum SavedTalk {
+    /// No dialogue recorded (older saves, or non-followers spawned through [`respawn_following`]):
+    /// keep the placement's.
+    #[default]
+    Placement,
+    /// Explicitly no dialogue (`Talk` cleared).
+    None,
+    /// The dialogue named by the string.
+    Line(String),
+}
+
 /// A follower of the hero as a save keeps it (#1959): what it is made of, where it stands on which
 /// floor with its health, its flags word, side and stand in the others' way as its hiring and its
 /// summoning left them, whether it is of the flag 4, its hands' items with their values, the items
-/// the hero gave it (`mercenaries`), and its effects; whether the scripts keep it to rise again
-/// ([`RisesAgain`]), and where it lies dead to rise, how long it has lain, its health its most
-/// (#2947); and the steps of its queue under the scripts' anim mode (#2890).
+/// the hero gave it and its own that came off (`mercenaries`), its effects, whether the scripts
+/// keep it to rise again ([`RisesAgain`]), where it lies dead to rise, how long it has lain (its
+/// health its most, #2947), the steps of its queue under the scripts' anim mode (#2890), and its
+/// current dialogue ([`SavedTalk`], #5903).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, MapEntities)]
 pub struct Following {
     pub(super) made: Made,
@@ -239,12 +255,17 @@ pub struct Following {
     pub(super) listed: bool,
     pub(super) hands: Vec<(u32, Hand, Option<fight::ItemValues>)>,
     pub(super) given: Option<crate::mercenaries::Given>,
+    /// Its own items of its hands that came off it (`mercenaries::Own`, #5557).
+    pub(super) own: Option<crate::mercenaries::Own>,
     /// Its effects, their sources by their names (#3755).
     #[entities]
     pub(super) effects: Option<crate::effects::Effects>,
     pub(super) rises: bool,
     pub(super) lain: Option<f32>,
     pub(super) queue: SavedQueue,
+    /// Its current dialogue, as the scripts or `DelDlg` left it (#5903).
+    #[serde(default)]
+    pub(super) talk: SavedTalk,
 }
 
 impl Following {
@@ -273,18 +294,22 @@ pub(super) enum Made {
 }
 
 /// What a save keeps of a follower beside its place, mind and stand ([`Following`]): its
-/// placement, its rank, its arms, the items the hero gave it, its effects, whether it rises
-/// again, and how long it has lain dead to rise.
+/// placement, its rank, its arms, the items the hero gave it and its own that came off, its
+/// effects, whether it rises again, how long it has lain dead to rise, and its current dialogue.
 pub(super) type FollowerParts<'a> = (
     (Option<&'a Placed>, Option<&'a Named>),
     Option<&'a fight::Ranked>,
     &'a Arms,
     (
-        Option<&'a crate::mercenaries::Given>,
+        (
+            Option<&'a crate::mercenaries::Given>,
+            Option<&'a crate::mercenaries::Own>,
+        ),
         Option<&'a crate::effects::Effects>,
     ),
     bool,
     Option<f32>,
+    Option<&'a Talk>,
 );
 
 /// A follower as a save keeps it: of the flag 4 where `escorted`, with an entry in the column
@@ -294,7 +319,7 @@ pub(super) fn followed(
     (escorted, listed): (bool, bool),
     stood: Stood,
     (mind, stands): (&ai::Mind, ways::InTheWay),
-    (placed, ranked, arms, (given, effects), rises, lain): FollowerParts<'_>,
+    (placed, ranked, arms, ((given, own), effects), rises, lain, talk): FollowerParts<'_>,
 ) -> Following {
     Following {
         made: made_of(placed, mind, ranked),
@@ -310,10 +335,15 @@ pub(super) fn followed(
             .map(|(held, values)| (held.item, held.hand, *values))
             .collect(),
         given: given.cloned(),
+        own: own.cloned(),
         effects: effects.cloned(),
         rises,
         lain,
         queue: SavedQueue::default(),
+        talk: match talk {
+            Some(Talk(line)) => SavedTalk::Line(line.clone()),
+            None => SavedTalk::None,
+        },
     }
 }
 
@@ -334,10 +364,13 @@ pub fn following(world: &mut bevy::prelude::World) -> Vec<Following> {
         (&Transform, &crowd::InTheWay, Option<&fight::Health>),
         (&ai::Mind, &Arms, Option<&fight::Ranked>),
         (
-            Option<&crate::mercenaries::Given>,
+            (
+                Option<&crate::mercenaries::Given>,
+                Option<&crate::mercenaries::Own>,
+            ),
             Option<&crate::effects::Effects>,
         ),
-        (Has<RisesAgain>, Option<&ScriptQueue>),
+        (Has<RisesAgain>, Option<&ScriptQueue>, Option<&Talk>),
     ), Without<Dies>>();
     let mut lying = world.query_filtered::<(
         (
@@ -348,9 +381,13 @@ pub fn following(world: &mut bevy::prelude::World) -> Vec<Following> {
         (&Transform, &Stashed, Option<&fight::Health>),
         (&Arms, Option<&fight::Ranked>),
         (
-            Option<&crate::mercenaries::Given>,
+            (
+                Option<&crate::mercenaries::Given>,
+                Option<&crate::mercenaries::Own>,
+            ),
             Option<&crate::effects::Effects>,
         ),
+        Option<&Talk>,
     ), (With<Dies>, With<RisesAgain>)>();
     let world = &*world;
     let heights = world.get_resource::<Heights>();
@@ -376,10 +413,10 @@ pub fn following(world: &mut bevy::prelude::World) -> Vec<Following> {
                 (transform, way, health),
                 (mind, arms, ranked),
                 extra,
-                (rises, queue),
+                (rises, queue, talk),
             )| {
                 let stood = stood_of((transform, way.level), health, (false, false), heights)?;
-                let kept = (placed, ranked, arms, extra, rises, None);
+                let kept = (placed, ranked, arms, extra, rises, None, talk);
                 let mut following = followed(
                     (follower.escorted(), follower.listed()),
                     stood,
@@ -397,14 +434,20 @@ pub fn following(world: &mut bevy::prelude::World) -> Vec<Following> {
         .iter(world)
         .filter(|((_, follower, _), ..)| follower.master == hero)
         .filter_map(
-            |((entity, follower, placed), (transform, stashed, health), (arms, ranked), extra)| {
+            |(
+                (entity, follower, placed),
+                (transform, stashed, health),
+                (arms, ranked),
+                extra,
+                talk,
+            )| {
                 let most = health.map(|health| fight::Health {
                     current: health.most,
                     ..*health
                 });
                 let level = stashed.way.level;
                 let stood = stood_of((transform, level), most.as_ref(), (false, false), heights)?;
-                let kept = (placed, ranked, arms, extra, true, Some(stashed.lain));
+                let kept = (placed, ranked, arms, extra, true, Some(stashed.lain), talk);
                 let mind = (&stashed.mind, stashed.way.stands);
                 Some((
                     entry(entity),
@@ -487,6 +530,7 @@ pub fn bodies(world: &mut bevy::prelude::World) -> Vec<SavedBody> {
             level,
             hostile: mind.hostile(),
             flags: mind.flags,
+            spell: mind.spell,
         });
         saved.push(SavedBody {
             made: made_of((placed, named), mind, ranked),
@@ -520,10 +564,12 @@ pub fn lay_again(world: &mut bevy::prelude::World, bodies: Vec<SavedBody>) {
             listed: false,
             hands: Vec::new(),
             given: None,
+            own: None,
             effects: None,
             rises: false,
             lain: None,
             queue: SavedQueue::default(),
+            talk: SavedTalk::Placement,
         };
         let entity = match world.run_system_cached_with(respawn_following, following) {
             Ok(Ok(entity)) => entity,
@@ -603,10 +649,12 @@ pub fn animals_again(world: &mut bevy::prelude::World, animals: Vec<SavedAnimal>
             listed: false,
             hands: Vec::new(),
             given: None,
+            own: None,
             effects: None,
             rises: false,
             lain: None,
             queue: SavedQueue::default(),
+            talk: SavedTalk::Placement,
         };
         match world.run_system_cached_with(respawn_following, following) {
             Ok(Ok(_)) => {}
@@ -682,10 +730,12 @@ pub fn mount_of(world: &mut bevy::prelude::World) -> Option<Following> {
                 .collect()
         }),
         given: None,
+        own: None,
         effects: effects.cloned(),
         rises: false,
         lain: None,
         queue: SavedQueue::default(),
+        talk: SavedTalk::Placement,
     })
 }
 
@@ -751,7 +801,8 @@ pub(super) fn rearms_for(
 
 /// Spawns a saved follower where it stood ([`follow_again`]), as a sector puts a creature back
 /// ([`respawn`]): of its kept placement, its fill's or its type's, with its hands' items, the
-/// items given and its effects, going with the game alone as a hired one does.
+/// items given, its own that came off and its effects, going with the game alone as a hired one
+/// does.
 pub(super) fn respawn_following(
     In(following): In<Following>,
     mut commands: Commands,
@@ -767,7 +818,9 @@ pub(super) fn respawn_following(
         stood,
         hands,
         given,
+        own,
         effects,
+        talk,
         ..
     } = following;
     let mut roams = None;
@@ -801,6 +854,8 @@ pub(super) fn respawn_following(
                 hostile: Some(false),
                 immortal: false,
                 roams: true,
+                heading: None,
+                items: Vec::new(),
             };
             (npcs.requested(&request, &data.0.assets)?, None)
         }
@@ -810,7 +865,7 @@ pub(super) fn respawn_following(
         &placement,
         stood,
         (&heights, &states, &assets),
-        (&npcs.fight, &npcs.items),
+        (&npcs.fight, &npcs.items, &npcs.horses),
     );
     let mut creature = commands.entity(entity);
     creature.insert(bevy::prelude::DespawnOnExit(crate::game::AppState::InGame));
@@ -819,6 +874,9 @@ pub(super) fn respawn_following(
     }
     if let Some(given) = given {
         creature.insert(given);
+    }
+    if let Some(own) = own {
+        creature.insert(own);
     }
     if let Some(effects) = effects {
         creature.insert(effects);
@@ -829,6 +887,21 @@ pub(super) fn respawn_following(
     }
     if let Some(serial) = roams {
         creature.insert(Named(Id::Born(serial)));
+    }
+    match talk {
+        SavedTalk::Placement => {}
+        SavedTalk::None => {
+            creature.remove::<Talk>();
+            creature.entry::<ai::Mind>().and_modify(|mut mind| {
+                mind.dialogue = false;
+            });
+        }
+        SavedTalk::Line(line) => {
+            creature.insert(Talk(line));
+            creature.entry::<ai::Mind>().and_modify(|mut mind| {
+                mind.dialogue = true;
+            });
+        }
     }
     Ok(entity)
 }
@@ -857,7 +930,7 @@ pub fn place_again(
         &heights,
         &states,
         &assets,
-        (0, &npcs.fight, &npcs.items),
+        (0, &npcs.fight, &npcs.items, &npcs.horses),
     );
     let mut made = commands.entity(entity);
     made.insert(Named(Id::Placed(index)));

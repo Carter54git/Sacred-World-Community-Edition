@@ -562,9 +562,9 @@ fn warded(look: usize) -> bool {
 
 /// Makes the launches of each shot of bolts, the Seraphim's or a creature's under her effects
 /// (#2899): its bolts along the line on the ground to `toward` (with none, its shooter's facing),
-/// of the damages of the bolt's record by the whole value of its shooter's effect and its
-/// multipliers, a creature's through its spells' factor at that level (`0x5ABD80`'s `0x56A800`),
-/// at once: the one bolt a shot names ([`Fire::only`]), or all of them.
+/// of the damages of the bolt's record by [`Bolt::level`] and its multipliers, a creature's
+/// through its spells' factor at that level (`0x5ABD80`'s `0x56A800`), at once: the one bolt a
+/// shot names ([`Fire::only`]), or all of them.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its queries with their filters"
@@ -576,24 +576,45 @@ fn fire(
         Option<Res<crate::arts::HeroArts>>,
         Option<Res<crate::fight::Rules>>,
     ),
-    shooters: Query<(&Transform, Option<&Combat>, Option<&Effects>, Has<Body>)>,
+    shooters: Query<(
+        &Transform,
+        Option<&Combat>,
+        Option<&Effects>,
+        Option<&Health>,
+        Has<Body>,
+    )>,
 ) {
     let Some(arts) = arts else {
         shots.clear();
         return;
     };
     for shot in shots.read() {
-        let Ok((at, combat, effects, hero)) = shooters.get(shot.shooter) else {
+        let Ok((at, combat, effects, health, hero)) = shooters.get(shot.shooter) else {
             continue;
         };
-        let level = effects
+        let effect_whole = effects
             .and_then(|effects| {
                 effects
                     .list()
                     .into_iter()
                     .find(|effect| effect.id == shot.bolt.effect())
             })
-            .map_or(1, |effect| effect.whole);
+            .map(|effect| effect.whole);
+        let art_level = if hero {
+            arts.arts.level_in_play(
+                shot.bolt.art(),
+                opensacred_rules::arts::Creature {
+                    kind: arts.kind,
+                    level: health.map_or(1, |health| health.level),
+                    player: true,
+                },
+            )
+        } else {
+            Some(opensacred_rules::fight::creature_spell_base(
+                health.map_or(1, |health| health.level),
+            ))
+        };
+        let level = shot.bolt.level(effect_whole, art_level);
         let Some(spell) = arts
             .tables
             .spells
@@ -933,6 +954,7 @@ fn fly(
                         word: fight::Word::None,
                         ward: true,
                         object: true,
+                        weapon: None,
                     });
                 }
             }
@@ -987,11 +1009,6 @@ fn fly(
             // frame's (`fight::resolve` before `Step::Npcs`), the hold in place. Its sender is the
             // bolt's caster (`+0x54`, `0x5AD27A`), so that the struck slide away from the caster's
             // place, dying or not, along the bolts' way (`0x594D12`; #3305).
-            let kicker = shooters
-                .get(bolt.shooter)
-                .map(|at| at.translation)
-                .or_else(|_| minds.get(bolt.shooter).map(|(_, at)| at.translation))
-                .unwrap_or(transform.translation);
             if let Some((left, below)) = course.knocks {
                 for &target in &struck {
                     if heroes.contains(target) {
@@ -1024,7 +1041,7 @@ fn fly(
                             debug!("bolts: the hero's set refuses {entity}'s knock-back");
                         } else {
                             debug!("bolts: {entity} knocks the hero back {left:.0}");
-                            crate::knock_down::hold(&mut commands, target, kicker, left);
+                            crate::knock_down::hold(&mut commands, target, bolt.shooter, left);
                         }
                         continue;
                     }
@@ -1071,6 +1088,7 @@ fn fly(
                     word: fight::Word::None,
                     ward: warded(course.look),
                     object: true,
+                    weapon: None,
                 });
             }
             match course.strikes {
@@ -1778,5 +1796,111 @@ mod tests {
             .collect();
         strikes.sort_by_key(|strikes| *strikes == Strikes::Passing);
         assert_eq!(strikes, [Strikes::First, Strikes::Passing]);
+    }
+
+    #[test]
+    fn seraphim_bolts_take_art_level_for_801_and_effect_or_art_level_for_875() {
+        // docs/re/arts.md, "The Seraphim's bolts" (#5374): 801 takes the Seraphim's level in play
+        // of 1019 whatever her effect 17's whole value (and a creature's `level / 5 + 1`); 875
+        // takes effect 16's whole value when >= 2, else her level in play of 1018.
+        let mut railgun = opensacred_data::tables::Spell {
+            id: 51,
+            name: 0,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            launch: 0,
+            regeneration: [0; 2],
+            effects: [[0; 2]; 13],
+            values: [[0; 2]; 3],
+            caps: [0; 3],
+            element: 0,
+            classes: 0,
+            flags: 0,
+        };
+        railgun.effects[0] = [5, 3];
+        railgun.effects[2] = [6, 4];
+        let mut bfg = opensacred_data::tables::Spell {
+            id: 8,
+            ..railgun.clone()
+        };
+        bfg.effects[0] = [30, 20];
+        bfg.effects[2] = [0, 0];
+        let tables = std::sync::Arc::new(opensacred_data::tables::Arts {
+            spells: vec![railgun, bfg],
+            weapon_arts: Vec::new(),
+        });
+        let entry = |id: u16, level: u8| opensacred_data::heroes::HeroArt {
+            table: 2,
+            id,
+            level,
+            bonus: 0,
+            flags: 0,
+            time: 10.0,
+            factor: 1.0,
+            remaining: 0.0,
+        };
+        let mut hero_arts = crate::arts::HeroArts::new_game(
+            std::path::Path::new("no assets"),
+            1,
+            &[entry(1018, 3), entry(1019, 4)],
+            Vec::new(),
+            None,
+        );
+        hero_arts.tables = tables;
+        let run = |bolt: Bolt, whole: i32, hero: bool, creature_level: u32| -> [f32; 4] {
+            let mut app = App::new();
+            app.insert_resource(hero_arts.clone())
+                .add_message::<Fire>()
+                .add_message::<Launch>()
+                .add_systems(Update, fire);
+            let mut effects = Effects::default();
+            effects.add(
+                opensacred_rules::fight::Effect {
+                    id: bolt.effect(),
+                    whole,
+                    value: 0.0,
+                    art: u32::from(bolt.art()),
+                    level: 0,
+                },
+                30.0,
+            );
+            let health = Health {
+                current: 100,
+                most: 100,
+                level: creature_level,
+            };
+            let shooter = if hero {
+                app.world_mut()
+                    .spawn((Transform::default(), Body::standing(), effects, health))
+                    .id()
+            } else {
+                app.world_mut()
+                    .spawn((Transform::default(), effects, health))
+                    .id()
+            };
+            app.world_mut().write_message(Fire {
+                shooter,
+                toward: Vec3::X * 100.0,
+                bolt,
+                only: Some(0),
+            });
+            app.update();
+            app.world()
+                .resource::<Messages<Launch>>()
+                .iter_current_update_messages()
+                .next()
+                .expect("launch written")
+                .damages
+        };
+        // 801 by hero with 1019 at level 4 takes level 4 (5+12=17, 6+16=22), ignoring whole 9.
+        assert_eq!(run(Bolt::Railgun, 9, true, 1), [17.0, 0.0, 22.0, 0.0]);
+        // 801 by creature at level 15 takes 15/5 + 1 = 4 (5+12=17, 6+16=22).
+        assert_eq!(run(Bolt::Railgun, 9, false, 15), [17.0, 0.0, 22.0, 0.0]);
+        // 875 with effect 16 whole 1 (< 2) and 1018 at level 3 takes level 3 (30+60=90).
+        assert_eq!(run(Bolt::Bfg, 1, true, 1), [90.0, 0.0, 0.0, 0.0]);
+        // 875 with effect 16 whole 5 (>= 2) takes level 5 (30+100=130).
+        assert_eq!(run(Bolt::Bfg, 5, true, 1), [130.0, 0.0, 0.0, 0.0]);
     }
 }

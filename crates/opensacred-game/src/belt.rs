@@ -122,7 +122,8 @@ const LETTERS: [(Action, u8, bool); 5] = [
 /// the right button on a potion of the grid: the hero drinks the potion (`0x612FA0`, `0x54AA80`).
 /// The right button on a slot of the kinds 1, 2 or 4, or B for the kind 1: its potion, chosen as
 /// for the hero, goes to the hero's follower of the lowest most health among those below 99 % of
-/// their health, who drinks it (#1313). What the drink does goes by the potion's kind (#1353).
+/// their health, who drinks it. What the drink does goes by the potion's kind; the belt is always
+/// shown (docs/decisions/interface.md, "Potions' belt always shown").
 #[expect(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -149,7 +150,10 @@ fn drink(
         (Without<Body>, Without<crate::riding::Horse>),
     >,
     mut horses: Query<&mut Health, (With<crate::riding::Horse>, Without<Body>)>,
-    mut sounds: MessageWriter<sfx::Play>,
+    (mut sounds, mut spent): (
+        MessageWriter<sfx::Play>,
+        MessageWriter<crate::pickup::Spent>,
+    ),
     mut dice: Local<Option<Rng>>,
 ) {
     // A character's press or its repeat, the first of the frame's (`0x618090`).
@@ -239,11 +243,12 @@ fn drink(
         (combos.as_deref_mut(), &mut sounds, dice),
     ) {
         pack.use_up(key);
+        spent.write(crate::pickup::Spent(item));
         play(&mut sounds, USED_UP);
     }
 }
 
-/// Plays the sound `id` at the listener.
+/// Plays the sound `id` in the middle (`at: None`).
 fn play(sounds: &mut MessageWriter<sfx::Play>, id: u32) {
     sounds.write(sfx::Play {
         sound: sfx::Of::Id(id),
@@ -367,7 +372,8 @@ pub struct BeltPlugin;
 
 impl Plugin for BeltPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(OnEnter(AppState::InGame), begin)
+        app.add_message::<crate::pickup::Spent>()
+            .add_systems(OnEnter(AppState::InGame), begin)
             .add_systems(
                 Update,
                 (light, drink.in_set(Unpaused)).run_if(in_state(AppState::InGame)),

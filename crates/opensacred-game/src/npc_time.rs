@@ -1,11 +1,12 @@
 //! An NPC's clips at its time's factor (#4114; docs/re/arts.md, "The spells' lock and their
-//! objects' tables"): the value of its last effect 15 (`opensacred_rules::fight::time_factor`,
-//! `0x537160`) scales the speed of every clip it plays, as its pace scales its gait
-//! (`npcs::refit`), so that the effect 15 of 0 of the stone, the cage and the blood bite freezes
-//! it in what it does, its strike's blow held back with its clip, and it goes on where it was as
-//! the effect ends; its AI keeps its state, its action and its target. A creature off the timer
-//! (`sectors::OffTimer`) plays its clips at a speed of 0, as its update stands. A dying
-//! creature's clips keep their speeds, as `0x537160` leaves a dead creature's.
+//! objects' tables"; docs/decisions/arts.md, "Effect 15's end restores the time factor"): the
+//! value of its last effect 15 (`opensacred_rules::fight::time_factor`, `0x537160`) scales the
+//! speed of every clip it plays, as its pace scales its gait (`npcs::refit`), so that the effect
+//! 15 of 0 of the stone, the cage and the blood bite freezes it in what it does, its strike's blow
+//! held back with its clip, and it goes on where it was as the effect ends; its AI keeps its
+//! state, its action and its target. A creature off the timer (`sectors::OffTimer`) plays its
+//! clips at a speed of 0, as its update stands. A dying creature's clips keep their speeds, as
+//! `0x537160` leaves a dead creature's.
 
 use bevy::animation::graph::AnimationNodeIndex;
 use bevy::prelude::*;
@@ -37,6 +38,9 @@ fn slow(
 ) {
     slowed.0.clear();
     for (npc, effects, off) in &npcs {
+        // Derived from active effect 15 entries so ending a hold inside a ring of frost restores
+        // 1.0 instead of leaving `+0x2C9` stuck (docs/decisions/arts.md, "Effect 15's end restores
+        // the time factor").
         let factor = match effects {
             _ if off => 0.0,
             Some(effects) if effects.holds(opensacred_rules::fight::TIME) => {

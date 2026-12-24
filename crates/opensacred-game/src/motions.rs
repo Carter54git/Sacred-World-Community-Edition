@@ -3,18 +3,21 @@
 //! §4.5), and the client plays for an action the slot that a table gives by the class of what
 //! the creature holds, or the nearest slot the model has (`0x5467A0`); the motions' own
 //! factors of their clips' speed ([`Factors`]); and the moments at which the bows' and the
-//! crossbows' shots' clips let their arrows go ([`Releases`]).
+//! crossbows' shots' clips let their arrows go ([`Releases`]); a model's clips listed with their
+//! slots and lengths ([`clips`]).
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use bevy::animation::graph::AnimationNodeType;
 use bevy::gltf::Gltf;
 use bevy::prelude::{
-    AnimationClip, App, AssetEvent, AssetId, Assets, First, MessageReader, Plugin, Res, ResMut,
-    Resource,
+    AnimationClip, AnimationGraph, AnimationNodeIndex, App, AssetEvent, AssetId, Assets, First,
+    Handle, MessageReader, Plugin, Res, ResMut, Resource,
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::files;
@@ -31,8 +34,9 @@ pub struct Factors {
 }
 
 impl Factors {
-    /// The factors of the motions of `motions` that apply.
-    fn of_motions(motions: &[opensacred_data::tables::Motion]) -> HashMap<String, f32> {
+    /// The factors of the motions of `motions` that apply, by the motion's name, upper-cased
+    /// without its `.GRN`.
+    pub fn of_motions(motions: &[opensacred_data::tables::Motion]) -> HashMap<String, f32> {
         motions
             .iter()
             .filter_map(|motion| {
@@ -47,6 +51,29 @@ impl Factors {
     /// The factor of the clip `clip`'s speed, its motion's own where it applies, else 1.
     pub fn of(&self, clip: impl Into<AssetId<AnimationClip>>) -> f32 {
         self.by_clip.get(&clip.into()).copied().unwrap_or(1.0)
+    }
+
+    /// The factor of `node`'s clip in `graph` (`0x413610`, `[0.8, 5)`), else `1.0`.
+    pub fn of_node(
+        &self,
+        graphs: Option<&Assets<AnimationGraph>>,
+        graph: &Handle<AnimationGraph>,
+        node: AnimationNodeIndex,
+    ) -> f32 {
+        let Some(graph) = graphs.and_then(|graphs| graphs.get(graph)) else {
+            return 1.0;
+        };
+        let Some(AnimationNodeType::Clip(clip)) = graph.get(node).map(|node| &node.node_type)
+        else {
+            return 1.0;
+        };
+        self.of(clip)
+    }
+
+    /// Registers a motion factor for `clip`, for tests of clip speed setters.
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, clip: AssetId<AnimationClip>, factor: f32) {
+        self.by_clip.insert(clip, factor);
     }
 }
 
@@ -268,17 +295,7 @@ impl Slots {
 
     /// The slots of the clips of the `.glb` at `path`, from its JSON chunk.
     pub fn read(path: &Path) -> Result<Self> {
-        let what = || format!("reading {}", path.display());
-        let mut file = files::open(path).with_context(what)?;
-        let mut header = [0; 20];
-        file.read_exact(&mut header).with_context(what)?;
-        if &header[..4] != b"glTF" || &header[16..] != b"JSON" {
-            bail!("{}: not a binary glTF with a JSON chunk", path.display());
-        }
-        let length = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-        let mut json = vec![0; usize::try_from(length)?];
-        file.read_exact(&mut json).with_context(what)?;
-        Self::parse(&json).with_context(what)
+        Self::parse(&json_chunk(path)?).with_context(|| format!("reading {}", path.display()))
     }
 
     /// The slots of the clips of a glTF's JSON: each animation's name by the slots in its
@@ -440,9 +457,116 @@ impl Slots {
     }
 }
 
+/// The JSON chunk of the binary glTF at `path`.
+fn json_chunk(path: &Path) -> Result<Vec<u8>> {
+    let what = || format!("reading {}", path.display());
+    let mut file = files::open(path).with_context(what)?;
+    let mut header = [0; 20];
+    file.read_exact(&mut header).with_context(what)?;
+    if &header[..4] != b"glTF" || &header[16..] != b"JSON" {
+        bail!("{}: not a binary glTF with a JSON chunk", path.display());
+    }
+    let length = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let mut json = vec![0; usize::try_from(length)?];
+    file.read_exact(&mut json).with_context(what)?;
+    Ok(json)
+}
+
+/// A clip of a model's file ([`clips`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    /// Its name, its motion's upper-cased without its `.GRN`.
+    pub name: String,
+    /// The slots of the model's `ModelDesc` that name it (`extras.slots`), in the file's order.
+    pub slots: Vec<u16>,
+    /// Its length in seconds: the latest time of its channels' inputs.
+    pub length: f32,
+}
+
+/// The clips of the `.glb` at `path`, in the file's order, from its JSON chunk.
+pub fn clips(path: &Path) -> Result<Vec<Clip>> {
+    clips_of(&json_chunk(path)?).with_context(|| format!("reading {}", path.display()))
+}
+
+/// The clips of a glTF's JSON: each animation's name, the slots of its `extras.slots`, and the
+/// greatest of the `max` of its channels' samplers' inputs, which glTF requires of an input.
+fn clips_of(json: &[u8]) -> Result<Vec<Clip>> {
+    let root: Value = serde_json::from_slice(json).context("parsing the glTF JSON")?;
+    let index = |value: &Value| {
+        value
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .context("an index that is no number")
+    };
+    let mut clips = Vec::new();
+    for animation in root["animations"].as_array().into_iter().flatten() {
+        let Some(name) = animation["name"].as_str() else {
+            continue;
+        };
+        let slots = animation["extras"]["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|slot| slot.as_u64().and_then(|s| u16::try_from(s).ok()))
+            .collect();
+        let mut length = 0.0_f32;
+        for channel in animation["channels"].as_array().into_iter().flatten() {
+            let sampler = &animation["samplers"][index(&channel["sampler"])?];
+            let input = &root["accessors"][index(&sampler["input"])?];
+            let end = f32::deserialize(&input["max"][0])
+                .with_context(|| format!("the clip {name}: an input without its max"))?;
+            length = length.max(end);
+        }
+        clips.push(Clip {
+            name: name.to_owned(),
+            slots,
+            length,
+        });
+    }
+    Ok(clips)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_models_clips_are_listed_with_their_slots_and_their_inputs_latest_time() {
+        let clips = clips_of(
+            br#"{
+                "accessors": [{"max": [1.25]}, {"max": [0.5]}, {"max": [2.0]}, {}],
+                "animations": [
+                    {"name": "W_IDLE", "extras": {"slots": [1, 14]},
+                     "samplers": [{"input": 0}, {"input": 1}],
+                     "channels": [{"sampler": 1}, {"sampler": 0}]},
+                    {"name": "W_RUN", "samplers": [{"input": 2}], "channels": [{"sampler": 0}]},
+                    {"samplers": [], "channels": []}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            clips,
+            [
+                Clip {
+                    name: "W_IDLE".to_owned(),
+                    slots: vec![1, 14],
+                    length: 1.25,
+                },
+                Clip {
+                    name: "W_RUN".to_owned(),
+                    slots: Vec::new(),
+                    length: 2.0,
+                },
+            ]
+        );
+        let lacking = clips_of(
+            br#"{"accessors": [{}], "animations": [
+                {"name": "W_IDLE", "samplers": [{"input": 0}], "channels": [{"sampler": 0}]}
+            ]}"#,
+        );
+        assert!(format!("{:#}", lacking.unwrap_err()).contains("W_IDLE"));
+    }
 
     #[test]
     fn the_gladiator_and_the_vampiress_by_day_stand_by_their_own_cases() {

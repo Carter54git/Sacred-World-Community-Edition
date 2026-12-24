@@ -14,7 +14,11 @@ pub(super) fn sweep(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let Around {
         commands,
         creatures,
+        dying,
         hits,
+        blows,
+        corpses,
+        ways,
         sparks,
         ..
     } = around;
@@ -47,18 +51,46 @@ pub(super) fn sweep(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         return;
     }
     let record = arts.tables.weapon_arts.iter().find(|a| a.id == making.art);
+    // Its target, any object living or dead, takes the strike; those about it on its layer alone
+    // (`0x517BB5`, `0x600730`; docs/re/arts.md, "The Dwarf's").
     let target = creatures
         .get(playing.target)
         .ok()
-        .filter(|(.., health)| health.current > 0);
-    if let (Some(record), Some((_, at, ..))) = (record, target) {
+        .map(|(_, at, ..)| {
+            (
+                at.translation(),
+                ways.get(playing.target).ok().and_then(|way| way.level),
+            )
+        })
+        .or_else(|| {
+            let (_, at, _, stashed) = dying.get(playing.target).ok()?;
+            let level = ways
+                .get(playing.target)
+                .ok()
+                .map(|way| way.level)
+                .or_else(|| stashed.map(|stashed| stashed.way.level))
+                .or_else(|| {
+                    corpses
+                        .get(playing.target)
+                        .ok()
+                        .map(|(_, corpse)| corpse.level)
+                })
+                .flatten();
+            Some((at.translation(), level))
+        });
+    if let (Some(record), Some((centre, target_level))) = (record, target) {
+        if creatures.contains(playing.target) {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
+        }
         hits.write(hit(playing.target, playing));
         sparks.write(Spark {
             art: making.art,
             by: hero,
             on: playing.target,
         });
-        let centre = at.translation();
         let part = arts::sweep_factor(record, playing.level);
         let about: Vec<Entity> = creatures
             .iter()
@@ -66,6 +98,7 @@ pub(super) fn sweep(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 entity != playing.target
                     && mind.hostile()
                     && health.current > 0
+                    && ways.get(entity).ok().and_then(|way| way.level) == target_level
                     && arts::sweep_reaches(record, (at.translation() - centre).xz().into())
             })
             .map(|(entity, ..)| entity)
@@ -76,6 +109,10 @@ pub(super) fn sweep(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             about.len()
         );
         for entity in about {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
             hits.write(fight::Hit {
                 share: part,
                 ..hit(entity, playing)
@@ -115,6 +152,7 @@ pub(super) fn smite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         commands,
         creatures,
         hits,
+        blows,
         nearest,
         sparks,
         ..
@@ -180,6 +218,10 @@ pub(super) fn smite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         }
         info!("making: {} strikes {} creatures", making.art, struck.len());
         for entity in struck {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
             hits.write(hit(entity, playing));
             sparks.write(Spark {
                 art: making.art,
@@ -207,6 +249,7 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         speed,
         creatures,
         hits,
+        blows,
         fires,
         sparks,
         places,
@@ -247,22 +290,41 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         }
         return;
     };
-    if !due(point, done) {
+    if !ready {
         if finished {
             end(commands);
         }
         return;
     }
-    // The Dwarf's with a gun fires at each point at its one target, alive or not, at
-    // any distance (`0x514B62` to `0x514CA8`, `0x514E8F`).
-    if making.art == arts::DWARF_ATTACKE {
-        fires.write(crate::sfx::Gunfire { shooter: hero });
-    }
+    // The Dwarf's with a gun skips the replacement search and standing-slot end (`0x514B8D`–
+    // `0x514BA7` jumping to `0x514CA8`) and fires at each hit point at its one target, alive or
+    // not, at any distance (`0x514B62` to `0x514CA8`, `0x514E8F`).
     if making.art == arts::DWARF_ATTACKE && gun_held {
+        if !due(point, done) {
+            if finished {
+                end(commands);
+            }
+            return;
+        }
+        fires.write(crate::sfx::Gunfire { shooter: hero });
+        // The Dwarf's `1080` turns to its target, or the order's point where the id names none,
+        // at every hit point (`0x514D02`–`0x514D64`; docs/re/arts.md, "An art in a strike").
+        let at = places
+            .get(playing.target)
+            .ok()
+            .map_or(playing.point, GlobalTransform::translation);
+        let toward = (at - here).with_y(0.0);
+        if toward.length() > f32::EPSILON {
+            transform.rotation = hero::facing(toward);
+        }
         if playing.struck == 0 {
             arts.start(making.art);
         }
         if creatures.contains(playing.target) {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
             hits.write(hit(playing.target, playing));
         }
         if places.contains(playing.target) {
@@ -278,6 +340,11 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         }
         return;
     }
+    // At every post-blend run before `+0x16C` is set (the last strike), all eight executors run
+    // the target lookup, alive-and-reach test, hostile replacement (with turn) and standing-slot
+    // end before testing whether the next hit point is due (`0x4FF471`–`0x4FF5C8`,
+    // `0x503CFD`–`0x503E2D`, `0x514B33`–`0x514CA8`, `0x519687`–`0x5197B5`; docs/re/arts.md,
+    // "An art in a strike").
     // Its target gone from the world, its id naming no object, where a dying or dead body
     // still names one (`arts::attacke_target_gone`).
     if !places.contains(playing.target) {
@@ -289,8 +356,12 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 playing.lost = true;
                 playing.act();
             }
-            // At each hit point it turns to the order's point and strikes nothing.
-            arts::TargetGone::Points => {
+            // The Dwarf's (`0x514B5C`–`0x514CA8`): goes on to its hit points, turning to the
+            // order's point and striking nothing at each.
+            arts::TargetGone::Points if due(point, done) => {
+                if making.art == arts::DWARF_ATTACKE {
+                    fires.write(crate::sfx::Gunfire { shooter: hero });
+                }
                 let toward = (playing.point - here).with_y(0.0);
                 if toward.length() > f32::EPSILON {
                     transform.rotation = hero::facing(toward);
@@ -303,8 +374,8 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                     playing.act();
                 }
             }
-            arts::TargetGone::PlaysOn if finished => end(commands),
-            arts::TargetGone::PlaysOn => {}
+            arts::TargetGone::Points | arts::TargetGone::PlaysOn if finished => end(commands),
+            arts::TargetGone::Points | arts::TargetGone::PlaysOn => {}
         }
         return;
     }
@@ -322,10 +393,9 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         .collect();
     let found = creatures.get(playing.target).ok().map(candidate);
     let Some(chosen) = attacke_next(playing.target, found, &listed) else {
-        // With no target left for its next strike it plays the standing clip over
-        // its own, which empties its queued stance, marks its act and ends at the
-        // second tick, the Dwarf's at the next (docs/re/arts.md, "The art's later
-        // clips", "Which arts end at their act", #4264).
+        // With no target left it plays the standing clip over its own, which empties its queued
+        // stance, marks its act and ends at the second tick, the Dwarf's at the next
+        // (docs/re/arts.md, "The art's later clips", "Which arts end at their act", #4264).
         let blend = arts::clip_blend(arts::attacke_end_blend(arts.kind), 1.0);
         transitions
             .play(player, standing, Duration::from_secs_f32(blend))
@@ -336,36 +406,53 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         playing.act();
         return;
     };
-    // The Dark Elf's turns him to a new target (`0x506CAF`).
-    if chosen != playing.target
-        && making.art == opensacred_rules::casts::DARK_ELFS_ATTACKE
-        && let Ok((_, at, ..)) = creatures.get(chosen)
-    {
-        let toward = (at.translation() - here).with_y(0.0);
-        if toward.length() > f32::EPSILON {
-            transform.rotation = hero::facing(toward);
+    // Every `Attacke` writes the replacement target and turns its maker toward it immediately on
+    // this tick (`0x44DD90`; docs/re/arts.md, "An art in a strike").
+    if chosen != playing.target {
+        if let Ok((_, at, ..)) = creatures.get(chosen) {
+            let toward = (at.translation() - here).with_y(0.0);
+            if toward.length() > f32::EPSILON {
+                transform.rotation = hero::facing(toward);
+            }
+        }
+        playing.target = chosen;
+    }
+    if !due(point, done) {
+        if finished {
+            end(commands);
+        }
+        return;
+    }
+    // The Dwarf's `1080` turns to its target at every hit point (`0x514D02`–`0x514D64`).
+    if making.art == arts::DWARF_ATTACKE {
+        fires.write(crate::sfx::Gunfire { shooter: hero });
+        if let Ok((_, at, ..)) = creatures.get(chosen) {
+            let toward = (at.translation() - here).with_y(0.0);
+            if toward.length() > f32::EPSILON {
+                transform.rotation = hero::facing(toward);
+            }
         }
     }
     if playing.struck == 0 {
         arts.start(making.art);
     }
+    blows.write(crate::sfx::Blow::Swing {
+        striker: hero,
+        air: None,
+    });
     hits.write(hit(chosen, playing));
     sparks.write(Spark {
         art: making.art,
         by: hero,
         on: chosen,
     });
-    // The Gladiator's bare-handed one holds its creature 3 s at least, as a knock does,
-    // without ending what it does (the slot 210, `0x502711`, #3429).
-    if making.art == opensacred_rules::casts::GLADIATORS_ATTACKE
-        && holding.is_none_or(|holding| holding.0.class == 0)
-    {
+    // The Gladiator's bare-handed one holds its creature, without ending what it does (#3429).
+    if let Some(seconds) = arts::attacke_holds(making.art, holding.map(|holding| holding.0.class)) {
         commands
             .entity(chosen)
             .entry::<Mind>()
-            .and_modify(|mut mind| mind.held_at_least(BARE_ATTACKE_HOLD));
+            .and_modify(move |mut mind| mind.held_at_least(seconds));
     }
-    playing.target = chosen;
     playing.struck += 1;
     if playing.struck >= playing.points.len() {
         playing.act();
@@ -376,7 +463,7 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
 /// target `target` while it lives within the reach and 45 (`found`, none for a dying or dead
 /// body), else the first of the hero's list of hostiles `listed`, nearest first, alive and
 /// hostile within them; none ends the art. The candidates' ids are set here.
-pub(super) fn attacke_next(
+pub(crate) fn attacke_next(
     target: Entity,
     found: Option<Candidate>,
     listed: &[(Entity, Candidate)],
@@ -422,6 +509,7 @@ pub(super) fn hardhit(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         speed,
         creatures,
         hits,
+        blows,
         fires,
         sparks,
         ..
@@ -449,6 +537,10 @@ pub(super) fn hardhit(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             fires.write(crate::sfx::Gunfire { shooter: hero });
         }
         if creatures.get(playing.target).is_ok() {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
             hits.write(hit(playing.target, playing));
             sparks.write(Spark {
                 art: making.art,
@@ -459,8 +551,9 @@ pub(super) fn hardhit(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         arts.start(making.art);
         playing.struck = 1;
         playing.act();
-        // The Dwarf's cuts its clip with the standing clip and ends at the next tick
-        // (`0x515500`, `0x515507`, #4264).
+        // An art that cuts its clip at its act plays the standing clip; the Dwarf's `Hardhit`
+        // 1079 plays its clip on and still sets sub-state 2 (`0x515500`, `0x515507`) to end at the
+        // next tick (`stance_at_act`).
         if let Some(blend) = arts::act_cut(making.art) {
             transitions
                 .play(
@@ -470,8 +563,8 @@ pub(super) fn hardhit(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 )
                 .repeat()
                 .set_speed(speed.0);
-            playing.stance = arts::stance_at_act(making.art);
         }
+        playing.stance = arts::stance_at_act(making.art);
     } else if finished {
         end(commands);
     }
@@ -506,6 +599,7 @@ pub(super) fn rundum(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         children,
         bones,
         hits,
+        blows,
         ranks,
         fires,
         sparks,
@@ -517,6 +611,7 @@ pub(super) fn rundum(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let Parts {
         hero,
         making,
+        holding,
         here,
         ref mut transform,
         ref mut arts,
@@ -560,6 +655,10 @@ pub(super) fn rundum(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             fires.write(crate::sfx::Gunfire { shooter: hero });
             if let Some(whom) = whom {
                 if creatures.contains(whom) {
+                    blows.write(crate::sfx::Blow::Swing {
+                        striker: hero,
+                        air: None,
+                    });
                     hits.write(hit(whom, playing));
                 }
                 sparks.write(Spark {
@@ -600,6 +699,16 @@ pub(super) fn rundum(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     if !arts::rundum_looks(making.art, done) || !ready {
         return;
     }
+    // The Seraphim's whirl 1020 and her `Rundum` 1069 share `0x504F37`–`0x504F61`: they start no
+    // regeneration on their first run (`arts::rundum_starts`), instead starting once on their
+    // first sub-state-1 tick past the blend (`ready`) with the group 0.
+    if arts::rundum_starts(making.art).is_none()
+        && arts::rundum_starts_late(making.art).is_none()
+        && !playing.regenerated
+    {
+        arts.start_with(making.art, 1.0, None);
+        playing.regenerated = true;
+    }
     // The tables apart from the arts, whose regeneration each strike starts.
     let tables = std::sync::Arc::clone(&arts.tables);
     let Some(record) = tables.weapon_arts.iter().find(|a| a.id == making.art) else {
@@ -615,7 +724,13 @@ pub(super) fn rundum(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             .and_then(|(model, ..)| bone(model, &WEAPON_BONES, children, (bones, worn)))
     };
     let hand = || bone(hero, &[HAND_BONE], children, (bones, worn));
-    for (point, truncated) in rundum_points((held_bone(1), hand), held_bone(0), here) {
+    let class = holding.map(|holding| holding.0.class);
+    for (point, truncated) in arts::rundum_points(
+        (making.art, class),
+        (held_bone(1), hand),
+        held_bone(0),
+        here,
+    ) {
         let radius = |reach| {
             let radius = rundum_radius(record, playing.level, reach);
             if truncated { radius.trunc() } else { radius }
@@ -647,6 +762,10 @@ pub(super) fn rundum(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             .and_then(|id| usize::try_from(id).ok())
             .and_then(|index| found.get(index))
         {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
             hits.write(hit(chosen, playing));
             sparks.write(Spark {
                 art: making.art,
@@ -655,13 +774,12 @@ pub(super) fn rundum(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             });
             playing.last = Some(chosen);
             // A fifth of its time again for each new creature struck, by its class
-            // (`0x50F318`, `0x50758A`, `0x505434`, `0x50BAC7`, `0x50DA5D`; #2995).
+            // (`arts::rundum_hops`).
             if arts::rundum_hops(making.art) {
                 arts.start_with(making.art, arts::RUNDUM_HOP, Some(making.art));
             }
             // The whirling blow knocks back each creature it strikes by a kick's roll
-            // (`0x5038F0` at `0x50522A`), and so do the Dark Elf's 1065 and the
-            // generic 1000, 200 whatever its level (`0x5073CF`, #4066).
+            // (`0x5038F0` at `0x50522A`), and so does the Dark Elf's 1065 (`arts::rundum_knockback`).
             let knockback = if playing.style == Style::Whirl {
                 Some(to_f32(arts::whirl_knockback(record, playing.level)))
             } else {

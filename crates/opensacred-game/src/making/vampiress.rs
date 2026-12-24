@@ -381,7 +381,9 @@ pub(super) fn summon(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let reaches = |[x, z]: [f32; 2]| {
         heights.walkable_on(crate::paths::cell_of(x, z), level)
             && crate::paths::straight(here.xz(), Vec2::new(x, z), |cell| {
-                heights.walkable_on(cell, level)
+                heights
+                    .straight_level(cell, level)
+                    .is_some_and(|at| heights.walkable_on(cell, at))
             })
     };
     let point = [playing.point.x, playing.point.z];
@@ -389,7 +391,7 @@ pub(super) fn summon(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         Some([x, z]) => crate::followers::summon(
             commands,
             hero,
-            opensacred_rules::spells::summoned(arts.kind),
+            opensacred_rules::casts::summoned(arts.kind, 0),
             arts::wolf_level(experience.level, playing.level, !by_day),
             Vec3::new(x, here.y, z),
         ),
@@ -406,6 +408,7 @@ pub(super) fn bite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let Around {
         commands,
         creatures,
+        dying,
         hits,
         heights,
         ..
@@ -440,7 +443,7 @@ pub(super) fn bite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     arts.start(making.art);
     let record = arts.tables.weapon_arts.iter().find(|a| a.id == making.art);
     // Her star at her spine where her target is a creature (`0x50FFAC`, #3062).
-    if creatures.contains(playing.target) {
+    if creatures.contains(playing.target) || dying.contains(playing.target) {
         crate::bite_sights::bite(commands, hero);
     }
     // Her beam from her spine to its (`beams`, #2119), whose line, which a cell it may
@@ -454,10 +457,18 @@ pub(super) fn bite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         ),
         opensacred_rules::particles::BITE_BEAM,
     );
-    if let (Some(record), Ok((_, at, mind, health))) = (record, creatures.get(playing.target))
-        && mind.hostile()
-        && health.current > 0
-        && crate::paths::laser_reaches(transform.translation, at.translation(), |cell| {
+    let target = creatures
+        .get(playing.target)
+        .ok()
+        .map(|(_, at, mind, health)| (at.translation(), mind.hostile() && health.current > 0))
+        .or_else(|| {
+            dying
+                .get(playing.target)
+                .ok()
+                .map(|(_, at, ..)| (at.translation(), false))
+        });
+    if let (Some(record), Some((at, strikes))) = (record, target)
+        && crate::paths::laser_reaches(transform.translation, at, |cell| {
             heights.passes(cell, body.level())
         })
     {
@@ -466,7 +477,7 @@ pub(super) fn bite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         crate::bite_sights::bite(commands, playing.target);
         let effect = opensacred_rules::fight::Effect {
             art: u32::from(making.art),
-            ..opensacred_rules::fight::Effect::new(15, 0.0)
+            ..opensacred_rules::fight::Effect::new(opensacred_rules::fight::TIME, 0.0)
         };
         // Its effect 15 freezes it in what it does (`npc_time`).
         commands
@@ -474,16 +485,9 @@ pub(super) fn bite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             .entry::<crate::effects::Effects>()
             .or_default()
             .and_modify(move |mut effects| effects.add(effect, arts::BITE_HOLD));
-        // A record of fixed damages of the kind 0, which takes no hit chance
-        // (`0x5102EA`, `0x56B939`, #4106).
-        hits.write(fight::Hit {
-            share: 1.0,
-            fixed: Some([to_f32(drain), 0.0, 0.0, 0.0]),
-            kind: fight::Kind::Plain,
-            ..hit(playing.target, playing)
-        });
         // Her health by her own event 6 of the sub-kind 3, the heal's, which cures
-        // her poisons too (`0x510248` to `0x5102DC`, #3213).
+        // her poisons too (`0x510248` to `0x5102DC`, #3213), before the strike and
+        // whatever the strike's handler drops (docs/re/arts.md, "The Vampiress's", 1030).
         commands
             .entity(hero)
             .entry::<Health>()
@@ -491,6 +495,17 @@ pub(super) fn bite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 health.current = (health.current + drain).min(health.most);
             });
         crate::effects::heal_cures(commands, hero);
+        // A record of fixed damages of the kind 0, which takes no hit chance
+        // (`0x5102EA`–`0x5103CE`, `0x56B939`, #4106); dropped where the target is dead
+        // or no foe (`0x531DD3`–`0x531E9A`).
+        if strikes {
+            hits.write(fight::Hit {
+                share: 1.0,
+                fixed: Some([to_f32(drain), 0.0, 0.0, 0.0]),
+                kind: fight::Kind::Plain,
+                ..hit(playing.target, playing)
+            });
+        }
         info!("making: {} drains {drain}", making.art);
     }
 }
@@ -500,7 +515,12 @@ pub(super) fn bite(around: &mut Around, parts: &mut Parts, act: &mut Act) {
 pub(super) fn dash(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let end = parts.end();
     let due = act.due();
-    let Around { commands, tick, .. } = around;
+    let Around {
+        commands,
+        tick,
+        heights,
+        ..
+    } = around;
     let Parts {
         hero,
         making,
@@ -516,17 +536,21 @@ pub(super) fn dash(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         ..
     } = *act;
     // Below 0.8 left of its clip, at the world's first tick past it as her executor
-    // runs (#4071), she runs her line, a figure of her in red sparks at every 30th
-    // count of it (`0x50F857`, #3468, #4126), is put at its point, starts its
-    // regeneration and plays on to its end after the stance (`0x50E6C0`, `0x50F980`,
-    // #4264).
+    // runs (#4071), she runs her line, put via `0x5FCCB0` at every 30th step (`0x50F7ED`)
+    // with a figure of her in red sparks (`0x50F857`, #3468, #4126), is put at its point
+    // (`0x50F967`), starts its regeneration and plays on to its end after the stance
+    // (`0x50E6C0`, `0x50F980`, #4264).
     let dashes = playing.struck == 0 && due(1.0 - arts::DASHES, done);
     if dashes && tick.seconds.is_some() {
         let places = std::mem::take(&mut playing.figures);
+        let level = body.level();
+        for &place in &places {
+            body.step_put(heights, place, level);
+        }
         commands.queue(move |world: &mut World| {
             crate::group_looks::figures_at(world, hero, &places, arts::DASH_SPARKS);
         });
-        body.teleport(transform, playing.point);
+        body.teleport_at(transform, playing.point, level, heights);
         arts.start(making.art);
         playing.struck = 1;
         playing.act();

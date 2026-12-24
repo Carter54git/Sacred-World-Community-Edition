@@ -87,6 +87,7 @@ enum Said {
     Own(&'static str),
 }
 
+use crate::fixed_step::LoadTracked as _;
 use Said::Original;
 
 /// A box: its text, and its place's corner and width on the original's screen.
@@ -96,7 +97,8 @@ type Place = (Said, [f32; 3]);
 const OPENS: Said = Original("9900");
 
 /// The boxes of each mode (the places' tables from `0x17EE9D8` to `0x17EEBB8`, the texts' lists
-/// from `0x9EC534` to `0x9EC5C8`), the world's but its first left to the keys' list.
+/// from `0x9EC534` to `0x9EC5C8`), all of the world's (including `9900`) left to the keys' list
+/// (docs/decisions/interface.md, "Help in the world lists every key").
 const INVENTORY: [Place; 9] = [
     (OPENS, [20.0, 80.0, 180.0]),
     (Original("9920"), [215.0, 20.0, 430.0]),
@@ -216,10 +218,12 @@ struct Corner(Vec2);
     reason = "a Bevy system takes its resources one by one"
 )]
 pub(crate) fn choose(
-    (covers, listing, draft): (
+    (covers, listing, draft, busy, exporting): (
         Query<(), With<crate::esc_menu::Window>>,
         Option<Res<crate::saves_window::Listing>>,
         Option<Res<crate::options::Draft>>,
+        Option<Res<crate::pause::Busy>>,
+        Option<Res<State<crate::pause::Exporting>>>,
     ),
     (map, master, merchant, smith, inventory): (
         Option<Res<crate::world_map::Map>>,
@@ -232,7 +236,11 @@ pub(crate) fn choose(
     mut was: Local<(bool, bool)>,
 ) {
     let open = Open {
-        covered: !covers.is_empty() || listing.is_some() || draft.is_some(),
+        covered: !covers.is_empty()
+            || listing.is_some()
+            || draft.is_some()
+            || busy.is_some_and(|busy| busy.0)
+            || exporting.is_some_and(|state| *state.get() == crate::pause::Exporting::Shown),
         world_map: map.is_some_and(|map| map.shown),
         master: master.map(|master| master.exchanging()),
         merchant: merchant.is_some(),
@@ -273,7 +281,7 @@ fn spawn(
     let defaults = Controls::default();
     let controls = controls.as_deref().unwrap_or(&defaults);
     let font = TextFont {
-        font: assets.load(FONT).into(),
+        font: assets.load_tracked(FONT).into(),
         font_size: FontSize::Px(FONT_SIZE),
         ..default()
     };
@@ -305,6 +313,8 @@ fn spawn(
                     if let Some((first, _)) = runs.first_mut() {
                         *first = first.trim_start().to_owned();
                     }
+                    // Wrapped and justified by Bevy's glyphs (docs/decisions/interface.md,
+                    // "Wrapped lines by Bevy's glyphs").
                     panel
                         .spawn((
                             Text::default(),
@@ -451,5 +461,32 @@ mod tests {
             own.contains("right click puts it into the backpack"),
             "{own}"
         );
+    }
+
+    #[test]
+    fn choose_hides_help_mode_while_export_window_is_shown() {
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(AppState::InGame)
+            .add_sub_state::<crate::pause::Exporting>()
+            .init_resource::<Mode>()
+            .insert_resource(Help { shown: true })
+            .add_systems(Update, choose);
+        app.update();
+        assert_eq!(*app.world().resource::<Mode>(), Mode::World);
+
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Exporting>>()
+            .set(crate::pause::Exporting::Shown);
+        app.update();
+        assert_eq!(*app.world().resource::<Mode>(), Mode::Hidden);
+        // Opening Export hides the mode without clearing `help.shown` (`0x758ED0`).
+        assert!(app.world().resource::<Help>().shown);
+
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Exporting>>()
+            .set(crate::pause::Exporting::Hidden);
+        app.update();
+        assert_eq!(*app.world().resource::<Mode>(), Mode::World);
     }
 }

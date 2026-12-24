@@ -33,12 +33,13 @@ const UNDERWORLD: &str = "600:300:20:90";
 /// The intro's first frame of the intro itself, after the logo's scene (10.60 s at 25 fps).
 const INTRO_CUT: u32 = 265;
 
-/// How stage B cuts the frames of the movie `stem` to their content (#2413, docs/02 §10.3), as
-/// the maintainer decided on 2026-11-09: FFmpeg's graph from the master's video `[0:v]` to `[v]`,
-/// none for a movie shown whole. The six 16:9 movies their 640 × 360, the Underworld's two their
-/// 600 × 300; the intro one 16:9 stream of 480 rows, its logo's scene whole at its 640 × 480 in
-/// the middle, black at its sides, and the intro itself from [`INTRO_CUT`] on cut to its 640 × 360
-/// and scaled up to 854 × 480; `oem`, 4:3 to its edges, whole.
+/// How stage B cuts the frames of the movie `stem` to their content (docs/02 §10.3;
+/// docs/decisions/interface.md, "Movies by their content"): FFmpeg's graph from the master's
+/// video `[0:v]` to `[v]`, none for a movie shown whole. The six 16:9 movies their 640 × 360,
+/// the Underworld's two their 600 × 300; the intro one 16:9 stream of 480 rows, its logo's scene
+/// whole at its 640 × 480 in the middle, black at its sides, and the intro itself from
+/// [`INTRO_CUT`] on cut to its 640 × 360 and scaled up to 854 × 480; `oem`, 4:3 to its edges,
+/// whole.
 fn content(stem: &str) -> Option<String> {
     match stem {
         "act1" | "act2" | "act3" | "act4" | "ascaron" | "extro" => {

@@ -21,6 +21,17 @@ pub(super) fn danger(here: Vec3, hostiles: &[Vec3], rng: &mut Rng) -> Option<Vec
     Some(point(runs_from(spot(here), spot(threat), rng), here.y))
 }
 
+/// A hero in the AI's state 1 (going to a target) or 10 (talking), during which no creature parts
+/// (`0x5454E5`–`0x545B2A`; docs/re/ai.md, "The peaceful creatures' behaviours").
+type HeroPartingBusy = Or<(
+    With<crate::talk::Talking>,
+    With<crate::pickup::Picks>,
+    With<crate::pickup::Picking>,
+    With<crate::containers::Opens>,
+    With<crate::doors::Opens>,
+    With<crate::stashes::Searches>,
+)>;
+
 /// The peaceful creatures' behaviours while they stand awake, at every tick (`0x4EF150`); a
 /// creature farther than 1,500 from the hero goes dormant again, a townsperson farther than 600
 /// times the camera's zoom. A townsperson decides at each of the hero's looks, which wake it, as
@@ -42,19 +53,40 @@ pub(super) fn behave(
     mut minds: ResMut<Minds>,
     nearest: Res<Nearest>,
     crowd: Res<Crowd>,
-    (heights, dungeons): (Res<Heights>, Option<Res<crate::daynight::Dungeons>>),
-    (hero, keys, hero_gait): (
-        Query<(Entity, &Transform, &Body, Option<&crate::attack::Attack>)>,
+    (heights, dungeons, owned): (
+        Res<Heights>,
+        Option<Res<crate::daynight::Dungeons>>,
+        Option<Res<crate::riding::Owned>>,
+    ),
+    (hero, hero_busy_query, keys): (
+        Query<(
+            Entity,
+            &Transform,
+            &Body,
+            Option<&crate::attack::Attack>,
+            Has<crate::attack::Striking>,
+            Option<&crate::making::Making>,
+            Option<&crate::making::Playing>,
+            Option<&crate::riding::Seat>,
+        )>,
+        Query<(), (With<Body>, HeroPartingBusy)>,
         crate::controls::Keys,
-        Option<Res<crate::hero::Hero>>,
     ),
     cameras: Query<&Projection, crate::iso::Eye>,
     doors: Query<(Entity, &Object, &Door), Without<Mind>>,
+    mut door_cache: Local<(u64, std::collections::HashMap<Entity, Option<DoorPoints>>)>,
     npcs: Option<Res<Npcs>>,
     clock: Res<Clock>,
-    daemon: Res<Daemon>,
+    (daemon, quests): (Res<Daemon>, Option<Res<crate::rewards::QuestCounts>>),
     mut creatures: Query<
-        (Entity, &mut Transform, &InTheWay, &mut Mind, Option<&Walk>),
+        (
+            Entity,
+            &mut Transform,
+            &InTheWay,
+            &mut Mind,
+            Option<&Walk>,
+            Has<Strikes>,
+        ),
         (
             Without<Body>,
             Without<crate::npcs::Dies>,
@@ -62,38 +94,62 @@ pub(super) fn behave(
         ),
     >,
     forms: Option<Res<crate::forms::Forms>>,
-    (followers, queued, arms, clips, (ran, once)): (
+    (
+        followers,
+        queued,
+        script_clips,
+        arms,
+        clips,
+        (ran, once),
+        (ridden, casting, makes),
+        partner_info,
+    ): (
         Query<(), With<crate::followers::Follower>>,
-        Query<
-            (),
-            Or<(
-                With<crate::npcs::ScriptQueue>,
-                With<crate::npcs::ScriptClip>,
-            )>,
-        >,
+        Query<(), With<crate::npcs::ScriptQueue>>,
+        Query<&crate::npcs::ScriptClip>,
         Query<&crate::npcs::Arms>,
         Query<&crate::npcs::Npc>,
         (
             Query<(), With<Ran>>,
             Query<(), Or<(With<crate::npcs::ScriptClip>, With<Talks>)>>,
         ),
+        (
+            Query<(), With<crate::riding::Ridden>>,
+            Query<(), With<crate::creature_casts::Casting>>,
+            Query<&crate::creature_arts::Makes>,
+        ),
+        PartnerInfo,
     ),
 ) {
-    let Some((the_hero, hero, body, attack)) = hero.iter().next() else {
+    let Some((the_hero, hero, body, attack, hero_striking, hero_making, hero_playing, hero_seat)) =
+        hero.iter().next()
+    else {
         return;
     };
+    let hero_parting_busy = matches!(hero_seat, Some(crate::riding::Seat::Approaching { .. }))
+        || !hero_busy_query.is_empty();
+    // The hero's own horse, linked to the hero (`+0x570`).
+    let owned = owned.and_then(|owned| owned.0);
+    // The hero's count of its quests' rewards, by which the Daemon's onlookers fear her or not.
+    let quests = quests.map_or(0, |counts| counts.0.quests);
     // The hero shoos the children standing with Shift held, the walk's key (`0x4F2AD7`, #1364).
     let shoos = body.moving().is_none() && keys.pressed(crate::controls::Action::Walk);
-    // The hero attacks while its attack has a target (`0x4EB890`).
-    let hero_attacks = attack.is_some_and(|attack| attack.target().is_some());
-    // The hero's gait, which a child that follows her takes (docs/re/ai.md, "Partners").
-    let hero_runs = hero_gait.is_none_or(|hero| hero.gait == crate::hero::Gait::Run);
+    // The hero attacks in the AI's states 4 or 8 (`Attack::target`), action 3 or 5 (`Striking`),
+    // or AI states 6 or 11 (`Making`, `Playing`; `0x4EF373`–`0x4EF455`, `0x4EB890`).
+    let hero_attacks = attack.is_some_and(|attack| attack.target().is_some())
+        || hero_striking
+        || hero_making.is_some()
+        || hero_playing.is_some();
+    // The hero's gait kept standing (`+0x1F8`, `Body::gait`), 0 before its first step, which walks
+    // (`0x4EF687`–`0x4EF697`, `0x4EF6FD`–`0x4EF715`; docs/re/ai.md, "Partners", "The gait").
+    let hero_runs = body.gait() == Some(crate::hero::Gait::Run);
+    let hero_level = body.level();
     let hero = hero.translation;
     // Every creature as a guard sees it, for the nearest hostile to it, the hero among them
     // (`0x4EEE40`): the hero of its side 1 and a type of no exception's.
     let others: Vec<Other> = creatures
         .iter()
-        .map(|(entity, transform, _, mind, _)| Other::of(entity, transform.translation, mind))
+        .map(|(entity, transform, _, mind, ..)| Other::of(entity, transform.translation, mind))
         .chain(std::iter::once(Other {
             entity: the_hero,
             at: hero,
@@ -108,9 +164,7 @@ pub(super) fn behave(
         }))
         .collect();
     // Whether the hero stands on a settlement's ground, where the children gather about it.
-    let in_settlement = heights
-        .flags(paths::cell_of(hero.x, hero.z))
-        .is_some_and(|flags| flags & SETTLEMENT != 0);
+    let in_settlement = super::settled(&heights, (hero.x, hero.z));
     // The children at play this tick, whom the others follow.
     let mut playing: Vec<(Entity, Vec3)> = Vec::new();
     // The camera's zoom, its scale.
@@ -127,7 +181,7 @@ pub(super) fn behave(
     // attacks, and the hero (`minds::Mind::fears`, #1364).
     let feared: Vec<(Entity, Vec3, bool, u32, bool)> = creatures
         .iter()
-        .map(|(entity, transform, _, mind, _)| {
+        .map(|(entity, transform, _, mind, ..)| {
             (
                 entity,
                 transform.translation,
@@ -146,12 +200,12 @@ pub(super) fn behave(
         .collect();
     // What the townsfolk visit and take for partners: the farm and wild animals, the humans of
     // class 3 and the traders, at the hero's looks.
-    let [animals, humans, traders]: [Vec<(Entity, Vec3)>; 3] = if nearest.looked {
-        let of = |wanted: fn(&Mind) -> bool| -> Vec<(Entity, Vec3)> {
+    let [animals, humans, traders]: [Vec<(Entity, Vec3, Level)>; 3] = if nearest.looked {
+        let of = |wanted: fn(&Mind) -> bool| -> Vec<(Entity, Vec3, Level)> {
             creatures
                 .iter()
-                .filter(|(_, _, _, mind, _)| wanted(mind))
-                .map(|(entity, transform, ..)| (entity, transform.translation))
+                .filter(|(_, _, _, mind, ..)| wanted(mind))
+                .map(|(entity, transform, way, ..)| (entity, transform.translation, way.level))
                 .collect()
         };
         [
@@ -165,13 +219,19 @@ pub(super) fn behave(
     // The creatures that others follow as their partners.
     let followed: std::collections::HashMap<Entity, Partner> = creatures
         .iter()
-        .filter_map(|(_, _, _, mind, _)| mind.partner)
+        .filter_map(|(_, _, _, mind, ..)| mind.partner)
         .filter_map(|partner| {
-            let (_, transform, _, mind, walk) = creatures.get(partner).ok()?;
+            let (_, transform, way, mind, walk, _) = creatures.get(partner).ok()?;
             let kept = (ran.contains(partner), once.contains(partner));
             Some((
                 partner,
-                Partner::creature(transform.translation, mind, walk, kept),
+                partner_info.creature(
+                    partner,
+                    (transform.translation, way.level),
+                    (mind, walk),
+                    kept,
+                    npcs.as_deref(),
+                ),
             ))
         })
         .collect();
@@ -195,13 +255,21 @@ pub(super) fn behave(
         Vec::new()
     };
     let barred = |door: Entity| barred.contains(&door);
-    let doors: Vec<(Entity, Vec3, Option<DoorPoints>)> = if nearest.looked {
+    let is_open = |door: Entity| doors.get(door).is_ok_and(|(_, _, door)| door.open);
+    let seen_doors: Vec<(Entity, Vec3, Option<DoorPoints>)> = if nearest.looked {
+        if door_cache.0 != heights.generation() {
+            door_cache.0 = heights.generation();
+            door_cache.1.clear();
+        }
         doors
             .iter()
             .map(|(entity, object, door)| {
-                let points = npcs
-                    .as_ref()
-                    .and_then(|npcs| door_points(door, npcs.door_cell(door), &heights));
+                let points = npcs.as_ref().and_then(|npcs| {
+                    *door_cache
+                        .1
+                        .entry(entity)
+                        .or_insert_with(|| door_points(door, npcs.door_cell(door), &heights))
+                });
                 (entity, object.at, points)
             })
             .collect()
@@ -219,13 +287,20 @@ pub(super) fn behave(
     // The last child shooed this tick, which the hero faces (#3150).
     let mut shooed: Option<Vec3> = None;
     let mut stops: Vec<Entity> = Vec::new();
+    let mut cuts: Vec<Entity> = Vec::new();
     // The doings written on others than the one deciding: a meeting's partner's (`0x4FC650`).
     let mut doings: Vec<(Entity, u16)> = Vec::new();
     let mut torches: Vec<(Entity, minds::Torch)> = Vec::new();
-    for (entity, transform, way, mut mind, walk) in &mut creatures {
-        // A follower keeps by its master instead (`followers`), and one whose script's queue runs
-        // by its queue (`0x544890` at `0x545B1B`, #1220).
-        if followers.contains(entity) || queued.contains(entity) {
+    for (entity, transform, way, mut mind, walk, striking) in &mut creatures {
+        // A follower keeps by its master instead (`followers`), one whose script's queue runs by
+        // its queue (`0x544890` at `0x545B1B`, #1220), and one playing a non-standing clip
+        // (`!is_standing`) stands out of the standing action 0.
+        if followers.contains(entity)
+            || queued.contains(entity)
+            || script_clips
+                .get(entity)
+                .is_ok_and(|clip| !clip.is_standing())
+        {
             continue;
         }
         let here = transform.translation;
@@ -279,8 +354,9 @@ pub(super) fn behave(
             mind.activity = activity::STANDS;
         }
         if let Some(walk) = walk {
-            // A guard decides as it walks too, the others only standing (`0x4EE030`, #608): on a
-            // stroll it turns back to its post from farther than 90.
+            // A guard decides as it walks too, once the AI's state 2 comes back (`0x4EE030`,
+            // `0x544401`–`0x54440F`, #608): on a stroll it turns back to its post from farther
+            // than 90, its walk leaving it in the AI's state 0 (`0x4EFCFA`, `0x4EFC5D`).
             let walking = (false, Some(spot(walk.target())), in_the_open);
             if mind.active
                 && mind.is_guard()
@@ -293,38 +369,56 @@ pub(super) fn behave(
                     here.x, here.z, target.x, target.z
                 );
                 walks.push((entity, Walk::to(target, way.level, mind.speed)));
-                // A hostile guard's walk takes it back to the AI's state 0 (#3073).
-                if mind.on_guard() {
-                    mind.active = false;
-                }
+                // A guard's walk back to its post or its stroll takes it back to the AI's state 0
+                // (`0x4EFCFA`, `0x4EFC5D`).
+                mind.active = false;
             }
             continue;
         }
-        // Through its door, in or out, it closes it behind it (the sub-states 2 and 3).
-        if let Some(door) = mind.door.take() {
+        // Through its door, in or out, it closes it behind it and clears `+0x124` (`0x4F348C`,
+        // `0x4F35EF`); a door that stayed closed stays in `+0x124` so the next choice leaves it
+        // out (`0x4F10B1`, `0x4F3A09`).
+        if mind.entering.is_none()
+            && let Some(door) = mind.door
+            && is_open(door)
+        {
+            mind.door = None;
             swings.push((door, false));
         }
         // At its door's outer point it opens the door and walks through to its inner point onto
         // the building's floor (the sub-states 9 and 7); one that stopped farther than
         // [`OPENS_WITHIN`] from the door gives up, to decide again (docs/decisions/ai.md,
-        // "Townsfolk's traders, doors and danger").
+        // "Townsfolk's traders, doors and danger"). A closed door is tried once (written to
+        // `+0x124` and sent `0x21`); still closed, it stays in `+0x124` and the decision runs
+        // again without it (`0x4F10B1`, `0x4F3A09`).
         if let Some((door, at, inner)) = mind.entering.take()
             && (at - here).xz().length() <= OPENS_WITHIN
         {
-            debug!(
-                "ai: {entity} {:?} from {:.0},{:.0} to {:.0},{:.0}",
-                Why::GoesIn,
-                here.x,
-                here.z,
-                inner.x,
-                inner.z
-            );
-            mind.door = Some(door);
-            swings.push((door, true));
-            // Before the Daemon it runs through.
-            let runs = daemon_near(daemon.0, spot(here), spot(hero));
-            walks.push((entity, townsfolk_walk(inner, way.level, &mind, runs)));
-            continue;
+            if is_open(door) {
+                debug!(
+                    "ai: {entity} {:?} from {:.0},{:.0} to {:.0},{:.0}",
+                    Why::GoesIn,
+                    here.x,
+                    here.z,
+                    inner.x,
+                    inner.z
+                );
+                mind.door = Some(door);
+                // In danger before the Daemon it runs through.
+                let runs = daemon_danger(daemon_near(daemon.0, spot(here), spot(hero)), quests);
+                let inner_level = heights.level_of(paths::cell_of(inner.x, inner.z));
+                walks.push((
+                    entity,
+                    townsfolk_walk(inner, way.level, &mind, runs).onto(inner_level),
+                ));
+                continue;
+            }
+            if mind.door != Some(door) {
+                mind.door = Some(door);
+                mind.entering = Some((door, at, inner));
+                swings.push((door, true));
+                continue;
+            }
         }
         // At the trader it walked to, it talks once (the sub-states 12 and 13), and stays, where
         // the original's goes into a house (docs/decisions/ai.md, "Townsfolk's traders, doors and
@@ -342,28 +436,28 @@ pub(super) fn behave(
                 mind.partner = None;
                 continue;
             }
-            if (here - hero).xz().length() > BEHAVES_WITHIN {
-                mind.active = false;
+            if mind.partner_far((here - hero).xz().length(), &mut minds.rng) {
                 continue;
             }
-            // Not followed (#5664): a partner in the action 3 or 5 or the AI's state 11 or 6 with
-            // `+0x158` set fights too (`0x4EF373`–`0x4EF455`).
             let found = if partner == the_hero {
-                Some(Partner::hero(hero, hero_runs, hero_attacks))
+                Some(Partner::hero(hero, hero_level, hero_runs, hero_attacks))
             } else {
                 followed.get(&partner).copied()
             };
-            // Not followed (#5665): the original finds its partner by its id's slot alone
-            // (`0x5FE000`), a dead one as its body, and stands where the slot holds no creature.
+            // Gone, dead or off-timer creature partners are forgotten at once (docs/decisions/ai.md,
+            // "A townsperson forgets a gone, dead or off-timer partner").
             let Some(found) = found else {
                 mind.partner = None;
                 continue;
             };
             let at = found.at;
-            // Not followed (#5659): it follows while it plays a clip once (`0x4EF4BD`).
             let nearest_hostile = (!nearest.hostiles.is_empty()).then_some(nearest.distance);
             let danger = minds::in_danger(nearest_hostile, found.fights);
-            let why = follow(spot(here), spot(at), (found.player, danger));
+            let why = if once.contains(entity) {
+                follow_clip(spot(here), spot(at), (found.player, danger))
+            } else {
+                follow(spot(here), spot(at), (found.player, danger))
+            };
             debug!(
                 "ai: {entity} {why:?} from {:.0},{:.0} about {partner} at {:.0},{:.0}",
                 here.x, here.z, at.x, at.z
@@ -375,54 +469,77 @@ pub(super) fn behave(
                     Walk::to(to, way.level, mind.speed)
                 }
             };
-            // Not followed (#5661): its walk takes its partner's floor (`0x4EF6E4`–`0x4EF724`),
-            // and its step-off the ground or a floor up to its own at random
-            // (`0x4EF63C`–`0x4EF681`).
+            let mut meet = |mind: &mut Mind, rng: &mut Rng| {
+                let npc = clips.get(entity).ok();
+                let meeting = (&mut turns, &mut doings, &mut stops);
+                let met = (partner, &found);
+                match meets((entity, here), met, (mind, npc.is_some()), rng, meeting) {
+                    Talk::Slaps => {
+                        if let Some(npc) = npc {
+                            debug!("ai: {entity} slaps {partner}");
+                            let slot = npc.fidget_slot(minds::Fidget::Attack);
+                            commands
+                                .entity(entity)
+                                .insert(crate::npcs::ScriptClip::fidget(slot));
+                        }
+                    }
+                    Talk::Talks => {
+                        commands.entity(entity).insert(Talks);
+                    }
+                    Talk::Silent => {}
+                }
+            };
+            let order_off = |rng: &mut Rng| {
+                let to = point(runs_off(spot(here), spot(at), rng), at.y);
+                Walk::run(to, way.level, mind.run).onto(found.level)
+            };
             match why {
-                // In danger, its partner farther than 500, it stands (`0x4F363D`).
-                // Not followed (#5657): within 500 it is ordered off first (`0x539F60`).
+                // In danger beyond 500, or a creature partner in danger within 500 outside meeting
+                // distance (`0x4F363D`; docs/decisions/ai.md, "A follower of a creature partner in
+                // danger stands").
                 Why::Stands => {}
+                // A player partner in danger within 500 ordered off (`0x539F60(0)` at `0x4EF479`),
+                // partner kept.
+                Why::Flees => {
+                    walks.push((entity, order_off(&mut minds.rng)));
+                }
                 Why::Follows => {
-                    // Not followed (#5659): its walk's each search takes its partner's gait again
-                    // (`0x4F6073`–`0x4F61D9`).
-                    // Not followed (#5660): its moving action re-aims it at its partner farther
-                    // than 270 and stops it within 200 (`0x4F4C57`–`0x4F4F60`).
-                    walks.push((entity, gait(at, found.run_after())));
+                    walks.push((entity, gait(at, found.run_after()).onto(found.level)));
                     if minds::forgets_on_its_way((at - here).xz().length()) {
                         mind.last = Some(partner);
                         mind.partner = None;
                     }
                 }
-                // To no point that it reaches it stands, its partner kept (`0x4F00B4`).
-                Why::StepsOff => {
-                    let reached = |to: Spot| reaches(here, way.level, to, &heights);
+                // Within 150 it tries its step-off points first (`0x4EF565`–`0x4EF6AD`): with a
+                // point found, it rolls a floor `0..=f` of its own (`0x4EF63C`–`0x4EF681`) and
+                // either steps off (`<= 80`) or meets (`80 < d < 150`); with none reached it ends
+                // its tick (`0x4F00B4`), standing with its partner kept (or fleeing a player
+                // partner in danger).
+                Why::StepsOff | Why::StepsOffThenMeets => {
+                    let reached = |to: Spot| reaches(here, way.level, to, &heights, Some(&crowd));
                     if let Some(target) = steps_off(spot(at), &mut minds.rng, reached) {
-                        walks.push((entity, gait(point(target, at.y), found.runs)));
-                    }
-                }
-                // Not followed (#5662): within 150 it steps off first, and stands with no point
-                // reached (`0x4F00B4`).
-                Why::Meets => {
-                    let npc = clips.get(entity).ok();
-                    let meeting = (&mut turns, &mut doings, &mut stops);
-                    let mind = (&mut *mind, npc.is_some());
-                    let met = (partner, &found);
-                    match meets((entity, here), met, mind, &mut minds.rng, meeting) {
-                        Talk::Slaps => {
-                            if let Some(npc) = npc {
-                                debug!("ai: {entity} slaps {partner}");
-                                let slot = npc.fidget_slot(minds::Fidget::Attack);
-                                commands
-                                    .entity(entity)
-                                    .insert(crate::npcs::ScriptClip::fidget(slot));
+                        let floor = heights.floor(way.level);
+                        let on = step_off_floor(floor.map_or(0, |(_, f)| f), &mut minds.rng);
+                        let onto = match floor {
+                            None => way.level,
+                            Some(_) if on == 0 => None,
+                            Some((building, _)) => {
+                                heights.floor_level(building, usize::from(on)).or(way.level)
                             }
+                        };
+                        if why == Why::StepsOff {
+                            let walk = gait(point(target, at.y), found.runs)
+                                .onto(onto)
+                                .stepping_off();
+                            walks.push((entity, walk));
+                        } else {
+                            meet(&mut mind, &mut minds.rng);
                         }
-                        Talk::Talks => {
-                            commands.entity(entity).insert(Talks);
-                        }
-                        Talk::Silent => {}
+                    } else if danger && found.player {
+                        walks.push((entity, order_off(&mut minds.rng)));
                     }
                 }
+                Why::Meets => meet(&mut mind, &mut minds.rng),
                 // Beyond 900 it forgets its partner, its last kept (`0x4EF6AF`–`0x4EF6DF`).
                 Why::GoesBack => mind.partner = None,
                 _ => {
@@ -432,14 +549,37 @@ pub(super) fn behave(
             }
             continue;
         }
-        let crowded = crowd.crowded(paths::cell_of(here.x, here.z), way.level, entity);
+        // Standing clips (`ScriptClip::fidget`, `PlayAnim`, parry) still skip the non-partner
+        // behaviours below.
+        if script_clips.contains(entity) {
+            continue;
+        }
+        // Crowded in its cell, about it where its type is wide, and on the ground's cells too on
+        // a building's floor 1; the hero's own horse not by the hero (`0x54FCB0`).
+        let crowded = crowd.crowds(
+            (
+                paths::cell_of(here.x, here.z),
+                way.level,
+                heights
+                    .floor(way.level)
+                    .is_some_and(|(_, floor)| floor == 1),
+            ),
+            (entity, (owned == Some(entity)).then_some(the_hero)),
+            opensacred_rules::ways::crowded_about(opensacred_rules::pick::creature_size(
+                mind.creature,
+            )),
+        );
         let folk = mind.is_townsperson();
-        if mind.active && !mind.is_guard() && (here - hero).xz().length() > mind.range(zoom) {
-            mind.active = false;
+        // A townsperson of a dialogue keeps still before every test of its branch: it goes not
+        // dormant by its distance, nor into a house at dusk (`0x4F0A6A`–`0x4F0A81`; docs/re/ai.md,
+        // "Range, dialogue and the far ones").
+        if mind.is_far((here - hero).xz().length(), zoom) {
             // At dusk and by night one on the ground goes dormant in a house: by the nearest door
-            // within [`DOOR_WITHIN`] of it, put there at once (`0x4F0ADC`, `0x4EEFCB`).
+            // within [`DOOR_WITHIN`] of it, put there at once (`0x4F0ADC`, `0x4EEFCB`), and its
+            // timer's distance is measured again from there (`0x4F0BA0`).
+            let mut from = here;
             if folk && evening && way.level.is_none() {
-                let door = nearest_door(here, &doors, barred)
+                let door = nearest_door(here, &seen_doors, barred)
                     .map(|(_, at, _)| at)
                     .filter(|&at| (at - here).xz().length() <= DOOR_WITHIN);
                 if let Some((at, level)) =
@@ -453,11 +593,13 @@ pub(super) fn behave(
                         at.x,
                         at.z
                     );
+                    from = at;
                     commands
                         .entity(entity)
                         .insert((PutAt { at, level }, crate::npcs::JustPlaced));
                 }
             }
+            mind.dormant_far((from - hero).xz().length(), &mut minds.rng);
         }
         // A townsperson awake in danger runs from its threat, at every tick it stands
         // (docs/decisions/ai.md, "Townsfolk's traders, doors and danger").
@@ -482,14 +624,16 @@ pub(super) fn behave(
         // A townsperson awake decides at a look of the hero's, unless its dialogue holds it.
         if mind.active && folk && nearest.looked && !mind.dialogue {
             let (x, y) = sector(here);
-            // The nearest door (`0x4EE300`), which the day's way leaves by and the roll's stop
-            // measures from, and the one the evening's way and the going in take, within
+            // The nearest door (`0x4EE300`), which the day's way leaves by (where `+0x124` names
+            // none) and the roll's stop measures from; the evening's way and the going in leave
+            // out `+0x124`, a door within 350 that stayed closed (`0x4F1056`, `0x4F39AD`), within
             // [`DOOR_WITHIN`] (`0x4F1068`, `0x4F39BF`).
-            // Not followed (#5652): these two leave out the door of `+0x124`, one within 350 of
-            // which their event `0x21` left closed.
-            let nearest_door = nearest_door(here, &doors, barred);
+            let nearest_door_all = nearest_door(here, &seen_doors, barred);
+            let chosen_door = nearest_door(here, &seen_doors, |door| {
+                barred(door) || mind.door == Some(door)
+            });
             let door_within =
-                nearest_door.filter(|&(_, at, _)| (at - here).xz().length() <= DOOR_WITHIN);
+                chosen_door.filter(|&(_, at, _)| (at - here).xz().length() <= DOOR_WITHIN);
             let door = door_within.map(|(_, at, _)| at);
             // Going through it, it opens its door (`0x4FC8D0`).
             let through =
@@ -501,83 +645,139 @@ pub(super) fn behave(
                         swings.push((door, true));
                     }
                 };
-            // Going in, it walks to the door's outer point from afar, and within 350 opens it and
-            // walks through to its inner point (#431); without the points, through the
-            // building's entrance to a cell inside.
+            // Going in, it walks to the door's outer point from afar (clearing `+0x124`,
+            // `0x4F16A5`, `0x4F3BEB`), and within 350 writes `+0x124`, opens a closed door first
+            // and walks through to its inner point once open (#431); without the points, through
+            // the building's entrance to a cell inside.
             let goes_in = |mind: &mut Mind,
                            swings: &mut Vec<(Entity, bool)>,
                            rng: &mut Rng|
-             -> Option<Vec3> {
+             -> Option<(Vec3, Level)> {
                 match door_within.and_then(|door| entering(door, here, &heights)) {
                     Some(Entering::ToDoor(outer, then)) => {
+                        mind.door = None;
                         mind.entering = Some(then);
-                        Some(outer)
+                        Some((outer, None))
                     }
-                    Some(Entering::Through(door, inner)) => {
+                    Some(Entering::Through(door, inner, level)) => {
+                        let at = door_within.map_or(here, |(_, at, _)| at);
                         mind.door = Some(door);
-                        swings.push((door, true));
-                        Some(inner)
+                        if is_open(door) {
+                            Some((inner, level))
+                        } else {
+                            mind.entering = Some((door, at, inner));
+                            swings.push((door, true));
+                            None
+                        }
                     }
                     None => {
-                        let (inside, _) = door.and_then(|door| indoors(door, &heights, rng))?;
-                        through(mind, swings, door_within);
-                        Some(inside)
+                        let (door, at, _) = door_within?;
+                        let (inside, level) = indoors(at, &heights, rng)?;
+                        mind.door = Some(door);
+                        if is_open(door) {
+                            Some((inside, level))
+                        } else {
+                            mind.entering = Some((door, at, inside));
+                            swings.push((door, true));
+                            None
+                        }
                     }
                 }
             };
-            // At dusk and by night, or with the Daemon near, on a free cell, it takes the
-            // evening's way (`0x4F0F5E`): indoors it walks among the building's cells; outdoors
-            // it goes into the house of the nearest door, by stages from afar, and without a
-            // door it wanders.
+            // Before the Daemon, on a free cell, it may show a line over itself, and walk up to
+            // her on the Daemon's floor, at a walk, in place of its evening's way (`0x4F0DAC`).
             let before_daemon = daemon_near(daemon.0, spot(here), spot(hero));
-            // Not followed (#5550): before the Daemon a townsperson is in danger only while the
-            // hero has solved fewer than 25 quests (`+0x2CF`); else its line is yellow or green by
-            // its rolls and it walks to within 50 to 150 of her.
-            // Before the Daemon, in one case of three, it shows its fear over itself
-            // (`0x4F0DAC`, red while the hero has solved fewer than 25 quests).
-            if before_daemon
-                && !crowded
-                && let Some(line) = daemon_fear(&mut minds.rng)
-            {
-                commands.entity(entity).insert(Says::new(line, FEAR_RED));
+            let in_danger = daemon_danger(before_daemon, quests);
+            let Onlooks { line, walks_up } = if before_daemon && !crowded {
+                onlooks(quests, spot(hero), &mut minds.rng)
+            } else {
+                Onlooks::default()
+            };
+            if let Some((line, shade)) = line {
+                let shade = match shade {
+                    Shade::Red => ONLOOKERS_RED,
+                    Shade::Yellow => ONLOOKERS_YELLOW,
+                    Shade::Green => ONLOOKERS_GREEN,
+                };
+                commands.entity(entity).insert(Says::new(line, shade));
             }
+            if let Some(to) = walks_up {
+                let target = point(to, hero.y);
+                debug!(
+                    "ai: {entity} {:?} from {:.0},{:.0} to {:.0},{:.0}",
+                    Why::WalksUp,
+                    here.x,
+                    here.z,
+                    target.x,
+                    target.z
+                );
+                walks.push((
+                    entity,
+                    townsfolk_walk(target, way.level, &mind, false).onto(body.level()),
+                ));
+                continue;
+            }
+            // At dusk and by night, or with the Daemon near, on a free cell, it takes the
+            // evening's way (`0x4F0F5E`): outdoors, in danger or by its roll, it goes into the
+            // house of the nearest door, by stages from afar, and without a door it wanders; else
+            // it takes the way indoors, walking among the cells under a building by its roll.
             if (evening || before_daemon) && !crowded {
                 let inside = way.level.is_some();
-                // Outdoors by night it takes a torch; indoors it puts away what it holds in its
-                // left hand (`0x4F0FA8`, `0x4F1898`).
-                if let Some(torch) = mind.townsperson_torch(!inside, (!inside, night), left()) {
+                let way_taken = evening_way(
+                    spot(here),
+                    (inside, in_danger),
+                    door.map(spot),
+                    &mut minds.rng,
+                );
+                // On its way outdoors by night it takes a torch; on the way indoors it puts away
+                // what it holds in its left hand, but outdoors by night (`0x4F0FA8`, `0x4F1898`).
+                let outdoors_way = !matches!(way_taken, Evening::Indoors(_));
+                if let Some(torch) = mind.townsperson_torch(outdoors_way, (!inside, night), left())
+                {
                     torches.push((entity, torch));
                 }
-                // Its doing: the evening's way taken, then its stage's, one more before the
-                // Daemon (`0x4F0F72`, `0x4F1037`, `0x4F1AAB`, `0x4F2FEB`).
-                let danger = u16::from(before_daemon);
+                // Its doing: the evening's way taken, then its stage's, one more in danger
+                // (`0x4F0F72`, `0x4F1037`, `0x4F1AAB`, `0x4F2FEB`).
+                let danger = u16::from(in_danger);
                 mind.activity = activity::SLEEPS + danger;
-                let stage = match evening_way(spot(here), inside, door.map(spot), &mut minds.rng) {
-                    Evening::Indoors => {
+                let stage = match way_taken {
+                    Evening::Indoors(walks) => {
                         mind.activity = activity::NERVOUS;
-                        indoors(here, &heights, &mut minds.rng).map(|(to, _)| (to, Why::Wanders))
+                        walks
+                            .then(|| indoors(here, &heights, &mut minds.rng))
+                            .flatten()
+                            .map(|(to, level)| (to, Some(level), Why::Wanders))
                     }
                     Evening::Toward(to) => {
+                        mind.door = None;
                         mind.activity = activity::TO_DOOR + danger;
-                        Some((point(to, here.y), Why::GoesIn))
+                        Some((point(to, here.y), Some(None), Why::GoesIn))
                     }
                     Evening::GoesIn => {
                         mind.activity = activity::TO_DOOR + danger;
-                        goes_in(&mut mind, &mut swings, &mut minds.rng).map(|to| (to, Why::GoesIn))
+                        goes_in(&mut mind, &mut swings, &mut minds.rng)
+                            .map(|(to, level)| (to, Some(level), Why::GoesIn))
                     }
                     Evening::Wanders(to) => {
                         mind.activity = activity::WALKS + danger;
-                        Some((point(to, here.y), Why::Wanders))
+                        Some((point(to, here.y), None, Why::Wanders))
                     }
                 };
-                if let Some((target, why)) = stage {
+                if let Some((target, onto, why)) = stage {
                     debug!(
                         "ai: {entity} {why:?} from {:.0},{:.0} to {:.0},{:.0}",
                         here.x, here.z, target.x, target.z
                     );
-                    // Outdoors, before the Daemon, it runs (`0x4F138D`, `0x4F17B7`).
-                    let runs = before_daemon && !inside;
-                    walks.push((entity, townsfolk_walk(target, way.level, &mind, runs)));
+                    // On its way outdoors, in danger, it runs (`0x4F138D`, `0x4F17B7`).
+                    let runs = in_danger && outdoors_way;
+                    let walk = townsfolk_walk(target, way.level, &mind, runs);
+                    walks.push((
+                        entity,
+                        match onto {
+                            Some(level) => walk.onto(level),
+                            None => walk,
+                        },
+                    ));
                 }
                 continue;
             }
@@ -587,11 +787,17 @@ pub(super) fn behave(
             {
                 torches.push((entity, torch));
             }
-            // Indoors on a free cell, it leaves by day (`0x4F1AB9`).
+            // Indoors on a free cell, by its roll, it leaves by day (`0x4F1AB9`), through `+0x124`
+            // where it names a door (`0x4F1E2C`), else the nearest (`0x4F1E12`).
+            let leave_door = mind
+                .door
+                .and_then(|door| seen_doors.iter().copied().find(|&(e, ..)| e == door))
+                .or(nearest_door_all);
             if way.level.is_some()
                 && !crowded
+                && leaves_by_day(&mut minds.rng)
                 && let Some(target) =
-                    nearest_door.and_then(|(_, door, _)| outdoors(door, &heights, &mut minds.rng))
+                    leave_door.and_then(|(_, door, _)| outdoors(door, &heights, &mut minds.rng))
             {
                 debug!(
                     "ai: {entity} {:?} from {:.0},{:.0} to {:.0},{:.0}",
@@ -601,14 +807,14 @@ pub(super) fn behave(
                     target.x,
                     target.z
                 );
-                through(&mut mind, &mut swings, nearest_door);
+                through(&mut mind, &mut swings, leave_door);
                 mind.activity = activity::GOES_OUT;
-                walks.push((entity, Walk::to(target, way.level, mind.speed)));
+                walks.push((entity, Walk::to(target, way.level, mind.speed).onto(None)));
                 continue;
             }
-            let nearest = |of: &[(Entity, Vec3)]| {
+            let nearest = |of: &[(Entity, Vec3, Level)]| {
                 of.iter()
-                    .filter(|&&(other, at)| {
+                    .filter(|&&(other, at, _)| {
                         let (ax, ay) = sector(at);
                         other != entity
                             && Some(other) != mind.last
@@ -624,15 +830,16 @@ pub(super) fn behave(
             let (human, animal) = (nearest(&humans), nearest(&animals));
             let near_traders = traders
                 .iter()
-                .filter(|&&(other, at)| {
+                .filter(|&&(other, at, _)| {
                     let (ax, ay) = sector(at);
                     other != entity && (ax - x).abs() <= 1.0 && (ay - y).abs() <= 1.0
                 })
                 .map(|&trader| (trader, spot(trader.1)))
                 .collect();
             let trader = trader_for(spot(here), near_traders);
+            let home_level = |home: Vec3| heights.lifted_onto(paths::cell_of(home.x, home.z));
             match townsperson(&mind, human, animal, trader, &mut minds.rng) {
-                Decision::Visits((animal, target)) => {
+                Decision::Visits((animal, target, level)) => {
                     mind.last = Some(animal);
                     mind.activity = activity::ANIMAL;
                     debug!(
@@ -643,7 +850,7 @@ pub(super) fn behave(
                         target.x,
                         target.z
                     );
-                    walks.push((entity, Walk::to(target, way.level, mind.speed)));
+                    walks.push((entity, Walk::to(target, way.level, mind.speed).onto(level)));
                     continue;
                 }
                 Decision::GoesHome => {
@@ -657,10 +864,13 @@ pub(super) fn behave(
                         target.x,
                         target.z
                     );
-                    walks.push((entity, Walk::to(target, way.level, mind.speed)));
+                    walks.push((
+                        entity,
+                        Walk::to(target, way.level, mind.speed).onto(home_level(target)),
+                    ));
                     continue;
                 }
-                Decision::Partner((partner, _), home) => {
+                Decision::Partner((partner, ..), home) => {
                     debug!("ai: {entity} {:?} {partner}", Why::TakesPartner);
                     mind.partner = Some(partner);
                     mind.activity = if home {
@@ -670,11 +880,14 @@ pub(super) fn behave(
                     };
                     if home {
                         let home = point(mind.home, here.y);
-                        walks.push((entity, Walk::to(home, way.level, mind.speed)));
+                        walks.push((
+                            entity,
+                            Walk::to(home, way.level, mind.speed).onto(home_level(home)),
+                        ));
                     }
                     continue;
                 }
-                Decision::Trade((trader, at)) => {
+                Decision::Trade((trader, at, level)) => {
                     debug!(
                         "ai: {entity} {:?} from {:.0},{:.0} at {trader} at {:.0},{:.0}",
                         Why::Trades,
@@ -686,7 +899,9 @@ pub(super) fn behave(
                     mind.last = Some(trader);
                     mind.visiting = Some(trader);
                     mind.activity = activity::TRADER;
-                    let walk = Walk::to(at, way.level, mind.speed).within(AT_THE_TRADER);
+                    let walk = Walk::to(at, way.level, mind.speed)
+                        .onto(level)
+                        .within(AT_THE_TRADER);
                     walks.push((entity, walk));
                     continue;
                 }
@@ -732,7 +947,7 @@ pub(super) fn behave(
                 }
                 Decision::House => {
                     mind.activity = activity::GOES_IN;
-                    if let Some(target) = goes_in(&mut mind, &mut swings, &mut minds.rng) {
+                    if let Some((target, level)) = goes_in(&mut mind, &mut swings, &mut minds.rng) {
                         debug!(
                             "ai: {entity} {:?} from {:.0},{:.0} to {:.0},{:.0}",
                             Why::GoesIn,
@@ -741,7 +956,10 @@ pub(super) fn behave(
                             target.x,
                             target.z
                         );
-                        walks.push((entity, Walk::to(target, way.level, mind.speed)));
+                        walks.push((entity, Walk::to(target, way.level, mind.speed).onto(level)));
+                        continue;
+                    }
+                    if mind.entering.is_some() {
                         continue;
                     }
                 }
@@ -751,20 +969,25 @@ pub(super) fn behave(
                     commands.entity(entity).insert(Plays { instrument, on });
                     continue;
                 }
+                // A field's roll that found no field (`0x4F22F0`): it returns without stopping,
+                // walking off no door's point.
+                Decision::Again => {}
                 Decision::Stop => {
                     mind.activity = activity::NONE;
                     // Standing by a door's point, it walks off within 250 of itself as a trader's
                     // visit's sub-state 12, to talk once where it stands again (`0x4F332F`,
                     // docs/re/ai.md, "The roll", #3424).
-                    if by_door_point(nearest_door, here) {
+                    if by_door_point(nearest_door_all, here) {
                         mind.activity = activity::WALKS_OFF;
                         mind.visiting = Some(entity);
                         let target = point(minds::walks_off(spot(here), &mut minds.rng), here.y);
+                        let target_cell = paths::cell_of(target.x, target.z);
+                        let onto = heights.on_floor(target_cell, heights.floor_number(way.level));
                         debug!(
                             "ai: {entity} walks off a door's point from {:.0},{:.0} to {:.0},{:.0}",
                             here.x, here.z, target.x, target.z
                         );
-                        walks.push((entity, Walk::to(target, way.level, mind.speed)));
+                        walks.push((entity, Walk::to(target, way.level, mind.speed).onto(onto)));
                         continue;
                     }
                 }
@@ -778,10 +1001,19 @@ pub(super) fn behave(
             continue;
         }
         if !mind.active || folk {
-            // Not followed (#5552): a creature of a behaviour that stands crowded wakes
-            // (`0x54647A`), and so an animal strolls at once.
             let on_ground = way.level.is_none();
-            if let Some(target) = mind.parts(spot(here), (crowded, on_ground), &mut minds.rng) {
+            let busy = casting.contains(entity)
+                || makes
+                    .get(entity)
+                    .is_ok_and(crate::creature_arts::Makes::bars_walks);
+            let around = minds::Parting {
+                crowded,
+                on_ground,
+                ridden: ridden.contains(entity),
+                busy,
+                hero_busy: hero_parting_busy,
+            };
+            if let Some(target) = mind.parts(spot(here), around, &mut minds.rng) {
                 let target = point(target, here.y);
                 debug!(
                     "ai: {entity} {:?} from {:.0},{:.0} to {:.0},{:.0}",
@@ -791,10 +1023,18 @@ pub(super) fn behave(
                     target.x,
                     target.z
                 );
-                // The standing action's (`0x544890`), with the AI's state 0; a flyer's flown
-                // (`flight::take_wing`).
+                // The standing action's (`0x544890`), with the AI's state 0, which wakes it
+                // (`Mind::parts`); a flyer's flown (`flight::take_wing`).
                 walks.push((entity, Walk::to(target, way.level, mind.speed).idle()));
+            } else if crowded && walk.is_none() {
+                // Standing crowded, a creature of a behaviour that does not part is woken, and
+                // takes its behaviour at its next tick: an animal strolls at once (`0x54646C`).
+                mind.wakes_crowded();
             }
+            continue;
+        }
+        // Animals woken in mid-strike return keeping state 2.0 (`0x4EE129`–`0x4EE1A3`, #5909).
+        if striking && mind.is_animal() {
             continue;
         }
         // The nearest it fears in its own sector, each within its distance; it flees whatever
@@ -832,23 +1072,42 @@ pub(super) fn behave(
                 minds::Gait::Walks => Walk::to(target, way.level, mind.speed),
             },
         ));
-        // A hostile guard's walk back to its post or its stroll takes it back to the AI's state 0
-        // (#3073).
-        if mind.on_guard() {
+        // A guard's walk back to its post or its stroll takes it back to the AI's state 0
+        // (`0x4EFCFA`, `0x4EFC5D`), cutting a mid-strike if it was fighting (#5909).
+        if mind.is_guard() {
             mind.active = false;
+            if striking {
+                mind.loses_foe();
+                mind.foe = None;
+                cuts.push(entity);
+            }
         }
     }
     let sent: std::collections::HashSet<Entity> = walks.iter().map(|&(entity, _)| entity).collect();
+    for entity in cuts {
+        commands.entity(entity).remove::<Strikes>();
+    }
     for (entity, walk) in walks {
         commands.entity(entity).insert(walk);
     }
-    // A partner stopped at a meeting stands in the AI's state 0, its behaviour ended
-    // (`0x54E6D0`).
+    // A partner stopped at a meeting stands in the AI's state 0, its behaviour and fight ended
+    // where its health is 2 or more (`0x54E6D0`).
     for entity in stops {
-        commands.entity(entity).remove::<Walk>();
-        if let Ok((.., mut mind, _)) = creatures.get_mut(entity) {
-            mind.active = false;
-        }
+        commands
+            .entity(entity)
+            .queue(|mut creature: EntityWorldMut| {
+                if creature
+                    .get::<crate::fight::Health>()
+                    .is_some_and(|health| health.current < crate::making::STOPPED_FROM)
+                {
+                    return;
+                }
+                if let Some(mut mind) = creature.get_mut::<Mind>() {
+                    mind.called_off();
+                    mind.active = false;
+                }
+                crate::making::stop(creature);
+            });
     }
     for (door, open) in swings {
         commands.entity(door).insert(Swing::to(open));
@@ -858,21 +1117,26 @@ pub(super) fn behave(
         debug!("ai: {entity} {torch:?} a torch");
         commands.entity(entity).insert_if_new(Rearms::torch(torch));
     }
-    // The other idle children within 600 of one at play, without a dialogue, run after it
-    // (`0x4EE820`); not one sent off this tick (`sent`).
+    // The other children in the AI's state 0 within 599 rounded of one at play, without a
+    // dialogue, run after it (`0x4EE820`): idle children without a partner (not sent off this
+    // tick), and children running after a partner (`0x4EE0BD`–`0x4EE0DD`), whose partner is
+    // overwritten; a child standing beside its partner keeps it.
     for (leader, at) in playing {
         let (lx, ly) = sector(at);
-        for (entity, transform, _, mut mind, walk) in &mut creatures {
+        for (entity, transform, _, mut mind, walk, _) in &mut creatures {
             let (x, y) = sector(transform.translation);
+            let in_state_0 = if mind.partner.is_some() {
+                walk.is_some() || sent.contains(&entity)
+            } else {
+                walk.is_none() && !sent.contains(&entity)
+            };
             if entity != leader
-                && walk.is_none()
-                && !sent.contains(&entity)
+                && in_state_0
                 && mind.is_child()
-                && mind.partner.is_none()
                 && !mind.dialogue
                 && (x - lx).abs() <= 1.0
                 && (y - ly).abs() <= 1.0
-                && (transform.translation - at).xz().length() <= PLAYMATES
+                && (transform.translation - at).xz().length().round() < PLAYMATES
             {
                 debug!("ai: {entity} {:?} {leader}", Why::Gathers);
                 mind.partner = Some(leader);
@@ -890,9 +1154,6 @@ pub(super) fn behave(
         }
     }
     if let Some(toward) = shooed {
-        commands.entity(the_hero).insert(Shoos {
-            toward,
-            left: SHOO_HOLDS,
-        });
+        commands.entity(the_hero).insert(Shoos { toward });
     }
 }

@@ -7,8 +7,8 @@
 //!   type's name;
 //! - the hero its name, white; a creature its script's name or its type's, light red where
 //!   hostile, grey once dead, else white, but those of a type of the items table's bit 26
-//!   (`0x43F5F0`: the animals, the horses, the doors), and a follower its master's;
-//! - a container not emptied its type's name in its records' colour (`0xFFEFEFEF`);
+//!   (`0x43F5F0`: the animals, the horses, the doors);
+//! - a container not emptied its type's name in its records' colour (`tooltip::type_colour`);
 //! - a special (the signposts, `npcs::Special`) its script's name or its type's, in the same.
 //!
 //! Each wants its place 3 left and 1 above its box's top left corner, the box the rectangle that
@@ -37,18 +37,20 @@ use bevy::prelude::*;
 use opensacred_rules::drops::Kind;
 
 use crate::drops::{Lying, Tables};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, FONT};
 use crate::lines::Texts;
 use crate::npcs::{ScriptName, TextName};
 
 /// The labels' panel (`0xCF303030`), their text's size and line and the panel's margin about it,
-/// in the original's pixels (**estimate**, seen 2026-10-29: a potion's name 167 pixels wide on a
-/// panel 18 high, the labels of items on one spot 22 pixels apart).
+/// in the original's pixels: panel and layout height are Font 1's `tmHeight` (`20` px, `0x651780`,
+/// `0x627180`; docs/re/interface.md, "The labels on Alt (`cWorldView_drawOverheadLabels`,
+/// `0x627180`)").
 const PANEL: Color = Color::srgba_u8(0x30, 0x30, 0x30, 0xCF);
 const SIZE: f32 = 18.0;
-const LINE: f32 = 16.0;
+const LINE: f32 = 18.0;
 const MARGIN: Vec2 = Vec2::new(3.0, 1.0);
-/// A label's height, its line and the panel's margins, the font's `A` (`0x627600`).
+/// A label's height, its line and the panel's margins, Font 1's `tmHeight` (`0x651780`, `0x627600`).
 const HEIGHT: f32 = LINE + 2.0 * MARGIN.y;
 /// The width of a character of a label not yet laid out, before its text is measured
 /// (**estimate**).
@@ -64,12 +66,11 @@ const STEPS: [Vec2; 4] = [
     Vec2::new(0.0, -2.0),
     Vec2::new(0.0, 2.0),
 ];
-/// The texts' colours: a creature hostile either way to the hero, a dead one, any other, a
-/// container's, and the text under the cursor (`0x55D444`, `0x5C13C0`, `0x62796D`).
+/// The texts' colours: a creature hostile either way to the hero, a dead one, any other, and the
+/// text under the cursor (`0x55D444`, `0x5C13C0`, `0x62796D`).
 const HOSTILE: u32 = 0xFFFF_A0A0;
 const DEAD: u32 = 0xFFA0_A0A0;
 const WHITE: u32 = 0xFFFF_FFFF;
-const CONTAINER: u32 = 0xFFEF_EFEF;
 const UNDER_CURSOR: u32 = 0xFFFF_FF80;
 /// The items table's bit of the types that take no label (`0x43F5F0`, the first word's bit 26).
 const NO_LABEL: u32 = 0x0400_0000;
@@ -192,8 +193,8 @@ pub(crate) fn lay_out_in(order: &[usize], corners: &[Vec2], sizes: &[Vec2]) -> V
     laid
 }
 
-/// The creatures that may take a label: their place, their mind, their script's name, their
-/// master where they follow one, and whether they die.
+/// The creatures that may take a label: their place, their mind, their script's name, whether
+/// they die, and their visibility.
 type Creatures<'w, 's> = Query<
     'w,
     's,
@@ -205,11 +206,17 @@ type Creatures<'w, 's> = Query<
             Option<&'static ScriptName>,
             Option<&'static crate::npcs::Called>,
         ),
-        Option<&'static crate::followers::Follower>,
         Has<crate::npcs::Dies>,
+        Option<&'static InheritedVisibility>,
     ),
     Without<crate::hero::Body>,
 >;
+
+/// Whether an entity is currently visible (skipping entities hidden on unseen building floors,
+/// `0x627180`).
+fn visible_in_world(visible: Option<&InheritedVisibility>) -> bool {
+    visible.is_none_or(|v| v.get())
+}
 
 /// The values that a foe's label tells under its name while the hero's sets know the enemies
 /// (`0x627180`, its format `0x95FBA4`): its health; its attack and defence times their factors
@@ -277,16 +284,36 @@ fn label(
     ),
     (assets, ui_scale, pointer): (Res<AssetServer>, Res<UiScale>, Res<crate::hud::Pointer>),
     camera: Single<(&Camera, &GlobalTransform, &Projection), crate::iso::Eye<With<Camera>>>,
-    items: Query<(Entity, &GlobalTransform, &Lying, Option<&TextName>)>,
+    items: Query<(
+        Entity,
+        &GlobalTransform,
+        &Lying,
+        Option<&TextName>,
+        Option<&InheritedVisibility>,
+    )>,
     (creatures, heroes, containers, specials): (
         Creatures,
-        Query<(Entity, &GlobalTransform), With<crate::hero::Body>>,
-        Query<(Entity, &GlobalTransform, &crate::containers::Container)>,
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                Has<crate::npcs::Dies>,
+                Option<&InheritedVisibility>,
+            ),
+            With<crate::hero::Body>,
+        >,
+        Query<(
+            Entity,
+            &GlobalTransform,
+            &crate::containers::Container,
+            Option<&InheritedVisibility>,
+        )>,
         Query<(
             Entity,
             &GlobalTransform,
             &crate::npcs::Special,
             Option<&TextName>,
+            Option<&InheritedVisibility>,
         )>,
     ),
     (points, meshes, corpses): (
@@ -298,6 +325,7 @@ fn label(
                 &GlobalTransform,
                 &crate::npcs::Corpse,
                 (Option<&ScriptName>, Option<&crate::npcs::Called>),
+                Option<&InheritedVisibility>,
             ),
             Without<crate::ai::Mind>,
         >,
@@ -321,6 +349,7 @@ fn label(
             &GlobalTransform,
             &crate::riding::Ridden,
             &crate::ai::Mind,
+            Option<&InheritedVisibility>,
         )>,
     ),
     mut labels: Query<(
@@ -342,11 +371,14 @@ fn label(
         let small = |at: Vec3| view.item(at).map(corner_of);
         let tall = |at: Vec3, kind: u32| view.creature(at, kind, false).map(corner_of);
         let modelled = |root: Entity, at: Vec3| {
-            view.model(&points.bounds_points(root, &meshes), at)
+            view.model_with(at, || points.bounds_points(root, &meshes))
                 .map(corner_of)
         };
         let chest = |at: Vec3| view.chest(at).map(corner_of);
-        for (item, at, lying, name) in &items {
+        for (item, at, lying, name, visible) in &items {
+            if !visible_in_world(visible) {
+                continue;
+            }
             let Some(corner) = small(at.translation()) else {
                 continue;
             };
@@ -365,12 +397,16 @@ fn label(
             });
         }
         // A rider's label is laid about its horse's halved box and names the horse, the horse's
-        // link giving the rider's text (`0x627303`, `0x6276D9`, #2927).
+        // link giving the rider's text (`0x627303`, `0x6276D9`); unmounted horses and riding
+        // heroes reserve no invisible layout box (docs/decisions/interface.md, "No invisible
+        // layout box for unlabelled mounts or riders").
         let mount = |rider: Entity| {
             horses
                 .iter()
-                .find(|(_, _, ridden, _)| ridden.rider == rider)
-                .and_then(|(horse, at, _, mind)| {
+                .find(|(_, _, ridden, _, visible)| {
+                    ridden.rider == rider && visible_in_world(*visible)
+                })
+                .and_then(|(horse, at, _, mind, _)| {
                     let corner = view
                         .creature(at.translation(), mind.creature, true)
                         .map(corner_of)?;
@@ -378,17 +414,24 @@ fn label(
                 })
         };
         let class = arts.as_deref().map_or(1, |arts| arts.kind);
-        let hero = heroes.iter().next();
-        let hero_text = hero_name(texts, request.as_deref(), class);
-        if let (Some((entity, at)), Some(text)) = (hero, hero_text.clone())
-            && let Some((entity, corner)) = mount(entity)
-                .or_else(|| tall(at.translation(), class).map(|corner| (entity, corner)))
+        if let (Some((entity, at, dies, visible)), Some(text)) = (
+            heroes.iter().next(),
+            hero_name(texts, request.as_deref(), class),
+        ) && visible_in_world(visible)
+            && let Some((entity, corner)) = mount(entity).or_else(|| {
+                let corner = if dies {
+                    modelled(entity, at.translation()).or_else(|| tall(at.translation(), class))
+                } else {
+                    tall(at.translation(), class)
+                }?;
+                Some((entity, corner))
+            })
         {
             wanted.push(Wanted {
                 entity,
                 corner,
                 text,
-                colour: WHITE,
+                colour: if dies { DEAD } else { WHITE },
                 item: false,
             });
         }
@@ -396,8 +439,8 @@ fn label(
             .iter()
             .next()
             .is_some_and(|holding| holding.0.sets.knows_enemies());
-        for (entity, at, mind, keys, follower, dies) in &creatures {
-            if skipped.contains(&mind.creature) {
+        for (entity, at, mind, keys, dies, visible) in &creatures {
+            if !visible_in_world(visible) || skipped.contains(&mind.creature) {
                 continue;
             }
             // A dead creature's box of its model as it falls and lies (`+0xB0` bit 2, which its
@@ -414,25 +457,17 @@ fn label(
             let Some(corner) = corner else {
                 continue;
             };
-            // A follower's label is its master's, the hero's (its `+0x1EC`, `0x627303`).
-            let master_is_hero = follower
-                .is_some_and(|follower| hero.is_some_and(|(hero, _)| hero == follower.master));
-            let (text, colour) = if master_is_hero {
-                (hero_text.clone(), WHITE)
-            } else {
-                let text =
-                    crate::npcs::name_of_creature(texts, keys, mind.creature).map(str::to_owned);
-                let colour = if dies {
-                    DEAD
-                } else if mind.hostile() {
-                    HOSTILE
-                } else {
-                    WHITE
-                };
-                (text, colour)
-            };
-            let Some(mut text) = text else {
+            let Some(mut text) =
+                crate::npcs::name_of_creature(texts, keys, mind.creature).map(str::to_owned)
+            else {
                 continue;
+            };
+            let colour = if dies {
+                DEAD
+            } else if mind.hostile() {
+                HOSTILE
+            } else {
+                WHITE
             };
             // The living foe that the cursor picks, while the hero's sets know the enemies, tells
             // its values under its name (`0x62737F`, `0x6279E8`).
@@ -459,8 +494,11 @@ fn label(
                 item: false,
             });
         }
-        for (entity, at, container) in &containers {
-            if container.emptied || skipped.contains(&container.kind()) {
+        for (entity, at, container, visible) in &containers {
+            if !visible_in_world(visible)
+                || container.emptied
+                || skipped.contains(&container.kind())
+            {
                 continue;
             }
             let Some(corner) =
@@ -471,17 +509,22 @@ fn label(
             let Some(text) = texts.named(&container.kind().to_string()) else {
                 continue;
             };
+            let colour = tables
+                .as_deref()
+                .map_or(crate::tooltip::lines::PLAIN, |tables| {
+                    crate::tooltip::type_colour(tables, container.kind())
+                });
             wanted.push(Wanted {
                 entity,
                 corner,
                 text: text.to_owned(),
-                colour: CONTAINER,
+                colour,
                 item: false,
             });
         }
         // The dead lying, their minds gone (`npcs::die`), grey about their models as they lie.
-        for (entity, at, corpse, keys) in &corpses {
-            if skipped.contains(&corpse.creature) {
+        for (entity, at, corpse, keys, visible) in &corpses {
+            if !visible_in_world(visible) || skipped.contains(&corpse.creature) {
                 continue;
             }
             let corner = modelled(entity, at.translation())
@@ -503,8 +546,8 @@ fn label(
         }
         // The specials, the signposts: their script's name or their type's, in the records'
         // colour, about their models (`0x451300`, `0x5C13C0`).
-        for (entity, at, special, name) in &specials {
-            if skipped.contains(&special.0) {
+        for (entity, at, special, name, visible) in &specials {
+            if !visible_in_world(visible) || skipped.contains(&special.0) {
                 continue;
             }
             let Some(corner) = modelled(entity, at.translation()) else {
@@ -517,11 +560,16 @@ fn label(
             let Some(text) = named else {
                 continue;
             };
+            let colour = tables
+                .as_deref()
+                .map_or(crate::tooltip::lines::PLAIN, |tables| {
+                    crate::tooltip::type_colour(tables, special.0)
+                });
             wanted.push(Wanted {
                 entity,
                 corner,
                 text: text.to_owned(),
-                colour: CONTAINER,
+                colour,
                 item: false,
             });
         }
@@ -604,13 +652,14 @@ fn label(
             BackgroundColor(PANEL),
             Text::new(name.clone()),
             TextFont {
-                font: assets.load(FONT).into(),
+                font: assets.load_tracked(FONT).into(),
                 font_size: FontSize::Px(SIZE),
                 ..default()
             },
             bevy::text::LineHeight::Px(LINE),
             TextColor(colour),
-            GlobalZIndex(9),
+            // Below every interface window (-1 and up) and above the weather layer (`skies::LAYER_Z`).
+            GlobalZIndex(-2),
             Pickable::IGNORE,
             DespawnOnExit(AppState::InGame),
         ));
@@ -681,6 +730,7 @@ mod tests {
 
     #[test]
     fn labels_of_one_spot_stand_in_a_column_up_and_down_and_others_stay_where_they_are() {
+        assert_eq!(HEIGHT, 20.0);
         let size = Vec2::new(100.0, HEIGHT);
         let spot = Vec2::new(500.0, 300.0);
         let corners = [spot, spot, spot, spot, spot, Vec2::new(200.0, 300.0)];
@@ -688,10 +738,10 @@ mod tests {
             .into_iter()
             .map(|rect| rect.expect("a free place"))
             .collect();
-        // The first keeps its place; the others go 22 up, 22 down, 42 up and 42 down, their
-        // left edges together, as the original's search takes them (#1425).
+        // With 20 px height (`0x651780`) and inclusive overlap (`0x6620F0`), five labels at one
+        // spot stack at 0, −22, +22, −46 and +46 (`±42` touches `±22`).
         let tops: Vec<f32> = rects[..5].iter().map(|rect| rect.min.y - spot.y).collect();
-        assert_eq!(tops, [0.0, -22.0, 22.0, -42.0, 42.0]);
+        assert_eq!(tops, [0.0, -22.0, 22.0, -46.0, 46.0]);
         assert!(rects[..5].iter().all(|rect| rect.min.x == spot.x));
         // One far off keeps its place.
         assert_eq!(rects[5].min, corners[5]);
@@ -724,5 +774,302 @@ mod tests {
         assert_eq!(shown.last_under(Vec2::new(70.0, 20.0)), None);
         // Where two lie, the last (`0x6270A0`).
         assert_eq!(shown.last_under(Vec2::new(20.0, 28.0)), Some(creature));
+    }
+
+    #[test]
+    fn a_follower_shows_its_own_name_and_colour_under_alt() {
+        use bevy::camera::CameraProjection as _;
+        let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+        let ftl = format!(
+            "id-{} = Escort\nid-{} = Guard\n",
+            hash("ESCORT"),
+            hash("279"),
+        );
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .insert_state(AppState::InGame)
+        .insert_resource(UiScale(1.0))
+        .insert_resource(Texts::of(&ftl))
+        .insert_resource(crate::game::Request(crate::game::NewGame {
+            name: Some("Borsch".into()),
+            ..default()
+        }))
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::cursors::Foe>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<Shown>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_systems(Update, label);
+
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1024.0, 768.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1024, 768),
+            scale_factor: 1.0,
+        });
+        let world = app.world_mut();
+        world.spawn((
+            camera,
+            Projection::Orthographic(projection),
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let hero = world
+            .spawn((
+                crate::hero::Body::standing(),
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+            ))
+            .id();
+        let living = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(100.0, 0.0, 0.0),
+                    0x100,
+                    (false, true),
+                    None,
+                    [1.0, 1.0],
+                    (679, 0),
+                ),
+                ScriptName("ESCORT".into()),
+                crate::followers::Follower::of(hero),
+                GlobalTransform::from_xyz(100.0, 0.0, 0.0),
+            ))
+            .id();
+        let dying = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(-100.0, 0.0, 0.0),
+                    0x100,
+                    (false, true),
+                    None,
+                    [1.0, 1.0],
+                    (279, 0),
+                ),
+                crate::followers::Follower::of(hero),
+                crate::npcs::Dies::default(),
+                GlobalTransform::from_xyz(-100.0, 0.0, 0.0),
+            ))
+            .id();
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+
+        app.update();
+
+        let mut query = app
+            .world_mut()
+            .query::<(&Label, &Text, &TextColor, &GlobalZIndex)>();
+        let by_entity: HashMap<Entity, (String, Color)> = query
+            .iter(app.world())
+            .map(|(label, text, colour, z)| {
+                assert!(
+                    z.0 < -1 && z.0 > crate::skies::LAYER_Z,
+                    "overhead label GlobalZIndex({}) must sit below interface windows (-1) and above weather ({})",
+                    z.0,
+                    crate::skies::LAYER_Z,
+                );
+                (label.0, (text.0.clone(), colour.0))
+            })
+            .collect();
+        assert_eq!(
+            by_entity.get(&hero),
+            Some(&("Borsch".to_owned(), crate::tooltip::argb(WHITE)))
+        );
+        assert_eq!(
+            by_entity.get(&living),
+            Some(&("Escort".to_owned(), crate::tooltip::argb(WHITE)))
+        );
+        assert_eq!(
+            by_entity.get(&dying),
+            Some(&("Guard".to_owned(), crate::tooltip::argb(DEAD)))
+        );
+    }
+
+    #[test]
+    fn hidden_entities_on_unseen_floors_show_no_alt_labels() {
+        use bevy::camera::CameraProjection as _;
+        let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+        let ftl = format!("id-{} = Guard\nid-{} = Dagger\n", hash("279"), hash("1711"),);
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .insert_state(AppState::InGame)
+        .insert_resource(UiScale(1.0))
+        .insert_resource(Texts::of(&ftl))
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::cursors::Foe>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<Shown>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_systems(Update, label);
+
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1024.0, 768.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1024, 768),
+            scale_factor: 1.0,
+        });
+        let world = app.world_mut();
+        world.spawn((
+            camera,
+            Projection::Orthographic(projection),
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let hidden_item = world
+            .spawn((
+                Lying {
+                    dropped: opensacred_rules::drops::Dropped {
+                        kind: opensacred_rules::drops::Kind::Weapon,
+                        item: 1711,
+                        level: 1,
+                        key: 0,
+                        quality: 0,
+                        amount: 1,
+                        values: None,
+                        named: None,
+                        socketed: Vec::new(),
+                        name_key: 0,
+                        script: None,
+                    },
+                    resting: true,
+                },
+                GlobalTransform::from_xyz(50.0, 0.0, 0.0),
+                InheritedVisibility::HIDDEN,
+            ))
+            .id();
+        let hidden_npc = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(-50.0, 0.0, 0.0),
+                    0x100,
+                    (false, true),
+                    None,
+                    [1.0, 1.0],
+                    (279, 0),
+                ),
+                GlobalTransform::from_xyz(-50.0, 0.0, 0.0),
+                InheritedVisibility::HIDDEN,
+            ))
+            .id();
+        let visible_npc = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(0.0, 0.0, 0.0),
+                    0x100,
+                    (false, true),
+                    None,
+                    [1.0, 1.0],
+                    (279, 0),
+                ),
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+
+        app.update();
+
+        let labelled: Vec<Entity> = app
+            .world_mut()
+            .query::<&Label>()
+            .iter(app.world())
+            .map(|label| label.0)
+            .collect();
+        assert!(!labelled.contains(&hidden_item));
+        assert!(!labelled.contains(&hidden_npc));
+        assert!(labelled.contains(&visible_npc));
+    }
+
+    #[test]
+    fn dying_hero_gets_dead_grey_alt_label() {
+        use bevy::camera::CameraProjection as _;
+        let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+        let ftl = format!("id-{} = Seraphim\n", hash("1"));
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .insert_state(AppState::InGame)
+        .insert_resource(UiScale(1.0))
+        .insert_resource(Texts::of(&ftl))
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::cursors::Foe>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<Shown>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_systems(Update, label);
+
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1024.0, 768.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1024, 768),
+            scale_factor: 1.0,
+        });
+        let world = app.world_mut();
+        world.spawn((
+            camera,
+            Projection::Orthographic(projection),
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let hero = world
+            .spawn((
+                crate::hero::Body::standing(),
+                crate::npcs::Dies::default(),
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+
+        app.update();
+
+        let colour = app
+            .world_mut()
+            .query::<(&Label, &TextColor)>()
+            .iter(app.world())
+            .find_map(|(label, colour)| (label.0 == hero).then_some(colour.0));
+        assert_eq!(colour, Some(crate::tooltip::argb(DEAD)));
     }
 }

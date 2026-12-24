@@ -24,6 +24,11 @@ import package::{order, post::post_process, veil};
 /// screen with 1 where it has a first fading sprite, its place in the order and that sprite's
 /// place, in their order of drawing (`fade_points`).
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<storage, read> fade: array<vec4<f32>>;
+/// Resolved per-pixel dry shadow coverage (`shadows::FRINGE_COVERAGE`, `Rg8Unorm`, dry in `.r`),
+/// read by `Pass::Fringe` in `Layer::Objects` (`FRINGE_SHADOW`, #6198).
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var shadow_coverage: texture_2d<f32>;
+/// Single-sampled `Depth32Float` depth of the nearest dry shadow (`shadows::FRINGE_DEPTH`, #6198).
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var shadow_depth: texture_depth_2d;
 
 struct Vertex {
     /// The vertex in the world, from its sprite's cell: unused here (`on_screen`).
@@ -82,6 +87,10 @@ const CUTOFF: f32 = 64.0 / 255.0;
 const FADE_IN: f32 = 32.0 / 255.0;
 /// The least alpha that the second pass blends.
 const CLEAR: f32 = 0.5 / 255.0;
+/// The models' shadow alpha (`shadow_composite.wesl`'s `DARKNESS`, 170 / 255;
+/// `cGranny::renderShadow`, `0x406FF0`), applied to `Pass::Fringe` fragments that lie behind a dry
+/// shadow (#6198).
+const SHADOW_DARKNESS: f32 = 0.6666667;
 
 /// Screen pixels at zoom 1 per world unit (`iso::PIXELS_PER_UNIT`): a cell's diagonal is 96 pixels.
 const PIXELS_PER_UNIT: f32 = 1.2649111;
@@ -232,7 +241,7 @@ fn faded(screen: vec2<f32>, place: f32) -> f32 {
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    return shade(in);
+    return shade(in, in.position.z);
 }
 
 /// The fragment of a mesh some of whose sprites stand on an upper storey's floor
@@ -243,9 +252,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fragment_on_floor(in: VertexOutput) -> OnFloor {
     var out: OnFloor;
-    out.colour = shade(in);
     let over = all(in.footprint >= vec2(0.0)) && all(in.footprint < vec2(1.0));
     out.depth = select(in.position.z, max(in.position.z, in.floor), over);
+    out.colour = shade(in, out.depth);
     return out;
 }
 
@@ -272,8 +281,30 @@ fn fragment_veil(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4(near, near, near, 1.0 - alpha);
 }
 
+/// Multiplicative darkening factor for a `Pass::Fringe` (`Layer::Objects`) fragment at `pixel`
+/// and reversed-Z `depth` when a dry model shadow lies in front of it (`depth < shadow_depth`):
+/// multiplying `out.rgb` by `1 - DARKNESS * share` matches applying the shadow after the fringe,
+/// eliminating bright unshadowed hairlines along sprites' translucent edges (#6198).
+@if(FRINGE_SHADOW)
+fn shadow_factor(pixel: vec2<f32>, depth: f32) -> f32 {
+    let size = vec2<i32>(textureDimensions(shadow_coverage));
+    let coord = vec2<i32>(pixel);
+    if any(coord < vec2(0)) || any(coord >= size) {
+        return 1.0;
+    }
+    let share = textureLoad(shadow_coverage, coord, 0).r;
+    if share <= 0.0 {
+        return 1.0;
+    }
+    let shadow_z = textureLoad(shadow_depth, coord, 0);
+    if depth >= shadow_z {
+        return 1.0;
+    }
+    return 1.0 - SHADOW_DARKNESS * share;
+}
+
 /// The colour of a sprite's fragment, or none in the pass that leaves it to the other.
-fn shade(in: VertexOutput) -> vec4<f32> {
+fn shade(in: VertexOutput, depth: f32) -> vec4<f32> {
     // Before any branch, as a derivative must be.
     let level = level_of(in.uv);
     let alpha = select(1.0, faded(in.screen, in.order), in.fades > 0.5);
@@ -290,5 +321,9 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     }
     colour.a = 1.0;
 }
-    return post_process(colour, in.position.xy);
+    var out = post_process(colour, in.position.xy);
+@if(FRINGE_SHADOW) {
+    out = vec4(out.rgb * shadow_factor(in.position.xy, depth), out.a);
+}
+    return out;
 }

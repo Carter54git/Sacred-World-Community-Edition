@@ -19,14 +19,15 @@
 //! own values, the list that the header did not choose, and four fills; the hero's own portrait
 //! its values so. A click on the gold's line drops gold (#1665).
 //!
-//! The player's statistics' records are kept here too: the last foe the hero struck
-//! ([`LastFoe`]), whose panel the window shows; what the quest book's statistics tab shows, the
-//! counters ([`Tally`], #1611), the kills ([`Kills`], #1612) and the game's history ([`History`],
-//! #1613); and the wins of each difficulty ([`Wins`], #2464).
+//! The player's statistics' records are kept here too: the counters ([`Tally`], #1611), the kills
+//! ([`Kills`], #1612), whose latest record the window's last foe panel and the quest book's
+//! statistics tab both read, the game's history ([`History`], #1613) and the wins of each
+//! difficulty ([`Wins`], #2464).
 //!
 //! A follower's points of the levels it reaches are not shown (docs/decisions/interface.md, "A
 //! follower's points not shown").
 
+use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::prelude::*;
 use opensacred_rules::fight::EffectLine;
 
@@ -34,6 +35,7 @@ use crate::arts::HeroArts;
 use crate::bar::{self, UiImages};
 use crate::effects::Effects;
 use crate::fight::{Base, Combat, Experience, Health, Holding, Regenerates, Rules};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, FONT};
 use crate::hero::{Body, Hero};
 use crate::hud::Pointer;
@@ -99,12 +101,6 @@ const PORTRAIT: Rect = Rect {
     max: Vec2::new(188.0, 304.0),
 };
 
-/// The last foe the hero struck (the player's statistics' record, `0x424700`; **hypothesis**:
-/// the foe the hero struck last): its defence gives the window's hit chance, its type the
-/// portrait, and the whole the foe's panel.
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct LastFoe(pub Option<Foe>);
-
 /// The player's statistics' counters that the quest book's statistics tab shows (the statistics
 /// object's `+0x56F0` to `+0x5700`, #1611): the foes the hero defeated, one more at each kill's
 /// record (`0x424250`); its resurrections (`0x4246D0`); and the seconds played, which the render
@@ -152,10 +148,10 @@ impl Tally {
     }
 }
 
-/// The kills' records that the quest book's statistics tab shows (the statistics object's
-/// `+0x30A4` and its counts by type from `+0`, `0x424250`, #1612): the latest foes, the newest
-/// last, and by each type below 768 the kills, the highest level killed and the two hit chances
-/// at its first kill of that level.
+/// The kills' records that the quest book's statistics tab and the statistics window's last foe
+/// panel show (the statistics object's `+0x30A4` and its counts by type from `+0`, `0x424250`,
+/// #1612): the latest foes, the newest last, and by each type below 768 the kills, the highest
+/// level killed and the two hit chances at its first kill of that level.
 #[derive(Resource, Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 // Named apart from the regions' kills (`opensacred_rules::regions::Kills`), which the saves'
 // layouts trace by name (#4097); RON writes no names.
@@ -206,6 +202,17 @@ impl Kills {
                 };
             }
         }
+    }
+
+    /// The latest killed foe whose creature type is not 0 (`0x6A7390`, `0x424700`;
+    /// docs/re/character.md, "The hovered lines and their panels"), which the statistics window's
+    /// hit chance, portrait and last foe's panel show.
+    pub(crate) fn last_foe(&self) -> Option<Foe> {
+        self.latest
+            .iter()
+            .rev()
+            .find(|foe| foe.creature != 0)
+            .copied()
     }
 
     /// The latest foes the tab lists, the newest first (`0x6DDCC0`, the records 15 down to 6).
@@ -514,6 +521,73 @@ const UPPER_FILL: Rect = Rect {
     max: Vec2::new(254.0, 221.0),
 };
 
+/// The rows of a list that the upper panel shows, as many as the original's eight skill slots
+/// fill: the skills' list's (`69 + 19i`) and the learning list's below its header (`67 + 19i`).
+const SHOWN_ROWS: usize = 8;
+
+/// The first row that the skills' list and the learning list show, where they hold more rows than
+/// [`SHOWN_ROWS`]: the mouse's wheel over the upper panel moves the list shown a row in each
+/// frame that it turns in, whatever its delta, as the saves' list scrolls
+/// (`saves_window::wheel`), and both go back to their first rows as the window shows.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Scroll {
+    /// The skills' list's first row shown.
+    skills: u8,
+    /// The learning list's first row shown.
+    learning: u8,
+}
+
+/// The rows of `sheet`'s skills' list, a slot's each and the line of the skills to learn below
+/// them while any wait, and of its learning list, the skills to learn while any wait.
+fn list_rows(sheet: &Sheet) -> (usize, usize) {
+    let waits = sheet.to_learn > 0;
+    let learning = if waits { sheet.candidates.len() } else { 0 };
+    (sheet.skills.len() + usize::from(waits), learning)
+}
+
+/// The first rows that `sheet`'s lists show from `scroll`, each kept to where its last row shows,
+/// the list shown moved a row by the wheel's turn `notch` of this frame, whatever its size (up
+/// toward its first row where it is above 0), while the mouse is over the upper panel.
+fn scrolled(sheet: &Sheet, scroll: Scroll, notch: Option<f32>) -> Scroll {
+    let (skills, learning) = list_rows(sheet);
+    let last = |rows: usize| u8::try_from(rows.saturating_sub(SHOWN_ROWS)).unwrap_or(u8::MAX);
+    let mut first = Scroll {
+        skills: scroll.skills.min(last(skills)),
+        learning: scroll.learning.min(last(learning)),
+    };
+    if let Some(notch) = notch.filter(|&notch| notch != 0.0 && !sheet.attributes) {
+        let (row, rows) = if sheet.learning {
+            (&mut first.learning, learning)
+        } else {
+            (&mut first.skills, skills)
+        };
+        *row = if notch > 0.0 {
+            row.saturating_sub(1)
+        } else {
+            row.saturating_add(1).min(last(rows))
+        };
+    }
+    first
+}
+
+/// The rows of a list of `count` rows that the upper panel shows from the row `first`: each one's
+/// index in the list and its place among those shown.
+fn shown_rows(first: u8, count: usize) -> impl Iterator<Item = (u8, f32)> {
+    (0_u8..)
+        .zip(usize::from(first)..count)
+        .take(SHOWN_ROWS)
+        .filter_map(|(place, row)| Some((u8::try_from(row).ok()?, f32::from(place))))
+}
+
+/// The places among the rows shown from the row `first` of the list's rows `pluses` that show.
+fn shown_pluses(pluses: &[u8], first: u8) -> Vec<u8> {
+    pluses
+        .iter()
+        .filter_map(|&row| row.checked_sub(first))
+        .filter(|&place| usize::from(place) < SHOWN_ROWS)
+        .collect()
+}
+
 /// What the mouse at `at`, in the window's pixels, is over of `sheet`'s window.
 fn hover_at(at: Vec2, sheet: &Sheet) -> Hover {
     let within =
@@ -536,12 +610,12 @@ fn hover_at(at: Vec2, sheet: &Sheet) -> Hover {
         } else {
             0
         };
-        return rows(shown)
-            .find(|&i| {
-                let y = 67.0 + ROW * f32::from(i);
+        return shown_rows(sheet.first.learning, shown)
+            .find(|&(_, place)| {
+                let y = 67.0 + ROW * place;
                 within(8.0, 252.0, y, y + 18.0)
             })
-            .map_or(Hover::None, Hover::Learn);
+            .map_or(Hover::None, |(i, _)| Hover::Learn(i));
     }
     if sheet.attributes {
         let width = if sheet.attribute_points > 0 {
@@ -556,8 +630,8 @@ fn hover_at(at: Vec2, sheet: &Sheet) -> Hover {
             })
             .map_or(Hover::None, Hover::Attribute);
     }
-    for i in rows(sheet.skills.len()) {
-        let y = 69.0 + ROW * f32::from(i);
+    for (i, place) in shown_rows(sheet.first.skills, sheet.skills.len()) {
+        let y = 69.0 + ROW * place;
         if within(8.0, 188.0, y, y + 18.0) {
             return Hover::SkillName(i);
         }
@@ -571,6 +645,7 @@ fn hover_at(at: Vec2, sheet: &Sheet) -> Hover {
 /// The fills that the hover `hover` of `sheet` draws, in the window's pixels.
 fn fills(hover: Hover, sheet: &Sheet) -> Vec<Rect> {
     let rect = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::new(x0, y0, x1, y1);
+    let place = |i: u8, first: u8| f32::from(i.saturating_sub(first));
     match hover {
         Hover::None => Vec::new(),
         Hover::Block(block) => {
@@ -593,15 +668,15 @@ fn fills(hover: Hover, sheet: &Sheet) -> Vec<Rect> {
             vec![rect(6.0, y + 4.0, 12.0 + width, y + 21.0)]
         }
         Hover::SkillName(i) => {
-            let y = 69.0 + ROW * f32::from(i);
+            let y = 69.0 + ROW * place(i, sheet.first.skills);
             vec![rect(6.0, y + 2.0, 188.0, y + 19.0)]
         }
         Hover::SkillLevel(i) => {
-            let y = 69.0 + ROW * f32::from(i);
+            let y = 69.0 + ROW * place(i, sheet.first.skills);
             vec![rect(189.0, y + 2.0, 230.0, y + 19.0)]
         }
         Hover::Learn(i) => {
-            let y = 67.0 + ROW * f32::from(i);
+            let y = 67.0 + ROW * place(i, sheet.first.learning);
             vec![rect(6.0, y, 228.0, y + 24.0)]
         }
     }
@@ -739,7 +814,8 @@ fn upper_panel(
             more_lines(sheet, sheet.bonuses.0, "1152", write);
         }
         // The selected art's panel (`0x6A82F0`): its total, each kind's least and most raised by
-        // half the survival bonus, `-` for none, all four icons, then the weapon's four lines.
+        // half the survival curve plus set 28's `10·D` whole (`survival_share`), `-` for none,
+        // all four icons, then the weapon's four lines.
         Some(Block::F) => {
             let ends = |value: Option<(i64, i64)>| {
                 value.map_or_else(|| "-".to_owned(), |(least, most)| format!("{least}-{most}"))
@@ -768,6 +844,8 @@ fn upper_panel(
             }
             more_lines(sheet, sheet.bonuses.0, "1152", write);
         }
+        // Resistances' rows use the final per-kind values after their factors
+        // (docs/decisions/interface.md, "Resistances' rows after their factors").
         Some(Block::G) => {
             write(
                 said(sheet, "1077"),
@@ -907,6 +985,22 @@ struct Learning(bool);
 #[derive(Component)]
 struct StatsWindow;
 
+/// The lower panel's hero/follower health value (`current/most`), updated in place when only
+/// health changes (e.g. 10 Hz HP regeneration) instead of rebuilding the whole window.
+#[derive(Component)]
+struct HealthText;
+
+/// Whether `now` differs from `was` only in [`Sheet::health`] while the lower panel is shown.
+fn health_only_change(was: &Sheet, now: &Sheet) -> bool {
+    was.health != now.health
+        && now.effects.is_none()
+        && now.description.is_none()
+        && Sheet {
+            health: now.health,
+            ..was.clone()
+        } == *now
+}
+
 /// What the window shows, made again as it changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Sheet {
@@ -954,11 +1048,16 @@ struct Sheet {
     /// the panel of a hovered skill's level: its lines and their colours.
     shield: bool,
     effects: Option<Vec<(String, u32)>>,
+    /// Whether the hovered skill's effects panel takes the smaller font 7 ([`effects_small`]);
+    /// none while no effects panel shows or before the font loads to measure its lines' widths.
+    effects_small: Option<bool>,
     /// The selected art's line and panel.
     art: ArtValues,
     /// While a portrait of the column is under the mouse (`0x75B340`, #1546): whether it is the
     /// hero's own.
     portrait: Option<bool>,
+    /// The first rows that the skills' list and the learning list show.
+    first: Scroll,
 }
 
 /// The attributes' descriptions (`0x6AC14E`).
@@ -1019,20 +1118,66 @@ fn effects(texts: &Texts, sheet: &Sheet, rules: &Rules) -> Option<Vec<(String, u
     Some(lines)
 }
 
-/// The panel's lines' step and font's size: the window's where they fit the description's box,
-/// else the smaller font 7's (**estimate** by the original's frame of ten lines in 152 pixels).
-fn effects_lettering(lines: usize) -> (f32, f32) {
+/// Whether the skill-level effects panel needs the smaller font 7 (`0x6ABEA3`–`0x6AC0D0`): font 7
+/// whenever the lines' height in font 1 (`0x6AC07D`, [`FONT_1_HEIGHT`]) exceeds the lower panel's
+/// height (`0x017EA03E`, [`DESCRIPTION`]) or their widest line (`0x650F70`, `widest`) exceeds its
+/// un-inset width (`0x017EA03C`, [`EFFECTS_MAX_WIDTH`]); none while height fits and the font has
+/// not loaded yet to measure `widest`.
+fn effects_small(lines: usize, widest: Option<f32>) -> Option<bool> {
     let rows = f32::from(u8::try_from(lines).unwrap_or(u8::MAX));
-    if rows * ROW <= DESCRIPTION_FILL.height() {
-        (ROW, FONT_SIZE)
-    } else {
+    if rows * FONT_1_HEIGHT > DESCRIPTION.height() {
+        return Some(true);
+    }
+    widest.map(|width| width > EFFECTS_MAX_WIDTH)
+}
+
+/// The effects panel's line step and font size: font 7 ([`SMALL_ROW`], [`SMALL_FONT_SIZE`]) where
+/// `small` holds, else font 1 ([`FONT_1_HEIGHT`], [`FONT_SIZE`], `0x651780`).
+fn effects_lettering(small: bool) -> (f32, f32) {
+    if small {
         (SMALL_ROW, SMALL_FONT_SIZE)
+    } else {
+        (FONT_1_HEIGHT, FONT_SIZE)
     }
 }
 
-/// The font 7's line and size (**estimate**).
-const SMALL_ROW: f32 = 15.0;
-const SMALL_FONT_SIZE: f32 = 16.0;
+/// The body rectangle of a skill/attribute description below its title line (`0x6ABDC6`,
+/// `0x6AC14E`), stepped down by font 1's `tmHeight` ([`FONT_1_HEIGHT`]).
+fn description_body_rect() -> Rect {
+    Rect::from_corners(
+        DESCRIPTION.min + Vec2::new(0.0, FONT_1_HEIGHT),
+        DESCRIPTION.max,
+    )
+}
+
+/// The widest line of `lines` in `font` at `size` pixels an em, unkerned as Bevy's shaper lays
+/// out the game's texts (`kerning`; docs/decisions/interface.md, "Wrapped lines by Bevy's
+/// glyphs"), or none where `font` does not parse.
+fn widest_line(font: &[u8], lines: &[(String, u32)], size: f32) -> Option<f32> {
+    let face = swash::FontRef::from_index(font, 0)?;
+    let metrics = face.glyph_metrics(&[]).scale(size);
+    let charmap = face.charmap();
+    let widest = lines
+        .iter()
+        .map(|(line, _)| {
+            line.chars()
+                .map(|c| metrics.advance_width(charmap.map(c)))
+                .sum::<f32>()
+        })
+        .fold(0.0_f32, f32::max);
+    Some(widest)
+}
+
+/// Font 1's `tmHeight` (`0x651780`) that `0x6AC07D` multiplies the skill-effects lines by.
+const FONT_1_HEIGHT: f32 = 20.0;
+/// The lower panel's un-inset width (`0x017EA03C`) that `0x6AC08E` compares the measured skill
+/// effects' widest line against, reaching the fill's right edge from [`DESCRIPTION`]'s left.
+const EFFECTS_MAX_WIDTH: f32 = 246.0;
+/// Font 7's (`AntiquaSSK 8`, `0xA1CDB4`) `tmHeight` (`0x64DCB0`) and size in Bevy, as the
+/// options' and the saves' windows' labels use it (docs/re/interface.md, "The wrapped texts'
+/// lines (`cFontTTF2`)").
+const SMALL_ROW: f32 = 13.0;
+const SMALL_FONT_SIZE: f32 = 13.0;
 
 /// The description of the row that the mouse is over in `sheet` (`0x6ABDC6`, `0x6AC14E`): a
 /// skill's name, or a skill to learn, its name (9399 + the skill) and its text (9499 + the
@@ -1074,7 +1219,7 @@ struct ArtValues {
 /// line's totals each `T·sb·0.01 + T + 0.5` stored as a float, its icons below a raised most of
 /// 10,000 at the alphas of the kinds' mosts; the panel's rows each end `sb·d·0.01 + d`, the
 /// share the fight takes, where the original's line takes the set's part halved and its panel
-/// whole (#1761).
+/// whole (docs/decisions/interface.md, "Art damage's survival share as the fight takes it").
 fn art_values(damage: [[f64; 2]; 4], sb: f64) -> ArtValues {
     let floor = |value: f64| {
         #[expect(
@@ -1116,6 +1261,7 @@ fn art_values(damage: [[f64; 2]; 4], sb: f64) -> ArtValues {
 fn art_damage(
     (arts, selected): (&HeroArts, Option<u16>),
     (combat, holding, spent): (&Combat, Option<&Holding>, [u8; 6]),
+    (halved, thrown): (bool, crate::tooltip::art::Thrown),
     level: u32,
     rules: &Rules,
 ) -> Option<[[f64; 2]; 4]> {
@@ -1132,8 +1278,8 @@ fn art_damage(
         ranged: holding.is_some_and(|holding| holding.0.ranged),
         day: true,
         rules,
-        halved: false,
-        thrown: crate::tooltip::art::Thrown::default(),
+        halved,
+        thrown,
         night_times: 1.0,
         flight_times: 1.0,
     };
@@ -1142,7 +1288,8 @@ fn art_damage(
 
 /// The share in per cent by which the survival bonus raises the hero's damages after `minutes`
 /// played, its sets' part `set` with it: half the curve (`opensacred_rules::fight::LONGEVITY`,
-/// `survival`) and set 28's `10·D`, as the fight takes it (`fight::survival_raise`, #1761).
+/// `survival`) and set 28's `10·D`, as the fight takes it (`fight::survival_raise`;
+/// docs/decisions/interface.md, "Art damage's survival share as the fight takes it").
 fn survival_share(minutes: u32, set: f32) -> f64 {
     opensacred_rules::fight::LONGEVITY * opensacred_rules::fight::survival(minutes) + f64::from(set)
 }
@@ -1192,11 +1339,12 @@ fn whole(value: f32) -> u32 {
     whole
 }
 
-/// What the window shows of the hero now.
+/// What the window shows of the hero now, its learning mode offering offered skills
+/// (`opensacred_rules::fight::Rules::offered`).
 fn sheet(
     texts: &Texts,
     name: &str,
-    experience: &opensacred_rules::fight::Experience,
+    (experience, offered): (&opensacred_rules::fight::Experience, usize),
     (base, combat, health): (&Base, &Combat, &Health),
     (pack, holds): (&Pack, &opensacred_rules::fight::Holds),
     (foe, minutes): (Option<Foe>, u32),
@@ -1222,7 +1370,7 @@ fn sheet(
         .zip(&totals)
         .map(|(&(id, at), &(_, total))| (skill_name(id), total, at))
         .collect();
-    let candidate_ids = base.learnable_now();
+    let candidate_ids = base.learnable_now(offered);
     let candidates: Vec<String> = candidate_ids.iter().copied().map(skill_name).collect();
     let pluses = pluses(
         experience,
@@ -1304,21 +1452,26 @@ fn sheet(
         hover: Hover::None,
         foe_panel,
         kinds,
+        // Per-kind resistances after their factors (docs/decisions/interface.md, "Resistances'
+        // rows after their factors").
         resistances: combat.resistance.map(|r| i64::from(whole(r + 0.5))),
         bonuses: (damage_bonus(combat), resistance_bonus(combat)),
         pace: whole(combat.pace),
-        speed: whole(combat.speed.min(220.0)),
-        // The share of the damage that the bonus raises, as the fight takes it, where the
-        // original's line prints the whole curve (#1759; docs/decisions/interface.md, "Survival
-        // bonus at its share of the damage").
+        speed: whole(combat.speed.min(opensacred_rules::fight::SPEED_MOST)),
+        // The share of the damage that the bonus raises (half the survival curve plus set 28's
+        // `10·D` whole), as the fight takes it, where `0x6AAA6E` prints the whole curve plus set
+        // 28's `10·D` whole (docs/decisions/interface.md, "Survival bonus at its share of the
+        // damage").
         survival: per_cent(sb),
         skill_ids: held.iter().map(|&(id, _)| id).collect(),
         candidate_ids,
         description: None,
         shield: false,
         effects: None,
+        effects_small: None,
         art: ArtValues::default(),
         portrait: None,
+        first: Scroll::default(),
     }
 }
 
@@ -1333,7 +1486,8 @@ const MORE_TEXTS: [&str; 2] = ["1100", "1159"];
 
 /// The rows whose "+" the window draws (`0x6A8DF0`, `0x6A9790`), while points wait or the learning
 /// mode is on (`0x6AC310`): the attributes' six with attribute points, the learning mode's skills
-/// to learn, else the skills held and the first empty slot while skills wait to be learnt.
+/// to learn, else the skills held; and the first empty slot's while skills wait to be learnt,
+/// whatever points wait (`0x6A9EFE`).
 fn pluses(
     experience: &opensacred_rules::fight::Experience,
     (held, candidates): (usize, usize),
@@ -1353,17 +1507,31 @@ fn pluses_of(
     (held, candidates): (usize, usize),
     (attributes, learning): (bool, bool),
 ) -> Vec<u8> {
-    let shown = attribute_points > 0 || skill_points > 0 || learning;
-    let rows = if !shown {
-        0
-    } else if attributes {
+    let rows = if attributes {
         if attribute_points > 0 { 6 } else { 0 }
     } else if learning {
         if to_learn > 0 { candidates } else { 0 }
+    } else if attribute_points > 0 || skill_points > 0 {
+        held
     } else {
-        held + usize::from(to_learn > 0 && held < 8)
+        0
     };
-    (0..8).take(rows).collect()
+    let mut pluses: Vec<u8> = (0..rows).filter_map(|row| u8::try_from(row).ok()).collect();
+    if !(attributes || learning) && to_learn > 0 && held < opensacred_rules::fight::SLOTS {
+        pluses.push(u8::try_from(held).unwrap_or(u8::MAX));
+    }
+    pluses
+}
+
+/// Whether a click on the "+" of the row `row` is taken (`0x6AC310`, `0x6A9EFE`): every "+" while
+/// points wait or the learning mode is on, else the first empty slot's of the skills while skills
+/// wait to be learnt.
+fn takes_click(
+    (points, learning, attributes): (bool, bool, bool),
+    to_learn: u32,
+    (row, first_empty): (usize, Option<usize>),
+) -> bool {
+    points || learning || (!attributes && to_learn > 0 && first_empty == Some(row))
 }
 
 /// The text of `sheet` of the name `name` among those it keeps.
@@ -1386,20 +1554,28 @@ fn said<'a>(sheet: &'a Sheet, name: &str) -> &'a str {
 fn show(
     mut commands: Commands,
     shown: Option<Res<Shown>>,
-    (images, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
-    (experience, arts, pack, foe, played): (
+    (images, assets, typefaces, texts): (
+        Res<UiImages>,
+        Res<AssetServer>,
+        Res<Assets<Font>>,
+        Option<Res<Texts>>,
+    ),
+    (experience, arts, pack, kills, played): (
         Res<Experience>,
         Option<Res<HeroArts>>,
         Res<Pack>,
-        Res<LastFoe>,
+        Res<Kills>,
         Res<crate::drops::Survival>,
     ),
-    (attributes, learning, portraits, rules, selected): (
+    (attributes, learning, portraits, rules, selected, clips, tables, sets): (
         Res<Attributes>,
         Res<Learning>,
         Res<crate::talk::Portraits>,
         Res<Rules>,
         Res<crate::making::Selected>,
+        Option<Res<crate::hero::Clips>>,
+        Option<Res<crate::drops::Tables>>,
+        Option<Res<crate::sets::WeaponSets>>,
     ),
     heroes: Query<(&Base, &Combat, &Health, Option<&Holding>), With<Body>>,
     (followers, entries, data, request): (
@@ -1417,14 +1593,18 @@ fn show(
         Option<Res<crate::game::Request>>,
     ),
     (pointer, ui_scale, screens): (Res<Pointer>, Res<UiScale>, Query<&Window>),
+    (wheel, mut scroll): (Res<AccumulatedMouseScroll>, ResMut<Scroll>),
     windows: Query<Entity, With<StatsWindow>>,
+    mut health_texts: Query<&mut Text, With<HealthText>>,
     mut last: Local<Option<Sheet>>,
+    mut measured: Local<Option<(bool, Vec<(String, u32)>, Option<bool>)>>,
 ) {
     let on = shown.is_some_and(|shown| shown.0);
     // The portrait of the column under the mouse, the hero's own first (`0x75B340`, #1546).
     let entries = entries.as_deref().map_or(&[][..], |entries| &entries.0[..]);
     let portrait = bar::column_point(&pointer, &ui_scale, &screens)
         .and_then(|at| bar::entry_under(at, entries.len() + 1));
+    let last_foe = kills.last_foe();
     // A follower's: its own values, the player's last foe and none of the hero's own (#1546).
     let follower = portrait
         .and_then(|k| entries.get(k.checked_sub(1)?))
@@ -1445,10 +1625,10 @@ fn show(
             let mut sheet = sheet(
                 texts,
                 name,
-                &experience,
+                (&experience, rules.offered()),
                 (&base, combat, health),
                 (&pack, &opensacred_rules::fight::Holds::default()),
-                (foe.0, 0),
+                (last_foe, 0),
                 (attributes.0, false, false),
             );
             sheet.art = art_values([[0.0; 2]; 4], 0.0);
@@ -1473,20 +1653,26 @@ fn show(
                     let mut sheet = sheet(
                         texts,
                         &name,
-                        &experience.0,
+                        (&experience.0, rules.offered()),
                         (base, combat, health),
                         (&pack, &holds),
-                        (foe.0, played.minutes()),
+                        (last_foe, played.minutes()),
                         (attributes.0, learning.0, true),
                     );
                     sheet.shield = shield;
                     if portrait == Some(0) {
                         sheet.portrait = Some(true);
                     }
+                    let halved = clips
+                        .as_deref()
+                        .is_some_and(|clips| clips.arts.iter().any(|art| art.halved));
+                    let thrown =
+                        crate::tooltip::thrown(holding, combat, tables.as_deref(), sets.as_deref());
                     let damage = arts.as_deref().and_then(|arts| {
                         art_damage(
                             (arts, selected.0),
                             (combat, holding, base.extras),
+                            (halved, thrown),
                             experience.0.level,
                             &rules,
                         )
@@ -1500,27 +1686,71 @@ fn show(
                 })
         })
         .map(|mut sheet| {
-            if let Some(at) = screen_point(&pointer, &ui_scale, &screens) {
-                sheet.hover = hover_at(at - WINDOW.min, &sheet);
+            let at = screen_point(&pointer, &ui_scale, &screens).map(|at| at - WINDOW.min);
+            let over = at.is_some_and(|at| UPPER_FILL.contains(at));
+            sheet.first = scrolled(&sheet, *scroll, over.then_some(wheel.delta.y));
+            // The hero's lists keep their rows, which a click on a "+" takes; a follower's
+            // shows from the hero's rows kept to its own.
+            if sheet.portrait != Some(false) && *scroll != sheet.first {
+                *scroll = sheet.first;
+            }
+            if let Some(at) = at {
+                sheet.hover = hover_at(at, &sheet);
             }
             // The other list under C or a portrait, out of the learning mode, its "+" by the
             // shown creature's points (`0x6AAA1C`, `0x6AC310`, #1546).
-            if sheet.hover == Hover::Block(Block::C) || sheet.portrait.is_some() {
+            let other = sheet.hover == Hover::Block(Block::C) || sheet.portrait.is_some();
+            if other {
                 sheet.pluses = pluses_of(
                     (sheet.attribute_points, sheet.skill_points, sheet.to_learn),
                     (sheet.skills.len(), sheet.candidates.len()),
                     (!sheet.attributes, false),
                 );
             }
+            let first = if sheet.attributes != other {
+                0
+            } else if sheet.learning && !other {
+                sheet.first.learning
+            } else {
+                sheet.first.skills
+            };
+            sheet.pluses = shown_pluses(&sheet.pluses, first);
             sheet.description = texts
                 .as_deref()
                 .and_then(|texts| description(texts, &sheet));
             sheet.effects = texts
                 .as_deref()
                 .and_then(|texts| effects(texts, &sheet, &rules));
+            sheet.effects_small = sheet.effects.as_deref().and_then(|lines| {
+                let handle: Handle<Font> = assets.load_tracked(FONT);
+                let loaded = typefaces.get(&handle).is_some();
+                if let Some((was_loaded, cached_lines, cached_small)) = measured.as_ref()
+                    && *was_loaded == loaded
+                    && cached_lines.as_slice() == lines
+                {
+                    return *cached_small;
+                }
+                let widest = typefaces
+                    .get(&handle)
+                    .and_then(|face| widest_line(face.data.as_ref(), lines, FONT_SIZE));
+                let small = effects_small(lines.len(), widest);
+                *measured = Some((loaded, lines.to_vec(), small));
+                small
+            });
             sheet
         });
     if *last == current {
+        return;
+    }
+    if let (Some(was), Some(now)) = (last.as_ref(), current.as_ref())
+        && health_only_change(was, now)
+        && !health_texts.is_empty()
+    {
+        let text = format!("{}/{}", now.health.0, now.health.1);
+        for mut value in &mut health_texts {
+            value.0.clone_from(&text);
+        }
+        *last = current;
         return;
     }
     for window in &windows {
@@ -1530,11 +1760,11 @@ fn show(
     let Some(sheet) = current else {
         return;
     };
-    let font: Handle<Font> = assets.load(FONT);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let window = commands
         .spawn((
             StatsWindow,
-            UiName::new("UI_WND_STATS_CHAR"),
+            UiName::new(crate::ui_tree::STATISTICS),
             crate::cinema::Interface,
             Node {
                 position_type: PositionType::Absolute,
@@ -1736,7 +1966,12 @@ fn show(
                 220.0,
                 (TO_LEARN, left),
             );
-            for (row, name) in (1_u8..).zip(&sheet.candidates) {
+            let shown = sheet
+                .candidates
+                .iter()
+                .skip(usize::from(sheet.first.learning))
+                .take(SHOWN_ROWS);
+            for (row, name) in (1_u8..).zip(shown) {
                 let y = 48.0 + ROW * f32::from(row);
                 write(name, Vec2::new(8.0, y), 220.0, (WHITE, left));
             }
@@ -1762,8 +1997,9 @@ fn show(
             write(&value.to_string(), Vec2::new(8.0, y), 220.0, (WHITE, right));
         }
     } else {
-        let mut row = 0_u8;
-        for (name, total, base) in &sheet.skills {
+        let first = usize::from(sheet.first.skills);
+        let shown = sheet.skills.iter().skip(first).take(SHOWN_ROWS);
+        for ((name, total, base), row) in shown.zip(0_u8..) {
             let y = 69.0 + ROW * f32::from(row);
             write(name, Vec2::new(8.0, y), 180.0, (WHITE, left));
             let colour = if *base >= sheet.level {
@@ -1779,10 +2015,16 @@ fn show(
                 39.0,
                 (colour, right),
             );
-            row += 1;
         }
-        if sheet.to_learn > 0 {
-            let y = 48.0 + ROW * f32::from(row + 1);
+        // The line of the skills to learn, the row below the last slot's, while it shows.
+        let line = sheet
+            .skills
+            .len()
+            .checked_sub(first)
+            .filter(|&place| place < SHOWN_ROWS)
+            .and_then(|place| u8::try_from(place).ok());
+        if let Some(place) = line.filter(|_| sheet.to_learn > 0) {
+            let y = 48.0 + ROW * f32::from(place + 1);
             write(
                 said(&sheet, "1099"),
                 Vec2::new(8.0, y),
@@ -1797,32 +2039,53 @@ fn show(
             );
         }
     }
-    // A skill's level's panel, line by line in the box, in the smaller font where they do not fit.
+    // A skill's level's panel in the box, in font 7 where it does not fit font 1 by height or
+    // width (`0x6ABEA3`–`0x6AC0D0`); font 7 wraps at word boundaries if a line still exceeds the
+    // panel's width.
     if let Some(lines) = &sheet.effects {
-        let (step, size) = effects_lettering(lines.len());
-        for (k, (line, colour)) in (0_u8..).zip(lines) {
-            let child = commands
-                .spawn((
-                    Text::new(line.clone()),
-                    TextFont {
-                        font: font.clone().into(),
-                        font_size: FontSize::Px(size),
-                        ..default()
-                    },
-                    TextLayout {
-                        linebreak: LineBreak::NoWrap,
-                        ..default()
-                    },
-                    TextColor(argb(*colour)),
-                    bar::placed(
-                        DESCRIPTION.min + Vec2::new(0.0, step * f32::from(k)),
-                        Vec2::new(DESCRIPTION.width(), step),
-                    ),
-                    Pickable::IGNORE,
-                ))
-                .id();
-            commands.entity(window).add_child(child);
-        }
+        let small = sheet.effects_small.unwrap_or(false);
+        let (step, size) = effects_lettering(small);
+        let text_font = TextFont {
+            font: font.clone().into(),
+            font_size: FontSize::Px(size),
+            ..default()
+        };
+        let linebreak = if small {
+            LineBreak::WordBoundary
+        } else {
+            LineBreak::NoWrap
+        };
+        let block = commands
+            .spawn((
+                Text::default(),
+                text_font.clone(),
+                bevy::text::LineHeight::Px(step),
+                TextLayout::new(bevy::text::Justify::Left, linebreak),
+                TextColor(argb(WHITE)),
+                bar::placed(
+                    DESCRIPTION.min,
+                    Vec2::new(EFFECTS_MAX_WIDTH, DESCRIPTION.height()),
+                ),
+                Pickable::IGNORE,
+            ))
+            .with_children(|block| {
+                let last = lines.len().saturating_sub(1);
+                for (k, (line, colour)) in lines.iter().enumerate() {
+                    let words = if k < last {
+                        format!("{line}\n")
+                    } else {
+                        line.clone()
+                    };
+                    block.spawn((
+                        TextSpan::new(words),
+                        text_font.clone(),
+                        bevy::text::LineHeight::Px(step),
+                        TextColor(argb(*colour)),
+                    ));
+                }
+            })
+            .id();
+        commands.entity(window).add_child(block);
         finish(&mut commands, window, (&images, &assets), &sheet);
         return;
     }
@@ -1833,6 +2096,7 @@ fn show(
             DESCRIPTION.width(),
             (DESCRIPTION_NAME, left),
         );
+        let body = description_body_rect();
         let block = commands
             .spawn((
                 Text::new(text.clone()),
@@ -1841,13 +2105,12 @@ fn show(
                     font_size: FontSize::Px(FONT_SIZE),
                     ..default()
                 },
-                bevy::text::LineHeight::Px(ROW),
+                bevy::text::LineHeight::Px(FONT_1_HEIGHT),
+                // Wrapped and justified by Bevy's glyphs (docs/decisions/interface.md, "Wrapped
+                // lines by Bevy's glyphs").
                 TextLayout::new(bevy::text::Justify::Justified, LineBreak::WordBoundary),
                 TextColor(argb(WHITE)),
-                bar::placed(
-                    DESCRIPTION.min + Vec2::new(0.0, ROW),
-                    DESCRIPTION.size() - Vec2::new(0.0, ROW),
-                ),
+                bar::placed(body.min, body.size()),
                 Pickable::IGNORE,
             ))
             .id();
@@ -1856,12 +2119,13 @@ fn show(
         return;
     }
     // The lower panel.
+    write(
+        said(&sheet, "1073"),
+        Vec2::new(8.0, 222.0),
+        240.0,
+        (WHITE, left),
+    );
     let lines = [
-        (
-            222.0,
-            said(&sheet, "1073"),
-            format!("{}/{}", sheet.health.0, sheet.health.1),
-        ),
         (
             241.0,
             said(&sheet, "1119"),
@@ -1925,6 +2189,28 @@ fn show(
         240.0,
         (WHITE, centre),
     );
+    let mut health_box = bar::placed(Vec2::new(8.0, 222.0), Vec2::new(240.0, 18.0));
+    health_box.flex_direction = FlexDirection::Row;
+    health_box.justify_content = right;
+    let health_child = commands
+        .spawn((health_box, Pickable::IGNORE))
+        .with_child((
+            HealthText,
+            Text::new(format!("{}/{}", sheet.health.0, sheet.health.1)),
+            TextFont {
+                font: font.clone().into(),
+                font_size: FontSize::Px(FONT_SIZE),
+                ..default()
+            },
+            TextLayout {
+                linebreak: LineBreak::NoWrap,
+                ..default()
+            },
+            TextColor(argb(WHITE)),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(window).add_child(health_child);
     // The kinds' icons, each the next to the left of the last, at its share's alpha; the panel's
     // its image 1 lower.
     let art_icons = sheet
@@ -2077,10 +2363,10 @@ pub(crate) fn refit(
     health.most = most;
     health.current = health.current.min(most);
     if let Some(hero) = hero {
-        hero.pace = combat.pace_factor();
+        hero.set_pace(combat.pace_factor_for(base.id, &list, rules));
     }
     if let Some(arts) = arts {
-        arts.skills = skills;
+        arts.refit(base, level, &holds, &list);
     }
 }
 
@@ -2099,11 +2385,12 @@ fn spend(
     buttons: Res<ButtonInput<MouseButton>>,
     shown: Option<Res<Shown>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
-    (mut experience, mut learning, attributes, rules): (
+    (mut experience, mut learning, attributes, rules, scroll): (
         ResMut<Experience>,
         ResMut<Learning>,
         Res<Attributes>,
         Res<Rules>,
+        Res<Scroll>,
     ),
     (mut plus, mut arts, mut hero): (
         ResMut<crate::points::Plus>,
@@ -2127,32 +2414,50 @@ fn spend(
         return;
     }
     let points = experience.attribute_points > 0 || experience.skill_points > 0;
-    if !(points || learning.0) {
+    if !(points || learning.0 || experience.to_learn() > 0) {
         return;
     }
     let Some(at) = screen_point(&pointer, &ui_scale, &windows) else {
         return;
     };
-    let Some(i) = (0_u8..8).find(|&i| {
+    let Some(i) = (0_u8..).take(SHOWN_ROWS).find(|&i| {
         let corner = WINDOW.min + plus_at(i);
         Rect::from_corners(corner, corner + Vec2::splat(16.0)).contains(at)
     }) else {
         return;
     };
-    plus.glowing = false;
     let Some((mut base, holding, effects, mut combat, mut regenerates, mut health, saddle)) =
         heroes.iter_mut().next()
     else {
         return;
     };
-    let slot = usize::from(i);
+    // The row of the list that the "+" stands at, from the first that the list shows.
+    let first = if attributes.0 {
+        0
+    } else if learning.0 {
+        scroll.learning
+    } else {
+        scroll.skills
+    };
+    let slot = usize::from(first) + usize::from(i);
+    let first_empty = base.skills.iter().position(|&skill| skill == 0);
+    if !takes_click(
+        (points, learning.0, attributes.0),
+        experience.to_learn(),
+        (slot, first_empty),
+    ) {
+        return;
+    }
+    plus.glowing = false;
     let level = experience.level;
     let spent = if experience.attribute_points > 0 && i <= 5 && attributes.0 {
         base.0.raise_attribute(slot, &mut experience.0)
     } else if !learning.0 {
         if attributes.0 {
             false
-        } else if base.skills[slot] != 0 && experience.skill_points > 0 {
+        } else if base.skills.get(slot).is_some_and(|&skill| skill != 0)
+            && experience.skill_points > 0
+        {
             base.0.raise_skill(slot, level, &mut experience.0)
         } else {
             if experience.to_learn() > 0 {
@@ -2162,7 +2467,7 @@ fn spend(
         }
     } else if !attributes.0 {
         learning.0 = false;
-        base.learnable_now()
+        base.learnable_now(rules.offered())
             .get(slot)
             .is_some_and(|&skill| base.0.learn(skill, &mut experience.0))
     } else {
@@ -2190,6 +2495,77 @@ fn spend(
     );
 }
 
+/// A skill slot that holds a skill, as `skills` lists it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SkillSlot {
+    /// The slot, from 0.
+    pub slot: usize,
+    /// The skill it holds.
+    pub skill: u8,
+    /// Its base, at least 1.
+    pub base: u8,
+    /// The items' bonus to it.
+    pub bonus: u8,
+}
+
+/// The hero's skills as the console's `skills` lists them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SkillsListed {
+    /// The slots that hold a skill, in their order.
+    pub slots: Vec<SkillSlot>,
+    /// The skill points to spend.
+    pub points: u32,
+    /// The skills still to learn.
+    pub to_learn: u32,
+}
+
+impl SkillsListed {
+    /// Its lines, as the original's driver answers its `skills`: a slot a line, then the points
+    /// and the skills to learn.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let bonus = match slot.bonus {
+                    0 => String::new(),
+                    bonus => format!("+{bonus}"),
+                };
+                format!(
+                    "slot {}: skill {} base {}{bonus}",
+                    slot.slot, slot.skill, slot.base
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "skill points {}, skills to learn {}",
+            self.points, self.to_learn
+        ));
+        lines
+    }
+
+    /// Its JSON, of the values of its lines ([`Self::lines`]).
+    pub fn json(&self) -> serde_json::Value {
+        let slots: Vec<serde_json::Value> = self
+            .slots
+            .iter()
+            .map(|slot| {
+                serde_json::json!({
+                    "slot": slot.slot,
+                    "skill": slot.skill,
+                    "base": slot.base,
+                    "bonus": slot.bonus,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "skills": slots,
+            "points": self.points,
+            "to_learn": self.to_learn,
+        })
+    }
+}
+
 /// The console's `skills` (#1925), as the original's driver answers it: the hero's skill slots
 /// that hold one, each one's skill, base and the items' bonus, then its skill points and skills
 /// to learn; with `give`, the skill given first at its base whatever the points and the level
@@ -2197,7 +2573,7 @@ fn spend(
 pub(crate) fn skills_command(
     world: &mut World,
     give: Option<(u8, u8)>,
-) -> Result<Vec<String>, String> {
+) -> Result<SkillsListed, String> {
     let mut state = bevy::ecs::system::SystemState::<(
         Option<ResMut<Experience>>,
         Option<Res<Rules>>,
@@ -2238,32 +2614,32 @@ pub(crate) fn skills_command(
     }
     let holds = holding.map(|holding| holding.0.clone()).unwrap_or_default();
     let bonuses = opensacred_rules::fight::skill_bonuses(&base, experience.level, &holds);
-    let mut lines: Vec<String> = (0..8)
+    let slots = (0..opensacred_rules::fight::SLOTS)
         .filter(|&slot| base.skills[slot] != 0)
-        .map(|slot| {
-            let bonus = match bonuses[slot] {
-                0 => String::new(),
-                bonus => format!("+{bonus}"),
-            };
-            format!(
-                "slot {slot}: skill {} base {}{bonus}",
-                base.skills[slot],
-                base.levels[slot].max(1)
-            )
+        .map(|slot| SkillSlot {
+            slot,
+            skill: base.skills[slot],
+            base: base.levels[slot].max(1),
+            bonus: bonuses[slot],
         })
         .collect();
-    lines.push(format!(
-        "skill points {}, skills to learn {}",
-        experience.skill_points,
-        experience.to_learn()
-    ));
-    Ok(lines)
+    Ok(SkillsListed {
+        slots,
+        points: experience.skill_points,
+        to_learn: experience.to_learn(),
+    })
 }
 
-/// The learning mode left as the window shows (`0x6A5FA0`).
-fn leave_learning(shown: Option<Res<Shown>>, mut learning: ResMut<Learning>) {
+/// The learning mode left as the window shows (`0x6A5FA0`), and the lists back at their first
+/// rows ([`Scroll`]).
+fn leave_learning(
+    shown: Option<Res<Shown>>,
+    mut learning: ResMut<Learning>,
+    mut scroll: ResMut<Scroll>,
+) {
     if shown.is_some_and(|shown| shown.is_changed() && shown.0) {
         learning.0 = false;
+        *scroll = Scroll::default();
     }
 }
 
@@ -2389,7 +2765,7 @@ impl Plugin for StatisticsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Attributes>()
             .init_resource::<Learning>()
-            .init_resource::<LastFoe>()
+            .init_resource::<Scroll>()
             .init_resource::<Tally>()
             .init_resource::<Kills>()
             .init_resource::<History>()
@@ -2424,6 +2800,67 @@ impl Plugin for StatisticsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_only_change_detects_in_place_updates() {
+        let was = Sheet {
+            health: (50, 100),
+            ..Sheet::default()
+        };
+        let mut now = was.clone();
+        assert!(!health_only_change(&was, &now));
+        now.health = (51, 100);
+        assert!(health_only_change(&was, &now));
+        // Another field changing requires a full rebuild.
+        now.gold = 10;
+        assert!(!health_only_change(&was, &now));
+        // Hidden lower panel (effects or description shown) requires a full rebuild.
+        let mut described = was.clone();
+        described.health = (51, 100);
+        described.description = Some(("Skill".into(), "Text".into()));
+        assert!(!health_only_change(&was, &described));
+    }
+
+    #[test]
+    fn the_skills_print_as_the_original_drivers_and_give_the_same_values_as_json() {
+        let listed = SkillsListed {
+            slots: vec![
+                SkillSlot {
+                    slot: 0,
+                    skill: 4,
+                    base: 3,
+                    bonus: 0,
+                },
+                SkillSlot {
+                    slot: 2,
+                    skill: 14,
+                    base: 1,
+                    bonus: 5,
+                },
+            ],
+            points: 6,
+            to_learn: 1,
+        };
+        assert_eq!(
+            listed.lines(),
+            [
+                "slot 0: skill 4 base 3",
+                "slot 2: skill 14 base 1+5",
+                "skill points 6, skills to learn 1"
+            ]
+        );
+        assert_eq!(
+            listed.json(),
+            serde_json::json!({
+                "skills": [
+                    { "slot": 0, "skill": 4, "base": 3, "bonus": 0 },
+                    { "slot": 2, "skill": 14, "base": 1, "bonus": 5 },
+                ],
+                "points": 6,
+                "to_learn": 1,
+            })
+        );
+    }
 
     #[test]
     fn a_win_counts_on_its_difficulty_up_to_254_and_the_scripts_mode_27_gives_one() {
@@ -2494,6 +2931,99 @@ mod tests {
     }
 
     #[test]
+    fn a_list_longer_than_the_panel_scrolls_a_row_a_notch_its_rows_and_pluses_with_it() {
+        // Fifteen slots held and a skill to learn: sixteen rows, eight shown.
+        let mut sheet = Sheet {
+            skills: vec![("a".into(), 1, 1); 15],
+            to_learn: 1,
+            candidates: vec!["c".into(); 10],
+            ..Sheet::default()
+        };
+        assert_eq!(list_rows(&sheet), (16, 10));
+        let skills = |skills| Scroll {
+            skills,
+            learning: 0,
+        };
+        let down = |sheet: &Sheet, notches: usize| {
+            (0..notches).fold(Scroll::default(), |scroll, _| {
+                scrolled(sheet, scroll, Some(-1.0))
+            })
+        };
+        assert_eq!(down(&sheet, 3), skills(3));
+        assert_eq!(down(&sheet, 20), skills(8));
+        assert_eq!(scrolled(&sheet, skills(8), Some(1.0)), skills(7));
+        assert_eq!(
+            scrolled(&sheet, Scroll::default(), Some(1.0)),
+            Scroll::default()
+        );
+        // Off the panel, or with no notch, the rows stay, each kept to where its list's last
+        // row shows.
+        assert_eq!(scrolled(&sheet, skills(5), None), skills(5));
+        let beyond = Scroll {
+            skills: 12,
+            learning: 9,
+        };
+        let kept = Scroll {
+            skills: 8,
+            learning: 2,
+        };
+        assert_eq!(scrolled(&sheet, beyond, Some(0.0)), kept);
+        // The attributes' list does not scroll; the learning mode scrolls its own list.
+        sheet.attributes = true;
+        assert_eq!(scrolled(&sheet, skills(5), Some(-1.0)), skills(5));
+        sheet.attributes = false;
+        sheet.learning = true;
+        let learning = Scroll {
+            skills: 5,
+            learning: 1,
+        };
+        assert_eq!(scrolled(&sheet, skills(5), Some(-1.0)), learning);
+        // The base's eight slots, all held, do not scroll.
+        let eight = Sheet {
+            skills: vec![("a".into(), 1, 1); 8],
+            ..Sheet::default()
+        };
+        assert_eq!(
+            scrolled(&eight, Scroll::default(), Some(-1.0)),
+            Scroll::default()
+        );
+        // Scrolled by three, the first row shown is the fourth slot's, its fill at the first
+        // row's place, and the last shown the eleventh's.
+        sheet.learning = false;
+        sheet.first = skills(3);
+        assert_eq!(hover_at(Vec2::new(20.0, 70.0), &sheet), Hover::SkillName(3));
+        assert_eq!(
+            hover_at(Vec2::new(200.0, 90.0), &sheet),
+            Hover::SkillLevel(4)
+        );
+        assert_eq!(
+            fills(Hover::SkillLevel(4), &sheet),
+            [Rect::new(189.0, 90.0, 230.0, 107.0)]
+        );
+        assert_eq!(
+            hover_at(Vec2::new(20.0, 202.0), &sheet),
+            Hover::SkillName(10)
+        );
+        sheet.learning = true;
+        sheet.first = Scroll {
+            skills: 0,
+            learning: 2,
+        };
+        assert_eq!(hover_at(Vec2::new(20.0, 68.0), &sheet), Hover::Learn(2));
+        assert_eq!(
+            fills(Hover::Learn(2), &sheet),
+            [Rect::new(6.0, 67.0, 228.0, 91.0)]
+        );
+        // Every row's "+", the first empty slot's beyond the eighth too, each shown at its
+        // place among the rows shown.
+        let pluses: Vec<u8> = (0..15).collect();
+        assert_eq!(pluses_of((0, 1, 0), (15, 3), (false, false)), pluses);
+        assert_eq!(pluses_of((0, 0, 1), (15, 3), (false, false)), [15]);
+        assert_eq!(shown_pluses(&[15], 8), [7]);
+        assert_eq!(shown_pluses(&[0, 1, 2, 3, 10, 11, 15], 3), [0, 7]);
+    }
+
+    #[test]
     fn the_selected_arts_line_raises_its_totals_and_its_panel_its_kinds() {
         // A weapon art's: each kind's ends `f·d + 0.5`, the kinds of no damage 0.5 each.
         let weapon = art_values([[10.5, 18.5], [0.5, 0.5], [0.5, 0.5], [0.5, 0.5]], 0.0);
@@ -2517,6 +3047,64 @@ mod tests {
         let raised = art_values([[100.0, 100.0], [0.0; 2], [0.0; 2], [0.0; 2]], 10.0);
         assert_eq!(raised.line, (110, 110));
         assert_eq!(raised.rows[0], Some((110, 110)));
+    }
+
+    #[test]
+    fn the_statistics_art_damage_of_1013_passes_the_hurled_damages() {
+        // docs/decisions/arts.md, "Arts' tooltips' numbers from their code": `art_damage` forwards
+        // `Thrown` to `window_damage` so 1013 takes the hurled weapon's damages rather than the
+        // strike's `combat.damage`.
+        let rules = Rules::default();
+        let mut combat = Combat(opensacred_rules::fight::combat_with(
+            &opensacred_rules::fight::Base::default(),
+            4,
+            Default::default(),
+            &[],
+            &[],
+            &rules,
+        ));
+        combat.0.damage = [[99.0, 99.0]; 4];
+        combat.0.attributes = [10.0; 6];
+        let mut tables = opensacred_data::tables::Arts::default();
+        tables.weapon_arts.push(opensacred_data::tables::WeaponArt {
+            id: 1013,
+            name: 0,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            value_3c: 0,
+            regeneration: [4.0, 0.5],
+            distance: 0,
+            launch: 1,
+            factor: [1.2, 0.1],
+            value_58: [0.0; 2],
+            value_60: [0; 2],
+            value_68: [0; 2],
+            classes: 2,
+            flags: 0,
+        });
+        let mut arts = HeroArts {
+            kind: 2,
+            tables: std::sync::Arc::new(tables),
+            ..default()
+        };
+        arts.learn(1013, 1).unwrap();
+        let hurled = [[8.0, 12.0], [0.0, 0.0], [0.0, 0.0], [2.0, 4.0]];
+        let thrown = crate::tooltip::art::Thrown {
+            strike: Some(combat.damage),
+            hurled: Some(hurled),
+        };
+        let damage = art_damage(
+            (&arts, Some(1013)),
+            (&combat, None, [0; 6]),
+            (false, thrown),
+            4,
+            &rules,
+        );
+        let factor = rules.glance_factor(&[], 10.0) * f64::from(1.2_f32 + 0.1_f32);
+        let expected = hurled.map(|ends| ends.map(|e| factor * f64::from(e) + 0.5));
+        assert_eq!(damage, Some(expected));
     }
 
     #[test]
@@ -2643,6 +3231,42 @@ mod tests {
     }
 
     #[test]
+    fn the_last_foe_is_the_latest_non_zero_kill_and_clears_on_a_new_game() {
+        let foe = |creature, level| Foe {
+            creature,
+            level,
+            ..Foe::default()
+        };
+        let mut kills = Kills::default();
+        assert_eq!(kills.last_foe(), None);
+        // Type 0 is skipped (`0x6A7390`).
+        kills.record(foe(0, 1), (50, 50));
+        assert_eq!(kills.last_foe(), None);
+        let goblin = foe(76, 2);
+        kills.record(goblin, (70, 27));
+        assert_eq!(kills.last_foe(), Some(goblin));
+        // A later type-0 record leaves the last non-zero kill standing.
+        kills.record(foe(0, 5), (50, 50));
+        assert_eq!(kills.last_foe(), Some(goblin));
+        let orc = foe(40, 4);
+        kills.record(orc, (60, 40));
+        assert_eq!(kills.last_foe(), Some(orc));
+        // Starting a new game clears the kills, and with them the last foe.
+        let mut world = World::new();
+        world.insert_resource(Tally {
+            kills: 2,
+            rises: 1,
+            played: 12.0,
+        });
+        world.insert_resource(kills);
+        world.init_resource::<History>();
+        world.init_resource::<Wins>();
+        world.run_system_cached(start).unwrap();
+        assert_eq!(world.resource::<Kills>().last_foe(), None);
+        assert_eq!(world.resource::<Tally>().kills, 0);
+    }
+
+    #[test]
     fn the_tally_counts_up_to_its_most_and_writes_the_time_played() {
         let mut tally = Tally {
             kills: MOST - 1,
@@ -2689,6 +3313,47 @@ mod tests {
         );
         experience.attribute_points = 0;
         assert!(pluses(&experience, (2, 6), (true, false)).is_empty());
+        // Its points spent, the first empty slot's "+" alone while the skill waits to be learnt
+        // (`0x6A9EFE`), and its click alone taken.
+        experience.skill_points = 0;
+        assert_eq!(pluses(&experience, (2, 6), (false, false)), [2]);
+        let taken = |row| takes_click((false, false, false), 1, (row, Some(2)));
+        assert_eq!((taken(0), taken(1), taken(2)), (false, false, true));
+        assert!(!takes_click((false, false, true), 1, (2, Some(2))));
+        assert!(!takes_click((false, false, false), 0, (2, Some(2))));
+        assert!(takes_click((true, false, false), 0, (0, Some(2))));
+        // A new hero holds none, its "+" 0 open to the learning mode at the level 1.
+        let new = opensacred_rules::fight::Experience::starting(rules.skills());
+        assert_eq!(pluses(&new, (0, 8), (false, false)), [0]);
+        assert_eq!(
+            pluses(&new, (0, 8), (false, true)),
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+    }
+
+    #[test]
+    fn the_effects_panel_takes_font_7_when_height_or_width_exceeds_the_panel() {
+        // Up to 7 lines and at most the lower panel's width stay in font 1 (`FONT_1_HEIGHT = 20`).
+        assert_eq!(effects_small(4, Some(200.0)), Some(false));
+        assert_eq!(effects_small(7, Some(EFFECTS_MAX_WIDTH)), Some(false));
+        assert_eq!(effects_lettering(false), (FONT_1_HEIGHT, FONT_SIZE));
+        assert_eq!(effects_lettering(false), (20.0, 20.0));
+        let body = description_body_rect();
+        assert_eq!(body.min.y, DESCRIPTION.min.y + FONT_1_HEIGHT);
+        assert_eq!(body.height(), DESCRIPTION.height() - FONT_1_HEIGHT);
+        // A wide short panel (such as Disarming's 4 lines) switches to font 7.
+        assert_eq!(effects_small(4, Some(EFFECTS_MAX_WIDTH + 0.5)), Some(true));
+        // Eight lines exceed the lower panel's height in font 1 even before width is known.
+        assert_eq!(effects_small(8, Some(100.0)), Some(true));
+        assert_eq!(effects_small(8, None), Some(true));
+        // Before the font loads, a short panel waits to measure its width.
+        assert_eq!(effects_small(4, None), None);
+        // Armor's 12 lines fit inside the lower panel's height in font 7.
+        let (step, size) = effects_lettering(true);
+        assert_eq!((step, size), (SMALL_ROW, SMALL_FONT_SIZE));
+        assert!(12.0 * step <= DESCRIPTION.height());
+        // Invalid font bytes yield no width.
+        assert_eq!(widest_line(&[], &[("abc".into(), WHITE)], FONT_SIZE), None);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! drawn again 64 times about it in a crimson of `sin(3·age)` added to the frame; from π/6 s it
 //! shows plain in `ARGBInfoText`'s colour of the balance, its alpha 1; past `CHAT_DELAY`, 8 s, it
 //! fades over a second and goes (`0x723020`). The lines hide while the world map, the saves'
-//! window or the options show, their clocks running on.
+//! window, the options or the hero export show, their clocks running on.
 
 use std::f32::consts::{FRAC_PI_3, FRAC_PI_6};
 
@@ -26,8 +26,11 @@ const SHADER: &str = "embedded://opensacred_game/info_glow.wesl";
 /// How far down the screen the first line's top lies, in the original's pixels (`0x723020`: its
 /// rectangle at 170 of the 1024 × 768 screen, 32 high).
 const TOP: f32 = 170.0;
-/// How long a line holds before it fades, in seconds: `CHAT_DELAY` of `Settings.cfg`, 8 where it
-/// has none (`0x81C1B0`, `0x9E4D30`).
+/// Maximum pixel width of one info line before wrapping into separate entries (`0x7237D0`).
+const MAX_WIDTH: f32 = crate::bar::SCREEN.x;
+/// How long a line holds before it fades, in seconds: fixed at 8 s rather than reading `CHAT_DELAY`
+/// from `Settings.cfg` (`0x81C1B0`, `0x9E4D30`; docs/decisions/interface.md, "Info lines held for
+/// 8 seconds").
 const HOLDS: f32 = 8.0;
 /// The glow's colour at its height, of 255 (`0x8971C4`, `0x890F18`, `0x890DC8`), and how far
 /// about the glyphs its copies reach, in pixels (`0x7232E7`–`0x723535`).
@@ -161,8 +164,11 @@ fn add(
             ))
             .id()
     });
-    for text in texts.iter().flat_map(|text| text.lines()) {
-        let Some((size, image)) = crate::place_names::line(font, text.trim(), scale) else {
+    for text in texts
+        .iter()
+        .flat_map(|text| crate::place_names::wrap_lines(font, text, MAX_WIDTH))
+    {
+        let Some((size, image)) = crate::place_names::line(font, &text, scale) else {
             continue;
         };
         info!("info lines: {text}");
@@ -174,60 +180,74 @@ fn add(
             },
             picture: image.clone(),
         });
-        let line = commands
-            .spawn((
-                Node {
-                    width: Val::Px(size.x),
-                    height: Val::Px(size.y),
-                    ..default()
-                },
-                Pickable::IGNORE,
-                ChildOf(column),
-            ))
-            .id();
-        let glow = commands
-            .spawn((
-                MaterialNode(material.clone()),
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(-GLOW_REACH),
-                    top: Val::Px(-GLOW_REACH),
-                    width: Val::Px(size.x + 2.0 * GLOW_REACH),
-                    height: Val::Px(size.y + 2.0 * GLOW_REACH),
-                    ..default()
-                },
-                Pickable::IGNORE,
-                ChildOf(line),
-            ))
-            .id();
-        let plain = commands
-            .spawn((
-                ImageNode::new(image).with_color(colour.with_alpha(1.0)),
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: Val::Px(size.x),
-                    height: Val::Px(size.y),
-                    ..default()
-                },
-                Visibility::Hidden,
-                Pickable::IGNORE,
-                ChildOf(line),
-            ))
-            .id();
-        commands.entity(line).insert(Line {
-            age: 0.0,
-            alpha: 1.0,
-            colour,
-            plain,
-            glow,
-            material,
-        });
+        spawn_line(&mut commands, column, size, (image, material), colour);
     }
+}
+
+/// Spawns one info line under `column`: the plain text before the additive glow so the 64 glow
+/// copies add over the orange glyphs between π/6 and π/3 s (`0x723020`).
+fn spawn_line(
+    commands: &mut Commands,
+    column: Entity,
+    size: Vec2,
+    (image, material): (Handle<Image>, Handle<Glow>),
+    colour: Color,
+) -> Entity {
+    let line = commands
+        .spawn((
+            Node {
+                width: Val::Px(size.x),
+                height: Val::Px(size.y),
+                ..default()
+            },
+            Pickable::IGNORE,
+            ChildOf(column),
+        ))
+        .id();
+    let plain = commands
+        .spawn((
+            ImageNode::new(image).with_color(colour.with_alpha(1.0)),
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Px(size.x),
+                height: Val::Px(size.y),
+                ..default()
+            },
+            Visibility::Hidden,
+            Pickable::IGNORE,
+            ChildOf(line),
+        ))
+        .id();
+    let glow = commands
+        .spawn((
+            MaterialNode(material.clone()),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(-GLOW_REACH),
+                top: Val::Px(-GLOW_REACH),
+                width: Val::Px(size.x + 2.0 * GLOW_REACH),
+                height: Val::Px(size.y + 2.0 * GLOW_REACH),
+                ..default()
+            },
+            Pickable::IGNORE,
+            ChildOf(line),
+        ))
+        .id();
+    commands.entity(line).insert(Line {
+        age: 0.0,
+        alpha: 1.0,
+        colour,
+        plain,
+        glow,
+        material,
+    });
+    line
 }
 
 /// Runs each line on by the real clock (`0x723550`): its glow's colour by its age, its plain text
 /// from π/6 s, its alpha falling after [`HOLDS`] s, and it goes at 0; the lines hide while the
-/// world map (`+0x94`), the saves' window (`+0xAC`) or the options (`+0xBC`) show.
+/// world map (`+0x94`), the saves' window (`+0xAC`), the options (`+0xBC`) or the hero export
+/// (`+0xD0`, `pause::Exporting::Shown`) show (`0x723020`, `0x758ED0`).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources one by one"
@@ -239,14 +259,18 @@ fn run(
     mut columns: Query<&mut Visibility, (With<Lines>, Without<ImageNode>)>,
     mut nodes: Query<(&mut Visibility, Option<&mut ImageNode>), Without<Lines>>,
     mut materials: ResMut<Assets<Glow>>,
-    (map, listing, draft): (
+    (map, listing, draft, exporting): (
         Option<Res<crate::world_map::Map>>,
         Option<Res<crate::saves_window::Listing>>,
         Option<Res<crate::options::Draft>>,
+        Option<Res<State<crate::pause::Exporting>>>,
     ),
 ) {
     let dt = real.delta_secs();
-    let hidden = map.is_some_and(|map| map.shown) || listing.is_some() || draft.is_some();
+    let hidden = map.is_some_and(|map| map.shown)
+        || listing.is_some()
+        || draft.is_some()
+        || exporting.is_some_and(|state| *state.get() == crate::pause::Exporting::Shown);
     for mut visibility in &mut columns {
         visibility.set_if_neq(if hidden {
             Visibility::Hidden
@@ -313,6 +337,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plain_text_spawns_before_additive_glow() {
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<Glow>>();
+        let image = world.resource_mut::<Assets<Image>>().add(Image::default());
+        let material = world.resource_mut::<Assets<Glow>>().add(Glow {
+            glow: GlowUniform {
+                colour: Vec4::ZERO,
+                scale: Vec4::ONE,
+            },
+            picture: image.clone(),
+        });
+        let column = world.spawn((Lines, Visibility::Inherited)).id();
+        let colour = crate::tooltip::argb(ORANGE);
+        let line_entity = {
+            let mut commands = world.commands();
+            let id = spawn_line(
+                &mut commands,
+                column,
+                Vec2::new(120.0, 25.0),
+                (image, material),
+                colour,
+            );
+            world.flush();
+            id
+        };
+        let line = world.get::<Line>(line_entity).expect("Line component");
+        let children = world.get::<Children>(line_entity).expect("Line children");
+        let plain_pos = children
+            .iter()
+            .position(|child| child == line.plain)
+            .expect("plain child");
+        let glow_pos = children
+            .iter()
+            .position(|child| child == line.glow)
+            .expect("glow child");
+        assert!(
+            plain_pos < glow_pos,
+            "plain child ({plain_pos}) must spawn before additive glow ({glow_pos})"
+        );
+    }
+
+    #[test]
     fn a_line_glows_then_shows_plain_and_holds() {
         // The glow rises to its height at π/6 s and is gone at π/3 s.
         assert_eq!(glow_share(0.0), Some(0.0));
@@ -348,5 +415,82 @@ mod tests {
         assert!(hidden(&mut world));
         world.remove_resource::<crate::options::Draft>();
         assert!(!hidden(&mut world));
+    }
+
+    #[test]
+    fn info_lines_hide_under_export_window_while_their_clocks_keep_running() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(AppState::InGame)
+            .add_sub_state::<crate::pause::Exporting>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Glow>>()
+            .add_systems(Update, run);
+        let image = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let material = app.world_mut().resource_mut::<Assets<Glow>>().add(Glow {
+            glow: GlowUniform {
+                colour: Vec4::ZERO,
+                scale: Vec4::ONE,
+            },
+            picture: image.clone(),
+        });
+        let column = app.world_mut().spawn((Lines, Visibility::Inherited)).id();
+        let line_entity = {
+            let mut commands = app.world_mut().commands();
+            let id = spawn_line(
+                &mut commands,
+                column,
+                Vec2::new(100.0, 25.0),
+                (image, material),
+                crate::tooltip::argb(ORANGE),
+            );
+            app.world_mut().flush();
+            id
+        };
+
+        // Enter Export hero window: column hides while the line's age keeps advancing.
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Exporting>>()
+            .set(crate::pause::Exporting::Shown);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(std::time::Duration::from_secs_f32(0.5));
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(column),
+            Some(&Visibility::Hidden)
+        );
+        let age = app.world().get::<Line>(line_entity).unwrap().age;
+        assert!((age - 0.5).abs() < 1e-4, "expected age ~0.5, got {age}");
+
+        // Leave Export hero window: column becomes visible again.
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Exporting>>()
+            .set(crate::pause::Exporting::Hidden);
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(column),
+            Some(&Visibility::Inherited)
+        );
+    }
+
+    #[test]
+    fn wrap_splits_info_lines_strictly_at_1024_pixels() {
+        // 10 px per character, 6 px per space: 100 chars = 1000 px (< 1024), adding a 3-char word
+        // pushes width to 1000 + 6 + 30 = 1036 px (>= 1024), wrapping into a second entry.
+        let text = format!("{} abc def", "a".repeat(100));
+        let wrapped = crate::place_names::wrap_with(&text, MAX_WIDTH, 6.0, |w| {
+            f32::from(u16::try_from(w.len()).unwrap()) * 10.0
+        });
+        assert_eq!(wrapped, ["a".repeat(100), "abc def".to_owned()]);
+        // A single word wider than 1,024 px takes its own line without splitting mid-word.
+        let wide = format!("{} tail", "w".repeat(110));
+        let wrapped_wide = crate::place_names::wrap_with(&wide, MAX_WIDTH, 6.0, |w| {
+            f32::from(u16::try_from(w.len()).unwrap()) * 10.0
+        });
+        assert_eq!(wrapped_wide, ["w".repeat(110), "tail".to_owned()]);
     }
 }

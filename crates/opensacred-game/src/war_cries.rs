@@ -23,9 +23,6 @@ use crate::making::Making;
 use crate::models::{self as model_looks, Anchors, ModelMaterial, Pass, in_order};
 use crate::spawning::Rng;
 
-/// The war cry, whose start makes its look.
-const WAR_CRY: u16 = 1089;
-
 /// The cries' model, relative to the asset directory, the ghosts' texture, and the glow's and the
 /// sparks' materials, found at the first cry.
 #[derive(Resource, Default)]
@@ -140,7 +137,7 @@ fn start(
     ),
 ) {
     for (bearer, making, at, combat, resumed) in &started {
-        if making.art != WAR_CRY {
+        if making.art != opensacred_rules::arts::WAR_CRY {
             continue;
         }
         if !looks.made {

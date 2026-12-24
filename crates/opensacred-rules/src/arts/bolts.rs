@@ -79,11 +79,37 @@ impl Bolt {
         }
     }
 
-    /// The effect whose whole value is its level.
+    /// The effect that enables this bolt ([`RAILGUN`] for 801, [`BFG`] for 875).
     pub fn effect(self) -> u32 {
         match self {
             Self::Railgun => RAILGUN,
             Self::Bfg => BFG,
+        }
+    }
+
+    /// The art whose level in play (`0x580A10`) gives this bolt's level ([`Self::level`]):
+    /// 1019 for 801, 1018 for 875.
+    pub fn art(self) -> u16 {
+        match self {
+            Self::Railgun => 1019,
+            Self::Bfg => 1018,
+        }
+    }
+
+    /// The level `L` of the bolt's damages (`0x4DDE67`, `0x4DE2B0`–`0x4DE2FE`; docs/re/arts.md,
+    /// "The Seraphim's bolts"):
+    /// - [`Self::Railgun`] (801) takes the shooter's level in play of 1019 (`art_level`, 1 where
+    ///   missing), ignoring the effect's whole value;
+    /// - [`Self::Bfg`] (875) takes the whole value of [`BFG`] (`effect_whole`) where it is at
+    ///   least 2, else the shooter's level in play of 1018 (`art_level`, 1 where missing).
+    pub fn level(self, effect_whole: Option<i32>, art_level: Option<u32>) -> i32 {
+        let fallback = art_level.and_then(|l| i32::try_from(l).ok()).unwrap_or(1);
+        match self {
+            Self::Railgun => fallback,
+            Self::Bfg => match effect_whole {
+                Some(whole) if whole >= 2 => whole,
+                _ => fallback,
+            },
         }
     }
 

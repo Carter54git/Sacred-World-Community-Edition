@@ -2,11 +2,9 @@
 //! arts"): a spell's cast as its clip starts (`0x51E110`) and its act as it acts (`0x522480`,
 //! `spells::Acts`); an art's own cry as it starts (the event `(5, 1)` of `0x4FD0F0`), after
 //! some of which its battle cry is sure ([`battle_cry`], `voices`); and its executor's sound as
-//! it starts (the
-//! executors' cases, `0x506770`, `0x50E6C0`, `0x514790`, `0x5192E0`; where in the case is not
-//! read). Each plays at the caster or the maker, the healing's cast at its target and an art's
-//! own cry in the middle, not placed (#3938), at the volume 1 and a rate's factor of 0.5, the
-//! sample's own rate.
+//! it starts (the executors' cases, `0x506770`, `0x50E6C0`, `0x514790`). Each plays at the caster
+//! or the maker, the healing's cast at its target and an art's own cry in the middle, not placed
+//! (#3938), at the volume 1 and a rate's factor of 0.5, the sample's own rate.
 //!
 //! The sounds of the objects that an art makes as it starts and at its point are here too
 //! ([`objects`]); the spells' and arts' objects' other sounds, their flights, impacts and loops,
@@ -82,11 +80,22 @@ pub fn act(spell: u16) -> &'static [u32] {
     }
 }
 
+/// The rate factor of the act sound of the spell `spell` (`0x522480`): spell 50 (`VAMP_SPRUNG_HIT`,
+/// 2084) plays at `0.49 + 0.02·u` (`0x527751`–`0x527788`), every other spell at fixed `0.5`.
+pub fn act_rate(spell: u16) -> (f32, Roll) {
+    if spell == 50 {
+        (0.49, Roll::Share(0.02))
+    } else {
+        (0.5, Roll::None)
+    }
+}
+
 /// The own cry of the art `art` as it starts, one of the sounds at even odds (`0x6828E0`, posted
 /// by `0x4FD0F0` at `0x4FD87A`, `0x4FDE34`, `0x4FE630`): the jump into the pack, the neck
 /// breakers, the hand of god for a maker of the type `maker` 2, the Gladiator, and the aura for
 /// another, the hurled weapon, and the auras; after a walk to the art's distance by the maker's
-/// own type too, where the original's post finds a maker of the type 0 (#3947).
+/// own type too, where the original's post finds an unused record of the type 0 (#3947;
+/// docs/decisions/sound.md, "Battle cry after a walk to the art's distance").
 pub fn own_cry(art: u16, maker: u32) -> &'static [u32] {
     match art {
         1003 => &[2098],
@@ -111,7 +120,8 @@ pub enum Cry {
 /// (docs/re/sound.md, "The battle cry"): surely after the own cries of the jump into the pack,
 /// the neck breakers and the hurled weapon; none after the Gladiator's hand of god, whose own cry
 /// ends the handler's case; else by the roll, the auras' too. After a walk to the art's distance
-/// as at its order, where the original's post finds no maker and plays none (#3947).
+/// as at its order, where the original's post finds an unused record of the type 0 and plays
+/// none (#3947; docs/decisions/sound.md, "Battle cry after a walk to the art's distance").
 pub fn battle_cry(art: u16, maker: u32) -> Option<Cry> {
     match art {
         1003 | 1009..=1011 | 1013 => Some(Cry::Sure),
@@ -120,10 +130,11 @@ pub fn battle_cry(art: u16, maker: u32) -> Option<Cry> {
     }
 }
 
-/// The sounds of the executor of the art `art`: the Vampiress's vampirism, wolves' call, turbo
-/// boost, blood bite, leap and short casts, the Dwarf's might and the Daemon's cast, twice. The
-/// Dark Elf's panther's leap (1043) plays its turbo boost for the flowers' leap alone (186 and
-/// 333, `0x507DC9`; #2230), the hero's none.
+/// The sounds of the executor of the art `art` as it starts: the Vampiress's vampirism, wolves'
+/// call, turbo boost, blood bite, leap and short casts, and the Dwarf's might. The Dark Elf's
+/// panther's leap (1043) plays its turbo boost for the flowers' leap alone (186 and 333,
+/// `0x507DC9`; #2230), the hero's none; the Daemon's 1103 plays `DEMON_CAST` at its act
+/// ([`objects`]).
 pub fn executor(art: u16) -> &'static [u32] {
     match art {
         1028 | 1029 => &[2081],
@@ -133,7 +144,6 @@ pub fn executor(art: u16) -> &'static [u32] {
         1032 => &[2083],
         1034 | 1035 => &[2078],
         1084 => &[2107],
-        1103 => &[2122, 2122],
         _ => &[],
     }
 }
@@ -143,15 +153,17 @@ pub fn executor(art: u16) -> &'static [u32] {
 /// (`0x790CE0`; seen: 1018 and 1019), 1018's one as it starts (`0x506077`), `HELF_CAST_LANG`
 /// (`0x790F5D`), and 1019's two at its point (`0x504B96`, `0x504C4F`), `SERA_CAST` each
 /// (`0x790EAF`); the Dwarf's war cry's 1023 (`kriegsschrei`) as 1089 starts on foot
-/// (`0x518ADC`), `DWARF_KRIEGSSCHREI` (`0x7B856A`); and the Dark Elf's 865 (`dark_sm_cast`) as his
+/// (`0x518ADC`), `DWARF_KRIEGSSCHREI` (`0x7B856A`); the Dark Elf's 865 (`dark_sm_cast`) as his
 /// testosterone and adrenaline start (`0x50A5E1`), `DELF_CAST` by those two variants
-/// (`0x794418`), his own Rundum, Hardhit and Attacke making it silent.
+/// (`0x794418`), his own Rundum, Hardhit and Attacke making it silent; and the Daemon's 1103 at
+/// its act (`0x51B233`), `DEMON_CAST` once at its object.
 pub fn objects(art: u16) -> (&'static [u32], &'static [u32]) {
     match art {
         1018 => (&[2065], &[]),
         1019 => (&[], &[2071, 2071]),
         1047 | 1048 => (&[2066], &[]),
         1089 => (&[2105], &[]),
+        1103 => (&[], &[2122]),
         _ => (&[], &[]),
     }
 }
@@ -206,8 +218,13 @@ fn starts(
 /// The sounds of the spells as they act, at their casters.
 fn acts(mut acts: MessageReader<Acts>, mut sounds: MessageWriter<Play>) {
     for act in acts.read() {
+        let rate = act_rate(act.spell);
         for &id in self::act(act.spell) {
-            play(&mut sounds, id, act.caster);
+            sounds.write(Play {
+                sound: Of::Id(id),
+                at: Some(act.caster),
+                rate,
+            });
         }
     }
 }
@@ -234,6 +251,32 @@ mod tests {
         assert_eq!(act(13), [2041]);
         assert_eq!(act(71), [2095, 2064]);
         assert!(act(5).is_empty());
+        assert_eq!(act_rate(50), (0.49, Roll::Share(0.02)));
+        assert_eq!(act_rate(13), (0.5, Roll::None));
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<Acts>()
+            .add_message::<Play>()
+            .add_systems(Update, acts);
+        let caster = app.world_mut().spawn_empty().id();
+        app.world_mut().write_message(Acts {
+            caster,
+            spell: 50,
+            level: 1,
+            target: caster,
+            point: Vec3::ZERO,
+        });
+        app.update();
+        let played: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<Play>>()
+            .drain()
+            .collect();
+        assert_eq!(played.len(), 1);
+        assert_eq!(played[0].sound, Of::Id(2084));
+        assert_eq!(played[0].at, Some(caster));
+        assert_eq!(played[0].rate, (0.49, Roll::Share(0.02)));
     }
 
     #[test]
@@ -247,7 +290,8 @@ mod tests {
         assert_eq!(battle_cry(1012, 1), Some(Cry::Rolled));
         assert_eq!(battle_cry(1015, GLADIATOR), Some(Cry::Rolled));
         assert_eq!(battle_cry(1071, 9), Some(Cry::Rolled));
-        assert_eq!(executor(1103), [2122, 2122]);
+        assert!(executor(1103).is_empty());
+        assert_eq!(objects(1103), (&[][..], &[2122][..]));
         // The hero's panther's leap sounds no turbo boost (#2230).
         assert!(executor(1043).is_empty());
         assert_eq!(executor(1028), [2081]);

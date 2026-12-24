@@ -205,16 +205,35 @@ fn up(height: f32) -> f32 {
     iso::height(height * iso::PIXELS_PER_MODEL_HEIGHT)
 }
 
+/// The item category of weapons (`items.pak +0x2E`), taken when tables are absent.
+const WEAPON_CATEGORY: u8 = 5;
+
+/// The right hand's socket bones that a hurled item leaves from by its category (`0x501EA5`,
+/// `0x401AE0`; docs/re/arts.md, "The Gladiator's"): the right hand for categories 5 and 7, the
+/// right forearm for a shield (13).
+fn throw_bone(category: u8) -> &'static [&'static str] {
+    match category {
+        5 | 7 => &["Bip01 R Hand"],
+        13 => &["Bip01 R Forearm"],
+        _ => &[],
+    }
+}
+
 /// The hero's item leaves its hand as its throw comes: out of the selected weapon set's half, its
-/// arms made anew without it (`sets`), and the item in flight from its place toward the end of
-/// the arc.
+/// arms made anew without it (`sets`), and the item in flight from its right-hand socket at its
+/// bone's height toward the end of the arc (`0x501D39`, `0x501EA5`).
 fn throw(
     mut commands: Commands,
     mut sets: Option<ResMut<WeaponSets>>,
-    npcs: Option<Res<Npcs>>,
+    (npcs, tables): (Option<Res<Npcs>>, Option<Res<Tables>>),
     mut emptied: MessageWriter<crate::sets::Hurled>,
-    assets: Res<AssetServer>,
+    assets: Option<Res<AssetServer>>,
     heroes: Query<(Entity, &Transform, &Body, &Hurls)>,
+    (children, bones, worn): (
+        Query<&Children>,
+        Query<(&Name, &GlobalTransform)>,
+        crate::making::Worn,
+    ),
 ) {
     for (hero, transform, body, hurls) in &heroes {
         commands.entity(hero).remove::<Hurls>();
@@ -222,9 +241,12 @@ fn throw(
             continue;
         };
         emptied.write(crate::sets::Hurled);
-        // Not followed (#5409): the item leaves from his socket at its bone's height, and its
-        // flight tests six samples a frame from `t/15` to about `1.07·t`.
-        let from = transform.translation.xz();
+        let category = tables
+            .as_deref()
+            .map_or(WEAPON_CATEGORY, |tables| tables.category(item.item));
+        let start = crate::making::bone(hero, throw_bone(category), &children, (&bones, &worn))
+            .unwrap_or(transform.translation);
+        let from = start.xz();
         let (to, d) = arts::throw_end(from.into(), hurls.at.xz().into(), true);
         info!(
             "hurled: the hero hurls {} toward {:.0},{:.0}",
@@ -233,8 +255,7 @@ fn throw(
         let look = npcs.as_deref().and_then(|npcs| look(npcs, item.item));
         let entity = commands
             .spawn((
-                Transform::from_translation(transform.translation)
-                    .with_scale(Vec3::splat(iso::MODEL_SCALE)),
+                Transform::from_translation(start).with_scale(Vec3::splat(iso::MODEL_SCALE)),
                 Flying {
                     item,
                     from,
@@ -251,7 +272,9 @@ fn throw(
                 DespawnOnExit(AppState::InGame),
             ))
             .id();
-        dress(&mut commands, entity, &assets, look);
+        if let Some(assets) = assets.as_deref() {
+            dress(&mut commands, entity, assets, look);
+        }
     }
 }
 
@@ -311,21 +334,37 @@ fn fly(
             .standing(at.x, at.y, flight.level)
             .unwrap_or(transform.translation.y);
         transform.translation = Vec3::new(at.x, ground + up(rise), at.y);
-        // The first creature it touches, alive, by the sum of their sizes (`0x600340`), in the
-        // world's order (docs/decisions/arts.md, "Hurled blade strikes the nearest creature it
-        // touches").
+        // Walks the arc from the start at six samples (`t/15` to about `1.07·t`, `0x44DFE0`'s
+        // arc branch, `arts::flight_samples`), striking the first living creature any sample
+        // touches by the sum of their sizes (`0x600340`), in the world's order
+        // (docs/decisions/arts.md, "Hurled blade strikes the nearest creature it touches").
         let thrower_type = arts.as_deref().map_or(0, |arts| arts.kind);
-        let struck = creatures
-            .iter()
-            .filter(|(_, _, health, ..)| health.current > 0)
-            .find(|(_, place, _, size, _)| {
-                let size = size.map_or(crate::arrows::size(0), |size| size.0);
-                (place.translation().xz() - at).length() <= flight.size + size
-            })
-            .map(|(target, _, _, _, (mind, arms, ridden))| {
-                (target, struck_at(thrower_type, mind, arms, ridden))
-            });
-        if let (Some((target, struck_at)), Some(tables)) = (struck, tables.as_deref()) {
+        let sampled = share.min(1.0);
+        let samples: Vec<f32> = if sampled > 0.0 {
+            arts::flight_samples(sampled).collect()
+        } else {
+            vec![0.0]
+        };
+        let struck = samples.into_iter().find_map(|part| {
+            let (point, _) =
+                arts::throw_point(flight.from.into(), flight.to.into(), part, flight.height);
+            let point = Vec2::from(point);
+            creatures
+                .iter()
+                .filter(|(_, _, health, ..)| health.current > 0)
+                .find(|(_, place, _, size, _)| {
+                    let size = size.map_or(crate::arrows::size(0), |size| size.0);
+                    arts::blade_touches(
+                        (place.translation().xz() - point).length(),
+                        size,
+                        flight.size,
+                    )
+                })
+                .map(|(target, _, _, _, (mind, arms, ridden))| {
+                    (target, struck_at(thrower_type, mind, arms, ridden), point)
+                })
+        });
+        if let (Some((target, struck_at, _)), Some(tables)) = (struck, tables.as_deref()) {
             let item = tables.own_values(&flight.item);
             // Its own damages and its slots' by the thrower's attributes (#3372), those against
             // the struck one's class among them (#3383), times
@@ -376,6 +415,7 @@ fn fly(
                 word: fight::Word::None,
                 ward: false,
                 object: false,
+                weapon: Some(flight.item.item),
             });
             // The object 864 made at it, its light there (`0x44E56A`).
             sparks.write(crate::hit_sparks::Spark::at_struck(HURLED, target));
@@ -383,8 +423,12 @@ fn fly(
         if struck.is_none() && share < 1.0 {
             continue;
         }
-        // It falls where it is, the item on the ground.
-        transform.translation.y = ground;
+        // It falls where it struck, or at its arc's end, the item on the ground.
+        let land = struck.map_or(at, |(_, _, hit_at)| hit_at);
+        let ground_y = heights
+            .standing(land.x, land.y, flight.level)
+            .unwrap_or(ground);
+        transform.translation = Vec3::new(land.x, ground_y, land.y);
         commands.entity(entity).remove::<Flying>().insert((
             Lying {
                 dropped: flight.item.clone(),
@@ -465,5 +509,190 @@ mod tests {
         assert!(!marks_undead(at(5), &fight::ItemValues::default()));
         // A creature of no mind is of the side 0.
         assert!(!marks_undead(struck_at(1, None, None, false), &item(5)));
+    }
+
+    #[test]
+    fn a_hurled_weapon_uses_strict_less_than_for_touch_distance() {
+        // docs/re/arts.md, "The Gladiator's" (`0x600340`, #5884): exact equality `distance ==
+        // size + blade` does not touch, whereas strictly smaller distance hits.
+        let run = |creature_x: f32| -> usize {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(Heights::row(&[0x40; 4]))
+                .init_resource::<fight::Rules>()
+                .insert_resource(Tables::of_items(&[]))
+                .insert_resource(Dice(crate::seed::dice(1)))
+                .add_message::<fight::Hit>()
+                .add_message::<crate::hit_sparks::Spark>()
+                .add_systems(Update, fly);
+            let world = app.world_mut();
+            let thrower = world.spawn_empty().id();
+            world.spawn((
+                GlobalTransform::from_translation(Vec3::new(creature_x, 0.0, 0.0)),
+                Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+                crate::arrows::Size(10.0),
+            ));
+            world.spawn((
+                Transform::default(),
+                Flying {
+                    item: Dropped {
+                        kind: opensacred_rules::drops::Kind::Other,
+                        item: 1,
+                        level: 1,
+                        key: 0,
+                        quality: 0,
+                        amount: 1,
+                        values: None,
+                        named: None,
+                        socketed: Vec::new(),
+                        name_key: 0,
+                        script: None,
+                    },
+                    from: Vec2::ZERO,
+                    to: Vec2::new(100.0, 0.0),
+                    height: 10.0,
+                    time: 10.0,
+                    flown: 0.0,
+                    level: None,
+                    thrower,
+                    art: (1, 1.0),
+                    clip_left: 1.0,
+                    size: 5.0,
+                },
+            ));
+            app.update();
+            app.world()
+                .resource::<Messages<fight::Hit>>()
+                .iter_current_update_messages()
+                .count()
+        };
+        assert_eq!(run(15.0), 0);
+        assert_eq!(run(14.9), 1);
+    }
+
+    #[test]
+    fn a_hurled_weapon_leaves_from_its_right_hand_socket_at_its_bones_height() {
+        // docs/re/arts.md, "The Gladiator's" (`0x501D39`, `0x501EA5`, `0x401AE0`): the item
+        // leaves from the right hand's bone (or forearm for a shield) at that bone's height.
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<crate::sets::Hurled>()
+            .add_systems(Update, throw);
+        let mut sets = WeaponSets::default();
+        sets.halves[0][1] = Some(Dropped {
+            kind: opensacred_rules::drops::Kind::Other,
+            item: 7900,
+            level: 1,
+            key: 0,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        });
+        app.insert_resource(sets);
+        let hero = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                Body::standing(),
+                Hurls {
+                    at: Vec3::new(100.0, 0.0, 0.0),
+                    level: 1,
+                    factor: 3.0,
+                    clip_left: 0.5,
+                },
+            ))
+            .id();
+        let hand = Vec3::new(12.0, 48.0, 7.0);
+        app.world_mut().spawn((
+            Name::new("Bip01 R Hand"),
+            GlobalTransform::from_translation(hand),
+            ChildOf(hero),
+        ));
+        app.update();
+        let mut flying = app.world_mut().query::<(&Transform, &Flying)>();
+        let (transform, flight) = flying.single(app.world()).unwrap();
+        assert_eq!(transform.translation, hand);
+        assert_eq!(flight.from, hand.xz());
+        // A shield (category 13) uses the right forearm socket.
+        assert_eq!(throw_bone(13), &["Bip01 R Forearm"]);
+    }
+
+    #[test]
+    fn a_hurled_weapon_tests_six_samples_a_frame_and_strikes_a_creature_behind_it() {
+        // docs/re/arts.md, "The Gladiator's" (`0x44DFE0`'s arc branch): six samples from `t/15`
+        // to about `1.07·t` walk the flown arc again each frame, so a creature that steps onto the
+        // flown part behind the item is struck.
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Heights::row(&[0x40; 4]))
+            .init_resource::<fight::Rules>()
+            .insert_resource(Tables::of_items(&[]))
+            .insert_resource(Dice(crate::seed::dice(1)))
+            .add_message::<fight::Hit>()
+            .add_message::<crate::hit_sparks::Spark>()
+            .add_systems(Update, fly);
+        let world = app.world_mut();
+        let thrower = world.spawn_empty().id();
+        // Item has flown to share = 0.8 (x = 800); its six samples lie at 53.3, 213.3, 373.3,
+        // 533.3, 693.3 and 853.3. A creature stepping onto x = 215 (far behind x = 800) is struck.
+        let target = world
+            .spawn((
+                GlobalTransform::from_translation(Vec3::new(215.0, 0.0, 0.0)),
+                Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+                crate::arrows::Size(10.0),
+            ))
+            .id();
+        let item = world
+            .spawn((
+                Transform::default(),
+                Flying {
+                    item: Dropped {
+                        kind: opensacred_rules::drops::Kind::Other,
+                        item: 1,
+                        level: 1,
+                        key: 0,
+                        quality: 0,
+                        amount: 1,
+                        values: None,
+                        named: None,
+                        socketed: Vec::new(),
+                        name_key: 0,
+                        script: None,
+                    },
+                    from: Vec2::ZERO,
+                    to: Vec2::new(1000.0, 0.0),
+                    height: 80.0,
+                    time: 1.0,
+                    flown: 0.8,
+                    level: None,
+                    thrower,
+                    art: (1, 3.0),
+                    clip_left: 1.0,
+                    size: 5.0,
+                },
+            ))
+            .id();
+        app.update();
+        let hits: Vec<Entity> = app
+            .world()
+            .resource::<Messages<fight::Hit>>()
+            .iter_current_update_messages()
+            .map(|hit| hit.target)
+            .collect();
+        assert_eq!(hits, [target]);
+        assert!(app.world().get::<Flying>(item).is_none());
+        assert!(app.world().get::<Lying>(item).is_some());
     }
 }

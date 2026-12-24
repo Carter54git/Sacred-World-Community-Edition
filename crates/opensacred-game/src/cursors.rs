@@ -30,6 +30,7 @@ use crate::ai::Mind;
 use crate::buildings::Buildings;
 use crate::drops::{Lying, Tables};
 use crate::fight::{Health, Holding};
+use crate::fixed_step::LoadTracked as _;
 use crate::forms::Forms;
 use crate::game::{AppState, FONT};
 use crate::hero::Body;
@@ -38,6 +39,10 @@ use crate::lines::Texts;
 use crate::npcs::{Dies, Door, Npcs, Talk, TextName, Trades};
 use crate::terrain::{Heights, Level};
 use crate::{paths, pick};
+
+/// Creature `+0x1F4` flag suppressing the dialogue cursor (`cEngine::updateWorldCursor`,
+/// `0x612685`), even when the creature carries a `Talk` component.
+const NO_DIALOGUE_CURSOR: u32 = 0x4_0000;
 
 /// A picture of the cursor's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -308,27 +313,33 @@ struct Under {
 /// cursor (`0x51D840`), as the right button makes it there (`making::aim`): an art on an enemy a
 /// foe; on a friend (the type 2) the hero himself, his follower (#3124) or no creature, where the
 /// launch test makes the hero its target (#4046), and any creature for the Daemon's forms
-/// (`form`, its type 2 case); on the dead (the type 4) a dead creature (#2938); one on the ground,
-/// on its maker or of any target anything. The hero stands on the level `maker`, and `point` is
-/// the floor under the cursor; the launch test refuses a target or a point on another level
-/// (`opensacred_rules::arts::launch_refused`).
-fn admits(launch: Option<u8>, form: bool, under: Under, (maker, point): (Level, Level)) -> bool {
-    let on_maker = under.hero || (launch == Some(2) && !under.creature);
+/// (`opensacred_rules::arts::forms`, its type 2 case); on the dead (the type 4) a dead creature
+/// (#2938); one on the ground, on its maker or of any target anything (`opensacred_rules::arts::aim`).
+/// The hero stands on the level `maker`, and `point` is the floor under the cursor; the launch
+/// test refuses a target or a point on another level (`opensacred_rules::arts::launch_refused`).
+fn admits(art: u16, launch: Option<u8>, under: Under, (maker, point): (Level, Level)) -> bool {
+    let Some(launch) = launch else {
+        return false;
+    };
+    let aimed = opensacred_rules::arts::aim(
+        art,
+        Some(launch),
+        false,
+        opensacred_rules::arts::Under {
+            maker: under.hero,
+            hostile: under.foe.then_some(()),
+            dead: under.dead.then_some(()),
+            alive: under.creature.then_some(()),
+            friend: under.friend.then_some(()),
+            creature: under.creature,
+        },
+    );
     let target = match launch {
-        Some(3) => Some(point),
-        _ if on_maker => None,
+        3 => Some(point),
+        _ if aimed == opensacred_rules::arts::Aim::Itself => None,
         _ => under.level,
     };
-    let admitted = match launch {
-        Some(1) => under.foe,
-        Some(2) => form || under.hero || under.friend || !under.creature,
-        Some(4) => under.dead,
-        Some(0 | 3 | 5) => true,
-        _ => false,
-    };
-    admitted
-        && !launch
-            .is_some_and(|launch| opensacred_rules::arts::launch_refused(launch, maker, target))
+    aimed.admitted() && !opensacred_rules::arts::launch_refused(launch, maker, target)
 }
 
 /// What is under the hand, whose name shows beside the cursor: an item, and the name of the
@@ -472,14 +483,15 @@ fn choose(
         Query<(), With<Door>>,
         Query<&crate::containers::Container>,
         Query<&crate::stashes::Stash>,
-        Query<&crate::npcs::Corpse>,
+        Query<(&crate::npcs::Corpse, Option<&Talk>)>,
     ),
-    (heights, buildings, data, dungeons, ways): (
+    (heights, buildings, data, dungeons, ways, ridden): (
         Option<Res<Heights>>,
         Option<Res<Buildings>>,
         Option<Res<crate::game::Data>>,
         Option<Res<crate::daynight::Dungeons>>,
         Query<&crate::crowd::InTheWay>,
+        Query<&crate::riding::Ridden>,
     ),
     heroes: Query<(
         Option<&Holding>,
@@ -519,9 +531,17 @@ fn choose(
             let by_night = forms.as_deref().is_some_and(Forms::by_night);
             let hero = heroes.iter().next();
             let holding = hero.and_then(|(holding, ..)| holding);
-            // A living creature that the cursor picks: a foe as `attack::aim` takes one, alive,
-            // hostile and of no dialogue, else its own look.
-            let creature = picked.and_then(|entity| {
+            // A living creature that the cursor picks: a ridden horse whose rider is not the hero
+            // redirects to its rider (`0x611E70`; docs/re/cursor.md), so picking a mounted foe's
+            // horse or Alt label sets `Foe` on the rider.
+            let target = picked.map(|entity| {
+                ridden
+                    .get(entity)
+                    .ok()
+                    .filter(|ridden| !hero_ids.contains(ridden.rider))
+                    .map_or(entity, |ridden| ridden.rider)
+            });
+            let creature = target.and_then(|entity| {
                 let (_, _, mind, health, talk, trades) = creatures.get(entity).ok()?;
                 (health.current > 0).then_some((entity, mind, talk, trades))
             });
@@ -539,13 +559,19 @@ fn choose(
                 creature: creature.is_some_and(|(entity, ..)| !hero_ids.contains(entity)),
                 dead: picked.is_some_and(|entity| corpses.contains(entity)),
                 level: picked.and_then(|entity| {
-                    crate::npcs::level_of(ways.get(entity).ok(), None, corpses.get(entity).ok())
+                    crate::npcs::level_of(
+                        ways.get(entity).ok(),
+                        None,
+                        corpses.get(entity).ok().map(|(corpse, _)| corpse),
+                    )
                 }),
             };
             let creature_look =
                 |(entity, mind, talk, trades): (Entity, &Mind, Option<&Talk>, Option<&Trades>)| {
-                    // None over a deaf one (`+0x200` bit `0x10`, `0x612692`).
+                    // None over a deaf one (`+0x200` bit `0x10`, `0x612692`) or one carrying
+                    // `+0x1F4` bit `0x40000` (`0x612685`).
                     let dialogue = !mind.thinks.deaf()
+                        && mind.flags & NO_DIALOGUE_CURSOR == 0
                         && (crate::talk::dialogue_of(talk, mind, npcs.as_deref()).is_some()
                             || (crate::talk::generic(talk, mind)
                                 && lines.line(entity, mind).is_some()));
@@ -567,8 +593,17 @@ fn choose(
                     .map(|(entity, _)| entity),
             ));
             let horse = horse.map(|(_, (owner, may))| horse_look(owner, may, rides, shift));
+            // A dead creature whose dialogue holds its body shows the speech bubble (`0x611E70`,
+            // docs/re/cursor.md, "The chooser's tests, in order (`0x611E70`)").
+            let corpse_talk = || {
+                corpses
+                    .get(picked?)
+                    .ok()
+                    .and_then(|(_, talk)| talk.is_some().then_some(Look::Talk))
+            };
             foe.or(horse)
                 .or_else(|| creature.and_then(creature_look))
+                .or_else(corpse_talk)
                 .or_else(|| {
                     let (lying, text) = items.get(picked?).ok()?;
                     item = Some((Some(lying.dropped.clone()), text.map(|text| text.0.clone())));
@@ -634,6 +669,9 @@ fn choose(
             let effects = hero.and_then(|(.., effects, _)| effects);
             let riding =
                 hero.and_then(|(holding, .., seat)| crate::riding::riding_with(seat, holding));
+            let class = hero
+                .and_then(|(holding, ..)| holding)
+                .map_or(0, |holding| holding.class);
             // The art of the hero's form for the selected one (`0x552370`).
             let art = opensacred_rules::arts::right_button(art, arts.kind, |key| {
                 effects.is_some_and(|effects| effects.holds_any(&[key]))
@@ -653,16 +691,17 @@ fn choose(
                     return false;
                 };
                 let (here, level) = (transform.translation, body.level());
-                let ground = || {
-                    let along = (here.y - ray.origin.y) / ray.direction.y;
-                    (ray.origin + ray.direction.as_vec3() * along, level)
-                };
+                let ground = || (pick::at_height(ray, here.y), level);
                 let walkable = |cell| heights.walkable_on(cell, level);
                 let dungeon = dungeons
                     .as_deref()
                     .is_some_and(|dungeons| dungeons.holds(here.x, here.z));
                 // The line of the straight way's test with the flyer's flag (`0x51D840`, #3358).
-                let flown = |cell| heights.flown_onto(cell, level, dungeon);
+                let flown = |cell| {
+                    heights
+                        .straight_level(cell, level)
+                        .is_some_and(|at| heights.flown_onto(cell, at, dungeon))
+                };
                 if !mortar {
                     return crate::making::point_reached(
                         (here, level),
@@ -740,16 +779,11 @@ fn choose(
             crate::making::may_make(
                 arts,
                 art,
-                (effects, locks, pack.as_deref(), riding),
+                (effects, locks, (pack.as_deref(), class), riding),
                 standing,
             )
             .is_ok()
-                && admits(
-                    launch,
-                    opensacred_rules::arts::forms(art),
-                    under,
-                    (level, point),
-                )
+                && admits(art, launch, under, (level, point))
                 && (!(mortar || launch == Some(3)) || reached())
                 && (launch != Some(1) || foe_reached())
         });
@@ -808,7 +842,7 @@ fn name_tag(
         },
         Text::new(name),
         TextFont {
-            font: assets.load(FONT).into(),
+            font: assets.load_tracked(FONT).into(),
             font_size: FontSize::Px(NAME_SIZE),
             ..default()
         },
@@ -884,12 +918,14 @@ mod tests {
             ..Under::default()
         };
         let nothing = Under::default();
-        assert!(admits(Some(1), false, foe, GROUND));
-        assert!(!admits(Some(1), false, nothing, GROUND));
+        const PLAIN: u16 = 1059;
+        const FORM: u16 = 1097;
+        assert!(admits(PLAIN, Some(1), foe, GROUND));
+        assert!(!admits(PLAIN, Some(1), nothing, GROUND));
         assert!(
-            admits(Some(3), false, nothing, GROUND)
-                && admits(Some(5), false, nothing, GROUND)
-                && admits(Some(0), false, nothing, GROUND)
+            admits(PLAIN, Some(3), nothing, GROUND)
+                && admits(PLAIN, Some(5), nothing, GROUND)
+                && admits(PLAIN, Some(0), nothing, GROUND)
         );
         // On a friend the hero himself, or the ground, where the launch test makes him its target
         // (#4046, #5365); no other creature; on the dead a corpse (#2938).
@@ -898,26 +934,27 @@ mod tests {
             ..Under::default()
         };
         assert!(
-            admits(Some(2), false, hero, GROUND)
-                && !admits(Some(2), false, foe, GROUND)
-                && !admits(Some(2), false, other, GROUND)
-                && admits(Some(2), false, nothing, GROUND)
+            admits(PLAIN, Some(2), hero, GROUND)
+                && !admits(PLAIN, Some(2), foe, GROUND)
+                && !admits(PLAIN, Some(2), other, GROUND)
+                && admits(PLAIN, Some(2), nothing, GROUND)
         );
         // The Daemon's forms over any creature (#5365).
-        assert!(admits(Some(2), true, foe, GROUND) && admits(Some(2), true, other, GROUND));
+        assert!(admits(FORM, Some(2), foe, GROUND) && admits(FORM, Some(2), other, GROUND));
         // The hero's follower too, his friend (#3124).
         let friend = Under {
             friend: true,
             creature: true,
             ..Under::default()
         };
-        assert!(admits(Some(2), false, friend, GROUND) && !admits(Some(1), false, friend, GROUND));
-        assert!(admits(Some(4), false, dead, GROUND) && !admits(Some(4), false, foe, GROUND));
-        assert!(!admits(None, false, foe, GROUND));
+        assert!(admits(PLAIN, Some(2), friend, GROUND) && !admits(PLAIN, Some(1), friend, GROUND));
+        assert!(admits(PLAIN, Some(4), dead, GROUND) && !admits(PLAIN, Some(4), foe, GROUND));
+        assert!(!admits(PLAIN, None, foe, GROUND));
     }
 
     #[test]
     fn the_cursor_does_not_glow_over_a_target_or_a_point_on_another_level() {
+        const PLAIN: u16 = 1059;
         let floor: Level = Some((1, 2, 3));
         let upstairs = |under: Under| Under {
             level: Some(floor),
@@ -937,28 +974,28 @@ mod tests {
             ..Under::default()
         });
         assert!(
-            !admits(Some(1), false, foe, (None, None))
-                && admits(Some(1), false, foe, (floor, None))
+            !admits(PLAIN, Some(1), foe, (None, None))
+                && admits(PLAIN, Some(1), foe, (floor, None))
         );
-        assert!(!admits(Some(2), false, friend, (None, None)));
+        assert!(!admits(PLAIN, Some(2), friend, (None, None)));
         assert!(
-            !admits(Some(4), false, dead, (None, None))
-                && admits(Some(4), false, dead, (floor, floor))
+            !admits(PLAIN, Some(4), dead, (None, None))
+                && admits(PLAIN, Some(4), dead, (floor, floor))
         );
         // The hero himself is on his own level, whatever the picked level says.
         let hero = upstairs(Under {
             hero: true,
             ..Under::default()
         });
-        assert!(admits(Some(2), false, hero, (None, None)));
+        assert!(admits(PLAIN, Some(2), hero, (None, None)));
         // A point on the floor under the cursor, not the hero's.
-        assert!(!admits(Some(3), false, Under::default(), (None, floor)));
-        assert!(!admits(Some(3), false, Under::default(), (floor, None)));
-        assert!(admits(Some(3), false, Under::default(), (floor, floor)));
+        assert!(!admits(PLAIN, Some(3), Under::default(), (None, floor)));
+        assert!(!admits(PLAIN, Some(3), Under::default(), (floor, None)));
+        assert!(admits(PLAIN, Some(3), Under::default(), (floor, floor)));
         // An art on its maker or of any target asks no level.
         assert!(
-            admits(Some(0), false, foe, (None, floor))
-                && admits(Some(5), false, foe, (None, floor))
+            admits(PLAIN, Some(0), foe, (None, floor))
+                && admits(PLAIN, Some(5), foe, (None, floor))
         );
     }
 
@@ -1053,5 +1090,229 @@ mod tests {
             (textures.len(), names.len()),
             (Look::ALL.len(), Look::ALL.len())
         );
+    }
+
+    #[test]
+    fn a_talkable_corpse_shows_the_talk_cursor() {
+        use bevy::camera::CameraProjection as _;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(AppState::InGame)
+            .init_resource::<Shown>()
+            .init_resource::<Named>()
+            .init_resource::<Foe>()
+            .init_resource::<Highlit>()
+            .init_resource::<Glow>()
+            .init_resource::<Described>()
+            .init_resource::<crate::making::Selected>()
+            .init_resource::<crate::riding::Owned>()
+            .init_resource::<crate::talk::Atmospheres>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::under_cursor::UnderCursor>()
+            .insert_resource(Pointer(Some(Vec2::new(400.0, 300.0))))
+            .add_systems(Update, choose);
+        let world = app.world_mut();
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(800.0, 600.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        world.spawn((
+            camera,
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let corpse = |talk: bool| crate::npcs::Corpse {
+            creature: 83,
+            class: 0,
+            dialogue: talk,
+            level: None,
+            hostile: false,
+            flags: 0,
+            spell: 0,
+        };
+        let talkable = world
+            .spawn((Dies::default(), corpse(true), Talk("DlgWillbur45".into())))
+            .id();
+        let silent = world.spawn((Dies::default(), corpse(false))).id();
+
+        world.resource_mut::<crate::under_cursor::UnderCursor>().0 = Some(talkable);
+        app.update();
+        assert_eq!(app.world().resource::<Shown>().0, Look::Talk);
+
+        app.world_mut()
+            .resource_mut::<crate::under_cursor::UnderCursor>()
+            .0 = Some(silent);
+        app.update();
+        assert_eq!(app.world().resource::<Shown>().0, Look::Arrow);
+    }
+
+    #[test]
+    fn bit_0x40000_suppresses_dialogue_cursor_on_talk_creatures() {
+        use bevy::camera::CameraProjection as _;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(AppState::InGame)
+            .init_resource::<Shown>()
+            .init_resource::<Named>()
+            .init_resource::<Foe>()
+            .init_resource::<Highlit>()
+            .init_resource::<Glow>()
+            .init_resource::<Described>()
+            .init_resource::<crate::making::Selected>()
+            .init_resource::<crate::riding::Owned>()
+            .init_resource::<crate::talk::Atmospheres>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::under_cursor::UnderCursor>()
+            .insert_resource(Pointer(Some(Vec2::new(400.0, 300.0))))
+            .add_systems(Update, choose);
+        let world = app.world_mut();
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(800.0, 600.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        world.spawn((
+            camera,
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let alive = || Health {
+            current: 50,
+            most: 50,
+            level: 1,
+        };
+        let suppressed = world
+            .spawn((
+                GlobalTransform::default(),
+                alive(),
+                Mind::new(
+                    Vec3::ZERO,
+                    NO_DIALOGUE_CURSOR,
+                    (false, true),
+                    None,
+                    [70.0, 180.0],
+                    (677, 3),
+                ),
+                Talk("auftrag10".into()),
+            ))
+            .id();
+        let normal = world
+            .spawn((
+                GlobalTransform::default(),
+                alive(),
+                Mind::new(Vec3::ZERO, 0, (false, true), None, [70.0, 180.0], (677, 3)),
+                Talk("auftrag10".into()),
+            ))
+            .id();
+
+        world.resource_mut::<crate::under_cursor::UnderCursor>().0 = Some(suppressed);
+        app.update();
+        assert_eq!(app.world().resource::<Shown>().0, Look::Arrow);
+
+        app.world_mut()
+            .resource_mut::<crate::under_cursor::UnderCursor>()
+            .0 = Some(normal);
+        app.update();
+        assert_eq!(app.world().resource::<Shown>().0, Look::Talk);
+    }
+
+    #[test]
+    fn picking_a_ridden_hostile_horse_targets_the_rider_as_foe_and_leaves_hero_mount_alone() {
+        use bevy::camera::CameraProjection as _;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(AppState::InGame)
+            .init_resource::<Shown>()
+            .init_resource::<Named>()
+            .init_resource::<Foe>()
+            .init_resource::<Highlit>()
+            .init_resource::<Glow>()
+            .init_resource::<Described>()
+            .init_resource::<crate::making::Selected>()
+            .init_resource::<crate::riding::Owned>()
+            .init_resource::<crate::talk::Atmospheres>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::under_cursor::UnderCursor>()
+            .insert_resource(Pointer(Some(Vec2::new(400.0, 300.0))))
+            .add_systems(Update, choose);
+        let world = app.world_mut();
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(800.0, 600.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        world.spawn((
+            camera,
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let alive = || Health {
+            current: 50,
+            most: 50,
+            level: 1,
+        };
+        let hero = world
+            .spawn((
+                Body::standing(),
+                Transform::default(),
+                GlobalTransform::default(),
+                alive(),
+            ))
+            .id();
+        let hero_horse = world
+            .spawn((
+                GlobalTransform::default(),
+                alive(),
+                Mind::new(Vec3::ZERO, 0, (false, true), None, [70.0, 180.0], (56, 4)),
+                crate::riding::Ridden::by(hero, None),
+            ))
+            .id();
+        let mut hostile_mind =
+            Mind::new(Vec3::ZERO, 0, (true, false), None, [70.0, 180.0], (279, 0));
+        hostile_mind.provoked = true;
+        let hostile_rider = world
+            .spawn((GlobalTransform::default(), alive(), hostile_mind))
+            .id();
+        let foe_horse = world
+            .spawn((
+                GlobalTransform::default(),
+                alive(),
+                Mind::new(Vec3::ZERO, 0, (false, true), None, [70.0, 180.0], (56, 4)),
+                crate::riding::Ridden::by(hostile_rider, None),
+            ))
+            .id();
+
+        world.resource_mut::<crate::under_cursor::UnderCursor>().0 = Some(foe_horse);
+        app.update();
+        assert_eq!(app.world().resource::<Foe>().0, Some(hostile_rider));
+        assert_eq!(app.world().resource::<Shown>().0, Look::Sword);
+
+        app.world_mut()
+            .resource_mut::<crate::under_cursor::UnderCursor>()
+            .0 = Some(hero_horse);
+        app.update();
+        assert_eq!(app.world().resource::<Foe>().0, None);
     }
 }

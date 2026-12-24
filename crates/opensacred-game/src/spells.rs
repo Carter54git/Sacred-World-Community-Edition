@@ -230,6 +230,7 @@ pub(crate) fn share_turned(world: &mut World, bearer: Entity, damages: [f32; 4],
             word: fight::Word::None,
             ward: false,
             object: false,
+            weapon: None,
         });
     }
 }

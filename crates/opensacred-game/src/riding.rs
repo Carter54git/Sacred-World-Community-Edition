@@ -343,9 +343,9 @@ fn truncated(x: f32) -> u32 {
 pub struct OwnHorse;
 
 /// Makes `horse` the hero's own (the owners linked both ways, `0x555300`): no sector keeps it
-/// any longer, and it goes with the game alone. A horse owned before is no longer, and throws
-/// down its bridle, its slot 0's, wherever it wears one (`0x55C640`, `0x4E9900(0)`;
-/// docs/decisions/horses.md, "The old horse's bridle thrown by its own slot").
+/// any longer, no stable's any longer, and it goes with the game alone. A horse owned before is no
+/// longer, and throws down its bridle, its slot 0's, wherever it wears one (`0x55C640`,
+/// `0x4E9900(0)`; docs/decisions/horses.md, "The old horse's bridle thrown by its own slot").
 pub fn own(world: &mut World, horse: Entity) {
     let before = world.get_resource::<Owned>().and_then(|owned| owned.0);
     if let Some(before) = before.filter(|&before| before != horse)
@@ -376,7 +376,9 @@ pub fn own(world: &mut World, horse: Entity) {
         streamer.disown(horse);
     }
     if let Ok(mut entity) = world.get_entity_mut(horse) {
-        entity.insert((OwnHorse, DespawnOnExit(AppState::InGame)));
+        entity
+            .remove::<crate::stables::Stabled>()
+            .insert((OwnHorse, DespawnOnExit(AppState::InGame)));
     }
 }
 
@@ -679,7 +681,7 @@ fn saddle(
 }
 
 /// Whether the hero rides, and holds a ranged weapon where it does (a bow, a crossbow or a gun:
-/// `fight::RANGED_KINDS`, `0x54A2A0`), for the arts' test of horseback (`0x54FC20`, `0x52FEEB`);
+/// `equipment::RANGED`, `0x54A2A0`), for the arts' test of horseback (`0x54FC20`, `0x52FEEB`);
 /// none on foot.
 pub fn riding_with(seat: Option<&Seat>, holding: Option<&crate::fight::Holding>) -> Option<bool> {
     seat.and_then(Seat::ridden)
@@ -1022,9 +1024,10 @@ fn dismount(mut commands: Commands, time: Res<Time>, mut heroes: Query<(Entity, 
 }
 
 /// Carries each ridden horse under its rider, its walk or run playing as the rider moves
-/// (`0x5941A0` copies the horse's place into its rider; here the rider's into its horse); a
-/// rider whose horse is dead or gone, or who dies, is thrown off at once (`0x53ECA0`, `0x5375C0`),
-/// one who dies playing its death on horseback (`hero::fall`).
+/// (docs/decisions/movement.md, "Riding hero steers its horse"; `0x5941A0` copies the horse's
+/// place into its rider, here the rider's into its horse); a rider whose horse is dead or gone,
+/// or who dies, is thrown off at once (`0x53ECA0`, `0x5375C0`), one who dies playing its death on
+/// horseback (`hero::fall`).
 /// A rider that a script's `Teleport` puts somewhere (`hero::Body::landing`) gets off at once and
 /// lands there on foot, its horse left where it stood (docs/decisions/netscript.md, "Mounted hero
 /// dismounted by a teleport", #2798).
@@ -1120,17 +1123,31 @@ fn called(
         return Called::Walks(here + about);
     }
     let heading = crate::followers::heading(hero);
-    match crate::followers::near_master(here, heading, (0, 0), zoom, heights) {
+    match crate::followers::near_master(
+        here,
+        heading,
+        (0, 0),
+        opensacred_rules::minds::put_radius(zoom, None),
+        heights,
+    ) {
         Some((at, _)) => Called::Put(at, Some(here)),
         None => Called::Put(here, None),
     }
 }
 
+/// Whether the horse's button calls the hero's own horse `far` from him (`0x530D68`): from
+/// farther than [`horses::BUTTON_MOUNTS_WITHIN`], the hero not `riding`, on the ground (not
+/// `upstairs`) and outside a dungeon (the places of `0x63D260`, **hypothesis**: the dungeons;
+/// docs/re/horses.md, "The horse's button, the call and the horse left alone").
+fn calls(far: f32, riding: bool, upstairs: bool, in_dungeon: bool) -> bool {
+    far > horses::BUTTON_MOUNTS_WITHIN && !riding && !upstairs && !in_dungeon
+}
+
 /// A left click on the horse's button of the portraits' column (`0x6D6C70`): within 250 of the
 /// hero's own horse the ride order (the creature event 7), as a click on the horse gives it,
 /// which gets a rider off; farther the call (the event `0x116`, `0x530D68`): a living horse,
-/// the hero on foot on the ground, comes to him ([`called`]), and the hero goes to mount it,
-/// with one of its whistles (#1180).
+/// the hero on foot on the ground outside a dungeon, comes to him ([`called`], [`calls`]), and
+/// the hero goes to mount it, with one of its whistles (#1180).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments"
@@ -1152,9 +1169,10 @@ fn press_horse(
             (With<Horse>, Without<Dies>),
         >,
     ),
-    (heights, cameras): (
+    (heights, cameras, dungeons): (
         Res<crate::terrain::Heights>,
         Query<&Projection, crate::iso::Eye>,
+        Option<Res<crate::daynight::Dungeons>>,
     ),
     mut sounds: MessageWriter<crate::sfx::Play>,
 ) {
@@ -1174,11 +1192,12 @@ fn press_horse(
         return;
     };
     let here = hero.translation;
-    // Not followed (#5556): no horse is put or called where the master's sector is one of
-    // `0x63D260`'s places (the dungeons).
+    let in_dungeon = dungeons
+        .as_deref()
+        .is_some_and(|dungeons| dungeons.holds(here.x, here.z));
     if let Ok((mut at, mind, mut way, mut layered)) = horses.get_mut(horse) {
         let far = (at.translation - here).xz().length();
-        if far > horses::BUTTON_MOUNTS_WITHIN && seat.is_none() && body.level().is_none() {
+        if calls(far, seat.is_some(), body.level().is_some(), in_dungeon) {
             let mut about = || {
                 let roll = dice.0.below(horses::CALLED_ABOUT + 1);
                 f32::from(u16::try_from(roll).unwrap_or(0))
@@ -1588,6 +1607,17 @@ mod tests {
     }
 
     #[test]
+    fn the_horses_button_calls_it_from_afar_to_a_hero_on_foot_on_the_ground_outside_a_dungeon() {
+        // docs/re/horses.md, "The horse's button, the call and the horse left alone" (`0x530D68`).
+        let far = horses::BUTTON_MOUNTS_WITHIN + 1.0;
+        assert!(calls(far, false, false, false));
+        assert!(!calls(horses::BUTTON_MOUNTS_WITHIN, false, false, false));
+        assert!(!calls(far, true, false, false));
+        assert!(!calls(far, false, true, false));
+        assert!(!calls(far, false, false, true));
+    }
+
+    #[test]
     fn a_horse_called_from_afar_is_put_behind_the_hero_and_walks_to_him() {
         // docs/re/horses.md, "The horse's button, the call and the horse left alone"; docs/re/ai.md,
         // "Put near the master": within 1,200 with a way it walks to his place and its roll,
@@ -1839,5 +1869,22 @@ mod tests {
         assert!(text(&running[5]).ends_with(" (7)"), "{}", text(&running[5]));
         let ending = description(None, &described(Some((0.4, 0.0))));
         assert!(text(&ending[4]).ends_with("s (0s)"), "{}", text(&ending[4]));
+    }
+
+    #[test]
+    fn owning_a_stabled_horse_removes_stabled() {
+        let mut world = World::new();
+        let horse = world
+            .spawn((
+                Horse { class: 1 },
+                crate::stables::Stabled {
+                    trader: "res:17136".into(),
+                },
+            ))
+            .id();
+        own(&mut world, horse);
+        assert_eq!(world.resource::<Owned>().0, Some(horse));
+        assert!(world.get::<OwnHorse>(horse).is_some());
+        assert!(world.get::<crate::stables::Stabled>(horse).is_none());
     }
 }

@@ -293,9 +293,17 @@ fn a_rune_of_another_class_or_of_no_art_is_refused() {
         arts.read_rune(0, &context(SERAPHIM, &tables)),
         Err(Refusal::NoArt)
     );
-    // The generic `Attacke` is of no class.
+    // The generic `Attacke` is of no class; 1011 has no record; 1057 is the Gladiator's.
     assert_eq!(
         arts.read_rune(1002, &context(SERAPHIM, &tables)),
+        Err(Refusal::NotForClass)
+    );
+    assert_eq!(
+        arts.read_rune(1011, &context(SERAPHIM, &tables)),
+        Err(Refusal::NotForClass)
+    );
+    assert_eq!(
+        arts.read_rune(1057, &context(SERAPHIM, &tables)),
         Err(Refusal::NotForClass)
     );
     assert_eq!(arts, before);
@@ -428,34 +436,41 @@ fn game_tables() -> Tables {
     }
 }
 
-fn game_file(path: &str) -> Vec<u8> {
+pub(crate) fn game_file(path: &str) -> Vec<u8> {
     let file = opensacred_locate::original().join(path);
     std::fs::read(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()))
 }
 
-/// The skills of the heroes' types of `OriginalGame/PAK/Creature.pak`, at level 1, by type.
-fn game_skills() -> Vec<(u32, Vec<(u8, u32)>)> {
+/// The records of the heroes' types of `OriginalGame/PAK/Creature.pak`, by type.
+pub(crate) fn game_heroes() -> Vec<opensacred_data::tables::Creature> {
     let creatures = opensacred_formats::tables::creatures(&game_file("PAK/Creature.pak")).unwrap();
     creatures
         .iter()
         .filter(|c| (1..=9).contains(&c.id))
-        .map(|c| {
-            let record = opensacred_data::tables::Creature {
-                id: c.id,
-                class: c.class,
-                flags: c.flags,
-                experience: c.experience,
-                base: c.base,
-                skills: c.skills,
-                skills_extra: c.skills_extra,
-                speed: c.speed,
-                bonus: c.bonus,
-                bonus_value: c.bonus_value,
-                bonus_class: c.bonus_class,
-                damping: c.damping,
-            };
-            let base = crate::fight::Base::of(&record);
-            (c.id, crate::fight::skills(&base, 1, true))
+        .map(|c| opensacred_data::tables::Creature {
+            id: c.id,
+            class: c.class,
+            flags: c.flags,
+            experience: c.experience,
+            base: c.base,
+            skills: c.skills,
+            skills_extra: c.skills_extra,
+            speed: c.speed,
+            bonus: c.bonus,
+            bonus_value: c.bonus_value,
+            bonus_class: c.bonus_class,
+            damping: c.damping,
+        })
+        .collect()
+}
+
+/// The skills of the heroes' types of `OriginalGame/PAK/Creature.pak`, at level 1, by type.
+fn game_skills() -> Vec<(u32, Vec<(u8, u32)>)> {
+    game_heroes()
+        .iter()
+        .map(|record| {
+            let base = crate::fight::Base::of(record);
+            (record.id, crate::fight::skills(&base, 1, true))
         })
         .collect()
 }
@@ -603,18 +618,11 @@ fn a_use_starts_every_art_of_its_kind_each_held_to_its_time() {
     ]);
     assert!(arts.ready(1071));
     let time = arts.time_of(1071, &tables());
-    arts.start(time, Table::WeaponArts, None, 0);
+    arts.start(time, Table::WeaponArts, None);
     let remaining: Vec<f32> = arts.entries.iter().map(|e| e.remaining).collect();
     // 1071's 15 s, 1057's own 8 s; the spell of the other kind stays ready.
     assert_eq!(remaining, [15.0, 8.0, 0.0]);
     assert!(!arts.ready(1071) && arts.ready(18) && arts.ready(1002));
-    // The weapon arts' flag, which nothing of the original sets, would take the time to 0.8 of it.
-    let mut quicker = arts.clone();
-    quicker.entries.iter_mut().for_each(|e| e.remaining = 0.0);
-    quicker.start(15.0, Table::WeaponArts, None, QUICKER_WEAPON_ARTS);
-    assert_eq!(quicker.entries[0].remaining, 12.0);
-    quicker.start(15.0, Table::Spells, None, QUICKER_WEAPON_ARTS);
-    assert_eq!(quicker.entries[2].remaining, 15.0);
     // An art the creature lacks adds its record's time at level 0.
     assert_eq!(arts.time_of(1059, &tables()), 10.0);
 }
@@ -630,14 +638,14 @@ fn the_traps_and_the_bites_start_their_own() {
             .to_vec(),
     };
     // A trap's use starts the traps, and an art of the other group, not the Attacke.
-    arts.start(10.0, Table::WeaponArts, Some(1047), 0);
+    arts.start(10.0, Table::WeaponArts, Some(1047));
     let remaining = |arts: &Arts| arts.entries.iter().map(|e| e.remaining).collect::<Vec<_>>();
     assert_eq!(remaining(&arts), [10.0, 0.0, 10.0]);
     // The Attacke's use starts the arts of no group alone.
-    arts.start(5.0, Table::WeaponArts, Some(1067), 0);
+    arts.start(5.0, Table::WeaponArts, Some(1067));
     assert_eq!(remaining(&arts), [10.0, 5.0, 10.0]);
     // Without a group, every art of the kind.
-    arts.start(5.0, Table::WeaponArts, None, 0);
+    arts.start(5.0, Table::WeaponArts, None);
     assert_eq!(remaining(&arts), [15.0, 10.0, 15.0]);
 }
 
@@ -835,7 +843,7 @@ fn a_kick_strikes_at_its_classs_point_and_may_knock_its_target_back() {
     assert_eq!(kick_point(2, 1), Some(0.6));
     assert_eq!(kick_point(2, 3), Some(0.55));
     assert_eq!(kick_point(2, 2), Some(0.55));
-    assert_eq!(kick_point(1, 2), Some(0.4));
+    assert!(kick_point(1, 2).is_some_and(|point| (point - 0.4).abs() < 1e-6));
     // The other classes' (#3121): the Dark Elf's 144 at 0.35, the Vampiress's 151 at 0.55, the
     // Wood Elf's and the generic 146, 147 with a weapon of the classes 2 and 3, striking nothing.
     assert_eq!(fixed(4), Some((144, 1.0)));
@@ -858,7 +866,7 @@ fn a_kick_strikes_at_its_classs_point_and_may_knock_its_target_back() {
         })
     ));
     assert_eq!(fixed(8), None);
-    assert_eq!(kick_point(4, 3), Some(0.35));
+    assert!(kick_point(4, 3).is_some_and(|point| (point - 0.35).abs() < 1e-6));
     assert_eq!(kick_point(6, 1), Some(0.55));
     assert_eq!(kick_point(7, 2), Some(0.55));
     assert_eq!(kick_point(5, 1), None);
@@ -905,9 +913,16 @@ fn the_other_classes_arts_play_their_executors_clips() {
     assert_eq!(slot(7, Style::Rundum, 2), Some((219, false, None)));
     assert_eq!(slot(6, Style::Rundum, 2), Some((221, false, None)));
     assert_eq!(slot(6, Style::Hardhit, 2), Some((0, false, None)));
-    // The Dwarf's at 1.0, falling back to 211, 202 and 220; with a gun 248 and 247.
+    // The Dwarf's at 1.0, falling back to 211, 202 and 220; with a gun 248, 247 and 148, with
+    // two weapons 216 and 207.
     assert_eq!(slot(8, Style::Attacke, 14), Some((248, true, Some(211))));
+    assert_eq!(slot(8, Style::Attacke, 8), Some((216, true, Some(211))));
     assert_eq!(slot(8, Style::Hardhit, 13), Some((247, true, Some(202))));
+    assert_eq!(
+        slot(8, Style::Hardhit, MUSKET),
+        Some((148, true, Some(202)))
+    );
+    assert_eq!(slot(8, Style::Hardhit, 8), Some((207, true, Some(202))));
     assert_eq!(slot(8, Style::Rundum, 3), Some((222, true, Some(220))));
     assert_eq!(slot(8, Style::Rundum, MUSKET), Some((248, true, Some(220))));
     assert_eq!(slot(8, Style::Rundum, PISTOL), Some((248, true, Some(220))));
@@ -1330,8 +1345,30 @@ fn the_dwarfs_frenzy_quickens_his_attack() {
     assert!((frenzy_falls(20.0, 5.0, 0.5, true) - 19.5).abs() < 1e-5);
     assert!((frenzy_falls(20.0, 5.0, 0.5, false) - 17.5).abs() < 1e-5);
     assert_eq!(frenzy_falls(1.0, 5.0, 0.5, false), 0.0);
-    assert_eq!(quickened(140.0, 25.7), 165.0);
-    assert_eq!(quickened(210.0, 25.7), 220.0);
+    assert_eq!(quickened(140.0, 25.7, None), 165.0);
+    assert_eq!(quickened(210.0, 25.7, None), 220.0);
+    // Kampfdaemonbremse (`Balance.bin +0x1270`, `0x584FE0`): applies only to the Daemon (type 9)
+    // while an effect keyed by 1097 (`0x449`) holds, multiplying the truncated speed before the
+    // 220 cap.
+    assert_eq!(daemon_brake(9, true, 0.5), Some(0.5));
+    assert_eq!(daemon_brake(9, false, 0.5), None);
+    assert_eq!(daemon_brake(8, true, 0.5), None);
+    assert_eq!(daemon_brake(10, true, 0.5), None);
+    assert_eq!(quickened(260.0, 0.0, daemon_brake(9, true, 0.5)), 130.0);
+    assert_eq!(quickened(260.0, 0.0, daemon_brake(9, false, 0.5)), 220.0);
+    assert_eq!(quickened(140.5, 0.0, Some(0.5)), 70.0);
+    assert_eq!(quickened(150.0, 0.0, Some(2.0)), 220.0);
+    // `Balance.bin` key `Kampfdaemonbremse` flows into `fight::Rules::daemon_brake`.
+    assert_eq!(crate::fight::Rules::default().daemon_brake(), 1.0);
+    let balance = opensacred_data::tables::Balance {
+        variables: vec![opensacred_data::tables::BalanceVariable {
+            name: "Kampfdaemonbremse".to_owned(),
+            offset: 0,
+            value: opensacred_data::tables::BalanceValue::F32(0.5),
+        }],
+        ..opensacred_data::tables::Balance::default()
+    };
+    assert_eq!(crate::fight::Rules::of(Some(&balance)).daemon_brake(), 0.5);
 }
 
 #[test]
@@ -1413,6 +1450,14 @@ fn the_bats_come_of_their_type_by_her_level_and_the_sectors() {
     assert_eq!(bat_level(1, 2), 2);
     assert_eq!(bat_level(12, 3), 12);
     assert_eq!(bat_level(0, 0), 1);
+    assert_eq!(hire_middle(0, 0), 1);
+    assert_eq!(hire_middle(0, 1), 1);
+    assert_eq!(hire_middle(2, 2), 1);
+    assert_eq!(hire_middle(0, 2), 1);
+    assert_eq!(hire_middle(1, 3), 2);
+    assert_eq!(hire_middle(3, 5), 4);
+    assert_eq!(hire_middle(10, 20), 15);
+    assert_eq!(bat_level(1, hire_middle(2, 2)), 1);
     assert_eq!([594, 595, 596].map(bat_mark), [0x100, 0x80, 0x200]);
 }
 
@@ -1567,6 +1612,11 @@ fn the_spider_arrow_makes_spiders_by_its_values_at_most_of_the_heros_level() {
     );
     assert_eq!(spiders(&arrow, 1, 99).1, 5);
     assert_eq!(spiders(&arrow, 4, 7).1, 7);
+    assert_eq!(
+        spiders_word(crate::ways::constructed(SPIDER, 0)),
+        0x100_4000
+    );
+    assert_eq!(spiders_word(SPIDERS_FLAGS), SPIDERS_FLAGS);
 }
 
 #[test]
@@ -1655,10 +1705,32 @@ fn the_dash_leaves_her_figure_every_thirty_steps_behind_her() {
     assert_eq!(ended.figures[1], [31.0, -31.0]);
     assert_eq!(ended.figures[14], [421.0, -421.0]);
     assert_eq!(ended.end, [451.0, -451.0]);
-    // Along the longer axis, the other following.
+    // Along the longer axis, the other following by Bresenham's error (halves up where the first
+    // axis is longer, down where the second is).
     assert_eq!(
         dash([10.0, 20.0], [100.0, 50.0], 425, anywhere).figures,
         [[11.0, 20.0], [41.0, 30.0], [71.0, 40.0]]
+    );
+    assert_eq!(
+        dash([0.0, 0.0], [60.0, 1.0], 425, anywhere).figures,
+        [[1.0, 0.0], [31.0, 1.0]]
+    );
+    assert_eq!(
+        dash([0.0, 0.0], [1.0, 60.0], 425, anywhere).figures,
+        [[0.0, 1.0], [1.0, 31.0]]
+    );
+    // Exact half at step 31 of 62: rounds up when the first axis is longer, down when the second is.
+    assert_eq!(
+        dash([0.0, 0.0], [62.0, 1.0], 425, anywhere).figures,
+        [[1.0, 0.0], [31.0, 1.0], [61.0, 1.0]]
+    );
+    assert_eq!(
+        dash([0.0, 0.0], [1.0, 62.0], 425, anywhere).figures,
+        [[0.0, 1.0], [0.0, 31.0], [1.0, 61.0]]
+    );
+    assert_eq!(
+        dash([0.0, 0.0], [62.0, -1.0], 425, anywhere).figures,
+        [[1.0, 0.0], [31.0, -1.0], [61.0, -1.0]]
     );
     // A line of an extent of one more than a multiple of 30 has a figure at her landing; none
     // for a dash of no step.
@@ -1707,7 +1779,7 @@ fn the_dash_puts_the_vampiress_at_its_point_within_its_reach() {
     );
     assert_eq!(
         end([10.0, 20.0], [610.0, 320.0], 425, &anywhere),
-        [461.0, 245.0]
+        [461.0, 246.0]
     );
     // At the reach itself, not beyond it, the line goes on.
     assert_eq!(end([0.0, 0.0], [0.0, 900.0], 450, &anywhere), [0.0, 481.0]);
@@ -2363,7 +2435,7 @@ fn the_soulcatcher_gives_its_effect_for_its_spells_time_and_its_souls_heal() {
             .map(|(e, s)| (e.id, e.art, *s))
             .collect::<Vec<_>>(),
         [
-            (SOULCATCHER, 1044, 40.0),
+            (crate::spells::BORNE, 1044, 40.0),
             (crate::spells::LASTS, 1044, 48.0)
         ]
     );
@@ -2446,6 +2518,19 @@ fn the_dwarfs_guns_want_a_cannon_worn() {
     assert!([1085, 1086, 1087].into_iter().all(wants_cannon));
     assert!(!wants_cannon(1084) && !wants_cannon(1080) && !wants_cannon(55));
     assert_eq!(CANNON_SLOT, 14);
+}
+
+#[test]
+fn the_dwarfs_hurl_and_sweep_want_a_two_handed_weapon() {
+    // docs/re/arts.md, "The Dwarf's": the flag 4 of 1083's and 1084's records.
+    for class in [2, 3] {
+        assert!(!refused_one_handed(TWO_HANDED_ONLY, class));
+    }
+    for class in [0, 1, 4, crate::fight::TWO_WEAPONS_CLASS] {
+        assert!(refused_one_handed(TWO_HANDED_ONLY | 1, class));
+    }
+    // An art without the flag is made with anything.
+    assert!(!refused_one_handed(3, 0));
 }
 
 #[test]
@@ -2644,6 +2729,17 @@ fn her_shots_are_bolts_while_their_effects_hold() {
         bolt_damages_by(&bolt, 1, [1.0, 1.5, 1.0, 1.0], 0.597),
         [14.0, 6.0, 0.0, 0.0]
     );
+    assert_eq!((Bolt::Railgun.art(), Bolt::Bfg.art()), (1019, 1018));
+    // 801 takes the art 1019's level in play (1 if missing), ignoring the effect's whole value;
+    // 875 takes the effect 16's whole value when >= 2, else the art 1018's level in play (#5374).
+    assert_eq!(Bolt::Railgun.level(Some(9), Some(4)), 4);
+    assert_eq!(Bolt::Railgun.level(Some(9), None), 1);
+    assert_eq!(Bolt::Bfg.level(Some(1), Some(3)), 3);
+    assert_eq!(Bolt::Bfg.level(Some(0), Some(3)), 3);
+    assert_eq!(Bolt::Bfg.level(None, Some(3)), 3);
+    assert_eq!(Bolt::Bfg.level(Some(1), None), 1);
+    assert_eq!(Bolt::Bfg.level(Some(2), Some(3)), 2);
+    assert_eq!(Bolt::Bfg.level(Some(5), Some(3)), 5);
     assert_eq!(
         bolt_damages_by(&bfg, 3_000, [100.0; 4], 0.6),
         [65_534.0, 0.0, 0.0, 0.0]
@@ -2756,6 +2852,80 @@ fn the_form_ends_on_the_first_ring_that_holds_dry_ground() {
 }
 
 #[test]
+fn the_forms_end_walks_each_ring_by_its_rows_and_rolls_among_the_dry_cells_it_gathers() {
+    /// A dice that answers `roll` and keeps each bound it is asked for.
+    struct Roll {
+        roll: u32,
+        asked: Vec<u32>,
+    }
+    impl crate::spawning::Dice for Roll {
+        fn below(&mut self, n: u32) -> u32 {
+            self.asked.push(n);
+            self.roll
+        }
+    }
+    let lands = |dry: &dyn Fn((i32, i32)) -> bool, roll| {
+        let mut dice = Roll {
+            roll,
+            asked: Vec::new(),
+        };
+        let cell = landing((10, 10), dry, &mut dice);
+        (cell, dice.asked)
+    };
+    // All dry, her own cell too: the first ring's 8 cells, rolled among, row by row; her own
+    // cell is no ring's.
+    let first: Vec<_> = (0..8).map(|roll| lands(&|_| true, roll)).collect();
+    assert_eq!(
+        first,
+        [
+            (9, 9),
+            (10, 9),
+            (11, 9),
+            (9, 10),
+            (11, 10),
+            (9, 11),
+            (10, 11),
+            (11, 11)
+        ]
+        .map(|cell| (Some(cell), vec![8]))
+    );
+    // The second ring alone dry: the border of the 5 by 5 square, its first and last rows whole
+    // and the rows between at their two ends alone.
+    let second = |(x, y): (i32, i32)| (x - 10).abs().max((y - 10).abs()) == 2;
+    let cells: Vec<_> = (0..16).map(|roll| lands(&second, roll)).collect();
+    assert!(cells.iter().all(|(_, asked)| asked == &[16]));
+    assert_eq!(
+        cells.into_iter().map(|(cell, _)| cell).collect::<Vec<_>>(),
+        [
+            (8, 8),
+            (9, 8),
+            (10, 8),
+            (11, 8),
+            (12, 8),
+            (8, 9),
+            (12, 9),
+            (8, 10),
+            (12, 10),
+            (8, 11),
+            (12, 11),
+            (8, 12),
+            (9, 12),
+            (10, 12),
+            (11, 12),
+            (12, 12),
+        ]
+        .map(Some)
+    );
+    // The last ring she looks at, and none beyond it; a ring that gathers none rolls nothing.
+    let edge = 10 + LANDS_WITHIN;
+    assert_eq!(
+        lands(&|cell| cell == (10, edge), 0),
+        (Some((10, edge)), vec![1])
+    );
+    assert_eq!(lands(&|cell| cell == (10, edge + 1), 0), (None, vec![]));
+}
+
+#[test]
 fn the_gladiators_hurled_weapon_flies_beyond_its_target_on_an_arc() {
     assert_eq!(style(1013), Some(Style::Throw));
     // The slot 147 with a weapon in hand, none without (#755).
@@ -2804,34 +2974,36 @@ fn a_hurled_weapons_damages_are_raised_and_rolled_at_the_hundredth() {
 }
 
 #[test]
-fn the_dark_elfs_and_the_generic_rundum_knock_back_200() {
-    assert_eq!(rundum_knockback(1065), Some(200.0));
-    assert_eq!(rundum_knockback(1000), Some(200.0));
-    for art in [1020, 1057, 1061, 1069, 1073, DWARF_RUNDUM] {
+fn the_dark_elfs_rundum_knocks_back_200() {
+    assert_eq!(rundum_knockback(1065), Some(RUNDUM_KNOCKBACK));
+    for art in [1000, 1020, 1057, 1061, 1069, 1073, DWARF_RUNDUM] {
         assert_eq!(rundum_knockback(art), None, "{art}");
     }
 }
 
 #[test]
 fn a_rundums_regeneration_starts_by_its_class() {
-    // A fifth again per creature for the Seraphim's, the Wood Elf's, the Dark Elf's, the
-    // Vampiress's and the generic 1000; not the Gladiator's nor the Dwarf's.
+    // A fifth again per creature for the Seraphim's, the Wood Elf's, the Dark Elf's and the
+    // Vampiress's; not the Gladiator's, the Dwarf's nor the unused 1000.
     assert!(
-        [1000, 1020, 1038, 1061, 1065, 1069, 1073]
+        [1020, 1038, 1061, 1065, 1069, 1073]
             .into_iter()
             .all(rundum_hops)
     );
-    assert!(!rundum_hops(1057) && !rundum_hops(DWARF_RUNDUM));
+    assert!(!rundum_hops(1000) && !rundum_hops(1057) && !rundum_hops(DWARF_RUNDUM));
     assert_eq!(RUNDUM_HOP, 0.2);
-    // The first frame: none for 1000, the Gladiator's and the Dwarf's, the Dark Elf's own
-    // group, the others none.
-    assert_eq!(rundum_starts(1000), None);
+    // The first frame: none for the Gladiator's, the Dwarf's, and the Seraphim's 1020 and 1069;
+    // the Dark Elf's own group; the others none (group 0).
     assert_eq!(rundum_starts(GLADIATOR_RUNDUM), None);
     assert_eq!(rundum_starts(DWARF_RUNDUM), None);
+    assert_eq!(rundum_starts(1020), None);
+    assert_eq!(rundum_starts(1069), None);
     // The Gladiator's below 0.7 of its clip left, as his bones first strike, the Dwarf's below
-    // 0.6 (#4073, #3011); the others at their first frame.
+    // 0.6 (#4073, #3011); the Seraphim's 1020 and 1069 at their first sub-state-1 tick (#5372);
+    // the others at their first frame.
     assert_eq!(rundum_starts_late(GLADIATOR_RUNDUM), Some(0.7));
     assert_eq!(rundum_starts_late(DWARF_RUNDUM), Some(DWARF_RUNDUM_STARTS));
+    assert_eq!(rundum_starts_late(1020), None);
     assert_eq!(rundum_starts_late(1065), None);
     assert_eq!(rundum_starts_late(1069), None);
     assert_eq!(rundum_starts(1065), Some(Some(1065)));
@@ -3206,8 +3378,9 @@ fn few_arts_end_at_their_act_the_rest_play_on_to_their_stance() {
     }
     assert!(!ends_after_stance(Some(attacke_end_counted(9) + 1)));
     assert!(ends_after_stance(Some(attacke_end_counted(8) + 1)));
-    // The Dwarf's Hardhit and his 1083 cut their clips at 0.15 and end; the others' play on.
-    assert_eq!(act_cut(DWARF_HARDHIT), Some(0.15));
+    // The Dwarf's 1083 cuts its clip at 0.15 and ends; the others (including his Hardhit 1079)
+    // play their clips on.
+    assert_eq!(act_cut(DWARF_HARDHIT), None);
     assert_eq!(act_cut(1083), Some(0.15));
     assert_eq!(act_cut(1058), None);
     assert_eq!(act_cut(1084), None);
@@ -3249,6 +3422,37 @@ fn the_launch_test_refuses_a_target_or_a_point_on_another_level_by_the_launch_ty
 }
 
 #[test]
+fn ctrl_skips_the_launch_test_for_the_leaps_the_arrows_and_the_bow_arts() {
+    // docs/re/arts.md, "An art in a strike" and "The order's distance".
+    for art in [1003, 1017, 1032, 1004, 1006, 1007, 1008] {
+        for (kind, class) in [(2, 0), (5, 7), (6, 1), (3, 12)] {
+            assert!(launch_skipped(art, kind, class), "{art} {kind} {class}");
+        }
+    }
+    // A type's bow arts with a bow or a crossbow alone.
+    for (kind, arts) in [
+        (1, 1069..=1071),
+        (2, 1057..=1059),
+        (4, 1065..=1067),
+        (5, 1061..=1063),
+        (6, 1073..=1075),
+        (8, 1078..=1080),
+        (9, 1092..=1092),
+    ] {
+        for art in arts {
+            assert!(launch_skipped(art, kind, 7) && launch_skipped(art, kind, 12));
+            assert!(!launch_skipped(art, kind, 1) && !launch_skipped(art, kind, MUSKET));
+        }
+    }
+    // Another type's, or none of its type's, or another art: not skipped.
+    assert!(!launch_skipped(1061, 1, 7) && !launch_skipped(1069, 5, 7));
+    assert!(!launch_skipped(1061, 3, 7) && !launch_skipped(1061, 7, 12));
+    assert!(!launch_skipped(1093, 9, 7) && !launch_skipped(1068, 1, 7));
+    assert!(!launch_skipped(1056, 2, 7) && !launch_skipped(1060, 2, 7));
+    assert!(!launch_skipped(1005, 5, 7) && !launch_skipped(1002, 2, 0));
+}
+
+#[test]
 fn the_seraphims_hurls_and_whirl_are_refused_with_a_bow_or_a_crossbow_alone() {
     // docs/re/arts.md, "A refused art's later runs".
     for art in [1013, 1020, 1054] {
@@ -3258,4 +3462,191 @@ fn the_seraphims_hurls_and_whirl_are_refused_with_a_bow_or_a_crossbow_alone() {
         assert!(!refused_with_bow(2, art, 7));
     }
     assert!(!refused_with_bow(1, 1069, 7) && !refused_with_bow(1, 1017, 12));
+}
+
+#[test]
+fn an_arts_tooltip_tells_its_time_over_its_kinds_speed_and_its_next_levels_by_its_growth() {
+    let tables = tables();
+    let speeds = Speeds {
+        spells: 2.0,
+        weapon_arts: 0.5,
+    };
+    let none = |_: u16| None;
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    // Not held: its record's at 0, or at 1 where the next level shows; no next block.
+    let (time, next) = told_times(&tables, (18, 18), ((0, 0), false), none, speeds);
+    assert!(close(time, 7.5) && next.is_none());
+    let (time, next) = told_times(&tables, (1059, 1059), ((0, 0), true), none, speeds);
+    assert!(close(time, 30.0) && next.is_none());
+    // Held: its entry's, the next level's grown by its record from 3 to 4.
+    let (time, next) = told_times(&tables, (18, 18), ((3, 0), true), |_| Some(40.0), speeds);
+    assert!(close(time, 20.0) && next.is_some_and(|next| close(next, 20.0 * 51.0 / 42.0)));
+    // A class's own `Rundum` with a bow: 1061's time, its entry's where held, and no growth.
+    let (time, next) = told_times(&tables, (1059, BOW_RUNDUM), ((5, 0), true), none, speeds);
+    assert!(close(time, 10.0) && next.is_some_and(|next| close(next, 10.0)));
+    let bow = |art: u16| (art == BOW_RUNDUM).then_some(7.0);
+    let (time, _) = told_times(&tables, (1059, BOW_RUNDUM), ((5, 0), false), bow, speeds);
+    assert!(close(time, 14.0));
+    // A record's time of 0 at its level grows nothing; no speed tells a time all the same.
+    let (time, next) = told_times(
+        &tables,
+        (2000, 2000),
+        ((20, 0), true),
+        |_| Some(4.0),
+        speeds,
+    );
+    assert!(close(time, 8.0) && next.is_some_and(|next| close(next, 8.0)));
+    let still = Speeds {
+        spells: 0.0,
+        weapon_arts: 0.0,
+    };
+    assert!(
+        told_times(&tables, (18, 18), ((0, 0), false), none, still)
+            .0
+            .is_finite()
+    );
+    // The spells' speed for a spell and 1019 alone.
+    assert!(close(f64::from(speeds.of_art(999)), 2.0));
+    assert!(close(f64::from(speeds.of_art(1019)), 2.0));
+    assert!(close(f64::from(speeds.of_art(1000)), 0.5));
+    assert!(close(f64::from(speeds.of_art(1018)), 0.5));
+}
+
+#[test]
+fn an_arts_tooltip_grows_by_half_the_bonus_and_keeps_decreasing_records() {
+    let mut tables = tables();
+    tables.weapon_arts.push(weapon_art(3001, [10.0, 5.0], 0));
+    tables.weapon_arts.push(weapon_art(3002, [10.0, -2.0], 0));
+    let speeds = Speeds {
+        spells: 1.0,
+        weapon_arts: 1.0,
+    };
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    // 10 + 5L at base 1 with bonus 2: t(1,2) = 20, t(2,2) = 25, growth 1.25 (not 30/25 = 1.2).
+    assert!(close(time_with_bonus(&tables, 3001, 1, 2).unwrap(), 20.0));
+    assert!(close(time_with_bonus(&tables, 3001, 2, 2).unwrap(), 25.0));
+    let (time, next) = told_times(
+        &tables,
+        (3001, 3001),
+        ((1, 2), true),
+        |_| Some(20.0),
+        speeds,
+    );
+    assert!(close(time, 20.0) && next.is_some_and(|next| close(next, 25.0)));
+    // Held through bonus alone (base 0, bonus 2): t(0,2) = 15, t(1,2) = 20.
+    let (time, next) = told_times(
+        &tables,
+        (3001, 3001),
+        ((0, 2), true),
+        |_| Some(15.0),
+        speeds,
+    );
+    assert!(close(time, 15.0) && next.is_some_and(|next| close(next, 20.0)));
+    // Where a bonus does not add time (decreasing step), time_with_bonus keeps t(l) alone.
+    assert!(close(time_with_bonus(&tables, 3002, 1, 2).unwrap(), 8.0));
+    assert!(time_with_bonus(&tables, 9999, 1, 2).is_none());
+}
+
+#[test]
+fn an_arts_tooltip_grows_no_time_from_one_of_the_least() {
+    let mut tables = tables();
+    let half = f32::EPSILON / 2.0;
+    tables.weapon_arts.push(weapon_art(3000, [half, half], 0));
+    let speeds = Speeds {
+        spells: 1.0,
+        weapon_arts: 0.5,
+    };
+    // Its time at 1 is the least the growth asks above: the next level's is its own.
+    let (time, next) = told_times(&tables, (3000, 3000), ((1, 0), true), |_| Some(4.0), speeds);
+    assert!((time - 8.0).abs() < 1e-9 && next.is_some_and(|next| (next - 8.0).abs() < 1e-9));
+}
+
+#[test]
+fn shared_art_helpers_match_their_tables_and_bounds() {
+    for (art, expected) in [
+        (1018, Some(8)),
+        (1019, Some(51)),
+        (1044, Some(47)),
+        (1049, Some(45)),
+        (1050, Some(6)),
+        (1051, Some(48)),
+        (1052, Some(12)),
+        (1053, Some(46)),
+        (1048, None),
+        (1054, None),
+        (0, None),
+    ] {
+        assert_eq!(cast_spell(art), expected, "{art}");
+    }
+    assert_eq!(kick_ratio(1, 0), 1.0);
+    assert!((kick_ratio(1, 10) - 0.5).abs() < 1e-12);
+    assert!((kick_ratio(2, 10) - 1.0).abs() < 1e-12);
+    assert!((kick_ratio(3, 10) - 1.0).abs() < 1e-12);
+    assert_eq!(table_of(999), Table::Spells);
+    assert_eq!(table_of(1000), Table::WeaponArts);
+    for (art, expected) in [
+        (18, Table::Spells),
+        (999, Table::Spells),
+        (1000, Table::WeaponArts),
+        (1018, Table::WeaponArts),
+        (1019, Table::Spells),
+        (1084, Table::WeaponArts),
+        (1085, Table::Spells),
+        (1086, Table::Spells),
+        (1087, Table::Spells),
+        (1088, Table::WeaponArts),
+    ] {
+        assert_eq!(art_kind(art), expected, "{art}");
+    }
+    assert!(Aim::<()>::Ground.admitted());
+    assert!(Aim::<()>::Toward.admitted());
+    assert!(Aim::<()>::Itself.admitted());
+    assert!(Aim::At(()).admitted());
+    assert!(!Aim::<()>::WantsDead.admitted());
+    assert!(!Aim::<()>::WantsFriend.admitted());
+    assert!(!Aim::<()>::Nothing.admitted());
+    assert_eq!(crate::fight::creature_spell_base(0), 1);
+    assert_eq!(crate::fight::creature_spell_base(4), 1);
+    assert_eq!(crate::fight::creature_spell_base(5), 2);
+    assert_eq!(crate::fight::creature_spell_base(25), 6);
+}
+
+#[test]
+fn the_cannon_turns_and_shoots_only_after_its_flash() {
+    // docs/re/arts.md, "The Dwarf's", 1087 (`0x518E44`, `0x5173AA`, `0x517B64`, `0x5174E7`):
+    // before the flash it only waits or flashes, never turning or shooting; turning and shooting
+    // run only from a later run.
+    let first = 0.43;
+    let rate = 1.0;
+    assert_eq!(cannon_run(0.9, first, rate, 100.0, false), CannonRun::Wait);
+    // Exact flash threshold (1 - 0.43 + 0.05 = 0.62) still waits; strictly below flashes.
+    assert_eq!(
+        cannon_run(
+            1.0 - first + CANNON_FLASH_LEAD * rate,
+            first,
+            rate,
+            100.0,
+            false
+        ),
+        CannonRun::Wait
+    );
+    // Rate scaling: at rate 2.0 the flash threshold rises by 0.05 (to 0.67).
+    assert_eq!(cannon_run(0.65, first, 2.0, 100.0, false), CannonRun::Flash);
+    assert_eq!(cannon_run(0.65, first, 1.0, 100.0, false), CannonRun::Wait);
+    assert_eq!(
+        cannon_run(0.55, first, rate, 100.0, false),
+        CannonRun::Flash
+    );
+    assert_eq!(cannon_run(0.2, first, rate, 100.0, false), CannonRun::Flash);
+    // Once flashed: turns while left >= cannon_left(d), shoots strictly below.
+    assert_eq!(cannon_run(0.55, first, rate, 100.0, true), CannonRun::Turn);
+    assert_eq!(
+        cannon_run(cannon_left(100.0), first, rate, 100.0, true),
+        CannonRun::Turn
+    );
+    assert_eq!(cannon_run(0.47, first, rate, 100.0, true), CannonRun::Shoot);
+    assert_eq!(cannon_run(0.35, first, rate, 1000.0, true), CannonRun::Turn);
+    // Without a first hit point (first <= 0), skips the flash gate.
+    assert_eq!(cannon_run(0.55, 0.0, rate, 100.0, false), CannonRun::Turn);
+    assert_eq!(cannon_run(0.47, 0.0, rate, 100.0, false), CannonRun::Shoot);
 }

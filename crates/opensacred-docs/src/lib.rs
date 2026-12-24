@@ -4,7 +4,7 @@
 //! lines from the code's citations of them ([`mod@implemented`]); the documents' and the comments'
 //! citations are looked up in the tree ([`broken_citations`]) and their code paths in an index of
 //! the code's items ([`index`]); what the rules of the documents forbid is held by ratchets
-//! ([`checks`]). The command prints what an audit targets ([`report`]) and the impact list of a
+//! ([`checks`]) and repository-wide policy checks ([`policy`]). The command prints what an audit targets ([`report`]) and the impact list of a
 //! diff ([`mod@impact`]), moves a note's observations into its evidence journal
 //! ([`mod@evidence`]), lists what a change to the notes lost ([`mod@preserved`]) and the gap
 //! markers of the issues a pull request closes ([`mod@gaps`]), and ranks and slices the
@@ -17,6 +17,7 @@ pub mod gaps;
 pub mod impact;
 pub mod implemented;
 pub mod index;
+pub mod policy;
 pub mod preserved;
 pub mod report;
 
@@ -57,26 +58,46 @@ const TEXTS: [&str; 9] = ["java", "js", "md", "py", "rs", "toml", "txt", "wesl",
 
 /// The directories whose files are cited by their path from the root.
 const ROOTS: [&str; 6] = [
-    "crates/", "docs/", "tools/", ".claude/", ".github/", "release/",
+    "crates/", "docs/", "tools/", ".agents/", ".github/", "release/",
 ];
 
 /// The paths that the documents name and the tree lacks on purpose, each with its reason.
-const ELSEWHERE: [(&str, &str); 11] = [
+const ELSEWHERE: [(&str, &str); 15] = [
     (
-        ".claude/worktrees",
-        "the sessions' worktrees, which Git ignores",
+        ".agents/hooks.json",
+        "a tool's own hooks, which the merge guard keeps for the maintainer (docs/03 §3.4)",
     ),
     (
-        ".claude/settings.local.json",
-        "the developer's own settings, never committed",
+        ".agents/mcp_config.json",
+        "a tool's own MCP config, which the merge guard keeps for the maintainer (docs/03 §3.4)",
+    ),
+    (
+        ".agents/plugins",
+        "a tool's own plugins, which the merge guard keeps for the maintainer (docs/03 §3.4)",
+    ),
+    (
+        ".agents/plugins.json",
+        "a tool's own plugin config, which the merge guard keeps for the maintainer (docs/03 §3.4)",
+    ),
+    (
+        ".agents/skills.json",
+        "a tool's own skill config, which the merge guard keeps for the maintainer (docs/03 §3.4)",
+    ),
+    (
+        ".agents/rules",
+        "a tool's own rules, which the merge guard keeps for the maintainer (docs/03 §3.4)",
+    ),
+    (
+        ".agents/rules.json",
+        "a tool's own rules config, which the merge guard keeps for the maintainer (docs/03 §3.4)",
+    ),
+    (
+        ".agents/agents",
+        "a tool's own subagent definitions, which the merge guard keeps for the maintainer (docs/03 §3.4)",
     ),
     (
         "crates/opensacred-rules/tests/fight_properties.proptest-regressions",
         "written when a property's case fails, and there is none",
-    ),
-    (
-        "tools/usage/session_cost.py",
-        "the usage script's predecessor, in the Git history",
     ),
     ("tools/data/functions_eng.tsv", "a file of sacred-bild"),
     ("docs/RE_NOTES.md", "a file of sacred-bild"),
@@ -89,10 +110,6 @@ const ELSEWHERE: [(&str, &str); 11] = [
     (
         "docs/tr2/CHANGELOG.md",
         "a file of another project (docs/09)",
-    ),
-    (
-        ".claude/knowledge",
-        "a directory of another project (docs/09)",
     ),
 ];
 
@@ -433,7 +450,7 @@ fn check(
         let starts = before.is_none_or(|c| !of_path(c));
         let name = ROOTS
             .iter()
-            .chain(&["PLAN.md", "CLAUDE.md", "README.md"])
+            .chain(&["PLAN.md", "AGENTS.md", "CLAUDE.md", "README.md"])
             .find(|name| starts && rest.starts_with(**name));
         let Some(name) = name else {
             at += rest.chars().next().map_or(1, char::len_utf8);

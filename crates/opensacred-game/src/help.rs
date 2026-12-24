@@ -302,18 +302,45 @@ fn spawn(mut commands: Commands, controls: Option<Res<Controls>>) {
 
 /// H shows and hides the help in a game, as the original's H its help screen, the key taken from
 /// the game; out of one the key is a letter of the hero's name. Esc hides it, taken from the game
-/// so that it does not pause it.
+/// so that it does not pause it. Both do nothing while a covering modal or busy dialog shows
+/// (`0x757840`, `0x7572C0`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries grouped in tuples"
+)]
 fn keys(
     mut keys: KeysMut,
     mut help: ResMut<Help>,
     state: Option<Res<State<crate::game::AppState>>>,
+    (covers, listing, draft): (
+        Query<(), With<crate::esc_menu::Window>>,
+        Option<Res<crate::saves_window::Listing>>,
+        Option<Res<crate::options::Draft>>,
+    ),
+    (busy, exporting): (
+        Option<Res<crate::pause::Busy>>,
+        Option<Res<State<crate::pause::Exporting>>>,
+    ),
 ) {
     let in_game = state.is_some_and(|state| *state.get() == crate::game::AppState::InGame);
-    if in_game && keys.take(Action::Help) {
+    let covered = !covers.is_empty()
+        || listing.is_some()
+        || draft.is_some()
+        || busy.is_some_and(|busy| busy.0)
+        || exporting.is_some_and(|state| *state.get() == crate::pause::Exporting::Shown);
+    if !in_game || covered {
+        return;
+    }
+    if keys.take(Action::Help) {
         help.shown = !help.shown;
     } else if help.shown && keys.take(Action::Back) {
         help.shown = false;
     }
+}
+
+/// Clears the help flag when leaving a game so it does not leak into menus or another game.
+fn clear(mut help: ResMut<Help>) {
+    help.shown = false;
 }
 
 /// The keys' list as the help shows over the world, where no window's boxes stand in its stead
@@ -341,6 +368,7 @@ impl Plugin for HelpPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Help>()
             .add_systems(Startup, spawn)
+            .add_systems(OnExit(crate::game::AppState::InGame), clear)
             .add_systems(
                 PreUpdate,
                 keys.after(InputSystems).after(crate::console::keys),
@@ -493,5 +521,156 @@ mod tests {
         press(&mut app, KeyCode::KeyH, Key::Character("h".into()));
         press(&mut app, KeyCode::KeyH, Key::Character("h".into()));
         assert!(!shown(&mut app));
+    }
+
+    #[test]
+    fn modals_and_busy_dialog_block_help_toggle_and_preserve_esc_and_hidden_help() {
+        #[derive(Resource, Default)]
+        struct Escaped(u32);
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+            HelpPlugin,
+        ))
+        .init_state::<crate::game::AppState>()
+        .add_sub_state::<crate::pause::Exporting>()
+        .init_resource::<Escaped>()
+        .init_resource::<crate::help_boxes::Mode>()
+        .add_systems(Update, crate::help_boxes::choose.before(show))
+        .add_systems(
+            Update,
+            (|keys: Res<ButtonInput<KeyCode>>, mut escaped: ResMut<Escaped>| {
+                if keys.just_pressed(KeyCode::Escape) {
+                    escaped.0 += 1;
+                }
+            })
+            .in_set(Menus),
+        );
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::InGame);
+        app.update();
+
+        let press = |app: &mut App, key: KeyCode, logical: Key| {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                app.world_mut().write_message(KeyboardInput {
+                    key_code: key,
+                    logical_key: logical.clone(),
+                    state,
+                    text: None,
+                    repeat: false,
+                    window: Entity::PLACEHOLDER,
+                });
+                app.update();
+            }
+        };
+        let panel_visible = |app: &mut App| {
+            let mut panels = app.world_mut().query_filtered::<&Visibility, With<Panel>>();
+            *panels.single(app.world()).unwrap() != Visibility::Hidden
+        };
+        let mut check_modal = |name: &str, open: fn(&mut World), close: fn(&mut World)| {
+            // Starting hidden: H does not open help.
+            app.world_mut().resource_mut::<Help>().shown = false;
+            open(app.world_mut());
+            app.update();
+            press(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+            assert!(
+                !app.world().resource::<Help>().shown,
+                "{name}: H opened help"
+            );
+            // Starting shown: H leaves help.shown true and Esc reaches the modal unconsumed.
+            app.world_mut().resource_mut::<Help>().shown = true;
+            app.update();
+            let before = app.world().resource::<Escaped>().0;
+            press(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+            assert!(app.world().resource::<Help>().shown, "{name}: H hid help");
+            press(&mut app, KeyCode::Escape, Key::Escape);
+            assert!(
+                app.world().resource::<Help>().shown,
+                "{name}: Esc cleared hidden help"
+            );
+            assert_eq!(
+                app.world().resource::<Escaped>().0,
+                before + 1,
+                "{name}: Esc was consumed by help"
+            );
+            close(app.world_mut());
+            app.update();
+        };
+
+        check_modal(
+            "options::Draft",
+            |world| {
+                world.insert_resource(crate::options::Draft::of(
+                    crate::settings::Settings::default(),
+                ));
+            },
+            |world| {
+                world.remove_resource::<crate::options::Draft>();
+            },
+        );
+        check_modal(
+            "saves_window::Listing",
+            |world| world.insert_resource(crate::saves_window::Listing::empty()),
+            |world| {
+                world.remove_resource::<crate::saves_window::Listing>();
+            },
+        );
+        check_modal(
+            "esc_menu::Window",
+            |world| {
+                world.spawn(crate::esc_menu::Window);
+            },
+            |world| {
+                let ids: Vec<Entity> = world
+                    .query_filtered::<Entity, With<crate::esc_menu::Window>>()
+                    .iter(world)
+                    .collect();
+                for id in ids {
+                    world.despawn(id);
+                }
+            },
+        );
+        check_modal(
+            "pause::Busy",
+            |world| world.insert_resource(crate::pause::Busy(true)),
+            |world| {
+                world.remove_resource::<crate::pause::Busy>();
+            },
+        );
+        check_modal(
+            "pause::Exporting::Shown",
+            |world| {
+                world
+                    .resource_mut::<NextState<crate::pause::Exporting>>()
+                    .set(crate::pause::Exporting::Shown);
+            },
+            |world| {
+                world
+                    .resource_mut::<NextState<crate::pause::Exporting>>()
+                    .set(crate::pause::Exporting::Hidden);
+            },
+        );
+
+        // Help opened before P-pause hides its Panel while pause::Busy(true) holds.
+        app.world_mut().resource_mut::<Help>().shown = true;
+        app.update();
+        assert!(panel_visible(&mut app));
+        app.world_mut().insert_resource(crate::pause::Busy(true));
+        app.update();
+        assert!(!panel_visible(&mut app));
+        app.world_mut().remove_resource::<crate::pause::Busy>();
+        app.update();
+        assert!(panel_visible(&mut app));
+
+        // Leaving InGame clears help.shown.
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::Menu);
+        app.update();
+        assert!(!app.world().resource::<Help>().shown);
     }
 }

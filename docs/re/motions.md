@@ -4,7 +4,7 @@ Recovered from the GOG `Sacred.exe` 2.28 with Ghidra 12.1.4 on 2026-10-19 (#153)
 A model's motion slots are in [docs/02 §4.1](../02-data-formats.md#41-the-mdlmdt-container-and-caches) (`ModelDesc +0x70`); the converter keeps them with each clip, as `extras.slots` of its glTF animation.
 The weapon kinds are in [docs/02 §6.2](../02-data-formats.md#62-creaturepak-cif-and-weaponpak-wpn), the hands in [docs/re/equipment.md](equipment.md).
 Status: **confirmed** on the code unless marked otherwise.
-Implemented in `opensacred-game` (`attack`, `crowd`, `forms`, `hit_clips`, `motions`, `npcs/animating`, `npcs/morphing`, `npcs/striking`, `npcs/walking`) and `opensacred-rules` (`arts`, `minds`) (generated from the code's citations of this note).
+Implemented in `opensacred-game` (`attack`, `crowd`, `forms`, `hit_clips`, `motions`, `npcs/animating`, `npcs/morphing`, `npcs/striking`, `npcs/walking`) and `opensacred-rules` (`arts/clips`, `arts/daemon`, `minds`) (generated from the code's citations of this note).
 
 ## The slots of the actions
 
@@ -166,6 +166,44 @@ Read 2026-11-28 for #3939 (**confirmed** by code, and **seen** where marked).
   - at the first update after the call, 2 ms on, the clip in play was still the form's stance 145, the blend having not yet put 148 in its place.
   So the 0.11, 0.67 and 0.90 at which 148 came in for #3934 (docs/re/arts.md, "The effects", 50) were the clock's phase, and the clip itself began at its start.
 
+## A looping clip's wrap
+
+Read in `granny.dll` 1.2b at its base `0x10000000` (**confirmed** by code, and **seen** where marked).
+
+- A control's clip time is Granny's clock less the control's start, times its speed, wrapped by its clip's length while it lies below its loops' count of lengths (`0x100016E0`, docs/re/effects.md, "Granny's parameters").
+- The length is the controlled animation's `+0x80` (its virtual `+4`, `0x1001AA80`), which its maker copies from the animation's `+8` (`0x1001AC40`): the clip's last key's time (docs/02 §4.2).
+- Each time step samples every bone but the root at that clip time with the tracks' own wrap off: the bones' pass `0x1001B270` hands `0x1001B120` the flag 0, under which it neither wraps the time nor takes keys across the clip's end, and a split track's sampler (`0x100022B0`) evaluates curves padded to hold their first and last keys (docs/02 §4.2).
+  The root's track goes another way ("A clip over the clip in play" below).
+- So at a clip time of 0 each bone stands at its first keys, and as the time nears the length at its last keys.
+- Nothing blends one loop into the next: the first step past the length samples the clip near its start, so that a bone whose last keys lie off its first moves by that difference within one frame, at each wrap.
+- **Seen**: at each of 5,891 and then 6,830 steps of 21 and 26 controls the clip time was `fmod((clock − start)·speed, length)` exactly, the lengths those of the clips of the creatures about (docs/re/evidence/motions.md, "A rabbit's run wrapped by Granny's clock").
+  A rabbit's run (`RABT_RUN_BH`, 0.38 s, at the speed 1.625) passed its end 12 times in 2.97 s, each time between two frames in a row, from 0.367 to 0.376 s of the clip to 0.014 to 0.075 s.
+
+**The clips that jump most** (**confirmed** on the data: the bones' places in the model composed from its bind pose and the clip's keys, at 17 times evenly spaced from the clip's start to its end).
+Of the 851 clips of the looping slots (1 to 52, standing, the stance, walking and running, and the class 13's 235 to 238) that the creature types' models fill, 75 have a bone whose last place lies off its first by more than twice its largest move between two of those times in a row, and by more than 2° or a hundredth of the model's size.
+In them, the bones whose own last keys lie farthest from their first, the turn between the two, and the vertices weighted on each bone:
+
+| Clips (types) | Bones | Drawn |
+|---|---|---|
+| The dark elves' (`DELV`, `DLNP`, `DLN2`: 4, 319, 320, 326, 327) and the ice elves' (`ICEE`, `ICEC`: 140, 146) `*_FIDLE_1H_KLINGE` and `*_FIDLE_2H_KLINGE` | `elve_magician_body` 90° | none |
+| Their `*_IDLE_1H` | the tail's `Bip01 Tail1` to `Tail3`, 10° to 24° | none |
+| Their walks and runs (`*_WALK_*`, `*_RUN_*`) | `elve_magician_body` 89° to 91° in the walks and `*_RUN_ARMBRUST`; the tail up to 19°; the legs' bones up to 28°; the left forearm 17° in `DLNP_WALK_1H_KLINGE` and `DLN2_WALK_1H_KLINGE` | none on the first two; 11 to 74 on each leg's bone, 32 on the forearm |
+| `RABT_RUN_BH` (516) | the left foot 102°, the left thigh 94°, the right calf 73°, the right thigh 64° | 7, 17, 17 and 16 |
+| `CITF_RUN_BH` (657); `CIFC_RUN_BH` (702) and `WFC1_RUN_BH` to `WFC3_RUN_BH` (229 to 231) | the left foot 52°; 36° | 25; 36 |
+| `MEDU_IDLE_STAB`, `WOGG_IDLE_STAB`, `WOCH_IDLE_STAB` (136, 144, 145) | the mouths' bones `1_mouth1` to `12_mouth2`, up to 45° | 2 to 8 on each |
+| `MEDU_FIDLE_STAB` | `Bone132` 170°, `Bone133` 126°, `Bone202` 93°, `Bone58` 89° | 5 to 13 on each, 58 to 78 with the bones under them |
+| `SERA_FIDLE_2H` (1, 135), `ELFF_FIDLE_2H` (5), `ICEF_FIDLE_2H` (141), `MAGE_FIDLE_2H` (3), `WILB_FIDLE_2H` (83); `MAGE_FIDLE_STAB`, `WILB_FIDLE_STAB` | the left upper arm and hand 8.3°; 16.6°; turned evenly through the clip, at most 0.5° between two times in a row in the stances of two hands | 29 to 45 on the upper arm, 27 to 40 on the hand |
+| `ELFF_RUN_STAB`, `ICEF_RUN_STAB` | the head and `Bip01 Neck1` 34° | 185 on the head |
+| `ELFF_RUN_1H`, `ELFF_RUN_BOGEN`, `ICEF_RUN_1H`, `ICEF_RUN_BOGEN`, `DRF1_RUN_1H` (218) | the ponytail's `Bip01 Ponytail11` to `14`, `23` and `24`, 11° to 28° | 3 or 4 on each |
+| `DWAR_WALK_1H`, `DWAR_WALK_2H_AXT`, `DWAR_WALK_ARMBRUST`, `DWAR_WALK_PISTOLE` (8) | the left thigh 23°, the left calf 21°, `Bone03` 20°, `Bip01 Ponytail1` 13° | 25, 32, 4 and 11 |
+| `MINO_RUN_BH` (41 to 43), `BMAG_RUN_BH` (258), `DRUD_RUN_BH` (310), `DPI1_RUN_BH`, `DPI2_RUN_BH` (214, 215), `FEGH_RUN_BH` (73), `DAEM_RUN_2WAFFEN` (9), `PI02_WALK_BH` (172) | the calves, thighs and feet 10° to 40°, the minotaurs' `Bip01 Ponytail23` and `24` 27°, the Daemon's right forearm 22° | 22 to 70 on each leg's bone, 18 on the ponytail's, 32 on the forearm |
+| `MESP_IDLE_BH`, `MESP_WALK_BH` (75), `SAAB_RUN_BH`, `SAB1_RUN_BH` (199, 340), `FLIZ_IDLE_BH` (35) | their own bones, `Bone09` to `Bone37` and `Bip01 L wing02`, 5° to 24° | 14 to 31 on each |
+
+- **`elve_magician_body`** in the seven models of the dark and the ice elves (`DARKELVE`, `DARKELVENPC`, `DARKELVENPC2`, `DARKELVE2B`, `DARKELVE_SLAVE`, `ICE_ELVE`, `ICE_ELVE_CHAMP`) is the node of their body mesh's object, which bears its name, a bone under `__Root` with no bone under it (**confirmed** on the data).
+  No vertex of their meshes is weighted on it, the body mesh being skinned to the `Bip01` bones, and no string of `Sacred.exe` names it.
+  In the clips that move it, it turns about one axis from 3° to 5° at its first key to about 94°, comes within 6° of that 0.26 to 0.29 s into the clip and holds there, so that each wrap turns it back by about 90°, moving nothing drawn.
+- The dark elves' tail, `Bip01 Tail` to `Tail3`, and their `Dummy13` carry no vertex either.
+
 ## A clip over the clip in play
 
 Read 2026-11-24 for #3637 in `granny.dll` 1.2b at its base `0x10000000` (the exports `_GrannySetAnimationParameter@24` into `0x10033460`, `_GrannyReleaseControlledAnimation@12` into `0x10033030`, `_GrannyAdvanceTime@12` into the clock's `0x10007080`; Granny's parameters 0 to 3 are docs/re/effects.md, "Granny's parameters") and in `Sacred.exe` (**confirmed** by code, and **seen** where marked).
@@ -196,6 +234,32 @@ Each clip of a model is a Granny control of its own start, speed, loops and weig
 The slot function `0x5467A0` takes class 0 for a creature whose flag `+0x14` has bit `0x2000`, whatever `0x546F80` gives (`0x5467C9`–`0x5467D1`), so that the Vampiress's night form asks the slots of bare hands.
 `0x546F80` itself does not test the bit, so that its other callers, the weapon skills and their item-above-level rule among them, take her night form's class from her hands (**seen**: the class 1 with her sword, docs/re/fight.md, "The weapon skills").
 A soldier with a sword and a kite shield is of class 1, one with a crossbow 12, a thief with a dagger 5, a dark elf with two blades 8.
+
+## The Dwarf's guns in his hands
+
+- With a musket, the class 12, the Dwarf plays his model's crossbow clips: `DWAR_IDLE_ARMBRUST` (13), `DWAR_FIDLE_ARMBRUST` (26, the stance), `DWAR_WALK_ARMBRUST` (39), `DWAR_RUN_ARMBRUST` (52) and `DWAR_ATTACK_ARMBRUST_A` (139, the shot).
+- With a pistol, the class 13, he plays his `*_PISTOLE` clips: the idle 235, the stance 236, the walk 237, the run 238 and the shot `DWAR_ATTACK_PISTOLE_A` (241 and 242).
+- His arts with a gun play their own slots (docs/re/arts.md, "The Dwarf's"): `DWAR_SPECIAL_MULTI_PISTOLE` (248) for `Rundum` and `Attacke` with either gun, `DWAR_SPECIAL_HHIT_PISTOLE` (247) for `Hardhit` with a pistol, `DWAR_ATTACK_SPECIAL05` (148) for `Hardhit` with a musket.
+  **Seen**: the slots 52, 26, 248 and 148 with the musket 1853, and 236, 241 and 247 with the pistol 1855 (docs/re/evidence/motions.md, "The Dwarf's musket and pistol beside a shield").
+- A gun hangs by its `Bone_weapon_01` from his own `Bone_weapon_01`, a child of his `Bip01 R Hand`, and a shield by his `Shildbone`, a child of his `Bip01 L Forearm` (docs/re/equipment.md, "The bones"; **confirmed** on the converted model).
+- In the frame of his `Bone_weapon_01` a gun runs along +x from its butt to its muzzle: the muskets `muskette_1` to `muskette_3` from −11 to −15 to 43 to 55, the pistols `Pistol_multi`, `Pistol_nice` and `Pistol_simple` from −1 to −3 to 20 to 30, in the models' units (**confirmed** on the converted models).
+- Where his clips put his left hand and his `Shildbone` in that frame, the medians over each clip (**confirmed** on the converted clips, their keys interpolated linearly):
+
+  | Clips | The left hand | The hands' bones apart | The `Shildbone` |
+  |---|---|---|---|
+  | `FIDLE_ARMBRUST` 26, `ATTACK_ARMBRUST_A` 139, `ATTACK_SPECIAL05` 148 | (17.6, 0.3, −5.5): at the barrel, a third of the way to the muzzle | 19.9 to 20.2 through each clip | (15.8, −2.1, −12.2): by the left hand, some 11 off the barrel's axis |
+  | `RUN_ARMBRUST` 52 | (28.5, 4.4, −6.2): at the barrel, past its middle | 29.3 to 29.6 | (31.3, 9.9, −10.1) |
+  | `IDLE_ARMBRUST` 13, `WALK_ARMBRUST` 39 | some 32 off the gun: free | 32.4 to 34.8 | – |
+  | `FIDLE_PISTOLE` 236, `ATTACK_PISTOLE_A` 241, `SPECIAL_HHIT_PISTOLE` 247 | (−1.7, −0.1, −4.3): at the butt, behind the right hand | 5.8 to 5.9, in the `Hardhit` 5.8 to 8.5 | (−5.2 to −5.6, 0, −10.5 to −10.9): behind the butt, off the barrel |
+  | `IDLE_PISTOLE` 235, `WALK_PISTOLE` 237, `RUN_PISTOLE` 238 | free | the medians 31.3 to 42.5 | – |
+  | `SPECIAL_MULTI_PISTOLE` 248 | free for the most of the clip | 5.7 to 48.6, the median 31.7 | – |
+
+- So with a musket in the stance, the run, the shot and the musket's `Hardhit` his left hand holds the barrel and a shield on his left forearm lies across it; with a pistol both hands hold its butt and a shield lies behind the gun.
+  **Seen** with the round shield 1204 (docs/re/evidence/motions.md, "The Dwarf's musket and pistol beside a shield"):
+  - in the musket's stance and shot the barrel passed behind the shield, the muzzle out past its one edge and the stock past the other to his shoulder;
+  - in the musket's `Hardhit` he fired upward with both hands, the shield behind the barrel at his left hand;
+  - at rest the musket hung barrel down in his right hand, his left hand free, and in the `Rundum` he swung it in his right hand alone, the shield held out to his side;
+  - with the pistol, in the stance, the shot and the `Hardhit`, both hands met at its grip and it pointed past the shield's edge.
 
 ## The arts' slots
 

@@ -20,6 +20,7 @@ use opensacred_rules::spawning::Rng;
 use opensacred_rules::weather::{BAT, CROW};
 
 use crate::daynight::{Clock, Phase};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::{Playing, Unpaused};
 use crate::game::{AppState, Data};
 use crate::hero::{self, Body};
@@ -174,7 +175,7 @@ fn send(
                 life: LIFE,
                 call,
                 silent: false,
-                gltf: Some(assets.load(model)),
+                gltf: Some(assets.load_tracked(model)),
                 clip,
             },
             Transform::from_translation(start)

@@ -23,6 +23,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-convert/src/item_patches.rs`: The client's own changes to its items table as it loads it
 - `crates/opensacred-convert/src/ktx.rs`: `build`'s textures
 - `crates/opensacred-convert/src/locate.rs`: The installation found, by `opensacred-locate`
+- `crates/opensacred-convert/src/lock.rs`: Exclusive writer lock for `assets-src/` and `assets/`
 - `crates/opensacred-convert/src/luau.rs`: NetScript translated into Luau
 - `crates/opensacred-convert/src/main.rs`: `opensacred-convert`: offline converter of the player's own Sacred Gold 2.28 installation
 - `crates/opensacred-convert/src/manifest.rs`: The run manifests
@@ -49,6 +50,7 @@ A file's line is changed by changing its header.
 ## `crates/opensacred-data`
 
 - `crates/opensacred-data/src/archive.rs`: The game's asset archives
+- `crates/opensacred-data/src/archive/web.rs`: Browser backend of the normal archive reader
 - `crates/opensacred-data/src/converted.rs`: The assets converted for a player
 - `crates/opensacred-data/src/heroes.rs`: The converted heroes
 - `crates/opensacred-data/src/lib.rs`: Open-format types shared by the converter and the game
@@ -74,6 +76,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-docs/src/index.rs`: The index of the code's items
 - `crates/opensacred-docs/src/lib.rs`: `opensacred-docs`: development only
 - `crates/opensacred-docs/src/main.rs`: `opensacred-docs`' command
+- `crates/opensacred-docs/src/policy.rs`: Repository policy checks enforced in CI
 - `crates/opensacred-docs/src/preserved.rs`: The preservation check of a change to the documents that hold the original's facts
 - `crates/opensacred-docs/src/report.rs`: What an audit targets, as reports that never fail
 
@@ -188,8 +191,19 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/containers.rs`: The containers that the hero opens
 - `crates/opensacred-game/src/control_glow.rs`: The interface's controls' glow under the pointer
 - `crates/opensacred-game/src/controls.rs`: The game's keys
+- `crates/opensacred-game/src/coverage.rs`: The coverage of the content run
 - `crates/opensacred-game/src/creature_arts.rs`: The heroes' weapon arts that the fight's specials order creatures to make
 - `crates/opensacred-game/src/creature_casts.rs`: The creatures' casts
+- `crates/opensacred-game/src/creature_casts/auras.rs`: The terror sprinter mage's aura
+- `crates/opensacred-game/src/creature_casts/balls.rs`: The creatures' own fire bolt and the goblin mages' ball
+- `crates/opensacred-game/src/creature_casts/flames.rs`: The flames that burst as a wave comes to them
+- `crates/opensacred-game/src/creature_casts/hero_spells.rs`: The hero's spells as the creatures cast them
+- `crates/opensacred-game/src/creature_casts/homing.rs`: The homing fires
+- `crates/opensacred-game/src/creature_casts/lasers.rs`: The big demons' eye lasers
+- `crates/opensacred-game/src/creature_casts/pseudo.rs`: The pseudo-spells of what a creature makes of its own
+- `crates/opensacred-game/src/creature_casts/saves.rs`: The creatures' casts' objects as a save keeps them and makes them again
+- `crates/opensacred-game/src/creature_casts/scripts.rs`: The casts that the scripts order
+- `crates/opensacred-game/src/creature_casts/summons.rs`: The creatures' summons and raisings
 - `crates/opensacred-game/src/credits.rs`: The credits of the main menu's Extras
 - `crates/opensacred-game/src/crowd.rs`: The creatures in one another's way
 - `crates/opensacred-game/src/cursors.rs`: The cursor's looks over the world
@@ -257,6 +271,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/glitter.rs`: The glitter over the items lying on the ground and flying as they are thrown
 - `crates/opensacred-game/src/glow.wesl`: The glow of a picture of the interface
 - `crates/opensacred-game/src/goblin_impacts.rs`: The goblin mages' ball's impacts
+- `crates/opensacred-game/src/gpu.rs`: GPU adapter selection and startup diagnostics
 - `crates/opensacred-game/src/grenade_impacts.rs`: The mortar shells' impacts
 - `crates/opensacred-game/src/ground.wesl`: The ground's fragment shader
 - `crates/opensacred-game/src/group_looks.rs`: The sights of a script's `SetGroupState`
@@ -335,7 +350,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/master.rs`: The combat master's window
 - `crates/opensacred-game/src/menu.rs`: The main menu, its submenus and the choice of the hero
 - `crates/opensacred-game/src/menu_sound.rs`: The menus' sound
-- `crates/opensacred-game/src/mercenaries.rs`: The followers' entries of the portraits' column take a weapon or a shield from the cursor and give theirs
+- `crates/opensacred-game/src/mercenaries.rs`: The followers' entries of the portraits' column take a weapon or a shield from the cursor and give back what the hero gave them
 - `crates/opensacred-game/src/merchant.rs`: The merchant's window
 - `crates/opensacred-game/src/meteors.rs`: The look of a meteor of the hail of meteors
 - `crates/opensacred-game/src/mines.rs`: The looks of the Dwarf's mines and of their sign
@@ -376,10 +391,23 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/npcs/states.rs`: The records that change the creatures and objects, read
 - `crates/opensacred-game/src/npcs/striking.rs`: An NPC's strikes and shots
 - `crates/opensacred-game/src/npcs/tests/arming.rs`: Tests of how a creature is armed by the `MakeGroup` rules and by the general maker
+- `crates/opensacred-game/src/npcs/tests/clips_triggers.rs`: Tests of `script_clips` defending cutoff
+- `crates/opensacred-game/src/npcs/tests/cpos.rs`: Tests of `CPOS:<name>` resolution across record kinds
+- `crates/opensacred-game/src/npcs/tests/health.rs`: Tests of script `SetHP` handling
+- `crates/opensacred-game/src/npcs/tests/horses.rs`: Tests of an owned horse loaded from a save and guarded from restabling
 - `crates/opensacred-game/src/npcs/tests/hunting.rs`: Tests of what an Underworld hunter earns of its hunted one it kills
+- `crates/opensacred-game/src/npcs/tests/pace.rs`: Tests of NPC pace
 - `crates/opensacred-game/src/npcs/tests/posing.rs`: Tests of how an NPC's model waits
+- `crates/opensacred-game/src/npcs/tests/preload.rs`: Tests of load-time preloading of dialogues and `TriggerPatch` cells from all `StartCode` + `FunkCode` records and `DefPos` position resolution
+- `crates/opensacred-game/src/npcs/tests/queue_wait_attack.rs`: Tests of `ScriptQueue` `Wait` `deaf`/target/combat/completion
+- `crates/opensacred-game/src/npcs/tests/queues_and_morph.rs`: Tests of queued walk strike/attack waits and hero `Wait`/`PlayAnim`/`CallFunktion` queues
+- `crates/opensacred-game/src/npcs/tests/region_and_state.rs`: Tests of `EquipNPC` stripping & `0x54B0E0` admission
 - `crates/opensacred-game/src/npcs/tests/regrouping.rs`: Tests of the scripts' changes of a group's creatures and their removals by name
+- `crates/opensacred-game/src/npcs/tests/restating.rs`: Tests of `Npcs::living_groups` raised-dead filtering
+- `crates/opensacred-game/src/npcs/tests/saves.rs`: Tests of saved followers' state
+- `crates/opensacred-game/src/npcs/tests/spawns_and_orders.rs`: Tests of dead-member `SetGroupState`
 - `crates/opensacred-game/src/npcs/tests/standing.rs`: Tests of how an NPC stands again
+- `crates/opensacred-game/src/npcs/tests/teleport_morph.rs`: Tests of `Teleport` `0x03` heading
 - `crates/opensacred-game/src/npcs/tests/walking.rs`: Tests of an NPC's walk
 - `crates/opensacred-game/src/npcs/walking.rs`: An NPC's walk where a script or its mind sends it
 - `crates/opensacred-game/src/options.rs`: The options window
@@ -439,6 +467,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/sfx.rs`: The fight's sounds but the voices
 - `crates/opensacred-game/src/shaddar_slaves.rs`: Shaddar's slaves and their mark
 - `crates/opensacred-game/src/shaders.rs`: The library of the game's shaders
+- `crates/opensacred-game/src/shadow_composite.wesl`: Composes the per-view shadow coverage buffer (`shadows::ShadowCoverage`) onto the frame once per pixel
 - `crates/opensacred-game/src/shadow_dots.rs`: The models' shadow dots
 - `crates/opensacred-game/src/shadow_levels.wesl`: A level of the shadows' mask
 - `crates/opensacred-game/src/shadows.rs`: The models' shadows
@@ -455,6 +484,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/souls.rs`: The souls of the bodies that vanish
 - `crates/opensacred-game/src/sound.rs`: Footsteps
 - `crates/opensacred-game/src/sound_tap.rs`: The game's whole mix for a recording's sound track
+- `crates/opensacred-game/src/sounding.rs`: Whether a line that the game keeps to ask about later still sounds
 - `crates/opensacred-game/src/sparkle.wesl`: A quad of the interface's sparkles
 - `crates/opensacred-game/src/sparkles.rs`: The interface's sparkles
 - `crates/opensacred-game/src/speed_sights.rs`: The Wood Elf's speed's sight
@@ -485,6 +515,9 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/sprites.wesl`: The static objects' shader
 - `crates/opensacred-game/src/srgb.rs`: The frame in sRGB values
 - `crates/opensacred-game/src/stables.rs`: The stables' horse window
+- `crates/opensacred-game/src/stage.rs`: The stand of the animations
+- `crates/opensacred-game/src/stage/heroes.rs`: The stand's heroes
+- `crates/opensacred-game/src/stage/poses.rs`: The bones' poses of the stand's clip
 - `crates/opensacred-game/src/standard.wesl`: The fragment stage of the game's extensions of Bevy's own material
 - `crates/opensacred-game/src/stargates.rs`: The look of the stargates
 - `crates/opensacred-game/src/stashes.rs`: The hidden stashes
@@ -516,7 +549,6 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/undead.rs`: The undead that rise again
 - `crates/opensacred-game/src/under_cursor.rs`: What lies under the cursor
 - `crates/opensacred-game/src/underworld_glyphs.rs`: The Underworld's glyphs
-- `crates/opensacred-game/src/untinted_depth.rs`: The world's depth given back to the untinted camera without the models' shadows
 - `crates/opensacred-game/src/vamp_casts.rs`: The Vampiress's casts' sights
 - `crates/opensacred-game/src/vamp_sights.rs`: The Vampiress's domination's ring and her raising's pentagram
 - `crates/opensacred-game/src/veil.rs`: The veil over the effects that the night leaves untinted
@@ -531,6 +563,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/weapon_effects.rs`: The effects of a weapon in hand
 - `crates/opensacred-game/src/weapon_streaks.rs`: The weapons' streaks in the arts
 - `crates/opensacred-game/src/weather.rs`: The world's weather
+- `crates/opensacred-game/src/web_atlas.rs`: A sector's sprite pages put together by the browser's worker
 - `crates/opensacred-game/src/world_map.rs`: The world map
 - `crates/opensacred-game/src/zhadums.rs`: The zhadum
 
@@ -555,6 +588,14 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/arts.rs`: A creature's combat arts
 - `crates/opensacred-rules/src/arts/attacke.rs`: An `Attacke`'s targets and its ends
 - `crates/opensacred-rules/src/arts/bolts.rs`: The Seraphim's bolts
+- `crates/opensacred-rules/src/arts/choices.rs`: The choices that the arts' making decides beside their values
+- `crates/opensacred-rules/src/arts/clips.rs`: The clips that the arts play
+- `crates/opensacred-rules/src/arts/daemon.rs`: The Daemon's arts
+- `crates/opensacred-rules/src/arts/dark_elf.rs`: The Dark Elf's arts
+- `crates/opensacred-rules/src/arts/dwarf.rs`: The Dwarf's arts
+- `crates/opensacred-rules/src/arts/gladiator.rs`: The Gladiator's arts
+- `crates/opensacred-rules/src/arts/vampiress.rs`: The Vampiress's arts
+- `crates/opensacred-rules/src/arts/wood_elf.rs`: The Wood Elf's arts
 - `crates/opensacred-rules/src/breath.rs`: The Daemon's breath of fire's flight (docs/re/arts.md, "The Daemon's"; docs/re/effects.md, "The breath
 - `crates/opensacred-rules/src/butterflies.rs`: The butterflies' swarms
 - `crates/opensacred-rules/src/casts.rs`: The creatures' casts
@@ -568,12 +609,27 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/exchange.rs`: The combat master's exchange of runes
 - `crates/opensacred-rules/src/explored.rs`: The land explored
 - `crates/opensacred-rules/src/fight.rs`: The fight's rules as far as the game follows them
+- `crates/opensacred-rules/src/fight/adder.rs`: The effects' adder
+- `crates/opensacred-rules/src/fight/base.rs`: A creature type's values as its fight takes them
+- `crates/opensacred-rules/src/fight/combat.rs`: A creature's fight values
+- `crates/opensacred-rules/src/fight/experience.rs`: A hero's experience and the kills'
+- `crates/opensacred-rules/src/fight/items.rs`: The items' values that the fight takes
+- `crates/opensacred-rules/src/fight/levels.rs`: The creatures' levels and health
 - `crates/opensacred-rules/src/fight/magic.rs`: The item maker's magic bonus
+- `crates/opensacred-rules/src/fight/ranks.rs`: The creatures' ranks
 - `crates/opensacred-rules/src/fight/rare.rs`: The values of a strike's rare effects on its whole damage
+- `crates/opensacred-rules/src/fight/rings.rs`: The health rings under the creatures and the ranks' symbols
+- `crates/opensacred-rules/src/fight/rules.rs`: The fight's rules of the balance
+- `crates/opensacred-rules/src/fight/skills.rs`: A creature's skills as its fight takes them
+- `crates/opensacred-rules/src/fight/slots.rs`: The skill slots' form in a save
 - `crates/opensacred-rules/src/fight/split.rs`: The split of a struck creature by its attacker's bonus 846
+- `crates/opensacred-rules/src/fight/strikes.rs`: A strike's resolution
+- `crates/opensacred-rules/src/fight/templates.rs`: The templates of the items' values
+- `crates/opensacred-rules/src/fight/tests/guns.rs`: Tests of the guns' fall-off of a strike's sum by its distance
 - `crates/opensacred-rules/src/fight/tests/hero_kills.rs`: Tests of the fixed amounts that a creature earns of a kill
 - `crates/opensacred-rules/src/fight/tests/multipliers.rs`: Tests of the fight's four arrays of multipliers and the factors of `A` and `D`
 - `crates/opensacred-rules/src/flight.rs`: The effects' flights in their own frame
+- `crates/opensacred-rules/src/hero.rs`: The rules' own table of the hero
 - `crates/opensacred-rules/src/horses.rs`: The horses
 - `crates/opensacred-rules/src/inventory.rs`: The hero's backpack as the original's grid
 - `crates/opensacred-rules/src/kills.rs`: Who a kill's gains go to
@@ -646,6 +702,11 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/smith.rs`: The blacksmith
 - `crates/opensacred-rules/src/spawning.rs`: The creatures that the sectors' `FillSector` records make at random as their sectors come near
 - `crates/opensacred-rules/src/spells.rs`: The spells' cast and their objects
+- `crates/opensacred-rules/src/spells/daemon.rs`: The Daemon's spells
+- `crates/opensacred-rules/src/spells/dwarf.rs`: The Dwarf's spells
+- `crates/opensacred-rules/src/spells/mage.rs`: The Mage's spells' objects
+- `crates/opensacred-rules/src/spells/skins.rs`: The skins that the spells draw over their bearers and the visions' looks
+- `crates/opensacred-rules/src/spells/wood_elf.rs`: The Wood Elf's spells' objects
 - `crates/opensacred-rules/src/timers.rs`: Whether a creature stands off the timer by where its sector lies from the hero's
 - `crates/opensacred-rules/src/trade.rs`: The prices
 - `crates/opensacred-rules/src/trade/stock.rs`: The merchants' stock
@@ -657,6 +718,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/zhadum.rs`: The zhadum
 - `crates/opensacred-rules/tests/fight_properties.rs`: Properties of the fight's formulas on random inputs
 - `crates/opensacred-rules/tests/grid_properties.rs`: Properties of the backpack's grid on random sequences of its operations
+- `crates/opensacred-rules/tests/hero_properties.rs`: Properties of the hero's skill slots over every field's range of the rules' own table of the hero
 - `crates/opensacred-rules/tests/oracle.rs`: The fight's formulas and the game's rolls against the vectors that `opensacred-oracle` records from the developer's own `Sacred.exe`
 - `crates/opensacred-rules/tests/ways_properties.rs`: Properties of the ways on random maps
 

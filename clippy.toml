@@ -1,3 +1,17 @@
 # Settings of the rules in [workspace.lints.clippy] of the root Cargo.toml.
 allow-expect-in-tests = true
 allow-unwrap-in-tests = true
+# The audio thread's states, which go by the wall clock: a line that the game asks about again
+# asks `sounding::Sounding`, which the fixed step reckons by the game's clock (#5784); each other
+# read says why it may.
+# Asset loads go through `fixed_step::LoadTracked`, so `--fixed-step` holds from the request
+# before the IO pool wakes (#5785).
+disallowed-methods = [
+    { path = "bevy_kira_audio::AudioControl::state", reason = "a kept line asks sounding::Sounding" },
+    { path = "bevy_kira_audio::AudioControl::is_playing_sound", reason = "a kept line asks sounding::Sounding" },
+    { path = "bevy_kira_audio::AudioInstance::state", reason = "a kept line asks sounding::Sounding" },
+    { path = "bevy_asset::AssetServer::load", reason = "loads go through fixed_step::LoadTracked::load_tracked so --fixed-step holds from the request (#5785)" },
+    { path = "bevy_asset::AssetServer::load_builder", reason = "loads go through fixed_step::LoadTracked::load_tracked_builder so --fixed-step holds from the request (#5785)" },
+    { path = "bevy_asset::AssetServer::load_folder", reason = "loads go through fixed_step::LoadTracked so --fixed-step holds from the request (#5785)" },
+    { path = "bevy_asset::AssetServer::add_async", reason = "loads go through fixed_step::LoadTracked so --fixed-step holds from the request (#5785)" },
+]

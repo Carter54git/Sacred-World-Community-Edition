@@ -6,6 +6,7 @@
 //! ([`creature`]).
 
 use bevy::prelude::*;
+use serde_json::{Value, json};
 
 use crate::effects::{Effects, Timed};
 use crate::fight::{Combat, Health, Ranked};
@@ -72,6 +73,67 @@ impl Listed {
         }
         line
     }
+
+    /// Its JSON object, of the values of its line ([`Self::line`]), its ids as the line prints
+    /// them.
+    pub fn json(&self) -> Value {
+        json!({
+            "id": self.id.to_string(),
+            "type": self.creature,
+            "cell": [self.cell.0, self.cell.1],
+            "inside": self.inside,
+            "health": self.health.map(|(current, most)| [current, most]),
+            "level": self.level,
+            "hostile": self.hostile,
+            "awake": self.awake,
+            "fighting": self.fighting,
+            "rank": rank_name(self.rank),
+            "dying": self.dying,
+            "dialogue": self.dialogue,
+            "target": self.target.map(|target| target.to_string()),
+        })
+    }
+}
+
+/// The name of the rank `rank` in the JSON of `creatures` and `stats`.
+fn rank_name(rank: fight::Rank) -> &'static str {
+    match rank {
+        fight::Rank::Common => "common",
+        fight::Rank::Champion => "champion",
+        fight::Rank::Boss => "boss",
+        fight::Rank::Levelled => "levelled",
+    }
+}
+
+/// The creatures that `creatures` lists: those within `radius` cells of the hero, the nearest
+/// first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Creatures {
+    /// The radius in cells, along each axis.
+    pub radius: i32,
+    /// The creatures, the nearest first.
+    pub listed: Vec<Listed>,
+}
+
+impl Creatures {
+    /// Its lines: a head that counts them, then a line each ([`Listed::line`]).
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{} creatures within {} cells of the hero",
+            self.listed.len(),
+            self.radius
+        )];
+        lines.extend(self.listed.iter().map(Listed::line));
+        lines
+    }
+
+    /// Its JSON object: the radius and the creatures, an object each ([`Listed::json`]).
+    pub fn json(&self) -> Value {
+        json!({
+            "radius": self.radius,
+            "creatures": self.listed.iter().map(Listed::json).collect::<Vec<_>>(),
+        })
+    }
 }
 
 /// Where a creature on `level` stands, as the lines name it: `floor F` of a building, else its
@@ -96,7 +158,7 @@ fn hero(world: &mut World) -> Result<Vec3, String> {
 
 /// The creatures within `radius` cells of the hero along each axis, the nearest first, ties by
 /// their ids.
-pub fn creatures(world: &mut World, radius: u32) -> Result<Vec<String>, String> {
+pub fn creatures(world: &mut World, radius: u32) -> Result<Creatures, String> {
     let at = hero(world)?;
     let home = paths::cell_of(at.x, at.z);
     let radius = i32::try_from(radius).unwrap_or(i32::MAX);
@@ -137,12 +199,10 @@ pub fn creatures(world: &mut World, radius: u32) -> Result<Vec<String>, String> 
         })
         .collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
-    let mut lines = vec![format!(
-        "{} creatures within {radius} cells of the hero",
-        found.len()
-    )];
-    lines.extend(found.iter().map(|(_, listed)| listed.line()));
-    Ok(lines)
+    Ok(Creatures {
+        radius,
+        listed: found.into_iter().map(|(_, listed)| listed).collect(),
+    })
 }
 
 /// A creature's fight values as `stats` prints them.
@@ -239,10 +299,52 @@ impl Stats {
         }));
         lines
     }
+
+    /// Its JSON object, of the values of its lines ([`Self::lines`]) as the game holds them,
+    /// unrounded.
+    pub fn json(&self) -> Value {
+        let combat = self.combat.as_ref().map(|combat| {
+            json!({
+                "attack": combat.attack,
+                "defence": combat.defence,
+                "damage": combat.damage,
+                "resistances": combat.resistance,
+                "multipliers": {
+                    "damage": combat.multipliers,
+                    "resistances": combat.resistance_factors,
+                    "spells": combat.spells,
+                },
+                "speed": combat.speed,
+            })
+        });
+        let effects: Vec<Value> = self
+            .effects
+            .iter()
+            .map(|timed| {
+                json!({
+                    "id": timed.effect.id,
+                    "value": timed.effect.value,
+                    "whole": timed.effect.whole,
+                    "art": timed.effect.art,
+                    "left": timed.left,
+                })
+            })
+            .collect();
+        json!({
+            "id": self.id.map(|id| id.to_string()),
+            "type": self.creature,
+            "level": self.health.map(|health| health.level),
+            "health": self.health.map(|health| [health.current, health.most]),
+            "rank": rank_name(self.rank),
+            "attributes": self.attributes,
+            "combat": combat,
+            "effects": effects,
+        })
+    }
 }
 
 /// The fight values of creature `id`, the hero's by default.
-pub fn stats(world: &mut World, id: Option<Entity>) -> Result<Vec<String>, String> {
+pub fn stats(world: &mut World, id: Option<Entity>) -> Result<Stats, String> {
     let stats = match id {
         None => {
             let mut query = world.query_filtered::<(
@@ -295,7 +397,7 @@ pub fn stats(world: &mut World, id: Option<Entity>) -> Result<Vec<String>, Strin
             }
         }
     };
-    Ok(stats.lines())
+    Ok(stats)
 }
 
 /// Gives creature `id`, the hero by default, `effect` for `seconds` (`effect`, #763).
@@ -373,9 +475,9 @@ pub fn heal(world: &mut World, id: Option<Entity>, to: Option<u32>) -> Result<St
 
 /// Holds the creature `id` still for `seconds` (`hold`, #4116), as the original's driver holds
 /// one from outside (docs/re/ai.md, "A hold set from outside"): its walk and its strikes taken
-/// off as the plant cage takes them, then held as a stun holds it ([`ai::Mind`]'s `stunned`),
-/// out of its fight, its timer's count set back by the seconds; or, with `on` false, let go at
-/// its next frame, its count put to its period (`let_go`).
+/// off as the plant cage takes them, then held for `seconds` without clamping to the stun minimum
+/// ([`ai::Mind`]'s `held_for`), out of its fight, its timer's count set back by the seconds; or,
+/// with `on` false, let go at its next frame, its count put to its period (`let_go`).
 pub fn hold(world: &mut World, id: Entity, on: bool, seconds: f32) -> Result<String, String> {
     if on && (seconds.is_nan() || seconds <= 0.0) {
         return Err("--seconds takes more than 0".into());
@@ -393,7 +495,7 @@ pub fn hold(world: &mut World, id: Entity, on: bool, seconds: f32) -> Result<Str
         .get_mut::<ai::Mind>()
         .ok_or_else(|| format!("{id} is no creature"))?;
     if on {
-        mind.stunned(seconds);
+        mind.held_for(seconds);
         Ok(format!("{id} held for {seconds} s"))
     } else {
         mind.let_go(0.0);
@@ -549,6 +651,44 @@ mod tests {
             "{}",
             fighter.line()
         );
+        // The JSON of the same values; the head and the lines of the list made of them.
+        assert_eq!(
+            fighter.json(),
+            json!({
+                "id": fighter.id.to_string(),
+                "type": 688,
+                "cell": [3253, 2867],
+                "inside": "floor 2",
+                "health": [83, 83],
+                "level": 1,
+                "hostile": true,
+                "awake": true,
+                "fighting": true,
+                "rank": "champion",
+                "dying": false,
+                "dialogue": true,
+                "target": Entity::from_raw_u32(471).unwrap().to_string(),
+            })
+        );
+        assert_eq!(listed.json()["inside"], Value::Null);
+        assert_eq!(listed.json()["target"], Value::Null);
+        assert_eq!(listed.json()["rank"], "common");
+        let list = Creatures {
+            radius: 20,
+            listed: vec![listed.clone(), fighter.clone()],
+        };
+        assert_eq!(
+            list.lines(),
+            [
+                "2 creatures within 20 cells of the hero".to_string(),
+                listed.line(),
+                fighter.line()
+            ]
+        );
+        assert_eq!(
+            list.json(),
+            json!({ "radius": 20, "creatures": [listed.json(), fighter.json()] })
+        );
     }
 
     #[test]
@@ -579,6 +719,61 @@ mod tests {
                 "attack speed 140",
             ]
         );
+        // The JSON of the same values, unrounded.
+        assert_eq!(
+            stats.json(),
+            json!({
+                "id": null,
+                "type": 1,
+                "level": 1,
+                "health": [100, 119],
+                "rank": "common",
+                "attributes": [20, 12, 18, 10, 14, 9],
+                "combat": {
+                    "attack": 31.0,
+                    "defence": 25.5,
+                    "damage": [[4.0, 9.0], [0.0, 0.0], [1.0, 2.5], [0.0, 0.0]],
+                    "resistances": [3.0, 0.0, 0.0, 10.0],
+                    "multipliers": {
+                        "damage": [1.0, 1.0, 1.0, 1.0],
+                        "resistances": [1.0, 1.0, 1.0, 1.0],
+                        "spells": [1.0, 1.0, 1.0, 1.0],
+                    },
+                    "speed": 140.0,
+                },
+                "effects": [],
+            })
+        );
+        // A creature's, a boss of no fight values, with an effect.
+        let boss = Stats {
+            id: Some(Entity::from_raw_u32(7).unwrap()),
+            creature: Some(689),
+            health: None,
+            attributes: None,
+            combat: None,
+            rank: fight::Rank::Boss,
+            effects: vec![Timed {
+                effect: opensacred_rules::fight::Effect::new(
+                    opensacred_rules::arts::DOMINATED,
+                    0.5,
+                ),
+                left: 2.0,
+                source: None,
+            }],
+        };
+        let json = boss.json();
+        assert_eq!(json["id"], Entity::from_raw_u32(7).unwrap().to_string());
+        assert_eq!(
+            (&json["rank"], &json["combat"]),
+            (&json!("boss"), &Value::Null)
+        );
+        assert_eq!(
+            (&json["health"], &json["level"]),
+            (&Value::Null, &Value::Null)
+        );
+        assert_eq!(json["effects"][0]["id"], 13);
+        assert_eq!(json["effects"][0]["value"], 0.5);
+        assert_eq!(json["effects"][0]["left"], 2.0);
     }
 
     #[test]
@@ -646,5 +841,53 @@ mod tests {
         let index = index.split_once('v').unwrap().0;
         assert_eq!(creature(&mut world, index), Ok(goblin));
         assert!(creature(&mut world, "999").is_err());
+    }
+
+    #[test]
+    fn hold_holds_for_the_exact_seconds_without_clamping_to_two() {
+        use opensacred_rules::minds::{Senses, Settled, Spot};
+        let mut world = World::new();
+        let mut mind = ai::Mind::new(Vec3::ZERO, 1, (false, true), None, [70.0, 180.0], (76, 8));
+        mind.send_at_hero();
+        let id = world.spawn(mind).id();
+        assert_eq!(
+            hold(&mut world, id, true, 1.0),
+            Ok(format!("{id} held for 1 s"))
+        );
+        let mut rng = crate::spawning::Rng::of(1, 2, 3);
+        let senses = |dt| Senses {
+            dt,
+            seen: false,
+            here: Spot::default(),
+            hero: Spot::new(50.0, 0.0),
+            hero_moves: false,
+            hero_held: false,
+            looked_held: false,
+            hero_idle: true,
+            takes_on: true,
+            walking: false,
+            striking: false,
+            hero_down: false,
+            sliding: false,
+            flight: false,
+            hero_size: 20,
+            foes: &[],
+            listed: &[],
+            own: 1.0,
+            ranked: false,
+            fellow_fights: false,
+            followed: false,
+            settled: Settled::default(),
+        };
+        let mut mind = world.get_mut::<ai::Mind>(id).unwrap();
+        assert!(mind.held() && !mind.fighting());
+        for _ in 0..9 {
+            mind.thinks
+                .think(&senses(0.1), |_| true, || false, |_| true, &mut rng);
+        }
+        assert!(mind.held());
+        mind.thinks
+            .think(&senses(0.11), |_| true, || false, |_| true, &mut rng);
+        assert!(!mind.held());
     }
 }

@@ -1,10 +1,11 @@
 //! The creatures' idle noises (docs/re/sound.md, "The idle noises", #714): what each creature
 //! type makes in the sound manager's update (`0x69B770`), which follows the creatures near the
 //! hero in two lists by the sound events 6 and 11 (`0x67A7A0`): those hostile to the hero, at a
-//! roll of one in 20 a tick while they are at rest, and the others, at one in 70 → `tables/
-//! idle_noises.ron` ([`opensacred_data::tables::IdleNoises`]). A type then makes its noise at its
-//! own roll, a variant of its profile's group 0 or one of a run of sound ids, the id waiting the
-//! noise's seconds after it played, a little higher or lower than the voices.
+//! roll of one in 20 a tick (their profile's group 0, 1, 4, 5 or 6 by their state, none while
+//! casting or dying, #3335), and the others, at one in 70 → `tables/idle_noises.ron`
+//! ([`opensacred_data::tables::IdleNoises`]). A type then makes its noise at its own roll, a
+//! variant of its profile's group or one of a run of sound ids, the id waiting the noise's
+//! seconds after it played, a little higher or lower than the voices.
 //!
 //! [`HOSTILE`] and [`PEACEFUL`] say which types make which noise, as read off the update's two
 //! switches by the type and checked in the running original (#714): the types left out make none.
@@ -37,7 +38,9 @@ type Table = [(&'static [(u16, u16)], Noise)];
 
 /// The noises of the types hostile to the hero (the update's first list, `0x69CCC5`: the byte
 /// table at `0x6A03C8` and the jump table at `0x6A0240`). A profile's group is the record's
-/// state's, 0 at rest; the roll fails into the profile 0, which picks nothing.
+/// state's, 0 at rest; where the original leaves the previous record's profile on a failed roll
+/// (0 only for the first), ours stays silent (docs/decisions/sound.md, "Idle noise of a failed
+/// roll silent").
 #[rustfmt::skip]
 pub const HOSTILE: &Table = &[
     (&[(32, 32), (48, 48), (80, 81), (112, 117), (355, 355), (708, 710), (713, 714)], Noise::new(2, IdleSound::Profile(2035), 10.0, 0.0)),

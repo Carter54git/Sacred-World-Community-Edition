@@ -45,9 +45,16 @@ const ANIMALS: u8 = 6;
 /// (`0x434070`, the category `0x20`).
 const CHILDREN: [u32; 7] = [229, 230, 231, 702, 703, 704, 705];
 const WATER: std::ops::RangeInclusive<u32> = 163..=166;
-/// The dialogue's icons below this are its "!" and "?", not a townsperson's activity
-/// (`0x54FBC0`).
+/// The dialogue's icons below this (unsigned: 0 to 49) are its "!" and "?", not a townsperson's
+/// activity (`0x54FBC0`).
 const TALK_ICONS: i32 = 50;
+
+/// Whether a creature's dialogue icon marks it talkable in the lens (`0x54FBC0`, calling
+/// `0x499E90(talk, null)`): its icon lies in `0..TALK_ICONS` (unsigned `< 50`, so negative icons
+/// such as −1 do not pass; docs/re/netscript.md, "The icons over the creatures").
+fn talkable_icon(value: i32) -> bool {
+    (0..TALK_ICONS).contains(&value)
+}
 /// The hero's sight in world units by day and at night (`0x6CEAB9`).
 const SIGHT: f32 = 650.0;
 const NIGHT_SIGHT: f32 = 350.0;
@@ -149,7 +156,7 @@ type Seen = (
     &'static crate::ai::Mind,
     Option<&'static crate::fight::Health>,
     Option<&'static crate::npcs::Dies>,
-    Option<&'static crate::icons::Icon>,
+    Option<&'static crate::npcs::Talk>,
     Option<&'static crate::npcs::Trades>,
     Option<&'static crate::followers::Follower>,
     (
@@ -176,6 +183,7 @@ pub(crate) struct Creatures<'w, 's> {
     land: Res<'w, crate::explored::Land>,
     sectors: Res<'w, crate::explored::MapSectors>,
     streamer: Option<Res<'w, crate::sectors::Streamer>>,
+    npcs: Option<Res<'w, crate::npcs::Npcs>>,
     data: Option<Res<'w, crate::game::Data>>,
     heights: Option<Res<'w, crate::terrain::Heights>>,
     dungeons: Option<Res<'w, crate::daynight::Dungeons>>,
@@ -241,7 +249,7 @@ impl Creatures<'_, '_> {
                 Rider::Other
             }
         };
-        for (entity, place, mind, health, dies, icon, trades, follower, (ridden, way)) in
+        for (entity, place, mind, health, dies, talk, trades, follower, (ridden, way)) in
             &self.creatures
         {
             let point = place.translation().xz();
@@ -255,7 +263,14 @@ impl Creatures<'_, '_> {
                 follows_hero: follower.is_some_and(|follower| follower.master == hero_entity),
                 alive: dies.is_none() && health.is_none_or(|health| health.current > 0),
                 talks: mind.kept
-                    || icon.is_some_and(|icon| icon.of_talk() && icon.value() < TALK_ICONS),
+                    || talk.is_some_and(|talk| {
+                        let value = self
+                            .npcs
+                            .as_deref()
+                            .and_then(|npcs| npcs.icon(&talk.0))
+                            .unwrap_or(0);
+                        talkable_icon(value)
+                    }),
                 hostile: mind.hostile(),
                 trades: trades.map_or(0, |trades| trades.0),
             };
@@ -420,5 +435,64 @@ mod tests {
         assert!(shows(Mark::Dot(BLUE), false, true, false));
         assert!(shows(Mark::Merchant(0), false, false, true));
         assert!(!shows(Mark::Dot(BLUE), false, false, true));
+        // Only dialogue icons in 0..50 (unsigned < 50) mark a creature talkable; negative values
+        // such as −1 do not pass (`0x54FBC0`).
+        assert!(!talkable_icon(-1));
+        assert!(talkable_icon(0));
+        assert!(talkable_icon(8));
+        assert!(talkable_icon(13));
+        assert!(talkable_icon(49));
+        assert!(!talkable_icon(50));
+    }
+
+    #[test]
+    fn traders_render_as_merchants_and_hidden_icon_talkables_as_white_dots() {
+        use bevy::ecs::system::SystemState;
+        let mut world = World::new();
+        world.init_resource::<crate::explored::Land>();
+        world.init_resource::<crate::explored::MapSectors>();
+        world.spawn((crate::hero::Body::standing(), GlobalTransform::default()));
+        let mind = |creature| {
+            let mut m = crate::ai::Mind::new(
+                Vec3::ZERO,
+                0,
+                (false, true),
+                None,
+                [70.0, 180.0],
+                (creature, 3),
+            );
+            m.side = 3;
+            m
+        };
+        // A merchant with `Trades(MERCHANT)` and no `Talk` must yield `Mark::Merchant(0)`, not
+        // `Mark::Dot(TALKS)`.
+        world.spawn((
+            GlobalTransform::from_xyz(100.0, 0.0, 0.0),
+            mind(322),
+            crate::npcs::Trades(opensacred_rules::quests::MERCHANT),
+        ));
+        // A creature with `Talk` (even when its icon is hidden `8`/`13` with no `Icon` component)
+        // yields `Mark::Dot(TALKS)`.
+        world.spawn((
+            GlobalTransform::from_xyz(200.0, 0.0, 0.0),
+            mind(644),
+            crate::npcs::Talk("auftrag10".into()),
+        ));
+        let mut state: SystemState<Creatures> = SystemState::new(&mut world);
+        let creatures = state.get(&world).unwrap();
+        let mut classes = HashMap::from([(322, 2), (644, 2)]);
+        let marks = creatures.marks(Vec2::ZERO, 500.0, &mut classes);
+        assert!(
+            marks
+                .iter()
+                .any(|&(at, _, m)| at == Vec2::new(100.0, 0.0) && m == Mark::Merchant(0)),
+            "merchant should render as Mark::Merchant(0), got {marks:?}"
+        );
+        assert!(
+            marks
+                .iter()
+                .any(|&(at, _, m)| at == Vec2::new(200.0, 0.0) && m == Mark::Dot(TALKS)),
+            "talkable should render as Mark::Dot(TALKS), got {marks:?}"
+        );
     }
 }

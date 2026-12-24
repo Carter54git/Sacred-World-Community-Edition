@@ -1,4 +1,4 @@
-# The Python of tools/ and .claude/hooks/ (tools/README.md): uv installs the interpreter of .python-version and
+# The Python of tools/ (tools/README.md): uv installs the interpreter of .python-version and
 # the packages of uv.lock into .venv/, and `uv run python -I <script>` runs a script on them.
 # The bounds admit the compatible releases, as Cargo does: `uv lock --upgrade` moves to the newest of them, and a
 # newer major release is a `deps` issue of its own (docs/03 §3.3; `uv tree --outdated --depth 1` lists them).

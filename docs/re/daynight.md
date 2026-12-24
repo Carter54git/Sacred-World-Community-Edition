@@ -2,7 +2,7 @@
 
 Recovered from the GOG `Sacred.exe` 2.28 with Ghidra 12.1.4 on 2026-10-18.
 Status: **confirmed** on the code unless marked otherwise.
-Implemented in `opensacred-data` (`world`), `opensacred-formats` (`world`), `opensacred-game` (`atmosphere`, `daynight`, `light.wesl`, `night.wesl`, `statics`) and `opensacred-rules` (`fight`) (generated from the code's citations of this note).
+Implemented in `opensacred-data` (`world`), `opensacred-formats` (`world`), `opensacred-game` (`atmosphere`, `daynight`, `light.wesl`, `night.wesl`, `statics`, `tooltip`) and `opensacred-rules` (`fight/items`) (generated from the code's citations of this note).
 
 ## The clock
 

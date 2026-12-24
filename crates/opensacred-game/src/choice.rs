@@ -27,13 +27,17 @@
 //! choice of the hero's figures"; #1130).
 //!
 //! The mouse chooses a figure by pointing and clicking and starts its game by a double click,
-//! the arrows choose the next or the one before, a key types the name, Enter starts the game and Esc goes back (`menu`). The cursor
-//! resting on a figure makes it speak its class's introduction (#1128).
+//! the arrows choose the next or the one before, a key types the name, Enter starts the game and
+//! Esc goes back (`menu`); its text is set by Bevy unhinted (docs/decisions/interface.md, "The
+//! choice of the hero's text"). The cursor resting on a figure makes it speak its class's
+//! introduction (#1128).
 //!
 //! Both choices stand their figures on the same eight pedestals, the table's places: the Ancaria
 //! campaign's classes in the table's order, the Underworld campaign's heroes each on the pedestal
 //! of its slot (`0x70C7E0`), in the items of its summary's equipment (`0x6F4E60`). A choice is of
 //! a pedestal.
+
+use std::collections::HashMap;
 
 use crate::sfx::PlayMiles;
 use bevy::asset::embedded_asset;
@@ -59,6 +63,8 @@ use bevy_kira_audio::prelude::{AudioChannel, AudioControl};
 use opensacred_rules::drops::Difficulty;
 
 use crate::bar::{self, UiImages};
+use crate::events::{PlayNoted, Played};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::HoldsControl;
 use crate::game::{AppState, Class, Data, FONT, Launch, Request};
 use crate::menu::{self, MENU_FONT, Screen, Words};
@@ -323,6 +329,7 @@ struct Saved {
     level: u32,
     highest: usize,
     slot: u8,
+    version: u32,
 }
 
 /// The highest difficulty that a saved hero won (`0x6F4F20`): the last of its summary's bytes
@@ -473,160 +480,120 @@ impl UiMaterial for Layer {
 const PICTURE: &str = "ui/screens/choice.ktx2";
 
 /// The picture (as the converter assembles it from `GUI_UW_CHAR_01` to `12`, #2634) and water,
-/// and the panel's atlases, relative to the asset directory.
+/// relative to the asset directory.
 #[derive(Resource, Default)]
 pub struct Images {
     background: menu::Background,
     bed: Option<String>,
     reflection: Option<String>,
-    frames: Option<String>,
-    fields: Option<String>,
 }
 
 impl Images {
     /// Finds the screen's textures among the converted ones.
     pub fn find(assets: &std::path::Path) -> Self {
-        let names = [
-            "ui_char_center",
-            "ui_char_ref",
-            "gui_main_12",
-            "gui_main_13",
-        ];
+        let names = ["ui_char_center", "ui_char_ref"];
         let mut found = hud::find_textures(assets, &names);
-        let fields = found.pop().flatten();
-        let frames = found.pop().flatten();
         let reflection = found.pop().flatten();
         let bed = found.pop().flatten();
         Self {
             background: menu::Background::find(assets, PICTURE),
             bed,
             reflection,
-            frames,
-            fields,
         }
     }
 }
 
-/// The atlases of the interface that the panel's pieces are cut from.
-#[derive(Clone, Copy)]
-pub(crate) enum Sheet {
-    /// `gui_main_12`: the frame, the rule, the buttons and the difficulty's bar.
-    Frames,
-    /// `gui_main_13`: the name's field.
-    Fields,
+/// The interface's frame and button pieces (`280–334`) read from [`UiImages`]
+/// (`tables/ui_images.ron`) and loaded with nearest-neighbour sampling so pieces draw a texel to
+/// a pixel without blurring stretched middles.
+pub(crate) struct Atlases<'a> {
+    ui: &'a UiImages,
+    textures: HashMap<&'a str, Handle<Image>>,
 }
 
-/// The panel's atlases, loaded to be sampled texel by texel: the original draws its pieces a
-/// texel to a pixel, and stretches a button's middle without blurring it.
-pub(crate) struct Atlases {
-    frames: Option<Handle<Image>>,
-    fields: Option<Handle<Image>>,
-}
-
-impl Atlases {
-    pub(crate) fn load(images: &Images, assets: &AssetServer) -> Self {
-        let load = |path: &Option<String>| {
-            path.as_ref().map(|path| {
-                assets
-                    .load_builder()
-                    .with_settings(|settings: &mut ImageLoaderSettings| {
-                        settings.is_srgb = false;
-                        settings.sampler = ImageSampler::nearest();
-                    })
-                    .load(path.clone())
-            })
-        };
-        Self {
-            frames: load(&images.frames),
-            fields: load(&images.fields),
+impl<'a> Atlases<'a> {
+    /// Loads the atlases referenced by the frame, rule, button, dropdown and field pieces of `ui`.
+    pub(crate) fn load(ui: &'a UiImages, assets: &AssetServer) -> Self {
+        let mut textures = HashMap::new();
+        for index in FRAME_PIECES {
+            if let Some((file, _, _)) = ui.turned_part(index) {
+                textures.entry(file).or_insert_with(|| {
+                    assets
+                        .load_tracked_builder()
+                        .with_settings(|settings: &mut ImageLoaderSettings| {
+                            settings.is_srgb = false;
+                            settings.sampler = ImageSampler::nearest();
+                        })
+                        .load(file.to_owned())
+                });
+            }
         }
+        Self { ui, textures }
     }
 
-    fn sheet(&self, sheet: Sheet) -> Option<&Handle<Image>> {
-        match sheet {
-            Sheet::Frames => self.frames.as_ref(),
-            Sheet::Fields => self.fields.as_ref(),
-        }
-    }
-}
-
-/// An image of the interface's table (set up at `0x761580`): its atlas, its texels from the
-/// first to the last (left, top, right, bottom), and whether it is turned about across or along,
-/// as the table's entries whose corners are reversed draw their texels (docs/re/menus.md, "The
-/// choice of the hero").
-#[derive(Clone, Copy)]
-pub(crate) struct Piece {
-    sheet: Sheet,
-    texels: [u16; 4],
-    turned: [bool; 2],
-}
-
-impl Piece {
-    const fn new(sheet: Sheet, texels: [u16; 4]) -> Self {
-        Self {
-            sheet,
-            texels,
-            turned: [false, false],
-        }
+    /// The piece `index`'s loaded texture, atlas rectangle, and `[flip_x, flip_y]` flags.
+    fn piece(&self, index: u32) -> Option<(&Handle<Image>, Rect, [bool; 2])> {
+        let (file, rect, turned) = self.ui.turned_part(index)?;
+        Some((self.textures.get(file)?, rect, turned))
     }
 
-    /// The same texels, turned about across where `across` and along where `along`.
-    const fn turned(self, across: bool, along: bool) -> Self {
-        Self {
-            turned: [across, along],
-            ..self
-        }
-    }
-
-    /// Its size as the original draws it, a texel to a pixel.
-    fn size(self) -> Vec2 {
-        let [left, top, right, bottom] = self.texels.map(f32::from);
-        Vec2::new(right - left + 1.0, bottom - top + 1.0)
-    }
-
-    /// Its texels in the atlas, from the first's corner to past the last.
-    fn source(self) -> Rect {
-        let [left, top, right, bottom] = self.texels.map(f32::from);
-        Rect::new(left, top, right + 1.0, bottom + 1.0)
+    /// The piece `index`'s pixel size from `tables/ui_images.ron`, or zero when absent.
+    fn size(&self, index: u32) -> Vec2 {
+        self.ui.size(index)
     }
 }
 
-/// The interface's images that the panel takes, by their indices in its table: a button's ends
-/// and middle (280–282), the rule's middle and ends (294, 296, 297), the frame's sides and edges
-/// (310–313), the difficulty's buttons (324, 325) and the name's field's ends and middle (331,
-/// 333, 334).
-const BUTTON_LEFT: Piece = Piece::new(Sheet::Frames, [1, 39, 45, 75]);
-const BUTTON_MIDDLE: Piece = Piece::new(Sheet::Frames, [47, 39, 84, 75]);
-const BUTTON_RIGHT: Piece = Piece::new(Sheet::Frames, [88, 39, 133, 75]);
-const RULE_MIDDLE: Piece = Piece::new(Sheet::Frames, [173, 1, 204, 17]);
-const RULE_LEFT: Piece = Piece::new(Sheet::Frames, [152, 19, 183, 35]);
-const RULE_RIGHT: Piece = Piece::new(Sheet::Frames, [185, 19, 216, 35]);
-const SIDE_LEFT: Piece = Piece::new(Sheet::Frames, [148, 223, 188, 254]);
-const EDGE_TOP: Piece = Piece::new(Sheet::Frames, [190, 178, 221, 221]);
-const SIDE_RIGHT: Piece = Piece::new(Sheet::Frames, [150, 223, 173, 254]).turned(true, false);
-const EDGE_BOTTOM: Piece = Piece::new(Sheet::Frames, [190, 180, 221, 209]).turned(false, true);
-const DROP_LEFT: Piece = Piece::new(Sheet::Frames, [66, 218, 105, 254]);
-const DROP_RIGHT: Piece = Piece::new(Sheet::Frames, [66, 180, 105, 216]);
-const FIELD_LEFT: Piece = Piece::new(Sheet::Fields, [1, 118, 31, 143]);
-const FIELD_MIDDLE: Piece = Piece::new(Sheet::Fields, [33, 118, 63, 143]);
-const FIELD_RIGHT: Piece = Piece::new(Sheet::Fields, [66, 118, 97, 143]);
+/// The interface's images that the choice and menu panels take from `tables/ui_images.ron`
+/// (`0x761580`): a button's ends and middle (280–282), the rule's middle and ends (294, 296, 297),
+/// the frame's sides and edges (310–313), crest halves (314–317), corners (318–321), difficulty
+/// dropdown buttons (324, 325), and name field pieces (331–334).
+const BUTTON_LEFT: u32 = 280;
+const BUTTON_MIDDLE: u32 = 281;
+const BUTTON_RIGHT: u32 = 282;
+const RULE_MIDDLE: u32 = 294;
+const RULE_LEFT: u32 = 296;
+const RULE_RIGHT: u32 = 297;
+const SIDE_LEFT: u32 = 310;
+const EDGE_TOP: u32 = 311;
+const SIDE_RIGHT: u32 = 312;
+const EDGE_BOTTOM: u32 = 313;
+const CREST: [u32; 4] = [314, 315, 316, 317];
+const CORNERS: [u32; 4] = [318, 319, 320, 321];
+const DROP_LEFT: u32 = 324;
+const DROP_RIGHT: u32 = 325;
+const FIELD_LEFT: u32 = 331;
 /// A read-only field's left end (332), its right end's texels turned across, which the Underworld
 /// campaign's name's field takes in place of the emblem (seen), as the saves' window's read-only
 /// fields (`saves_window`).
-const FIELD_PLAIN_LEFT: Piece = Piece::new(Sheet::Fields, [68, 118, 97, 143]).turned(true, false);
-/// The crest's halves at the middle of the frame's top and its foot (314–317), and the frame's
-/// corners (318–321): the top left, the top right, the bottom left and the bottom right.
-const CREST: [Piece; 4] = [
-    Piece::new(Sheet::Frames, [223, 178, 254, 221]),
-    Piece::new(Sheet::Frames, [225, 178, 254, 221]).turned(true, false),
-    Piece::new(Sheet::Frames, [223, 180, 254, 221]).turned(false, true),
-    Piece::new(Sheet::Frames, [225, 180, 254, 221]).turned(true, true),
-];
-const CORNERS: [Piece; 4] = [
-    Piece::new(Sheet::Frames, [148, 178, 188, 221]),
-    Piece::new(Sheet::Frames, [150, 178, 188, 221]).turned(true, false),
-    Piece::new(Sheet::Frames, [148, 180, 188, 221]).turned(false, true),
-    Piece::new(Sheet::Frames, [150, 180, 188, 221]).turned(true, true),
+const FIELD_PLAIN_LEFT: u32 = 332;
+const FIELD_MIDDLE: u32 = 333;
+const FIELD_RIGHT: u32 = 334;
+/// Every `tables/ui_images.ron` index loaded by [`Atlases::load`].
+const FRAME_PIECES: [u32; 24] = [
+    BUTTON_LEFT,
+    BUTTON_MIDDLE,
+    BUTTON_RIGHT,
+    RULE_MIDDLE,
+    RULE_LEFT,
+    RULE_RIGHT,
+    SIDE_LEFT,
+    EDGE_TOP,
+    SIDE_RIGHT,
+    EDGE_BOTTOM,
+    CREST[0],
+    CREST[1],
+    CREST[2],
+    CREST[3],
+    CORNERS[0],
+    CORNERS[1],
+    CORNERS[2],
+    CORNERS[3],
+    DROP_LEFT,
+    DROP_RIGHT,
+    FIELD_LEFT,
+    FIELD_PLAIN_LEFT,
+    FIELD_MIDDLE,
+    FIELD_RIGHT,
 ];
 
 /// The panel's dark fill, black at the alpha `0x9F`, and the box its frame stands about, its
@@ -815,6 +782,7 @@ fn read_figures(
                 highest: highest_won(&won),
                 slot,
                 name: character.name,
+                version: character.version,
             };
             (slot, character.class, saved, equipment)
         })
@@ -1005,7 +973,7 @@ fn stage(
         scope.bind(&mut commands.spawn((
             Figure {
                 pedestal: look.pedestal,
-                gltf: Some(assets.load(model.clone())),
+                gltf: Some(assets.load_tracked(model.clone())),
                 idle: look.idle.clone(),
             },
             Shades::default(),
@@ -1031,7 +999,6 @@ fn follow_window(
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     stages: Query<&RenderTarget, With<Stage>>,
     (mut images, mut layers): (ResMut<Assets<Image>>, ResMut<Assets<Layer>>),
-    nodes: Query<&MaterialNode<Layer>>,
 ) {
     let Some(window) = window.filter(|window| window.height() >= 1.0) else {
         return;
@@ -1039,7 +1006,7 @@ fn follow_window(
     let wanted = stage_pixels(window.height());
     for target in &stages {
         if let Some(handle) = target.as_image() {
-            crate::item_pictures::resize(handle, wanted, (&mut images, &mut layers), &nodes);
+            crate::item_pictures::resize(handle, wanted, (&mut images, &mut layers));
         }
     }
 }
@@ -1052,7 +1019,7 @@ fn follow_window(
 )]
 fn screen(
     mut commands: Commands,
-    images: Res<Images>,
+    (images, ui_images): (Res<Images>, Res<UiImages>),
     words: Res<Words>,
     figures: Res<Figures>,
     assets: Res<AssetServer>,
@@ -1088,7 +1055,7 @@ fn screen(
         (Scope::Menu(Screen::Heroes), looks, height),
         (&mut targets, &mut layers, &assets),
     );
-    let font: Handle<Font> = assets.load(FONT);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     picture(
         &mut commands,
         (Scope::Menu(Screen::Heroes), &images, &assets),
@@ -1101,7 +1068,7 @@ fn screen(
             for look in looks {
                 spotted(picture, look.pedestal, look.window);
             }
-            let atlases = Atlases::load(&images, &assets);
+            let atlases = Atlases::load(&ui_images, &assets);
             let importable = importable(&figures);
             panel(
                 picture,
@@ -1191,9 +1158,9 @@ fn saved_screen(
         (scope, looks, height),
         (&mut targets, &mut layers, &assets),
     );
-    let font: Handle<Font> = assets.load(FONT);
-    let label_font: Handle<Font> = assets.load(MENU_FONT);
-    let atlases = Atlases::load(&images, &assets);
+    let font: Handle<Font> = assets.load_tracked(FONT);
+    let label_font: Handle<Font> = assets.load_tracked(MENU_FONT);
+    let atlases = Atlases::load(&ui_images, &assets);
     picture(&mut commands, (scope, &images, &assets), water, |picture| {
         picture.spawn((
             MaterialNode(layer),
@@ -1320,13 +1287,14 @@ struct Question;
 enum Answer {
     Erase(u8),
     Overwrite(u8),
+    LoadNewer,
     Cancel,
 }
 
 /// Asks `line` in the busy dialog over the screen of `scope`, OK answering `yes`.
 fn ask(
     commands: &mut Commands,
-    (images, assets, texts): (&Images, &AssetServer, Option<&crate::lines::Texts>),
+    (ui, assets, texts): (&UiImages, &AssetServer, Option<&crate::lines::Texts>),
     scope: Scope,
     (line, yes): ((&str, &str), Answer),
 ) {
@@ -1341,13 +1309,13 @@ fn ask(
     let spawned = match scope {
         Scope::Menu(screen) => crate::busy_dialog::spawn(
             commands,
-            (images, assets, texts),
+            (ui, assets, texts),
             ((Question, DespawnOnExit(screen)), line),
             &buttons,
         ),
         Scope::Export => crate::busy_dialog::spawn(
             commands,
-            (images, assets, texts),
+            (ui, assets, texts),
             ((Question, DespawnOnExit(Exporting::Shown)), line),
             &buttons,
         ),
@@ -1368,8 +1336,8 @@ fn ask(
 fn ask_erase(
     mut commands: Commands,
     choice: Res<Choice>,
-    (images, assets, texts): (
-        Res<Images>,
+    (ui, assets, texts): (
+        Res<UiImages>,
         Res<AssetServer>,
         Option<Res<crate::lines::Texts>>,
     ),
@@ -1383,7 +1351,7 @@ fn ask_erase(
     }
     ask(
         &mut commands,
-        (&images, &assets, texts.as_deref()),
+        (&ui, &assets, texts.as_deref()),
         scope,
         ((ERASE_CONFIRM, "Delete the hero?"), Answer::Erase(slot)),
     );
@@ -1394,8 +1362,8 @@ fn ask_erase(
 fn export_chosen(
     mut commands: Commands,
     choice: Res<Choice>,
-    (images, assets, texts): (
-        Res<Images>,
+    (ui, assets, texts): (
+        Res<UiImages>,
         Res<AssetServer>,
         Option<Res<crate::lines::Texts>>,
     ),
@@ -1413,7 +1381,7 @@ fn export_chosen(
     if choice.stand(pedestal).is_some() {
         ask(
             &mut commands,
-            (&images, &assets, texts.as_deref()),
+            (&ui, &assets, texts.as_deref()),
             Scope::Export,
             ((OVERWRITE, "Overwrite the hero?"), Answer::Overwrite(slot)),
         );
@@ -1443,14 +1411,27 @@ fn chosen_slot(choice: &Choice) -> Option<u8> {
         .map(|saved| saved.slot)
 }
 
-/// A question answered: the erase's OK erases the hero's file (`0x720FDC`, `0x7F0CB0`) and
-/// fills the pedestals again, the screen made anew; the overwrite's exports the hero over the
-/// slot's (`0x70EE60`'s answer 2); either answer closes the question.
+/// The launch resources that [`answered`] uses when a newer-layout hero is confirmed.
+#[derive(bevy::ecs::system::SystemParam)]
+struct LaunchParams<'w> {
+    /// The game start request filled when launching the chosen hero.
+    request: Option<ResMut<'w, Request>>,
+    /// The command-line launch overrides, if present.
+    launch: Option<Res<'w, Launch>>,
+    /// The application state transitioned to [`AppState::Loading`].
+    state: Option<ResMut<'w, NextState<AppState>>>,
+}
+
+/// A question answered: the erase's OK erases the hero's file (`0x720FDC`, `0x7F0CB0`), clears
+/// the choice (docs/decisions/interface.md, "The choice cleared after a deletion") and fills the
+/// pedestals again, the screen made anew; the overwrite's exports the hero over the slot's
+/// (`0x70EE60`'s answer 2); either answer closes the question.
 fn answered(
     In(answer): In<Answer>,
     mut commands: Commands,
     questions: Query<Entity, With<Question>>,
     (choice, settings): (Res<Choice>, Option<Res<crate::settings::SettingsFile>>),
+    launching: LaunchParams,
     screen: Option<ResMut<NextState<Screen>>>,
     export: Option<ResMut<NextState<Exporting>>>,
 ) {
@@ -1459,6 +1440,16 @@ fn answered(
     }
     match answer {
         Answer::Cancel => {}
+        Answer::LoadNewer => {
+            if let (Some(mut request), Some(mut state)) = (launching.request, launching.state) {
+                launch_chosen(
+                    &choice,
+                    &mut request,
+                    launching.launch.as_deref(),
+                    &mut state,
+                );
+            }
+        }
         Answer::Overwrite(slot) => {
             commands.queue(move |world: &mut World| write_export(world, slot));
         }
@@ -1697,7 +1688,7 @@ fn picture(
                 flex_shrink: 0.0,
                 ..default()
             },
-            UiName::new("UI_CHARACTER"),
+            UiName::new(crate::ui_tree::CHOICE),
         ))
         .with_children(|picture| {
             menu::water(picture, water);
@@ -1768,13 +1759,12 @@ fn spotted(picture: &mut ChildSpawnerCommands, pedestal: usize, window: Rect) {
 fn stretch(
     parent: &mut ChildSpawnerCommands,
     atlases: &Atlases,
-    piece: Piece,
+    piece: u32,
     rect: Rect,
 ) -> Option<Entity> {
-    let sheet = atlases.sheet(piece.sheet)?;
-    let [flip_x, flip_y] = piece.turned;
+    let (sheet, source, [flip_x, flip_y]) = atlases.piece(piece)?;
     let image = ImageNode {
-        rect: Some(piece.source()),
+        rect: Some(source),
         flip_x,
         flip_y,
         image_mode: NodeImageMode::Stretch,
@@ -1784,12 +1774,12 @@ fn stretch(
 }
 
 /// A piece of the panel's atlases at its own size, its top left corner at `at`.
-fn put(parent: &mut ChildSpawnerCommands, atlases: &Atlases, piece: Piece, at: Vec2) {
+fn put(parent: &mut ChildSpawnerCommands, atlases: &Atlases, piece: u32, at: Vec2) {
     stretch(
         parent,
         atlases,
         piece,
-        Rect::from_corners(at, at + piece.size()),
+        Rect::from_corners(at, at + atlases.size(piece)),
     );
 }
 
@@ -1799,7 +1789,7 @@ fn put(parent: &mut ChildSpawnerCommands, atlases: &Atlases, piece: Piece, at: V
 fn row(
     parent: &mut ChildSpawnerCommands,
     atlases: &Atlases,
-    [left, middle, right]: [Piece; 3],
+    [left, middle, right]: [u32; 3],
     rect: Rect,
     ends: [f32; 2],
 ) -> Option<Entity> {
@@ -1953,7 +1943,7 @@ fn field(parent: &mut ChildSpawnerCommands, atlases: &Atlases, editable: bool) {
         atlases,
         [left, FIELD_MIDDLE, FIELD_RIGHT],
         NAME_FIELD,
-        [left.size().x, FIELD_MIDDLE.size().x],
+        [atlases.size(left).x, atlases.size(FIELD_MIDDLE).x],
     );
     if let Some(middle) = middle {
         parent
@@ -2091,11 +2081,14 @@ fn frame(picture: &mut ChildSpawnerCommands, atlases: &Atlases) {
     picture.spawn((Pickable::IGNORE, place(FILL), BackgroundColor(SHADE)));
     frame_about(picture, atlases, FRAMED);
     put(picture, atlases, RULE_LEFT, RULE_AT);
-    let end = RULE_AT.x + RULE_WIDTH - RULE_RIGHT.size().x;
-    let mut x = RULE_AT.x + RULE_LEFT.size().x;
-    while x < end {
-        put(picture, atlases, RULE_MIDDLE, Vec2::new(x, RULE_AT.y));
-        x += RULE_MIDDLE.size().x;
+    let end = RULE_AT.x + RULE_WIDTH - atlases.size(RULE_RIGHT).x;
+    let step = atlases.size(RULE_MIDDLE).x;
+    if step > 0.0 {
+        let mut x = RULE_AT.x + atlases.size(RULE_LEFT).x;
+        while x < end {
+            put(picture, atlases, RULE_MIDDLE, Vec2::new(x, RULE_AT.y));
+            x += step;
+        }
     }
     put(picture, atlases, RULE_RIGHT, Vec2::new(end, RULE_AT.y));
 }
@@ -2106,41 +2099,43 @@ fn frame(picture: &mut ChildSpawnerCommands, atlases: &Atlases) {
 /// as the box is wide, and its sides down to the box's foot.
 pub(crate) fn frame_about(picture: &mut ChildSpawnerCommands, atlases: &Atlases, framed: Rect) {
     let Rect { min, max } = framed;
-    let top = min.y - CORNERS[0].size().y;
+    let corner0 = atlases.size(CORNERS[0]);
+    let top = min.y - corner0.y;
     let middle = framed.center().x;
     for (piece, x, y) in [
-        (CREST[0], middle - CREST[0].size().x, top),
+        (CREST[0], middle - atlases.size(CREST[0]).x, top),
         (CREST[1], middle, top),
-        (CREST[2], middle - CREST[2].size().x, max.y),
+        (CREST[2], middle - atlases.size(CREST[2]).x, max.y),
         (CREST[3], middle, max.y),
-        (CORNERS[0], min.x - CORNERS[0].size().x, top),
+        (CORNERS[0], min.x - corner0.x, top),
         (CORNERS[1], max.x, top),
-        (CORNERS[2], min.x - CORNERS[2].size().x, max.y),
+        (CORNERS[2], min.x - atlases.size(CORNERS[2]).x, max.y),
         (CORNERS[3], max.x, max.y),
     ] {
         put(picture, atlases, piece, Vec2::new(x, y));
     }
-    let mut x = min.x;
-    while x + EDGE_TOP.size().x <= max.x {
-        put(picture, atlases, EDGE_TOP, Vec2::new(x, top));
-        put(picture, atlases, EDGE_BOTTOM, Vec2::new(x, max.y + FOOT));
-        x += EDGE_TOP.size().x;
+    let edge_w = atlases.size(EDGE_TOP).x;
+    if edge_w > 0.0 {
+        let mut x = min.x;
+        while x + edge_w <= max.x {
+            put(picture, atlases, EDGE_TOP, Vec2::new(x, top));
+            put(picture, atlases, EDGE_BOTTOM, Vec2::new(x, max.y + FOOT));
+            x += edge_w;
+        }
     }
-    let mut y = min.y;
-    while y < max.y {
-        put(
-            picture,
-            atlases,
-            SIDE_LEFT,
-            Vec2::new(min.x - CORNERS[0].size().x, y),
-        );
-        put(
-            picture,
-            atlases,
-            SIDE_RIGHT,
-            Vec2::new(max.x + RIGHT_SIDE, y),
-        );
-        y += SIDE_LEFT.size().y;
+    let side_h = atlases.size(SIDE_LEFT).y;
+    if side_h > 0.0 {
+        let mut y = min.y;
+        while y < max.y {
+            put(picture, atlases, SIDE_LEFT, Vec2::new(min.x - corner0.x, y));
+            put(
+                picture,
+                atlases,
+                SIDE_RIGHT,
+                Vec2::new(max.x + RIGHT_SIDE, y),
+            );
+            y += side_h;
+        }
     }
 }
 
@@ -2152,7 +2147,7 @@ pub(crate) fn button_pieces(
     atlases: &Atlases,
     rect: Rect,
 ) -> Rect {
-    let ends = [BUTTON_LEFT.size().x, BUTTON_RIGHT.size().x];
+    let ends = [atlases.size(BUTTON_LEFT).x, atlases.size(BUTTON_RIGHT).x];
     row(
         parent,
         atlases,
@@ -2204,11 +2199,11 @@ fn controls(
                 (BUTTON_MIDDLE, DIFFICULTY_BAR),
                 (
                     DROP_LEFT,
-                    Rect::new(min.x - DROP_LEFT.size().x, min.y, min.x, max.y),
+                    Rect::new(min.x - atlases.size(DROP_LEFT).x, min.y, min.x, max.y),
                 ),
                 (
                     DROP_RIGHT,
-                    Rect::new(max.x, min.y, max.x + DROP_RIGHT.size().x, max.y),
+                    Rect::new(max.x, min.y, max.x + atlases.size(DROP_RIGHT).x, max.y),
                 ),
             ] {
                 let Some(button) = stretch(controls, atlases, piece, rect) else {
@@ -2275,6 +2270,8 @@ fn controls(
         place(DESCRIPTION),
         Text::default(),
         lettering(font),
+        // Wrapped and justified by Bevy's glyphs (docs/decisions/interface.md, "Wrapped lines by
+        // Bevy's glyphs").
         TextLayout::justify(Justify::Justified),
         TextColor(PLAIN),
     ));
@@ -2391,7 +2388,16 @@ fn classes(mut screen: ResMut<NextState<Screen>>) {
 /// Makes a choice's screen anew as the heroes' folder is checked (`exports::Checked`), where the
 /// screen came before it: its saved heroes, the installation's among them, and the classes'
 /// Import by them.
-fn checked(screen: Option<Res<State<Screen>>>, next: Option<ResMut<NextState<Screen>>>) {
+fn checked(
+    checked: Option<Res<crate::exports::Checked>>,
+    screen: Option<Res<State<Screen>>>,
+    next: Option<ResMut<NextState<Screen>>>,
+) {
+    // Tested here rather than as its condition, which a held frame of the fixed step, skipping
+    // the system, would spend (`fixed_step::Builds`).
+    if !checked.is_some_and(|checked| checked.is_added()) {
+        return;
+    }
     let (Some(screen), Some(mut next)) = (screen, next) else {
         return;
     };
@@ -2405,12 +2411,51 @@ fn checked(screen: Option<Res<State<Screen>>>, next: Option<ResMut<NextState<Scr
 /// or a saved hero's, the Underworld campaign's in its class's tree of the add-on, whose start
 /// script places it (`IMPORT_DO`, `0x70DC20`; docs/re/underworld.md), the import's in the class's
 /// own tree of the Ancaria campaign (#2552); a saved hero gives the game's hero its whole
-/// character (`saves::Chosen`, #2552, #4193). The game begins from what the command line asked
-/// for, whatever a game loaded before left in the request (#2712).
+/// character (`saves::Chosen`, #2552, #4193). A saved hero written by a layout newer than
+/// `saves::VERSION` is named in the busy dialog before starting (docs/13 §4).
 fn start(
+    mut commands: Commands,
     choice: Res<Choice>,
     (mut request, launch): (ResMut<Request>, Option<Res<Launch>>),
     mut state: ResMut<NextState<AppState>>,
+    (ui, assets): (Option<Res<UiImages>>, Option<Res<AssetServer>>),
+    texts: Option<Res<crate::lines::Texts>>,
+    questions: Query<(), With<Question>>,
+) {
+    if !questions.is_empty() {
+        return;
+    }
+    let Some(stand) = choice.chosen.and_then(|pedestal| choice.stand(pedestal)) else {
+        return;
+    };
+    if stand
+        .saved
+        .as_ref()
+        .is_some_and(|saved| crate::saves::is_newer_layout(saved.version))
+    {
+        if let (Some(ui), Some(assets), Some(scope)) = (ui, assets, choice.scope) {
+            ask(
+                &mut commands,
+                (&ui, &assets, texts.as_deref()),
+                scope,
+                (
+                    ("", "A newer version wrote this hero. Load anyway?"),
+                    Answer::LoadNewer,
+                ),
+            );
+        }
+        return;
+    }
+    launch_chosen(&choice, &mut request, launch.as_deref(), &mut state);
+}
+
+/// Fills [`Request`] from the chosen pedestal and enters [`AppState::Loading`], starting from what
+/// the command line asked for, whatever a game loaded before left in the request (#2712).
+fn launch_chosen(
+    choice: &Choice,
+    request: &mut Request,
+    launch: Option<&Launch>,
+    state: &mut NextState<AppState>,
 ) {
     let Some(stand) = choice.chosen.and_then(|pedestal| choice.stand(pedestal)) else {
         return;
@@ -2801,10 +2846,11 @@ fn introduce(
     time: Res<Time<Real>>,
     choice: Res<Choice>,
     mut introduction: ResMut<Introduction>,
-    (mut sfx, channel, assets): (
+    (mut sfx, channel, assets, played): (
         ResMut<Sfx>,
         Res<AudioChannel<Introductions>>,
         Res<AssetServer>,
+        Res<Played>,
     ),
 ) {
     let hovered = choice.class_at(choice.hovered);
@@ -2833,7 +2879,7 @@ fn introduce(
     let sample = sfx.sample(id, file, &assets);
     debug!("choice: {} introduces itself, {id}", class.name());
     channel.stop();
-    channel.play(sample).miles(1.0, 0.0);
+    channel.play_noted(sample, &played).miles(1.0, 0.0);
     introduction.spoken = true;
 }
 
@@ -2994,6 +3040,7 @@ pub struct ChoicePlugin;
 
 impl Plugin for ChoicePlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         embedded_asset!(app, "figures.wesl");
         app.add_plugins((
             crate::ui_layers::NativeMaterialPlugin::<Layer>::default(),
@@ -3005,6 +3052,7 @@ impl Plugin for ChoicePlugin {
         .add_systems(OnExit(Screen::Heroes), hush)
         .init_resource::<Figures>()
         .init_resource::<Images>()
+        .init_resource::<UiImages>()
         .add_systems(OnEnter(Screen::Heroes), (read_figures, screen).chain())
         .add_systems(
             OnEnter(Screen::Underworld),
@@ -3015,10 +3063,7 @@ impl Plugin for ChoicePlugin {
             (read_figures, saved_screen).chain(),
         )
         .add_systems(Update, erase_tip.run_if(choosing_saved))
-        .add_systems(
-            Update,
-            checked.run_if(resource_added::<crate::exports::Checked>),
-        )
+        .add_systems(Update, checked)
         .add_systems(OnExit(Screen::Underworld), drop_tips)
         .add_systems(OnExit(Screen::Import), drop_tips)
         .add_systems(

@@ -23,6 +23,7 @@ fn a_saved_hero_of_the_underworlds_level_is_chosen_with_its_name_and_difficultie
             level,
             highest,
             slot: 6,
+            version: crate::saves::VERSION,
         }),
     };
     let mut choice = Choice::default();
@@ -101,6 +102,7 @@ fn a_saved_hero_starts_in_its_classs_tree_of_the_add_on() {
             level: 29,
             highest: 0,
             slot: 6,
+            version: crate::saves::VERSION,
         }),
     });
     choose(&mut choice, &Words::default(), 6);
@@ -166,6 +168,7 @@ fn an_imported_hero_of_any_level_starts_in_the_ancaria_campaign_with_its_charact
             level,
             highest: 0,
             slot: 2,
+            version: crate::saves::VERSION,
         }),
     };
     // The Underworld campaign's choice takes no hero below level 25, the import any.
@@ -201,6 +204,7 @@ fn the_export_takes_any_pedestal_and_shows_nothing_of_its_hero() {
             level: 3,
             highest: 0,
             slot: 6,
+            version: crate::saves::VERSION,
         }),
     };
     let mut choice = Choice {
@@ -354,11 +358,27 @@ fn the_camera_shows_a_figure_where_the_original_does() {
 #[test]
 fn the_frame_lays_its_pieces_where_the_original_does() {
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins);
-    let atlases = Atlases {
-        frames: Some(Handle::default()),
-        fields: Some(Handle::default()),
-    };
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Image>();
+    let ui = UiImages::for_test_entries(&[
+        (294, [173, 1, 32, 17], [false, false]),
+        (296, [152, 19, 32, 17], [false, false]),
+        (297, [185, 19, 32, 17], [false, false]),
+        (310, [148, 223, 41, 32], [false, false]),
+        (311, [190, 178, 32, 44], [false, false]),
+        (312, [150, 223, 24, 32], [true, false]),
+        (313, [190, 180, 32, 30], [false, true]),
+        (314, [223, 178, 32, 44], [false, false]),
+        (315, [225, 178, 30, 44], [true, false]),
+        (316, [223, 180, 32, 42], [false, true]),
+        (317, [225, 180, 30, 42], [true, true]),
+        (318, [148, 178, 41, 44], [false, false]),
+        (319, [150, 178, 39, 44], [true, false]),
+        (320, [148, 180, 41, 42], [false, true]),
+        (321, [150, 180, 39, 42], [true, true]),
+    ]);
+    let assets = app.world().resource::<AssetServer>().clone();
+    let atlases = Atlases::load(&ui, &assets);
     app.world_mut()
         .commands()
         .spawn(Node::default())
@@ -587,6 +607,7 @@ fn a_double_click_starts_its_figures_game_and_on_a_hero_not_chosen_the_one_chose
             level,
             highest: 0,
             slot,
+            version: crate::saves::VERSION,
         }),
     };
     // A class's figure, none chosen before, starts its game.
@@ -598,4 +619,142 @@ fn a_double_click_starts_its_figures_game_and_on_a_hero_not_chosen_the_one_chose
     let heroes = vec![(6, saved(UNDERWORLD_LEVEL, 6)), (0, saved(24, 0))];
     let request = started(heroes, Some(6), 0).unwrap();
     assert_eq!(request.chosen, Some(6));
+}
+
+#[test]
+fn a_hero_of_a_newer_layout_is_named_before_it_loads_while_an_older_loads_at_once() {
+    use bevy::ecs::system::RunSystemOnce;
+    let setup = |version: u32| {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_state::<AppState>()
+        .init_state::<Screen>()
+        .init_resource::<Request>()
+        .init_resource::<Images>()
+        .init_resource::<UiImages>();
+        let mut choice = Choice {
+            chosen: Some(0),
+            scope: Some(Scope::Menu(Screen::Underworld)),
+            name: "Elda".into(),
+            ..Choice::default()
+        };
+        choice.stands[0] = Some(Stand {
+            class: Class::Seraphim,
+            saved: Some(Saved {
+                name: "Elda".into(),
+                level: UNDERWORLD_LEVEL,
+                highest: 0,
+                slot: 0,
+                version,
+            }),
+        });
+        app.insert_resource(choice);
+        app
+    };
+    // A hero of VERSION + 1 opens the newer-version warning dialog instead of loading.
+    let mut newer = setup(crate::saves::VERSION + 1);
+    newer.world_mut().run_system_once(start).unwrap();
+    newer.update();
+    assert_ne!(
+        *newer.world().resource::<State<AppState>>().get(),
+        AppState::Loading
+    );
+    let texts: Vec<String> = newer
+        .world_mut()
+        .query::<&Text>()
+        .iter(newer.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("newer version")),
+        "{texts:?}"
+    );
+    // Answering Cancel dismisses the dialog without loading.
+    newer
+        .world_mut()
+        .run_system_once_with(answered, Answer::Cancel)
+        .unwrap();
+    newer.update();
+    assert_ne!(
+        *newer.world().resource::<State<AppState>>().get(),
+        AppState::Loading
+    );
+    assert_eq!(
+        newer
+            .world_mut()
+            .query::<&Question>()
+            .iter(newer.world())
+            .count(),
+        0
+    );
+    // Re-opening and answering LoadNewer proceeds to load the hero.
+    newer.world_mut().run_system_once(start).unwrap();
+    newer.update();
+    newer
+        .world_mut()
+        .run_system_once_with(answered, Answer::LoadNewer)
+        .unwrap();
+    newer.update();
+    assert_eq!(
+        *newer.world().resource::<State<AppState>>().get(),
+        AppState::Loading
+    );
+    assert_eq!(newer.world().resource::<Request>().0.chosen, Some(0));
+
+    // A hero of VERSION - 1 loads immediately without a warning dialog.
+    let mut older = setup(crate::saves::VERSION - 1);
+    older.world_mut().run_system_once(start).unwrap();
+    older.update();
+    assert_eq!(
+        *older.world().resource::<State<AppState>>().get(),
+        AppState::Loading
+    );
+    assert_eq!(
+        older
+            .world_mut()
+            .query::<&Question>()
+            .iter(older.world())
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn frame_pieces_read_from_ui_images_and_empty_table_does_not_loop() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Image>();
+    let assets = app.world().resource::<AssetServer>().clone();
+
+    // Empty `UiImages` (no converted assets) produces zero-sized pieces without looping.
+    let empty = UiImages::default();
+    let empty_atlases = Atlases::load(&empty, &assets);
+    assert_eq!(empty_atlases.size(BUTTON_LEFT), Vec2::ZERO);
+    app.world_mut()
+        .commands()
+        .spawn(Node::default())
+        .with_children(|parent| {
+            frame(parent, &empty_atlases);
+            let rect = button_pieces(
+                parent,
+                &empty_atlases,
+                Rect::new(100.0, 200.0, 180.0, 237.0),
+            );
+            assert_eq!(rect, Rect::new(100.0, 200.0, 180.0, 237.0));
+        });
+    app.world_mut().flush();
+
+    // Populated `UiImages` drives `Atlases::piece` rects, sizes, and flip flags.
+    let ui = UiImages::for_test_entry(usize::try_from(BUTTON_LEFT).unwrap(), [45, 37]);
+    let atlases = Atlases::load(&ui, &assets);
+    assert_eq!(atlases.size(BUTTON_LEFT), Vec2::new(45.0, 37.0));
+    let (_, rect, turned) = atlases.piece(BUTTON_LEFT).expect("button piece loaded");
+    assert_eq!(rect, Rect::new(0.0, 0.0, 45.0, 37.0));
+    assert_eq!(turned, [false, false]);
 }

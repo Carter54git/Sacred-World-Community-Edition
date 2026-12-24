@@ -17,15 +17,11 @@
 //! merchants and the smith read too.
 
 use std::collections::HashMap;
-use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use bevy::prelude::*;
 use bevy::tasks::futures::check_ready;
 use bevy::tasks::{AsyncComputeTaskPool, Task};
-use opensacred_data::tables::{
-    ARMOUR_SWITCHES, ITEM_SETS, ItemSet, RUNES, WEAPON_MODIFIERS, WeaponModifier,
-};
 use opensacred_rules::drops::{
     self, Catalogue, Dead, Death, Dropped, Flight, Hero, Kill, Kind, Rules,
 };
@@ -38,7 +34,7 @@ use crate::hero::Body;
 use crate::lines::Texts;
 use crate::npcs::{Dies, Retexture};
 use crate::terrain::{Heights, Level};
-use crate::{ai, crowd, fight, files, iso, models, npcs, sectors};
+use crate::{ai, crowd, fight, iso, models, npcs, sectors};
 
 /// What the drops read: the balance's values, the item types to choose from, the templates that
 /// make the items, each item type's model and texture, relative to the asset directory, its size
@@ -108,13 +104,16 @@ const DIFFICULTY_BITS: u32 = 0x0F00_0000;
 const OWN_CLASSES: u32 = CLASS_BITS | opensacred_rules::equipment::NO_CLASS;
 
 /// What a tooltip tells of an item's type (#1273): its record's word `+0x04` (its classes, its
-/// quality and its difficulty), its weapon's kind, the level it asks and its own (`+0x14`,
-/// `+0x19`, as the file holds them), its other requirements (the strength, the dexterity, the
-/// charisma, the endurance, the skill and its level) and its price.
+/// quality and its difficulty), its weapon's kind and its record's parent, the level it asks and
+/// its own (`+0x14`, `+0x19`, as the file holds them), its other requirements (the strength, the
+/// dexterity, the charisma, the endurance, the skill and its level) and its price.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Record {
     pub word: u32,
     pub kind: u8,
+    /// Its weapon's record's parent (`Weapon.pak +0x24`), 0 for none, by which a fist weapon of
+    /// a derived type is told ([`opensacred_rules::sets::grip_type`]).
+    pub parent: u32,
     pub asked: u8,
     pub level: u8,
     pub requirements: [u8; 6],
@@ -144,23 +143,82 @@ pub struct Pose {
     pub offsets: [f32; 2],
 }
 
-/// A table of `tables/`.
-fn table<T: serde::de::DeserializeOwned>(assets: &Path, file: &str) -> Result<T> {
-    let path = assets.join("tables").join(file);
-    let text =
-        files::read_to_string(&path).map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
-    ron::from_str(&text).map_err(|e| anyhow!("parsing {}: {e}", path.display()))
-}
-
 impl Tables {
+    /// Tables of no files but the types `items`, each of its category and the art that it names
+    /// as a rune (none for 0), for the other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn of_items(items: &[(u32, u8, u16)]) -> Self {
+        let templates = fight::Templates::new(&[], &[]);
+        Self {
+            rules: Rules::of(None),
+            catalogue: Catalogue::new(&[], &[], &[], &templates),
+            templates,
+            looks: HashMap::new(),
+            sizes: HashMap::new(),
+            poses: HashMap::new(),
+            in_slot: HashMap::new(),
+            categories: items
+                .iter()
+                .map(|&(item, category, _)| (item, category))
+                .collect(),
+            rune_arts: items
+                .iter()
+                .filter(|&&(.., art)| art != 0)
+                .map(|&(item, _, art)| (item, art))
+                .collect(),
+            records: HashMap::new(),
+            prices: HashMap::new(),
+            glittering: std::collections::HashSet::new(),
+            parents: HashMap::new(),
+            effects: HashMap::new(),
+            requirements: HashMap::new(),
+            worths: opensacred_rules::trade::worth::Prices::of(None),
+            weapon_lists: Vec::new(),
+            set_names: HashMap::new(),
+            set_numbers: HashMap::new(),
+            switches: Vec::new(),
+            switch_of: HashMap::new(),
+            set_pieces: HashMap::new(),
+        }
+    }
+
+    /// Sets each `(item, kind)`'s weapon kind (`Weapon.pak +0x1E`), for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_weapon_kinds(mut self, kinds: &[(u32, u8)]) -> Self {
+        for &(item, kind) in kinds {
+            self.records
+                .insert(item, (0, kind, fight::ItemValues::default()));
+        }
+        self
+    }
+
+    /// Sets each `(item, word)`'s flags word (`Weapon.pak +0x84..+0x87`), for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_record_words(mut self, words: &[(u32, u32)]) -> Self {
+        for &(item, word) in words {
+            self.records
+                .insert(item, (word, 0, fight::ItemValues::default()));
+        }
+        self
+    }
+
+    /// Marks each `item` as belonging to a set, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_set_items(mut self, items: &[u32]) -> Self {
+        for &item in items {
+            self.set_names.insert(item, 1);
+        }
+        self
+    }
+
     /// The tables of `tables/` (the balance's values the original's where `balance.ron` lacks
     /// them) and the models and textures of the converted items.
     fn read(shared: &sectors::Shared) -> Result<Self> {
         let assets = &shared.assets;
         let items = shared.tables.items()?;
         let weapons = shared.tables.weapons()?;
-        let sets: Vec<ItemSet> = table(assets, ITEM_SETS)?;
-        let modifiers: Vec<WeaponModifier> = table(assets, WEAPON_MODIFIERS)?;
+        let sets = shared.tables.item_sets()?;
+        let modifiers = shared.tables.weapon_modifiers()?;
         let balance = shared.tables.balance().ok();
         let worths = opensacred_rules::trade::worth::Prices::of(balance);
         let weapon_lists = balance
@@ -172,13 +230,17 @@ impl Tables {
                     .collect()
             })
             .unwrap_or_default();
-        let templates = fight::Templates::new(&modifiers, weapons).with_balance(balance);
+        let templates = fight::Templates::new(modifiers, weapons).with_balance(balance);
         // The runes that the drops draw from (#1183), none from assets made before them.
-        let runes: Vec<u32> = table(assets, RUNES).unwrap_or_else(|e| {
-            warn!("drops: {e}; no runes drop");
-            Vec::new()
-        });
-        let catalogue = Catalogue::new(items, weapons, &sets, &templates).with_runes(runes);
+        let runes: Vec<u32> = shared
+            .tables
+            .runes()
+            .map(<[u32]>::to_vec)
+            .unwrap_or_else(|e| {
+                warn!("drops: {e}; no runes drop");
+                Vec::new()
+            });
+        let catalogue = Catalogue::new(items, weapons, sets, &templates).with_runes(runes);
         let set_names = sets
             .iter()
             .flat_map(|set| {
@@ -189,10 +251,14 @@ impl Tables {
             })
             .collect();
         // The classes' variants (#1516), none from assets made before them.
-        let switches: Vec<Vec<[u32; 2]>> = table(assets, ARMOUR_SWITCHES).unwrap_or_else(|e| {
-            warn!("drops: {e}; no item has a class's variant");
-            Vec::new()
-        });
+        let switches: Vec<Vec<[u32; 2]>> = shared
+            .tables
+            .armour_switches()
+            .map(<[Vec<[u32; 2]>]>::to_vec)
+            .unwrap_or_else(|e| {
+                warn!("drops: {e}; no item has a class's variant");
+                Vec::new()
+            });
         let switch_of: HashMap<u32, u16> = switches
             .iter()
             .enumerate()
@@ -373,14 +439,8 @@ impl Tables {
             .collect();
         Ok(Self {
             // The bosses' drops by their type (#2269), none from assets converted before them.
-            rules: Rules::of(balance).with_bosses(
-                &table::<Vec<opensacred_data::tables::BossDrop>>(
-                    assets,
-                    opensacred_data::tables::BOSS_DROPS,
-                )
-                .unwrap_or_default(),
-                balance,
-            ),
+            rules: Rules::of(balance)
+                .with_bosses(shared.tables.boss_drops().unwrap_or_default(), balance),
             catalogue,
             templates,
             looks,
@@ -723,6 +783,7 @@ impl Tables {
             Some(Record {
                 word: *word,
                 kind: *kind,
+                parent: self.parents.get(&item).copied().unwrap_or(0),
                 asked,
                 level,
                 requirements: [strength, dexterity, charisma, endurance, skill, skill_level],
@@ -772,6 +833,12 @@ impl Tables {
             .get(&item)
             .or_else(|| self.records.get(&slot))
             .map_or(0, |&(_, kind, _)| kind)
+    }
+
+    /// The type by which a weapon of the type `item` is told a fist weapon: its record's parent
+    /// where it has one, else `item` ([`opensacred_rules::sets::grip_type`]).
+    pub fn grip_type(&self, item: u32) -> u32 {
+        opensacred_rules::sets::grip_type(item, self.parents.get(&item).copied().unwrap_or(0))
     }
 
     /// Where the model of an item of the type `item` lies in a weapon set's slot of the bar, from
@@ -954,17 +1021,19 @@ pub(crate) fn hero(base: &fight::Base, level: u32) -> Hero {
     }
 }
 
-/// Gives `hero` the runes it carries in `pack` and its arts' levels of `arts`, by which a rune's
-/// chance goes (`0x5598B0`, `0x5595A0`), and the types it wears.
+/// Gives `hero` the runes it carries in `pack` and stores in the town `chest` (`0x5DEBC0`,
+/// `0x5DEC90`) and its arts' levels of `arts`, by which a rune's chance goes (`0x5598B0`,
+/// `0x5595A0`), and the types it wears.
 pub(crate) fn carrying(
     hero: &mut Hero,
-    pack: &crate::pickup::Pack,
+    (pack, chest): (&crate::pickup::Pack, Option<&crate::town_stash::Chest>),
     arts: Option<&crate::arts::HeroArts>,
     tables: &Tables,
 ) {
     let runes = pack
         .items
         .iter()
+        .chain(chest.into_iter().flat_map(|chest| &chest.items))
         .filter(|(_, dropped)| tables.category(dropped.item) == RUNE_CATEGORY)
         .count();
     hero.runes = u32::try_from(runes).unwrap_or(u32::MAX);
@@ -1352,6 +1421,28 @@ pub(crate) fn throw_down(
     );
 }
 
+/// Throws `dropped`, an item the hero gave a follower, down from the follower's place `at` on
+/// `floor` as a put-back throws it (`0x5563D0`, [`Flight::put_back`]), marked as the hero's: where
+/// it lands out of the hero's reach it is moved to the hero ([`fly`]).
+pub(crate) fn throw_given(
+    In((dropped, (at, floor))): In<(Dropped, (Vec3, Level))>,
+    mut commands: Commands,
+    tables: Option<Res<Tables>>,
+    mut dice: ResMut<Dice>,
+    assets: Res<AssetServer>,
+) {
+    let Some(tables) = tables else {
+        return;
+    };
+    let flight = Flight::put_back(at.x, at.z, &mut dice.0);
+    lay(
+        &mut commands,
+        (&assets, &tables),
+        (flight, floor, true),
+        dropped,
+    );
+}
+
 /// An item lying that the hero took without room in its backpack (`pickup`, `0x5592B0`), which
 /// jumps where it lies ([`jump`]).
 #[derive(Message, Clone, Copy, Debug)]
@@ -1656,8 +1747,9 @@ fn dies(
     >,
     hero_arts: Option<Res<crate::arts::HeroArts>>,
     scripted: Option<Res<crate::scripts::ScriptDrops>>,
-    (pack, mut sounds, lying): (
+    (pack, chest, mut sounds, lying): (
         Res<crate::pickup::Pack>,
+        Option<Res<crate::town_stash::Chest>>,
         MessageWriter<crate::sfx::Play>,
         Query<&Lying>,
     ),
@@ -1713,7 +1805,12 @@ fn dies(
     let Some(mut hero) = hero else {
         return;
     };
-    carrying(&mut hero, &pack, hero_arts.as_deref(), &tables);
+    carrying(
+        &mut hero,
+        (&pack, chest.as_deref()),
+        hero_arts.as_deref(),
+        &tables,
+    );
     let mut death = death(
         died.entity,
         mind,
@@ -1736,7 +1833,7 @@ fn dies(
     let scripted: Vec<(u32, u32)> = scripted
         .map(|scripted| scripted.0.of(mind.creature).collect())
         .unwrap_or_default();
-    let made = drops::drops(
+    let (made, random_runes) = drops::drops_with_random_runes(
         &death,
         (&tables.rules, &tables.catalogue, &tables.templates),
         &scripted,
@@ -1757,8 +1854,9 @@ fn dies(
             listed(&made)
         );
     }
-    // A rune's drop sounds at the creature (`0x559BF0` at `0x55A4BD`; #1167).
-    for _ in made.iter().filter(|drop| drop.kind == Kind::Rune) {
+    // Only randomly rolled runes sound `DROPRUNE` (`0x559BF0` at `0x55A4BD`; #1167), never forced
+    // `SetDrop` runes.
+    for _ in 0..random_runes {
         sounds.write(crate::sfx::Play {
             sound: crate::sfx::Of::Id(DROP_RUNE),
             at: Some(died.entity),
@@ -1833,7 +1931,11 @@ fn piles_from_hits(
 fn fly(
     mut commands: Commands,
     time: Res<Time>,
-    (heights, crowd): (Option<Res<Heights>>, Option<Res<crowd::Crowd>>),
+    (heights, crowd, passes): (
+        Option<Res<Heights>>,
+        Option<Res<crowd::Crowd>>,
+        crate::hero::HeroPasses,
+    ),
     heroes: Query<(Entity, &Transform, &Body), Without<Flying>>,
     mut flying: Query<(Entity, &mut Flying, &mut Lying, &mut Transform)>,
 ) {
@@ -1859,14 +1961,22 @@ fn fly(
             lying.resting = true;
             if flying.marked
                 && let Some((the_hero, hero, body)) = heroes.iter().next()
-                // The hostile creatures on the line stop it (`0x44F6C6` with the item's id,
-                // #3360).
-                && out_of_reach(hero.translation.xz(), transform.translation.xz(), |cell| {
-                    heights.walkable_on(cell, body.level())
-                        && crowd.as_deref().is_none_or(|crowd| {
-                            !crowd.stops(cell, body.level(), the_hero, true)
-                        })
-                })
+                && {
+                    let pass = passes.of(the_hero);
+                    let hero_level = body.level();
+                    // Terrain/triggers alone on the item's cell (`0x4EBCA0`); creatures on the
+                    // line stop it per the hero's step rules (`0x44F6C6`).
+                    out_of_reach(
+                        hero.translation.xz(),
+                        transform.translation.xz(),
+                        |cell| pass.open(&heights, cell, hero_level),
+                        |cell| {
+                            heights
+                                .straight_level(cell, hero_level)
+                                .is_some_and(|at| pass.passes(&heights, crowd.as_deref(), cell, at))
+                        },
+                    )
+                }
             {
                 let at = transform.translation;
                 debug!(
@@ -1890,11 +2000,15 @@ fn fly(
 }
 
 /// Whether an item at `item` lies out of the reach of the hero at `hero` (`0x44F4D0`): on a cell
-/// that the hero may not stand on (`0x4EBCA0`), or with no straight line of walkable cells to it
-/// from the hero (`0x4FCC80`).
-fn out_of_reach(hero: Vec2, item: Vec2, walkable: impl Fn(crate::paths::Cell) -> bool) -> bool {
-    !walkable(crate::paths::cell_of(item.x, item.y))
-        || !crate::paths::straight(hero, item, walkable)
+/// that the hero may not stand on (`stands`, `0x4EBCA0`, ignoring creatures on the item's cell),
+/// or with no straight line of passable cells to it from the hero (`passes`, `0x4FCC80`).
+fn out_of_reach(
+    hero: Vec2,
+    item: Vec2,
+    stands: impl Fn(crate::paths::Cell) -> bool,
+    passes: impl Fn(crate::paths::Cell) -> bool,
+) -> bool {
+    !stands(crate::paths::cell_of(item.x, item.y)) || !crate::paths::straight(hero, item, passes)
 }
 
 /// Counts the survival counter's time while the hero stands in its fight stance: while the last
@@ -2152,7 +2266,7 @@ impl Plugin for DropsPlugin {
             .add_message::<Jump>()
             .add_observer(dies)
             .add_systems(Startup, begin)
-            .add_systems(Update, read)
+            .add_systems(Update, read.in_set(crate::fixed_step::Builds))
             .hold_steps("the drops' tables reading", resource_exists::<Reading>)
             .add_systems(
                 Update,
@@ -2260,7 +2374,7 @@ mod tests {
         words[0] = item;
         words[5] = 1;
         words[6] = scale;
-        let modifiers = [WeaponModifier {
+        let modifiers = [opensacred_data::tables::WeaponModifier {
             words,
             entries: Vec::new(),
         }];
@@ -2432,13 +2546,116 @@ mod tests {
     }
 
     #[test]
+    fn carrying_counts_runes_in_both_pack_and_town_chest() {
+        const RUNE: u32 = 5400;
+        const DAGGER: u32 = 2013;
+        let mut tables = tables_of(
+            (RUNE, 0, RUNE_CATEGORY),
+            fight::ItemValues::default(),
+            [0; 8],
+            0,
+        );
+        tables.categories.insert(DAGGER, 5);
+        let dropped = |item, kind| Dropped {
+            kind,
+            item,
+            level: 1,
+            key: 16,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let mut pack = crate::pickup::Pack::default();
+        pack.items.push((1, dropped(RUNE, Kind::Rune)));
+        pack.items.push((2, dropped(DAGGER, Kind::Weapon)));
+        let mut chest = crate::town_stash::Chest::default();
+        chest.items.push((3, dropped(RUNE, Kind::Rune)));
+        chest.items.push((4, dropped(RUNE, Kind::Rune)));
+        chest.items.push((5, dropped(DAGGER, Kind::Weapon)));
+        let mut hero = Hero::default();
+        carrying(&mut hero, (&pack, None), None, &tables);
+        assert_eq!(hero.runes, 1);
+        carrying(&mut hero, (&pack, Some(&chest)), None, &tables);
+        assert_eq!(hero.runes, 3);
+    }
+
+    #[test]
     fn the_heros_marked_item_lies_out_of_its_reach_on_or_beyond_a_closed_cell() {
         // A wall of closed cells across the cells' column 5.
         let walkable = |(x, _): crate::paths::Cell| x != 5;
         let hero = crate::paths::centre((2, 2));
         let at = |x, y| crate::paths::centre((x, y));
-        assert!(!out_of_reach(hero, at(3, 4), walkable));
-        assert!(out_of_reach(hero, at(5, 3), walkable));
-        assert!(out_of_reach(hero, at(7, 2), walkable));
+        assert!(!out_of_reach(hero, at(3, 4), walkable, walkable));
+        assert!(out_of_reach(hero, at(5, 3), walkable, walkable));
+        assert!(out_of_reach(hero, at(7, 2), walkable, walkable));
+    }
+
+    #[test]
+    fn drops_fly_keeps_item_on_hostile_occupied_landing_cell_but_moves_when_line_blocked() {
+        use bevy::ecs::system::RunSystemOnce;
+        let run_case = |hostile_cells: &[(i32, i32)]| {
+            let mut world = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_millis(16));
+            world.insert_resource(time);
+            world.insert_resource(Heights::row(&[0x40; 10]));
+            let hero_pos = crate::iso::ground(1.5, 0.5);
+            let item_pos = crate::iso::ground(5.5, 0.5);
+            let hero = world
+                .spawn((Transform::from_translation(hero_pos), Body::standing()))
+                .id();
+            let mut crowd = crowd::Crowd::default();
+            crowd.add((1, 0), hero, crowd::InTheWay::of(0, 0, None));
+            for &cell in hostile_cells {
+                let foe = world.spawn_empty().id();
+                crowd.add(
+                    cell,
+                    foe,
+                    crowd::InTheWay::of(0, crowd::flags_word([0x12]), None),
+                );
+            }
+            world.insert_resource(crowd);
+            let dropped = Dropped {
+                kind: Kind::Gold,
+                item: 1,
+                level: 1,
+                key: 0,
+                quality: 0,
+                amount: 10,
+                values: None,
+                named: None,
+                socketed: Vec::new(),
+                name_key: 0,
+                script: None,
+            };
+            let drop_entity = world
+                .spawn((
+                    Flying {
+                        flight: Flight::laid([item_pos.x, item_pos.z]),
+                        level: None,
+                        upright: true,
+                        marked: true,
+                    },
+                    Lying {
+                        dropped,
+                        resting: false,
+                    },
+                    Transform::from_translation(item_pos),
+                ))
+                .id();
+            world.run_system_once(fly).unwrap();
+            world.get::<Transform>(drop_entity).unwrap().translation
+        };
+        let hero_x = crate::iso::ground(1.5, 0.5).x;
+        let item_x = crate::iso::ground(5.5, 0.5).x;
+        // Hostile standing on the item's own walkable cell `(5, 0)`: item stays at `(5, 0)`.
+        assert!((run_case(&[(5, 0)]).x - item_x).abs() < 1e-2);
+        // Hostiles across intermediate cells `(3, 0)` and `(3, 1)` (with `y = -1` unloaded so
+        // `ways::straight` cannot route round a single isolated cell): item teleports to hero.
+        assert!((run_case(&[(3, 0), (3, 1)]).x - hero_x).abs() < 1e-2);
     }
 }

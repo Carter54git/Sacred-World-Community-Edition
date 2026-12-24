@@ -174,6 +174,11 @@ fn charge(
     }
 }
 
+/// Object 844's start sound for 1018 (`HELF_CAST_LANG`, `0x790F5D`).
+const CHARGE_SOUND: u32 = 2065;
+/// Object 844's start sound for 1019 (`SERA_CAST`, `0x790EAF`).
+const BOLTS_SOUND: u32 = 2071;
+
 /// Gives each new sight its look, its meshes and its materials (`0x7905E0`, `0x790CE0`).
 #[expect(
     clippy::type_complexity,
@@ -183,6 +188,7 @@ fn make(
     mut commands: Commands,
     unmade: Query<(Entity, &Unmade, Option<&crate::fx::Resumes<(Look, bool)>>)>,
     places: Query<&GlobalTransform>,
+    heroes: Query<(), With<crate::hero::Body>>,
     (data, assets, mut looks, mut dice): (
         Option<Res<Data>>,
         Res<AssetServer>,
@@ -190,12 +196,27 @@ fn make(
         ResMut<Dice>,
     ),
     (mut effects, mut meshes): (ResMut<Assets<Effect>>, ResMut<Assets<Mesh>>),
+    mut sounds: MessageWriter<crate::sfx::Play>,
 ) {
     for (entity, unmade, resumed) in &unmade {
         let Ok(at) = places.get(unmade.bearer) else {
             commands.entity(entity).despawn();
             continue;
         };
+        // Non-hero casters (ice druids' 1018/1019) play object 844's start sound here (`0x790CE0`);
+        // the hero's 1018/1019 play through `art_sounds::objects`.
+        if resumed.is_none() && !heroes.contains(unmade.bearer) {
+            let id = if unmade.bolts.is_some() {
+                BOLTS_SOUND
+            } else {
+                CHARGE_SOUND
+            };
+            sounds.write(crate::sfx::Play {
+                sound: crate::sfx::Of::Id(id),
+                at: Some(unmade.bearer),
+                rate: (0.5, crate::sfx::Roll::None),
+            });
+        }
         let materials = looks
             .0
             .get_or_insert_with(|| {
@@ -379,5 +400,79 @@ impl Plugin for SeraSightsPlugin {
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_hero_sera_sights_play_object_844_sounds_while_hero_and_resumed_skip() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Effect>()
+            .init_asset::<Mesh>()
+            .init_resource::<Looks>()
+            .init_resource::<Dice>()
+            .add_message::<crate::sfx::Play>()
+            .add_systems(Update, make);
+        let druid = app.world_mut().spawn(GlobalTransform::default()).id();
+        let hero = app
+            .world_mut()
+            .spawn((GlobalTransform::default(), crate::hero::Body::standing()))
+            .id();
+        app.world_mut().spawn(Unmade {
+            bearer: druid,
+            bolts: None,
+        });
+        app.world_mut().spawn(Unmade {
+            bearer: druid,
+            bolts: Some((1.0, 0)),
+        });
+        app.world_mut().spawn(Unmade {
+            bearer: druid,
+            bolts: Some((1.0, 1)),
+        });
+        // Resumed non-hero sight stays silent.
+        app.world_mut().spawn((
+            Unmade {
+                bearer: druid,
+                bolts: None,
+            },
+            crate::fx::Resumes((Look::Charge(SeraCharge::default()), false)),
+        ));
+        // Hero sights stay silent here (played by `art_sounds::objects`).
+        app.world_mut().spawn(Unmade {
+            bearer: hero,
+            bolts: None,
+        });
+        app.update();
+        let played: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<crate::sfx::Play>>()
+            .drain()
+            .map(|p| (p.sound, p.at, p.rate))
+            .collect();
+        assert_eq!(
+            played,
+            vec![
+                (
+                    crate::sfx::Of::Id(CHARGE_SOUND),
+                    Some(druid),
+                    (0.5, crate::sfx::Roll::None),
+                ),
+                (
+                    crate::sfx::Of::Id(BOLTS_SOUND),
+                    Some(druid),
+                    (0.5, crate::sfx::Roll::None),
+                ),
+                (
+                    crate::sfx::Of::Id(BOLTS_SOUND),
+                    Some(druid),
+                    (0.5, crate::sfx::Roll::None),
+                ),
+            ]
+        );
     }
 }

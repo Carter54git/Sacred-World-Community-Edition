@@ -1,20 +1,21 @@
 //! Footsteps: while the hero walks or runs, each footstep of the clip plays a sample of the
-//! hero's footstep profile, the variants in turn (docs/02 §10.1), through Kira (ADR-07), at the
-//! hero by its place's volume and at a rate's factor of 0.4 to 0.6, as every creature's step
+//! hero's footstep profile, picked at random (`0x4261D0`, `0x68EDDA`), through Kira (ADR-07), at
+//! the hero by its place's volume and at a rate's factor of 0.4 to 0.6, as every creature's step
 //! (`0x68EB90`, #4014).
 //!
 //! The moments of the footsteps are the first two parameters of the clip's motion in
 //! `MOTIONS.PAK` (`tables/motions.ron`): fractions of the clip about half a cycle apart for the
 //! run and walk clips, such as 0.5 and 0.0 for `SERA_RUN_1H` and 0.63 and 0.06 for
-//! `SERA_WALK_1H` (**hypothesis**, docs/02 §4.1). The group of the profile follows the nature
-//! of the cell under the hero (docs/02 §5.2), `BRIDGE` on a bridge over a liquid as the client's
-//! step gives it (`0x639080`, `terrain::Heights::step_nature`), as the client's switch at
-//! `0x68EDDA` maps them (docs/re/sound.md). The Daemon's steps in her form of 1094 are the sounds
-//! 1195 or 1196 at random, whatever the ground (`0x68ECF6`, the sound manager's byte `+0xAF49`;
-//! **hypothesis**: wing beats), timed by her form's moving clip, 148 or 149, at its motion's
-//! moments as every creature's (`steps::Moments`, `0x5941A0`), its hands' two with its feet's
-//! (#3928); they never reach the step of the ground (`0x691260`), so that she leaves no footprint
-//! nor fire there.
+//! `SERA_WALK_1H` (docs/02 §4.1; timed by the clip's own place, docs/decisions/sound.md, "Steps
+//! at their clip's own place"). The group of the profile follows the nature of the cell under
+//! the hero (docs/02 §5.2), `BRIDGE` on a bridge over a liquid as the client's step gives it
+//! (`0x639080`, `terrain::Heights::step_nature`), as the client's switch at `0x68EDDA` maps them
+//! (docs/re/sound.md). The Daemon's steps in her form of 1094 are the wing beats 1195 or 1196 at
+//! random, whatever the ground (`0x691260`, `0x68EB90`, the sound manager's byte `+0xAF49`),
+//! timed by her form's moving clip alone (docs/decisions/sound.md, "Daemon's wing beats from her
+//! moving clip alone"), 148 or 149, at its motion's moments as every creature's
+//! (`steps::Moments`, `0x5941A0`), its hands' two with its feet's (#3928); they never reach the
+//! step of the ground (`0x691260`), so that she leaves no footprint nor fire there.
 //!
 //! The sound index, `sound/sound.ron`, is parsed once at the start ([`Index`], #827): the weapons'
 //! sounds (`sfx`), the footsteps, the music and the ambient loops take their samples from it.
@@ -35,7 +36,9 @@ use opensacred_data::sound::{EXTENSION, Music, Sound};
 use opensacred_rules::spawning::Rng;
 
 use crate::effects::Effects;
+use crate::events::{PlayNoted, Played};
 use crate::files;
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::Step;
 use crate::game::AppState;
 use crate::hero::{Body, Clips, Gait};
@@ -51,7 +54,7 @@ const STONE: usize = 5;
 const SAND: usize = 6;
 const WOOD: usize = 7;
 const GROUPS: usize = 8;
-/// The sounds of the Daemon's steps in her form of 1094 (`0x68ECF6`).
+/// The sounds of the Daemon's wing beats in her form of 1094 (`0x691260`, `0x68EB90`).
 const WINGS: [u32; 2] = [1195, 1196];
 
 /// The footstep group of a cell's nature, as the client's switch at `0x68EDDA` maps them:
@@ -116,7 +119,6 @@ pub struct Footsteps {
     wing_files: Vec<String>,
     wings: Vec<Handle<AudioSource>>,
     dice: Rng,
-    next: usize,
     /// The node of the clip in play and its fraction at the previous frame.
     last: Option<(AnimationNodeIndex, f32)>,
     /// The last step played and when: a step still queued after `STUCK` means there is no audio
@@ -172,7 +174,6 @@ impl Footsteps {
                 .collect(),
             wings: Vec::new(),
             dice: crate::seed::dice(12),
-            next: 0,
             last: None,
             played: None,
         })
@@ -188,22 +189,30 @@ impl Footsteps {
             wing_files: Vec::new(),
             wings: Vec::new(),
             dice: crate::seed::dice(12),
-            next: 0,
             last: None,
             played: None,
         }
     }
 }
 
+/// Picks a footstep variant index from `len` samples using the original's 8-slot cyclic pick
+/// (`0x4261D0`: `rand() % 8` wrapped over `len`).
+fn pick_step(len: usize, dice: &mut Rng) -> usize {
+    usize::try_from(dice.below(8)).unwrap_or(0) % len
+}
+
 pub fn load(mut footsteps: ResMut<Footsteps>, assets: Res<AssetServer>) {
     let footsteps = &mut *footsteps;
     for (samples, files) in footsteps.samples.iter_mut().zip(&footsteps.files) {
-        *samples = files.iter().map(|file| assets.load(file.clone())).collect();
+        *samples = files
+            .iter()
+            .map(|file| assets.load_tracked(file.clone()))
+            .collect();
     }
     footsteps.wings = footsteps
         .wing_files
         .iter()
-        .map(|file| assets.load(file.clone()))
+        .map(|file| assets.load_tracked(file.clone()))
         .collect();
 }
 
@@ -247,12 +256,14 @@ pub fn step(
     (clips, moments): (Option<Res<Clips>>, Option<Res<crate::steps::Moments>>),
     players: Query<&AnimationPlayer>,
     animations: Res<Assets<AnimationClip>>,
-    (audio, heard): (Res<Audio>, Res<crate::sfx::Listener>),
+    (audio, heard, played): (Res<Audio>, Res<crate::sfx::Listener>, Res<Played>),
     time: Res<Time>,
     mut steps: MessageWriter<HeroStep>,
     settings: Option<Res<crate::settings::Settings>>,
 ) {
     let Some((hero, gait, at, formed, backwards)) =
+        // Daemon's wing beats come from her moving clip alone (docs/decisions/sound.md, "Daemon's
+        // wing beats from her moving clip alone").
         bodies.iter().find_map(|(hero, body, transform, effects)| {
             body.moving().map(|gait| {
                 let soaring = crate::hero::soaring(effects);
@@ -263,7 +274,8 @@ pub fn step(
         footsteps.last = None;
         return;
     };
-    // The clip in play, where it is now in its loop, and its steps' moments.
+    // The clip in play, where it is now in its loop, and its steps' moments
+    // (docs/decisions/sound.md, "Steps at their clip's own place").
     let playing = clips.as_ref().and_then(|clips| {
         let player = players.get(clips.player?).ok()?;
         let (clip, node, name) = clips.moving(gait, formed);
@@ -329,6 +341,10 @@ pub fn step(
         return;
     }
     for (index, _) in made {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a footstep that waits to play, of the sound alone"
+        )]
         let stuck = footsteps.played.as_ref().is_some_and(|(step, at)| {
             audio.state(step) == PlaybackState::Queued && time.elapsed().saturating_sub(*at) > STUCK
         });
@@ -340,8 +356,9 @@ pub fn step(
             let roll = usize::try_from(footsteps.dice.below(count)).unwrap_or(0);
             footsteps.wings[roll].clone()
         } else {
-            let samples = &footsteps.samples[group];
-            samples[footsteps.next % samples.len()].clone()
+            let len = footsteps.samples[group].len();
+            let pick = pick_step(len, &mut footsteps.dice);
+            footsteps.samples[group][pick].clone()
         };
         debug!("footstep {index} of the {gait:?} clip, group {group}, wings {winged}");
         // At the hero by its place's volume, at a rate's factor of 0.4 to 0.6 of its sample's and
@@ -350,12 +367,11 @@ pub fn step(
         let share = footsteps.dice.unit();
         let rate = 0.4 + 0.2 * share + 0.5;
         let step = audio
-            .play(sample)
+            .play_noted(sample, &played)
             .miles(volume, pan)
             .with_playback_rate(f64::from(rate))
             .handle();
         footsteps.played = Some((step, time.elapsed()));
-        footsteps.next += 1;
     }
 }
 
@@ -364,6 +380,7 @@ pub struct SoundPlugin;
 
 impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         app.add_message::<HeroStep>()
             .add_systems(OnEnter(AppState::InGame), load)
             .add_systems(
@@ -385,5 +402,18 @@ mod tests {
         assert!(passed(0.9, 0.1, 0.000_001));
         assert!(passed(0.9, 0.1, 0.95));
         assert!(!passed(0.9, 0.1, 0.5));
+    }
+
+    #[test]
+    fn hero_footsteps_pick_a_random_8_slot_variant_instead_of_cycling() {
+        let mut dice = Rng::of(0, 0, 12);
+        let mut reference = Rng::of(0, 0, 12);
+        let picks: Vec<usize> = (0..64).map(|_| pick_step(3, &mut dice)).collect();
+        let expected: Vec<usize> = (0..64)
+            .map(|_| usize::try_from(reference.below(8)).unwrap() % 3)
+            .collect();
+        assert_eq!(picks, expected);
+        let sequential: Vec<usize> = (0..64).map(|i| i % 3).collect();
+        assert_ne!(picks, sequential);
     }
 }

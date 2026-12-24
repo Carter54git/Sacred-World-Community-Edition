@@ -546,6 +546,15 @@ pub const WHOLE_DAMAGE: u32 = 0x7C2;
 /// The stats' flag `+0x148` bit `0x1` (set 46): the bearer's teleport at a creature sends that
 /// creature along the line from him instead (`0x52278F`; docs/re/sets.md, "Set 46's teleport").
 pub const SENDS_AWAY: u32 = 0x1;
+
+/// Whether the teleport of a bearer of [`SENDS_AWAY`] sends a creature of a big type or not
+/// (`big`), of the rank `rank`, away (`0x52278F`): neither big, nor a boss, nor a champion.
+pub fn sends_away(big: bool, rank: crate::fight::Rank) -> bool {
+    !big && !matches!(
+        rank,
+        crate::fight::Rank::Boss | crate::fight::Rank::Champion
+    )
+}
 /// The bits of [`WHOLE_DAMAGE`] in the order in which the handler of a blow's number seeks the
 /// one that colours its second number (`0x5321AD`–`0x532571`; docs/re/sets.md, "The damage's two
 /// numbers").
@@ -1546,6 +1555,8 @@ pub enum Told {
     Flight(f32),
     /// The per cent of a slain foe's drops of no type that are a potion ([`Reader::Potions`]).
     Potions(f32),
+    /// The wearer's steps leaving small fires ([`Reader::FierySteps`]).
+    FierySteps,
 }
 
 /// The lines of the set `set` of `worn` on the difficulty `difficulty`, in the order of the pieces
@@ -1590,39 +1601,35 @@ pub fn told(set: u8, worn: &Worn, difficulty: Difficulty, night: bool) -> Vec<To
             };
             Some((entry.pieces, line))
         });
-    let readers = worn
-        .reads()
-        .filter(|read| read.set == set)
-        .filter_map(|read| {
-            let line = match read.reads {
-                Reader::Luck(c) => Told::Luck(c * d),
-                Reader::Exorcism(c) => Told::Exorcism(c * d),
-                Reader::Experience(c) => Told::Experience(c * d),
-                Reader::Survival(c) => Told::Survival(c * d),
-                Reader::IntoGold => Told::IntoGold,
-                Reader::Against(class, kinds, c) => Told::Against(class, kinds, c * d),
-                Reader::Potions => Told::Potions(crate::drops::set_potion_chance()),
-                Reader::Sight(c, _) => Told::Sight(c * d),
-                Reader::RangedDefence(c) => Told::RangedDefence(c * d),
-                Reader::Critical(c) => Told::Critical(c * d),
-                Reader::Wounds(c) => Told::Wounds(c * d),
-                Reader::GoldForHealth(c) => {
-                    Told::GoldForHealth((c * d).min(crate::fight::gold_for_health_cap(difficulty)))
-                }
-                Reader::GoldPile(c) => Told::GoldPile(c * d),
-                Reader::Painkiller(c) => Told::Painkiller(c * d),
-                Reader::Exorcist(c) => Told::Exorcist(c * d),
-                Reader::Unseen => Told::Unseen,
-                Reader::Terror(c) => Told::Terror(
-                    crate::fight::to_f32(crate::fight::whole_part(c * d))
-                        / crate::fight::to_f32(crate::fight::CRITICAL_FACES),
-                ),
-                Reader::OpenWounds(c) => Told::OpenWounds(crate::fight::wound_chance(c, d)),
-                // No text of the game tells the small fires (#1808).
-                Reader::FierySteps => return None,
-            };
-            Some((read.pieces, line))
-        });
+    let readers = worn.reads().filter(|read| read.set == set).map(|read| {
+        let line = match read.reads {
+            Reader::Luck(c) => Told::Luck(c * d),
+            Reader::Exorcism(c) => Told::Exorcism(c * d),
+            Reader::Experience(c) => Told::Experience(c * d),
+            Reader::Survival(c) => Told::Survival(c * d),
+            Reader::IntoGold => Told::IntoGold,
+            Reader::Against(class, kinds, c) => Told::Against(class, kinds, c * d),
+            Reader::Potions => Told::Potions(crate::drops::set_potion_chance()),
+            Reader::Sight(c, _) => Told::Sight(c * d),
+            Reader::RangedDefence(c) => Told::RangedDefence(c * d),
+            Reader::Critical(c) => Told::Critical(c * d),
+            Reader::Wounds(c) => Told::Wounds(c * d),
+            Reader::GoldForHealth(c) => {
+                Told::GoldForHealth((c * d).min(crate::fight::gold_for_health_cap(difficulty)))
+            }
+            Reader::GoldPile(c) => Told::GoldPile(c * d),
+            Reader::Painkiller(c) => Told::Painkiller(c * d),
+            Reader::Exorcist(c) => Told::Exorcist(c * d),
+            Reader::Unseen => Told::Unseen,
+            Reader::Terror(c) => Told::Terror(
+                crate::fight::to_f32(crate::fight::whole_part(c * d))
+                    / crate::fight::to_f32(crate::fight::CRITICAL_FACES),
+            ),
+            Reader::OpenWounds(c) => Told::OpenWounds(crate::fight::wound_chance(c, d)),
+            Reader::FierySteps => Told::FierySteps,
+        };
+        (read.pieces, line)
+    });
     let mut lines: Vec<(u8, Told)> = bonuses.chain(readers).collect();
     lines.sort_by_key(|&(pieces, _)| pieces);
     lines.into_iter().map(|(_, line)| line).collect()

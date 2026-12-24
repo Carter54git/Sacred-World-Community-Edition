@@ -29,18 +29,23 @@ pub(super) fn pursue(
     mut commands: Commands,
     mut lines: MessageWriter<crate::voices::Speak>,
     mut minds: ResMut<Minds>,
-    (heights, dungeons, crowd, groups): (
+    (heights, dungeons, crowd, groups, lists): (
         Res<Heights>,
         Option<Res<crate::daynight::Dungeons>>,
         Res<Crowd>,
         Option<Res<crate::groups::Sights>>,
+        Option<Res<crate::groups::Lists>>,
     ),
     nearest: Res<Nearest>,
     hero: Query<
         (
             Entity,
             &Transform,
-            (Has<crate::attack::Striking>, Has<crate::making::Playing>),
+            (
+                Has<crate::attack::Striking>,
+                Has<crate::making::Playing>,
+                Option<&crate::talk::Talking>,
+            ),
             (
                 Option<&crate::attack::Attack>,
                 Option<&crate::making::Making>,
@@ -86,15 +91,16 @@ pub(super) fn pursue(
             Without<crate::sectors::OffTimer>,
         ),
     >,
-    (real, experience, rules, difficulty, arts, mut pushes): (
+    (real, experience, rules, difficulty, arts, npcs, mut pushes): (
         Res<Time<bevy::time::Real>>,
         Option<Res<crate::fight::Experience>>,
         Option<Res<crate::fight::Rules>>,
         Option<Res<crate::game::Difficulty>>,
         Option<Res<crate::arts::HeroArts>>,
+        Option<Res<crate::npcs::Npcs>>,
         MessageWriter<Push>,
     ),
-    (clips, scripted, makers, arms): (
+    (clips, scripted, makers, arms, bearers): (
         Query<&crate::npcs::Npc>,
         Query<&crate::npcs::ScriptClip>,
         Query<
@@ -107,17 +113,19 @@ pub(super) fn pursue(
             )>,
         >,
         Query<&crate::npcs::Arms>,
+        Query<&crate::effects::Effects>,
     ),
-    (mut hits, mut passes, mut decisions): (
+    (mut hits, mut passes, mut decisions, mut blows): (
         MessageWriter<crate::fight::Hit>,
         MessageWriter<SwoopPassed>,
         MessageWriter<crate::fight::DecidesAtRange>,
+        MessageWriter<crate::sfx::Blow>,
     ),
 ) {
     let Some((
         the_hero,
         hero,
-        (hero_strikes, hero_makes),
+        (hero_strikes, hero_makes, hero_talking),
         (attack, making),
         size,
         unseen,
@@ -141,10 +149,11 @@ pub(super) fn pursue(
     let hero_layer = body.level();
     let hero_health = hero_health.map(|health| (health.current, health.most));
     let attacking = hero_strikes || attack.and_then(crate::attack::Attack::target).is_some();
+    let activity = hero_activity(hero_strikes, attack, making, hero_makes, hero_talking);
     let unseen = unseen_hero(
         kind.as_deref().map(|hero| hero.creature),
         (unseen, holding),
-        attacking,
+        activity,
     );
     let hero = hero.translation;
     // The creature the hero attacks.
@@ -186,34 +195,23 @@ pub(super) fn pursue(
             },
         )
         .collect();
-    // The hero's hostiles alive, which a magician aids (#1854): each with its place, whether it
-    // is wounded and whether it fights.
-    let friends: Vec<(Entity, Vec3, bool, bool)> = creatures
+    // The hero's list of hostiles alive, in its order, of which a magician aids its friends
+    // (#1854, `0xAD3CE0`).
+    let friends: Vec<Friend> = nearest
+        .hostiles
         .iter()
-        .filter(|(_, _, _, mind, _, _, health, ..)| {
-            mind.hostile() && health.is_some_and(|health| health.current > 0)
-        })
-        .map(|(entity, transform, _, mind, _, _, health, ..)| {
-            let wounded = health.is_some_and(|health| {
-                opensacred_rules::casts::wounded(health.current, health.most)
-            });
-            (entity, transform.translation, wounded, mind.fighting())
-        })
-        .collect();
-    // The creatures not hostile to the hero alive, with their places and their health: the
-    // friends of a caster not hostile to him, the hero among them (Sharifa's heal, #1883).
-    let allies: Vec<(Entity, Vec3, u32, u32)> = creatures
-        .iter()
-        .filter_map(|(entity, transform, _, mind, _, _, health, ..)| {
+        .filter_map(|&friend| {
+            let (_, transform, _, mind, _, _, health, ..) = creatures.get(friend).ok()?;
             let health = health.filter(|health| health.current > 0)?;
-            (!mind.hostile()).then_some((
-                entity,
-                transform.translation,
-                health.current,
-                health.most,
-            ))
+            Some(Friend {
+                entity: friend,
+                at: transform.translation,
+                side: mind.side,
+                creature: mind.creature,
+                health: (health.current, health.most),
+                fights: mind.fighting(),
+            })
         })
-        .chain(hero_health.map(|(current, most)| (the_hero, hero, current, most)))
         .collect();
     let hero_size = size.map_or(opensacred_rules::minds::SIZE, |size| size.0);
     // The living creatures that each caster's summons made (#1869).
@@ -225,6 +223,13 @@ pub(super) fn pursue(
             *summoned.entry(by.0).or_default() += 1;
         }
     }
+    // The creatures that are a ranged target, at which a creature of the mark 4 takes its special
+    // the more (#5545).
+    let ranged: std::collections::HashSet<Entity> = creatures
+        .iter()
+        .filter(|(_, _, _, mind, ..)| ranged_creature(mind))
+        .map(|(entity, ..)| entity)
+        .collect();
     // The hero's followers, which a magician's cast takes for the hero (#1869).
     let hero_followers: std::collections::HashSet<Entity> = creatures
         .iter()
@@ -233,7 +238,7 @@ pub(super) fn pursue(
         })
         .map(|(entity, ..)| entity)
         .collect();
-    let now = real.elapsed_secs_f64();
+    let real_now = real.elapsed_secs_f64();
     let hero_level = experience
         .as_deref()
         .map_or(1, |experience| experience.level);
@@ -252,17 +257,20 @@ pub(super) fn pursue(
         })
         .collect();
     // The creatures of a group that strike or make an art, each its group, its size, its place
-    // and whether it strikes (#2565, #4666).
-    let strikers: Vec<(Entity, u32, u32, Spot, bool)> = creatures
+    // and whether it strikes (#2565, #4666), keyed by entity so `second_striker` walks
+    // `groups::Lists` in joining order (`0x4EB8E0`).
+    let strikers: std::collections::HashMap<Entity, (u32, u32, Spot, bool)> = creatures
         .iter()
         .filter(|(other, _, _, _, _, strikes, ..)| *strikes || makers.contains(*other))
         .filter_map(|(other, transform, _, mind, _, strikes, ..)| {
             Some((
                 other,
-                mind.group?,
-                mind.size(),
-                spot(transform.translation),
-                strikes,
+                (
+                    mind.group?,
+                    mind.size(),
+                    spot(transform.translation),
+                    strikes,
+                ),
             ))
         })
         .collect();
@@ -276,6 +284,13 @@ pub(super) fn pursue(
                 matches!(mind.creature, 202 | 344) && mind.fighting() && mind.foe().is_none()
             })
         })
+        .collect();
+    // Living creatures' positions and groups for `0x4DB8A0`'s strike-chain straight-way check
+    // against a target's group (`+0x249`, `0x4DBA7C`).
+    let alive_at: std::collections::HashMap<Entity, (Vec3, Option<u32>)> = creatures
+        .iter()
+        .filter(|(_, _, _, _, _, _, health, ..)| health.is_none_or(|h| h.current > 0))
+        .map(|(entity, transform, _, mind, ..)| (entity, (transform.translation, mind.group)))
         .collect();
     // The hero's hostiles of the marks 8 and `0x200` themselves that fight hand to hand (the AI's
     // state 4: fighting with no ranged weapon), which a caster's deadline and its holds' roll
@@ -317,8 +332,35 @@ pub(super) fn pursue(
         // dormant after its shot, which a wake while the shot still plays loses.
         let woken = mind.woken_after_shot();
         if ended {
-            let roll = minds.rng.below(4);
-            if mind.ends_strike(roll) {
+            let floor = heights.floor_number(way.level);
+            let straight_to = |to: Vec3| {
+                paths::straight(transform.translation.xz(), to.xz(), |cell| {
+                    line_passes(&heights, floor, cell, |cell, at| {
+                        heights.walkable_on(cell, at)
+                    })
+                })
+            };
+            let target_pos = mind
+                .foe()
+                .and_then(|foe| foes.get(&foe).map(|&(at, ..)| at))
+                .unwrap_or(hero);
+            // `0x4DB8A0` tests a straight way (`0x4FCC80`, own id, flag 0) to the target
+            // (`0x4DB946`), or else to any living member of the target's group (`+0x249`,
+            // `0x4DBA7C`).
+            let straight_way = straight_to(target_pos)
+                || mind
+                    .foe()
+                    .and_then(|foe| alive_at.get(&foe).and_then(|&(_, group)| group))
+                    .zip(lists.as_deref())
+                    .is_some_and(|(group, lists)| {
+                        lists.members(group).iter().any(|&member| {
+                            member != entity
+                                && alive_at
+                                    .get(&member)
+                                    .is_some_and(|&(at, _)| straight_to(at))
+                        })
+                    });
+            if mind.ends_strike(straight_way, &mut minds.rng) {
                 mind.chains = true;
             }
             commands.entity(entity).remove::<crate::npcs::StrikeEnded>();
@@ -332,10 +374,8 @@ pub(super) fn pursue(
         if let Some(mut wait) = shot_ended {
             // By its hands, not by its fight at range, which the ice druid's bolts' effects give it
             // (#3571); its group's alarm that carries no target wakes it as the look does
-            // (`ai::alarm`, #4370), and a fidget loses each wake.
-            let fidgets = scripted
-                .get(entity)
-                .is_ok_and(crate::npcs::ScriptClip::fidgets);
+            // (`ai::raise_alarms`, #4370), and a fidget loses each wake.
+            let fidgets = scripted.contains(entity);
             let wakes = minds::ShotWakes {
                 woken,
                 held: mind.foe().is_none() && (knock_held || downed),
@@ -390,6 +430,9 @@ pub(super) fn pursue(
                     debug!("ai: {entity} leaves its fight with {foe}, dead or gone");
                     mind.loses_foe();
                     mind.foe = None;
+                    if striking {
+                        commands.entity(entity).remove::<Strikes>();
+                    }
                     continue;
                 }
             },
@@ -440,6 +483,7 @@ pub(super) fn pursue(
             hero: spot(target),
             walk: walk.map(|walk| Walking {
                 target: spot(walk.target()),
+                next: spot(walk.next_point()),
                 comes_on: walk.comes_on(),
                 runs: walk.runs(),
             }),
@@ -449,8 +493,13 @@ pub(super) fn pursue(
             listed,
             targeted,
             hero_size: target_size,
-            // On the ground outside a dungeon, where a crow fleeing takes off (#2291).
+            // On the ground outside a dungeon, where a non-ghost creature with slot 179 takes wing
+            // on a wounded flight or a dodge (`0x4E1336`, `0x4E0E83`).
             outdoors: way.level.is_none() && !dungeon,
+            fly_slot: clips.get(entity).is_ok_and(crate::npcs::Npc::has_fly_slot),
+            ghost: npcs.as_deref().is_some_and(|npcs| {
+                npcs.table_flags(mind.creature) & opensacred_rules::undead::GHOST_FLAG != 0
+            }),
             ground: way.level.is_none(),
             // Its level on bronze's scale against the hero's (`0x4E1061`).
             strikes_down: strikes_fleeing
@@ -481,9 +530,11 @@ pub(super) fn pursue(
         // Each on its floor of the building at each cell (#3852).
         let floor = heights.floor_number(way.level);
         let clear = || {
+            // Own-id `0x4FCC80` for NPCs (`id > 16`) skips creatures while still stopping at
+            // unpatched category-4 objects (`0x4F7E10`, `0x4F823D`–`0x4F824D`).
             paths::straight(here.xz(), hero.xz(), |cell| {
                 line_passes(&heights, floor, cell, |cell, at| {
-                    heights.walkable_on(cell, at)
+                    heights.walkable_on(cell, at) && !crowd.stops_object(cell, at)
                 })
             })
         };
@@ -505,30 +556,20 @@ pub(super) fn pursue(
                 })
             })
         };
-        // The type 56's straight way at its target, which its dash's decision asks (`0x4FCC80`,
-        // the flag 0, #4133).
+        // The type 56's straight way at its target, which its dash's decision asks (`0x4D5B20`,
+        // `0x4FCC80` with own id and flag 0: terrain/triggers only, skipping creatures, #4133).
         sight.way = mind.creature == minds::DASHER
             && {
                 let d = (hero - here).xz().length().round();
                 d > minds::DASH_FROM && d < minds::DASH_TO
             }
-            && walked();
+            && clear();
         let stares = opensacred_rules::casts::stare(mind.creature).is_some();
         let demon = opensacred_rules::casts::big_demon(mind.creature);
-        // A magician's friends within its reach of them, the first wounded and the first that
-        // fights (#1854).
-        let near: Vec<&(Entity, Vec3, bool, bool)> = friends
-            .iter()
-            .filter(|(friend, at, ..)| {
-                *friend != entity
-                    && (*at - here).xz().length() <= opensacred_rules::casts::FRIENDS_WITHIN
-            })
-            .collect();
-        let wounded_friend = near
-            .iter()
-            .find(|(.., wounded, _)| *wounded)
-            .map(|f| (f.0, f.1));
-        let fighting_friend = near.iter().find(|(.., fights)| *fights).map(|f| (f.0, f.1));
+        // A magician's friends (#1854), the one its aid would heal and the one it would shield.
+        let near = friends_of(&friends, (entity, &mind), here);
+        let wounded_friend = aided(opensacred_rules::casts::HEAL, &near);
+        let fighting_friend = aided(opensacred_rules::casts::FIRE_SKIN, &near);
         // A caster's decision first (#1852), while it casts none; the casts the game follows.
         // A boss's or a champion's keep-back too, whatever its mark (#2563), and the goblins' run
         // round their group's striker (#4666).
@@ -543,6 +584,10 @@ pub(super) fn pursue(
             mind.decides_first(&sight, &mut minds.rng)
         };
         let cast = (!casting && special && first.is_none()).then(|| {
+            let now = minds.specials_clock(real_now);
+            let (striker, group_non_striker) = mind.group.map_or((None, false), |group| {
+                goblin_group(entity, group, lists.as_deref(), &strikers)
+            });
             let sight_of_cast = opensacred_rules::minds::CastSight {
                 now,
                 at_hero: foe.is_none(),
@@ -553,12 +598,14 @@ pub(super) fn pursue(
                 // The hero of set 52's six pieces, whose holds may be turned (#3437).
                 uncaged: foe.is_none()
                     && holding.is_some_and(|holding| holding.0.sets.turns_holds()),
-                // The hero with a bow or a crossbow in a hand (`0x54A2A0`), or the Mage (the
-                // type 3), by which a creature of the mark 4 takes its special the more
-                // (#3263); a creature fought, none.
-                ranged_target: foe.is_none()
-                    && (holding.is_some_and(|holding| holding.0.ranged)
-                        || kind.as_deref().is_some_and(|hero| hero.creature == MAGE)),
+                // Its target with a bow or a crossbow in a hand (`0x54A2A0`), or the Mage (the
+                // type 3), by which a creature of the mark 4 takes its special the more (#3263):
+                // the hero by what he holds and his class, a creature fought by its own (#5545).
+                ranged_target: foe.map_or(
+                    holding.is_some_and(|holding| holding.0.ranged)
+                        || kind.as_deref().is_some_and(|hero| hero.creature == MAGE),
+                    |foe| ranged.contains(&foe),
+                ),
                 elite: rank.is_some_and(|rank| rank.0 != crate::fight::Rank::Common),
                 hostiles: hand_to_hand,
                 crowded: nearest.hostiles.len() > 1,
@@ -585,35 +632,22 @@ pub(super) fn pursue(
                 hornet_lives: hornets.iter().any(|&(other, ..)| other != entity),
                 listed: u32::try_from(nearest.hostiles.len()).unwrap_or(u32::MAX),
                 difficulty,
-                fetzer: fetzers
-                    .iter()
-                    .find(|&&other| other != entity)
-                    .map(|&other| attacked == Some(other)),
+                fetzer: fetzers.iter().any(|&other| other != entity),
                 // Whether its right hand holds an item, a minimummy's dagger (#2575).
                 armed: arms.get(entity).is_ok_and(|arms| arms.right().is_some()),
                 // A dryad of `0x20E` near its target, the point it may leap to (#2566).
                 leap: dryads_leap(
                     (entity, &mind),
-                    (here, target, target_size),
+                    (aimed, here, target, target_size),
                     (way.level, &heights, &crowd, dungeon),
                     &mut minds.rng,
                 ),
                 group_strike: mind.group.and_then(|group| {
-                    strikers
-                        .iter()
-                        .filter(|&&(other, of, ..)| other != entity && of == group)
-                        .nth(1)
-                        .map(|&(_, _, size, ..)| size)
+                    second_striker(entity, group, lists.as_deref(), &strikers, false)
+                        .map(|(_, size)| size)
                 }),
-                striker: mind.group.and_then(|group| {
-                    strikers
-                        .iter()
-                        .filter(|&&(other, of, .., strikes)| {
-                            other != entity && of == group && strikes
-                        })
-                        .nth(1)
-                        .map(|&(_, _, size, at, _)| (at, size))
-                }),
+                striker,
+                group_non_striker,
                 // A brain-footer's strength by its level on bronze's scale against the
                 // hero's (#2567).
                 stare: opensacred_rules::casts::stare(mind.creature)
@@ -648,13 +682,24 @@ pub(super) fn pursue(
             };
             mind.cast(&sight, &sight_of_cast, line, &mut minds.rng)
         });
-        // A minimummy's blink to a point it may not stand on answers as no special does, so that
-        // its melee decides on (`0x4D5F37`; docs/re/ai.md, "The other marks").
+        // A minimummy's blink to a point it may not stand on, and a larva's hiding with nowhere
+        // to hide, answer as no special does, so that its melee decides on (`0x4D5F37`;
+        // docs/re/ai.md, "The other marks", "The hornets and the larvae").
+        let mut hidden = None;
         let cast = cast.map(|order| {
             order.filter(|order| match *order {
                 Pursues::BlinksTo(to) => {
                     let at = point(to, here.y);
                     heights.standing(at.x, at.z, way.level).is_some()
+                }
+                Pursues::Hides { from } => {
+                    hidden = hiding_place(
+                        (entity, here, way.level),
+                        (aimed, hero),
+                        from,
+                        (&heights, &crowd),
+                    );
+                    hidden.is_some()
                 }
                 _ => true,
             })
@@ -713,6 +758,11 @@ pub(super) fn pursue(
         let Some(pursues) = pursued else {
             continue;
         };
+        // A magician's aid is cast as its other spells are, on the friend that the aid finds (#5541).
+        let (pursues, aids) = match pursues {
+            Pursues::Aids { spell } => (Pursues::Casts { spell, variant: 0 }, true),
+            pursues => (pursues, false),
+        };
         if !mind.fighting() {
             mind.foe = None;
         }
@@ -732,12 +782,24 @@ pub(super) fn pursue(
             Pursues::GivesUp => {
                 let d = (hero - here).xz().length();
                 debug!("ai: {entity} {:?} at {d:.0}", Why::GivesUp);
+                if striking {
+                    commands.entity(entity).remove::<Strikes>();
+                }
+            }
+            Pursues::Idles => {
+                // Stopped (`0x54E6D0(1, 0)`), its idle action at its next thought.
+                debug!("ai: {entity} stops, its target fighting another, and idles");
+                commands.entity(entity).remove::<Walk>();
             }
             Pursues::StruckDown => {
                 // It stops what it does (`0x54E6D0(1, 0)`) and takes the hero's sure strike, the
                 // event 5 that it sends itself from the hero (`0x4E1157`).
                 debug!("ai: {entity} would flee, struck down by the hero's set 58");
                 commands.entity(entity).remove::<(Walk, Strikes)>();
+                blows.write(crate::sfx::Blow::Swing {
+                    striker: the_hero,
+                    air: None,
+                });
                 hits.write(crate::fight::Hit {
                     attacker: the_hero,
                     target: entity,
@@ -749,17 +811,19 @@ pub(super) fn pursue(
                     word: crate::fight::Word::StruckDown,
                     ward: false,
                     object: false,
+                    weapon: None,
                 });
             }
             Pursues::Flees(to) => {
                 debug!("ai: {entity} {:?} the hero", Why::Flees);
-                // A crow that took off flies its flight (`0x4E1336`, #2291).
+                // A crow that took off flies its flight (`0x4E1336`, #2291); a wounded flight
+                // triggered in mid-strike cuts the strike into a walk (`0x4E1180`, #5909).
                 let walk = if mind.flying {
                     Walk::fly(point(to, here.y), way.level, mind.fly)
                 } else {
                     Walk::run(point(to, here.y), way.level, mind.run)
                 };
-                commands.entity(entity).insert(walk);
+                commands.entity(entity).remove::<Strikes>().insert(walk);
             }
             Pursues::Dodges { to, runs } => {
                 debug!("ai: {entity} dodges its target, to {:.0},{:.0}", to.x, to.y);
@@ -778,7 +842,16 @@ pub(super) fn pursue(
                 // In melee without a straight line: a way to the hero, or it gives up
                 // (`0x4E48F1`, `0x4E4940`).
                 if !mind.ranged && !walked() {
-                    let reaches = |to: Spot| way_to(here, way.level, to, &heights);
+                    let radius = opensacred_rules::ways::radius(mind.creature);
+                    let hero_follower = follower.is_some_and(|f| f.master == the_hero);
+                    let gate = WayGate {
+                        exempt_start: hero_follower,
+                        hero_follower,
+                        flags: mind.flags,
+                    };
+                    let reaches = |to: Spot| {
+                        way_onto_gated(here, way.level, (to, None), radius, gate, &heights)
+                    };
                     match mind.blocked(spot(hero), sight.walk.is_none(), reaches) {
                         Blocked::ComesOn => {}
                         Blocked::GivesUp => {
@@ -798,7 +871,7 @@ pub(super) fn pursue(
                 }
                 commands
                     .entity(entity)
-                    .insert(come_on(&mind, hero, way, runs, within));
+                    .insert(come_on(&mind, aimed, hero, way, runs, within));
             }
             Pursues::TakesPlace { to, runs, within } => {
                 debug!(
@@ -831,6 +904,10 @@ pub(super) fn pursue(
                 // A plain strike with no clip, and the 842's sparks at its target, their light
                 // there (`0x4E2FE6`–`0x4E308D`, [`PASS_SPARKS`]).
                 commands.queue(move |world: &mut World| {
+                    world.write_message(crate::sfx::Blow::Swing {
+                        striker: entity,
+                        air: None,
+                    });
                     world.write_message(crate::fight::Hit {
                         attacker: entity,
                         target: aimed,
@@ -842,6 +919,7 @@ pub(super) fn pursue(
                         word: crate::fight::Word::None,
                         ward: false,
                         object: false,
+                        weapon: None,
                     });
                     world.write_message(crate::hit_sparks::Spark::at_struck(PASS_SPARKS, aimed));
                 });
@@ -873,6 +951,10 @@ pub(super) fn pursue(
                         world
                             .write_message(crate::hit_sparks::Spark::at_struck(PASS_SPARKS, aimed));
                     });
+                    blows.write(crate::sfx::Blow::Swing {
+                        striker: entity,
+                        air: None,
+                    });
                     hits.write(crate::fight::Hit {
                         attacker: entity,
                         target: aimed,
@@ -884,6 +966,7 @@ pub(super) fn pursue(
                         word: crate::fight::Word::None,
                         ward: false,
                         object: false,
+                        weapon: None,
                     });
                 }
                 commands
@@ -905,13 +988,22 @@ pub(super) fn pursue(
                     debug!("ai: {entity} stands on the hero's point and steps nowhere");
                     commands.entity(entity).remove::<Walk>();
                 } else {
-                    // Backwards, facing the hero (#3948).
-                    let walk = if mind.steps_back_runs(&mut minds.rng) {
+                    // Backwards, facing the hero (#3948). A mirrored step-back (`walk.is_some()`,
+                    // `0x4E4677`–`0x4E46BB`) preserves the prior walk's mode 15 tracked target
+                    // and stop distance (`0x598915`); a fresh `step_off` (`walk.is_none()`)
+                    // keeps no distance stop.
+                    let mut next = if mind.steps_back_runs(&mut minds.rng) {
                         Walk::run(to, way.level, mind.run)
                     } else {
                         Walk::to(to, way.level, mind.speed)
-                    };
-                    commands.entity(entity).insert(walk.backwards());
+                    }
+                    .backwards();
+                    if let Some((tracked, within)) =
+                        walk.and_then(|prior| prior.tracks().map(|e| (e, prior.within_distance())))
+                    {
+                        next = next.within(within).tracking(tracked);
+                    }
+                    commands.entity(entity).insert(next);
                 }
             }
             // Steered by the step's counters, at its gait, its walk stopping near the point
@@ -1046,11 +1138,6 @@ pub(super) fn pursue(
                 let d = (hero - here).xz().length();
                 debug!("ai: {entity} shoots at {aimed} from {d:.0}, its chain {chain:.1}");
                 transform.rotation = crate::hero::facing(hero - here);
-                // A shot speaks (`0x4DF06C`, #711).
-                lines.write(crate::voices::Speak {
-                    speaker: entity,
-                    group: crate::voices::ATTACK,
-                });
                 // Its bolts under the Seraphim's effect 16, else 17, in place of its arrow
                 // (`0x4DCB80`, #2899): the clip the effect 16's where it holds it, the bolts the
                 // effect 17's where it holds it, else the effect 16's while its staff is in its
@@ -1092,10 +1179,8 @@ pub(super) fn pursue(
                 transform.rotation = crate::hero::facing(hero - here);
                 mind.orders(spell, true);
             }
-            // The terror sprinter mage's aura while its key holds it, refused (`0x51D840`).
-            // On itself, a spell refused while its key holds the caster (`0x51D840`); the stone
-            // and the cage at a hero above their bound of levels (`0x51D90D`, #3239); one on an
-            // enemy, on the ground or on the dead at a target on another level than its own
+            // The stone and the cage at a hero above their bound of levels (`0x51D90D`, #3239); one
+            // on an enemy, on the ground or on the dead at a target on another level than its own
             // (`0x51D840` at `0x449930`, docs/re/fight.md, "Across a building's levels", #3852).
             Pursues::Casts { spell, .. }
                 if arts.as_deref().is_some_and(|arts| {
@@ -1106,19 +1191,15 @@ pub(super) fn pursue(
                         .is_some_and(|known| {
                             decision_refused(known.launch, way.level, target_level)
                         })
-                }) || ((spell == opensacred_rules::casts::SPRINTERS_AURA
-                    || opensacred_rules::casts::on_itself(spell))
-                    && opensacred_rules::casts::refused_while_keyed(spell)
-                    && effects.is_some_and(|effects| effects.holds_any(&[spell])))
-                    || rules.as_deref().is_some_and(|rules| {
-                        let rank = rank.map_or(crate::fight::Rank::Common, |rank| rank.0);
-                        let level = rules.creature_spell_level(mind.level, rank);
-                        !opensacred_rules::spells::level_admits(
-                            spell,
-                            (hero_level, false),
-                            (mind.level, level),
-                        )
-                    }) =>
+                }) || rules.as_deref().is_some_and(|rules| {
+                    let rank = rank.map_or(crate::fight::Rank::Common, |rank| rank.0);
+                    let level = rules.creature_spell_level(mind.level, rank);
+                    !opensacred_rules::spells::level_admits(
+                        spell,
+                        (hero_level, false),
+                        (mind.level, level),
+                    )
+                }) =>
             {
                 // Refused, it stops facing its target and leaves its fight awake, its next thought
                 // taking its target up again (#4381).
@@ -1132,39 +1213,27 @@ pub(super) fn pursue(
                 // Its cast's start writes its count, whether its launch test refuses it below, and
                 // an art of its marks' (the flowers' leap) as its order first runs.
                 mind.orders(spell, true);
-                // A heal or a shield on its friend (#1854), else at its target; Sharifa's heal on
-                // the friend of the least share of health within 700, herself first (#1883).
-                let friend = if spell == opensacred_rules::casts::HEAL
-                    && mind.creature == opensacred_rules::casts::SHARIFA
-                {
-                    let own = health.map(|health| (entity, here, health.current, health.most));
-                    let candidates: Vec<((Entity, Vec3), u32, u32)> = own
-                        .into_iter()
-                        .chain(allies.iter().copied().filter(|&(ally, at, ..)| {
-                            ally != entity
-                                && (at - here).xz().length()
-                                    < opensacred_rules::casts::FRIENDS_WITHIN
-                        }))
-                        .map(|(who, at, current, most)| ((who, at), current, most))
-                        .collect();
-                    opensacred_rules::casts::least_share(&candidates)
-                } else if spell == opensacred_rules::casts::HEAL {
-                    wounded_friend
-                } else {
-                    fighting_friend
-                };
+                // A heal or a shield on its friend (#1854), else at its target: the aid's on the
+                // friend it found, its type's own on the friend of the least share of health or of
+                // the greatest, itself first, Sharifa's heal too, whom the hero never takes
+                // (#5541).
                 let (aimed, hero) = if opensacred_rules::casts::on_a_friend(spell) {
+                    let own = health.map(|health| (entity, here, health.current, health.most));
+                    let friend = if aids {
+                        aided(spell, &near)
+                    } else {
+                        friend_by_share(spell, own, &near)
+                    };
                     friend.unwrap_or((entity, here))
                 } else if opensacred_rules::casts::on_itself(spell) {
                     (entity, here)
-                } else if opensacred_rules::casts::mark_8(mind.creature)
-                    && hero_followers.contains(&aimed)
-                    && opensacred_rules::casts::at_the_hero((heros_place - here).xz().length())
-                {
-                    // A follower of the hero within 750 of the hero: at the hero (`0x4D6939`).
-                    (the_hero, heros_place)
                 } else {
-                    (aimed, hero)
+                    at_a_foe(
+                        mind.creature,
+                        ((aimed, hero), hero_followers.contains(&aimed)),
+                        (the_hero, heros_place),
+                        here,
+                    )
                 };
                 // A friend on another level the launch test refuses, the caster itself passing
                 // (`0x51D840`; docs/re/fight.md, "A friend on another level", #3857): it casts
@@ -1182,6 +1251,18 @@ pub(super) fn pursue(
                 if (hero - here).xz().length() > f32::EPSILON {
                     transform.rotation = crate::hero::facing(hero - here);
                 }
+                let launch = arts.as_deref().and_then(|arts| {
+                    arts.tables
+                        .spells
+                        .iter()
+                        .find(|known| known.id == spell)
+                        .and_then(|known| u8::try_from(known.launch).ok())
+                });
+                let locked = cast_locked(
+                    (spell, launch),
+                    (entity, effects),
+                    (aimed, bearers.get(aimed).ok()),
+                );
                 if opensacred_rules::casts::on_a_friend(spell)
                     && opensacred_rules::arts::launch_refused(
                         2,
@@ -1191,14 +1272,40 @@ pub(super) fn pursue(
                 {
                     debug!("ai: {entity} would cast {spell} at {aimed} on another level, refused");
                     refused(&mut commands, entity, &mut mind, true);
-                } else {
-                    let d = (hero - here).xz().length();
-                    debug!("ai: {entity} casts {spell} at {aimed} from {d:.0}");
-                    commands.entity(entity).remove::<Walk>().insert(
-                        crate::creature_casts::Casting::new(spell, variant, aimed, hero),
+                } else if locked {
+                    // Refused while its own key holds, as the hero's.
+                    debug!(
+                        "ai: {entity} would cast {spell} at {aimed}, locked by its key, refused"
                     );
+                    refused(&mut commands, entity, &mut mind, true);
+                } else {
+                    // A summon's place is found as it decides, about the caster through its
+                    // target; with none it casts nothing and leaves its fight awake
+                    // (docs/decisions/ai.md, "A summon with no place to stand casts nothing").
+                    let point = if spell == opensacred_rules::casts::SUMMON {
+                        crate::creature_casts::summon_place(
+                            (here, hero),
+                            way.level,
+                            &heights,
+                            &mut minds.rng,
+                        )
+                    } else {
+                        Some(hero)
+                    };
+                    let d = (hero - here).xz().length();
+                    if let Some(point) = point {
+                        debug!("ai: {entity} casts {spell} at {aimed} from {d:.0}");
+                        commands.entity(entity).remove::<Walk>().insert(
+                            crate::creature_casts::Casting::new(spell, variant, aimed, point),
+                        );
+                    } else {
+                        debug!("ai: {entity} finds no place to summon at {d:.0} from it");
+                        refused(&mut commands, entity, &mut mind, true);
+                    }
                 }
             }
+            // Made a cast above.
+            Pursues::Aids { .. } => {}
             // A hold that the hero's set 52 turns (#3437): cast toward the hero still, at the
             // caster itself or at the hero's nearest hostile; with none listed it casts nothing
             // (**hypothesis**: the launch test refuses an order at no creature), and no level's
@@ -1254,6 +1361,10 @@ pub(super) fn pursue(
             Pursues::DashStrikes => {
                 transform.rotation = crate::hero::facing(hero - here);
                 debug!("ai: {entity} dashes into {aimed}");
+                blows.write(crate::sfx::Blow::Swing {
+                    striker: entity,
+                    air: None,
+                });
                 hits.write(crate::fight::Hit {
                     attacker: entity,
                     target: aimed,
@@ -1265,12 +1376,13 @@ pub(super) fn pursue(
                     word: crate::fight::Word::None,
                     ward: false,
                     object: false,
+                    weapon: None,
                 });
                 if aimed == the_hero {
                     commands.queue(move |world: &mut World| {
                         world.write_message(crate::knock_down::Knock {
                             hero: aimed,
-                            from: here,
+                            by: entity,
                             left: minds::DASH_KNOCKBACK,
                         });
                     });
@@ -1313,11 +1425,25 @@ pub(super) fn pursue(
                     });
             }
             Pursues::Strolls(to, runs) => {
+                // Hornet 190's flank runs on the target's floor (`0x4D89F2`), and a prince's
+                // guard walks to its place on its group's first member's floor (`0x4DA8AB`).
+                let level = if mind.creature == opensacred_rules::casts::HORNET {
+                    target_level
+                } else if opensacred_rules::casts::own_mark(mind.creature)
+                    == Some(opensacred_rules::casts::OwnMark::PrincesGuard)
+                {
+                    groups
+                        .as_deref()
+                        .and_then(|groups| groups.first_level(entity))
+                        .unwrap_or(way.level)
+                } else {
+                    way.level
+                };
                 let to = point(to, here.y);
                 let walk = if runs {
-                    Walk::run(to, way.level, mind.run)
+                    Walk::run(to, level, mind.run)
                 } else {
-                    Walk::to(to, way.level, mind.speed)
+                    Walk::to(to, level, mind.speed)
                 };
                 commands.entity(entity).insert(walk.within(STROLL_WITHIN));
             }
@@ -1343,7 +1469,7 @@ pub(super) fn pursue(
                     );
                     transform.translation = to;
                     teleported(&mut commands, entity, &mut mind);
-                    mind.mummy_blinked(now);
+                    mind.mummy_blinked(minds.specials_clock(real_now));
                 }
             }
             Pursues::Leaps(to) => {
@@ -1408,23 +1534,9 @@ pub(super) fn pursue(
                     .remove::<Walk>()
                     .insert(crate::creature_arts::Ordered { art, target: aimed });
             }
-            Pursues::Hides { from } => {
-                // The first of its points on the ground that it may stand on, out of the hero's
-                // straight line, with a path to it (`0x4D98A4`); with none it decides again.
-                let found =
-                    opensacred_rules::minds::hiding_points(spot(here), from).find_map(|to| {
-                        let at = point(to, here.y);
-                        let height = heights.standing(at.x, at.z, None)?;
-                        // The creatures on the line stop it but its target (`0x4D9995`, #3360).
-                        let seen = paths::straight(hero.xz(), at.xz(), |cell| {
-                            heights.walkable_on(cell, None)
-                                && !crowd.stops_but(cell, None, (entity, false), aimed)
-                        });
-                        (!seen && way_to(here, way.level, to, &heights))
-                            .then_some(Vec3::new(at.x, height, at.z))
-                    });
-                // Finding nowhere to hide, it decides again at its next tick.
-                if let Some(to) = found {
+            // Its place found as its order was taken, above.
+            Pursues::Hides { .. } => {
+                if let Some(to) = hidden {
                     debug!("ai: {entity} hides from the hero at {to}");
                     commands
                         .entity(entity)
@@ -1441,8 +1553,10 @@ pub(super) fn pursue(
                     let to = here.xz() + Vec2::new(dx, dz);
                     // The creatures on the line stop it but the hero (`0x4D72C3`, #3360).
                     let reaches = paths::straight(here.xz(), to, |cell| {
-                        heights.walkable_on(cell, level)
-                            && !crowd.stops_but(cell, level, (entity, false), the_hero)
+                        heights.straight_level(cell, level).is_some_and(|at| {
+                            heights.walkable_on(cell, at)
+                                && !crowd.stops_but(cell, at, (entity, false), the_hero)
+                        })
                     });
                     let height = heights.standing(to.x, to.y, level)?;
                     reaches.then_some(Vec3::new(to.x, height, to.y))
@@ -1472,7 +1586,7 @@ pub(super) fn pursue(
                 transform.translation = to;
                 transform.rotation = crate::hero::facing(hero - to);
                 teleported(&mut commands, entity, &mut mind);
-                mind.druid_blinked(now);
+                mind.druid_blinked(minds.specials_clock(real_now));
                 commands
                     .entity(entity)
                     .insert(crate::creature_casts::DruidThorns {
@@ -1487,11 +1601,18 @@ pub(super) fn pursue(
                 debug!("ai: {entity} takes the bow {bow} again, the hero at {d:.0}");
                 commands
                     .entity(entity)
-                    .remove::<Walk>()
+                    .remove::<(Walk, Strikes)>()
                     .insert(Rearms::bow(bow));
             }
         }
     }
+}
+
+/// Whether a creature of `mind` is a ranged target, at which a creature of the mark 4 takes its
+/// special the more (`0x4D5C8F`…`0x4D5CC7`): a ranged weapon in a hand (`0x54A2A0`) or the
+/// Mage's type ([`MAGE`]).
+pub(super) fn ranged_creature(mind: &Mind) -> bool {
+    mind.ranged || mind.creature == MAGE
 }
 
 /// Whether a strike that chained goes on into the pursuit's order `pursued`: a strike ordered at
@@ -1512,15 +1633,205 @@ pub(super) fn chain_goes_on(pursued: Option<&Pursues>) -> bool {
     )
 }
 
+/// One of the hero's list of hostiles alive (`0xAD3CE0`), whom a magician may aid (#1854).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Friend {
+    /// The creature.
+    pub entity: Entity,
+    /// Its place.
+    pub at: Vec3,
+    /// Its side and its type, by which the caster is hostile to it or not.
+    pub side: u8,
+    pub creature: u32,
+    /// Its health and its most.
+    pub health: (u32, u32),
+    /// Whether it fights (the query `0x11`).
+    pub fights: bool,
+}
+
+/// The friends of a magician, `caster` of its mind, at `here` (`0x4D3580`…`0x4D36CD`): those of
+/// `friends`, in their order, but itself, to which it is not hostile (`0x549000`), near enough
+/// ([`opensacred_rules::casts::friend_near`]).
+pub(super) fn friends_of<'a>(
+    friends: &'a [Friend],
+    (caster, mind): (Entity, &Mind),
+    here: Vec3,
+) -> Vec<&'a Friend> {
+    friends
+        .iter()
+        .filter(|friend| {
+            friend.entity != caster
+                && !minds::hostile(mind.side, mind.creature, friend.side, friend.creature)
+                && opensacred_rules::casts::friend_near((friend.at - here).xz().length())
+        })
+        .collect()
+}
+
+/// Where the cast of a creature of the type `creature` at a foe goes: at its own target `aimed`
+/// at `at`, the trap of a lich or an animated conjurer among them (docs/decisions/fight.md, "The
+/// dark elves' and 701's arts at their own target"); but a magician's of the mark 8 that stands
+/// at `here` within 750 of the hero `hero` at `heros_place` goes at the hero where its target is
+/// a follower of his (`follows`, `0x4D6939`).
+pub(super) fn at_a_foe(
+    creature: u32,
+    ((aimed, at), follows): ((Entity, Vec3), bool),
+    (hero, heros_place): (Entity, Vec3),
+    here: Vec3,
+) -> (Entity, Vec3) {
+    if opensacred_rules::casts::mark_8(creature)
+        && follows
+        && opensacred_rules::casts::at_the_hero((heros_place - here).xz().length())
+    {
+        (hero, heros_place)
+    } else {
+        (aimed, at)
+    }
+}
+
+/// The friend of `near` whom a magician's aid ([`opensacred_rules::casts::aid`]) gives `spell`,
+/// with its place (`0x4D36D5`–`0x4D37F7`): the heal the first wounded
+/// ([`opensacred_rules::casts::wounded`]), a shield the last that fights; none without one.
+pub(super) fn aided(spell: u16, near: &[&Friend]) -> Option<(Entity, Vec3)> {
+    let found = if spell == opensacred_rules::casts::HEAL {
+        near.iter()
+            .find(|friend| opensacred_rules::casts::wounded(friend.health.0, friend.health.1))
+    } else {
+        near.iter().rev().find(|friend| friend.fights)
+    };
+    found.map(|friend| (friend.entity, friend.at))
+}
+
+/// Whether the launch test refuses the cast of `spell` of the launch type `launch` by `caster` of
+/// the effects `own` at `aimed` of the effects `target` while an effect keyed by it holds, as it
+/// refuses the hero's (`0x51D840` at `0x51DA76`, `0x582B00`, [`crate::making::lock_holder`]): on
+/// its target where that is another creature and the lock reads it, else on the caster.
+pub(super) fn cast_locked(
+    (spell, launch): (u16, Option<u8>),
+    (caster, own): (Entity, Option<&crate::effects::Effects>),
+    (aimed, target): (Entity, Option<&crate::effects::Effects>),
+) -> bool {
+    // The terror sprinter mage's aura is locked on itself, its key's bearer (**hypothesis**: its
+    // order's target is unread).
+    let other = aimed != caster && spell != opensacred_rules::casts::SPRINTERS_AURA;
+    crate::making::lock_holder((spell, launch), own, other.then_some(target))
+        .is_some_and(|effects| effects.holds_any(opensacred_rules::arts::refused_while(spell)))
+}
+
+/// The friend of `near` or the caster, `own` of its place and its health, whom the heal or a
+/// shield of a magician's type's choice goes to, with its place
+/// ([`opensacred_rules::casts::by_share`]).
+pub(super) fn friend_by_share(
+    spell: u16,
+    own: Option<(Entity, Vec3, u32, u32)>,
+    near: &[&Friend],
+) -> Option<(Entity, Vec3)> {
+    let candidates: Vec<((Entity, Vec3), u32, u32)> = own
+        .map(|(who, at, health, most)| ((who, at), health, most))
+        .into_iter()
+        .chain(
+            near.iter()
+                .map(|friend| ((friend.entity, friend.at), friend.health.0, friend.health.1)),
+        )
+        .collect();
+    opensacred_rules::casts::by_share(spell, &candidates)
+}
+
+/// The second other member of `group` along its list (`groups::Lists`, `0x4EB8E0`) whose action is
+/// the strike (3), and whether the walk of the list up to it met a member not striking
+/// (`0x4DB4B7`–`0x4DB65A`, `0x4DB55C`).
+pub(super) fn goblin_group(
+    entity: Entity,
+    group: u32,
+    lists: Option<&crate::groups::Lists>,
+    strikers: &std::collections::HashMap<Entity, (u32, u32, Spot, bool)>,
+) -> (Option<(Spot, u32)>, bool) {
+    let Some(lists) = lists else {
+        return (second_striker(entity, group, None, strikers, true), false);
+    };
+    let mut count = 0u32;
+    let mut non_striker = false;
+    for &other in lists.members(group) {
+        if other == entity {
+            continue;
+        }
+        if let Some(&(of, size, at, strikes)) = strikers.get(&other)
+            && of == group
+            && strikes
+        {
+            count += 1;
+            if count == 2 {
+                return (Some((at, size)), non_striker);
+            }
+        } else {
+            non_striker = true;
+        }
+    }
+    (None, non_striker)
+}
+
+/// The second other member of `group` (index 1) along its list (`groups::Lists`, `0x4EB8E0`)
+/// that strikes or makes an art, or strikes alone when `strikes_only`: its place and its size.
+/// Falls back to `strikers`' iteration order when no `Lists` resource is present.
+pub(super) fn second_striker(
+    entity: Entity,
+    group: u32,
+    lists: Option<&crate::groups::Lists>,
+    strikers: &std::collections::HashMap<Entity, (u32, u32, Spot, bool)>,
+    strikes_only: bool,
+) -> Option<(Spot, u32)> {
+    let matches =
+        |&(of, _, _, strikes): &(u32, u32, Spot, bool)| of == group && (!strikes_only || strikes);
+    if let Some(lists) = lists {
+        lists
+            .members(group)
+            .iter()
+            .filter(|&&other| other != entity)
+            .filter_map(|other| strikers.get(other))
+            .filter(|info| matches(info))
+            .nth(1)
+            .map(|&(_, size, at, _)| (at, size))
+    } else {
+        strikers
+            .iter()
+            .filter(|&(&other, info)| other != entity && matches(info))
+            .nth(1)
+            .map(|(_, &(_, size, at, _))| (at, size))
+    }
+}
+
+/// Where a creature `entity` at `here` on its level hides from its target `aimed` at `hero`
+/// ([`Pursues::Hides`] from the angle `from`): the first of its points on the ground that it may
+/// stand on, with no straight line from that point to `hero`, with a path to it (`0x4D98A4`); none
+/// where it finds nowhere. Every other creature on the line stops it, sparing `entity` itself and
+/// `aimed` (`0x4D9950`, `0x4D9995`, `0x4F823D`).
+pub(super) fn hiding_place(
+    (entity, here, level): (Entity, Vec3, Level),
+    (aimed, hero): (Entity, Vec3),
+    from: u32,
+    (heights, crowd): (&Heights, &Crowd),
+) -> Option<Vec3> {
+    opensacred_rules::minds::hiding_points(spot(here), from).find_map(|to| {
+        let at = point(to, here.y);
+        let height = heights.standing(at.x, at.z, None)?;
+        // From the hiding point to the target, every other creature stopping it, sparing the
+        // larva itself and the target (`0x4D9950`, `0x4D9995`, `0x4F823D`).
+        let seen = paths::straight(at.xz(), hero.xz(), |cell| {
+            heights.walkable_on(cell, None) && !crowd.stops_but(cell, None, (entity, false), aimed)
+        });
+        (!seen && way_to(here, level, to, heights)).then_some(Vec3::new(at.x, height, at.z))
+    })
+}
+
 /// The point a dryad of `0x20E` near its target at `target` may leap to (`0x4D86BC`, #2566), none
-/// for another creature or where none fits: one it may stand on, to which its straight way runs
-/// clear of all but the creatures (the order's test, `0x4FD0F0`, its flag 1), but whose straight
-/// way back to it some creature blocks (`0x4FCC80`, its flag 0; the target and itself aside),
-/// and from which a way leads to its target (`0x4F7710`); each point tested from where it
-/// stands, in a dungeon's sector or not (docs/decisions/ai.md, "The dryads' leap's search").
-fn dryads_leap(
+/// for another creature or where none fits: the search picks the first standing point whose
+/// straight way back to it some creature blocks (`0x4FCC80`, its flag 0; the target and itself
+/// aside) and from which a way leads to its target (`0x4F7710`), each tested from where it
+/// stands, in a dungeon's sector or not (docs/decisions/ai.md, "The dryads' leap's search");
+/// then the order's flown line tests that point alone (`0x4FD0F0`, its flag 1), refusing the leap
+/// where blocked.
+pub(super) fn dryads_leap(
     (entity, mind): (Entity, &Mind),
-    (here, target, target_size): (Vec3, Vec3, u32),
+    (aimed, here, target, target_size): (Entity, Vec3, Vec3, u32),
     (level, heights, crowd, dungeon): (Level, &Heights, &Crowd, bool),
     rng: &mut Rng,
 ) -> Option<Spot> {
@@ -1531,30 +1842,43 @@ fn dryads_leap(
     {
         return None;
     }
-    let target_cell = paths::cell_of(target.x, target.z);
-    let open = |cell| heights.walkable_on(cell, level);
     // Its leap's line flown over the water and the fences, its way back walked (`0x4D87E8`,
-    // #3358).
-    let flown = |cell| heights.flown_onto(cell, level, dungeon);
+    // #3358); the flown line tests only the point the search picks (`0x4FD0F0` flag 1).
+    let flown = |cell| {
+        heights
+            .straight_level(cell, level)
+            .is_some_and(|at| heights.flown_onto(cell, at, dungeon))
+    };
     opensacred_rules::casts::leap_point(spot(here), rng, |to| {
         let at = Vec2::new(to.x, to.y);
         heights.standing(at.x, at.y, level).is_some()
-            && paths::straight(here.xz(), at, flown)
             && !paths::straight(at, here.xz(), |cell| {
-                open(cell) && (cell == target_cell || !crowd.stops(cell, level, entity, false))
+                heights.straight_level(cell, level).is_some_and(|at_level| {
+                    heights.walkable_on(cell, at_level)
+                        && !crowd.stops_but(cell, at_level, (entity, false), aimed)
+                })
             })
             && way_to(point(to, here.y), level, spot(target), heights)
     })
+    .filter(|&to| paths::straight(here.xz(), Vec2::new(to.x, to.y), flown))
 }
 
-/// A walk or a run at the hero at `hero`, stopping within `within` of it, in the band.
-fn come_on(mind: &Mind, hero: Vec3, way: &InTheWay, runs: bool, within: f32) -> Walk {
+/// A walk or a run at `aimed` at `hero`, stopping within `within` of its live position, in the
+/// band (mode 15, `0x5987E8`).
+fn come_on(
+    mind: &Mind,
+    aimed: Entity,
+    hero: Vec3,
+    way: &InTheWay,
+    runs: bool,
+    within: f32,
+) -> Walk {
     let walk = if runs {
         Walk::run(hero, way.level, mind.run)
     } else {
         Walk::to(hero, way.level, mind.speed)
     };
-    walk.within(within).coming_on()
+    walk.within(within).coming_on().tracking(aimed)
 }
 
 /// How near its point a caster's run about its target ends (`0x4D51ED`, #1852).

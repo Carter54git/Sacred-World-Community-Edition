@@ -93,7 +93,12 @@ fn draw(
             continue;
         };
         visibility.set_if_neq(Visibility::Inherited);
-        if let (Some(part), Some(mut glow)) = (image.rect, glows.get_mut(&material.0)) {
+        if let Some(part) = image.rect
+            && glows
+                .get(&material.0)
+                .is_none_or(|glow| !glow.matches(&image.image, part, ALPHA))
+            && let Some(mut glow) = glows.get_mut(&material.0)
+        {
             glow.of(&image.image, part, ALPHA);
         }
     }

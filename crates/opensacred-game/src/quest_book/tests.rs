@@ -245,3 +245,195 @@ fn the_heros_chapters_take_its_class_and_its_arts_kinds() {
     assert!(magic(1) && magic(1019));
     assert!(!magic(51) && !magic(57) && !magic(1000));
 }
+
+#[test]
+fn unnamed_quest_items_keyed_minus_one_resolve_type_title_and_description() {
+    use opensacred_data::text::message;
+    let ftl = format!(
+        "{} = Water Flask\n{} = A quest flask.\n",
+        message("6048"),
+        message("9123"),
+    );
+    let texts = Texts::of(&ftl);
+    let items = [book_record(6048, 9123, 0)];
+    let quest_items = [(6048, "-1".to_owned())];
+    let reader = Reader {
+        creature: 2,
+        arts: None,
+        quest_items: &quest_items,
+        books: &[],
+    };
+    let [heros, _] = other_books(&reader, (Some(&texts), &items, None));
+    assert_eq!(heros[4].leaves.len(), 1);
+    assert_eq!(heros[4].leaves[0].title, "Water Flask");
+    assert_eq!(heros[4].leaves[0].text, "A quest flask.");
+}
+
+#[test]
+fn page_arrows_emit_questbook_turn_sound_without_click() {
+    use opensacred_data::text::message;
+    let body_text = "Long quest journal line for multi-page wrapping.";
+    let mut ftl = String::new();
+    for id in 1..=40_u32 {
+        ftl.push_str(&format!("{} = Quest {id}\n", message(&id.to_string())));
+    }
+    ftl.push_str(&format!("{} = {body_text}\n", message("900")));
+    let texts = Texts::of(&ftl);
+
+    let mut book = Book {
+        shown: true,
+        chapter: 0,
+        ..Book::default()
+    };
+    for id in 1..=40_u32 {
+        book.entries.push(Entry {
+            quest: id,
+            title: Some(id),
+            lines: vec![900],
+            chapter: 1,
+            ..Entry::default()
+        });
+    }
+
+    let mut measures = Measures::default();
+    measures.0.insert((Style::Body, "900".to_owned()), 80);
+
+    let mut world = World::new();
+    world.insert_resource(book);
+    world.insert_resource(texts);
+    world.insert_resource(measures);
+    world.insert_resource(UiScale(1.0));
+    world.insert_resource(Pointer(None));
+    world.insert_resource(ButtonInput::<MouseButton>::default());
+    world.init_resource::<Messages<sfx::Play>>();
+    world.spawn(Window {
+        resolution: (1024, 768).into(),
+        ..Window::default()
+    });
+
+    // Click next list page (1), previous list page (0), next text page (3), previous text page (2).
+    for arrow in [1_usize, 0, 3, 2] {
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(MouseButton::Left);
+        world.insert_resource(buttons);
+        world.insert_resource(Pointer(Some(ARROWS[arrow] + Vec2::splat(1.0))));
+        world.run_system_cached(click).unwrap();
+        let played: Vec<_> = world
+            .resource_mut::<Messages<sfx::Play>>()
+            .drain()
+            .map(|p| (p.sound, p.at, p.rate))
+            .collect();
+        assert_eq!(
+            played,
+            [(sfx::Of::Id(TURNS), None, (0.5, sfx::Roll::None))],
+            "arrow {arrow}"
+        );
+    }
+}
+
+#[test]
+fn clicking_untrackable_9000_side_quest_does_not_track_dirty_or_select_row() {
+    use opensacred_data::text::message;
+    use opensacred_rules::quests::{Compass, Quests, Target};
+
+    let ftl = format!(
+        "{} = Side 154\n{} = Side 9000\n",
+        message("154"),
+        message("9000")
+    );
+    let texts = Texts::of(&ftl);
+
+    let mut quests = Quests::default();
+    for (quest, cell) in [(154_u32, (10, 10)), (9000_u32, (20, 20))] {
+        quests.set_up(quest, &mut |_| true);
+        quests.trigger(quest, &mut |_| true);
+        quests.write(quest, 0, quest);
+        quests.set_chapter(quest, 1);
+        quests.set_compass(
+            Some(quest),
+            Compass {
+                target: Target::Cell(cell.0, cell.1),
+                radius: 0,
+            },
+        );
+    }
+    assert_eq!(quests.tracked(), None);
+
+    let entries = quests.book().to_vec();
+    let book = Book {
+        shown: true,
+        tab: 0,
+        chapter: 0,
+        entries,
+        stale: false,
+        ..Book::default()
+    };
+    let model = Model::of(&book, Some(&texts), &Measures::default());
+    let row_of = |quest: u32| {
+        model
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(i, &(y, row, _))| match row {
+                Row::Entry(index) if book.entries[index].quest == quest => Some((i, y)),
+                _ => None,
+            })
+            .expect("row present")
+    };
+    let (row_154, y_154) = row_of(154);
+    let (row_9000, y_9000) = row_of(9000);
+
+    let mut world = World::new();
+    world.insert_resource(book);
+    world.insert_non_send(crate::scripts::Live::for_test_quests(quests));
+    world.insert_resource(texts);
+    world.insert_resource(Measures::default());
+    world.insert_resource(UiScale(1.0));
+    world.insert_resource(Pointer(None));
+    world.insert_resource(ButtonInput::<MouseButton>::default());
+    world.init_resource::<Messages<sfx::Play>>();
+    world.spawn(Window {
+        resolution: (1024, 768).into(),
+        ..Window::default()
+    });
+
+    // Right-clicking (or icon-clicking) untrackable quest 9000 leaves stale, selection and tracked unchanged.
+    for (button, x) in [
+        (MouseButton::Right, LIST.x + BESIDE_ICON + 10.0),
+        (MouseButton::Left, LIST.x + 4.0),
+    ] {
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(button);
+        world.insert_resource(buttons);
+        world.insert_resource(Pointer(Some(Vec2::new(x, y_9000 + 4.0))));
+        world.run_system_cached(click).unwrap();
+        let book = world.resource::<Book>();
+        assert!(!book.stale, "9000 must not dirty the book");
+        assert_eq!(
+            book.selected.get(&0),
+            None,
+            "9000 must not select row {row_9000}"
+        );
+        assert_eq!(
+            world.non_send::<crate::scripts::Live>().quests().tracked(),
+            None
+        );
+    }
+
+    // Right-clicking trackable quest 154 tracks it, dirties the book, and selects its row.
+    let mut buttons = ButtonInput::<MouseButton>::default();
+    buttons.press(MouseButton::Right);
+    world.insert_resource(buttons);
+    world.insert_resource(Pointer(Some(Vec2::new(
+        LIST.x + BESIDE_ICON + 10.0,
+        y_154 + 4.0,
+    ))));
+    world.run_system_cached(click).unwrap();
+    let book = world.resource::<Book>();
+    assert!(book.stale);
+    assert_eq!(book.selected.get(&0), Some(&row_154));
+    assert_eq!(
+        world.non_send::<crate::scripts::Live>().quests().tracked(),
+        Some(154)
+    );
+}

@@ -58,7 +58,7 @@ What an experiment showed, told in our own words, is a description of the origin
 
 A mod changes the player's own converted assets where they lie and hands nothing of them on (docs/13 §6): a patch holds its author's values beside the names of the tables, the records' keys and the fields, as the converter's constants do, and an HD pack is built from the player's own textures on the player's machine.
 
-The frames and recordings of the game in play (#1222, #3654): an issue whose problem shows on the screen or in the sound carries a frame or a recording of it, and a pull request that changes what the screen shows carries its frames before and after (CLAUDE.md, "Issues and pull requests").
+The frames and recordings of the game in play (#1222, #3654): an issue whose problem shows on the screen or in the sound carries a frame or a recording of it, and a pull request that changes what the screen shows carries its frames before and after (AGENTS.md, "Issues and pull requests").
 The project's own are cropped to the problem, and a recording is as short as the problem needs, so that they show it; a report from outside the project may show more.
 Each is GitHub's attachment of the issue, the pull request, the discussion or a comment (`gh issue create`, `gh issue comment`, `gh pr create` or `gh pr comment` with `--attach`), stored by GitHub apart from the repository: it is never committed, nor kept in the repository's git in any branch.
 Videos and posts about the project (a gameplay video, a post on a forum) show OpenSacred in play the same way, made from the maintainer's own copy, outside the repository and its releases.
@@ -72,13 +72,13 @@ The risk is low (**estimate**), and it stays apart from the repository: a compla
 * The tools read the user's own Sacred Gold 2.28 installation, the GOG release's (the converter the Steam release's too, #1484), from `OriginalGame/` (ignored by Git), from `--game-dir` or where the registry names it (docs/03 §1); `opensacred-convert verify` checks it against the manifests.
 * The converter writes to `assets-src/` and `assets/`, which are ignored by Git as well.
 * CI has no game files.
-  The tests that need them are `#[ignore]` and run locally (`CLAUDE.md`, "Tests").
+  The tests that need them are `#[ignore]` and run locally (`AGENTS.md`, "Tests").
 * The oracle (PLAN.md §6.1, #363) runs the user's own `Sacred.exe` under emulation on the developer's machine, never in CI, and checks it against the manifest first.
   It links Unicorn (GPL-2.0), so it is a separate development-only crate, a binary without a library, never linked into the converter or the game; Unicorn is its feature `emulator`, `deny.toml` allows GPL-2.0 for Unicorn's two crates alone and denies them anywhere else in the graph (docs/03 §3.4).
 * The driver of the original (`tools/original/`, #448) runs the user's own `Sacred.exe` under Frida (wxWindows Library Licence 3.1) on the developer's machine, never in CI, and checks it against the manifest first.
   It is a Python tool of `tools/`, not a dependency of the converter or the game, and no release carries it.
   It runs the original in place in `OriginalGame/`, where the game writes its own files (`Settings.cfg`, `save/`, `Capture/`, its logs), never one of the manifest; what it observes reaches the repository and the issues as prose, and the issues and pull requests as the frames of a problem too (§3).
-* A dependency comes only under a license that `deny.toml` allows (`CLAUDE.md`, "Prohibitions"): Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0 and Zlib; besides them, a crate's own exception: GPL-2.0 for Unicorn under the oracle alone, and CC0-1.0 for `to_method` under rav1d (#1945).
+* A dependency comes only under a license that `deny.toml` allows (`AGENTS.md`, "Prohibitions"): Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0 and Zlib; besides them, a crate's own exception: GPL-2.0 for Unicorn under the oracle alone, and CC0-1.0 for `to_method` under rav1d (#1945).
   `cargo deny check` checks the licenses on every pull request (docs/03 §3.4, §5).
 * A binary release must ship with the executable the SIL Open Font License 1.1 of the Fira Mono font, which Bevy's `default_font` feature embeds, together with the licenses of the other dependencies (`cargo deny list` prints them; `THIRD-PARTY-NOTICES.md`, "Binary distributions").
 * The release archive carries our own `ffmpeg.exe` (#1499, #1494), which the converter runs as a separate program: FFmpeg under the LGPL 2.1 or later, nothing GPL or non-free enabled, built statically with libopus (BSD-3-Clause) and SVT-AV1 (BSD-3-Clause-Clear with the AOMedia Patent License 1.0) from their unchanged sources, which `tools/ffmpeg/versions.toml` pins by their SHA-256, by `tools/ffmpeg/build.sh` (`.github/workflows/ffmpeg.yml`).
@@ -124,7 +124,7 @@ No license lifts §3: a community project's code translated from decompiler outp
 | 3 | NetScript semantics are harder than expected | medium | high | a disassembler early; coverage by type frequency | a quest cannot be completed |
 | 4 | Bevy breaks its API more often than is worthwhile | high | medium | rules outside the engine (`opensacred-rules`, #364); scheduled migrations; the fallback is Godot + godot-rust | a migration > 10 agent-hours |
 | 5 | Ecosystem crates lag behind Bevy | high | low | upgrade after the needed crates are out; keep critical parts in our own code | a crate does not build with the new Bevy |
-| 6 | Token use exceeds the estimate | retired 2026-11-17 | — | the estimates were dropped (#2846); the usage is recorded as it is made (docs/usage.md) | — |
+| 6 | Token use exceeds the estimate | retired 2026-11-17 | — | the estimates were dropped (#2846), and the counting of the usage ended (#5869) | — |
 | 7 | Claude Code usage limits slow the work down | medium | medium | a task queue, scheduling heavy tasks, reviews in parallel | idle time due to limits |
 | 8 | Claude Code misunderstands the original's behavior | medium | medium | vector tests, screenshot tests, review of key formulas | a test passes, but the in-game behavior is odd |
 | 9 | Technical debt piles up from fast agent iterations | medium | medium | clippy, tests, milestone retrospectives, planned refactoring | task times grow |

@@ -8,7 +8,8 @@
 //! The runes come by their own pass (#1183), a unique and a set's piece by the keys 0 and 1
 //! (#2268), the bosses' drops by their type (#2269), the potions of a hero who wears five pieces
 //! of set 22 (#1727) and the healing potion of the killer's effect 868 (#1802); the scripts' drops
-//! (`SetDrop`) are the game's (#930). Left out: the party's factor of a network game. The gold
+//! (`SetDrop`) are the game's (docs/decisions/netscript.md, "Scripts' drops per creature and
+//! item"). Left out: the party's factor of a network game. The gold
 //! pile of a hit's effect 856 is [`fight::gold_pile`].
 //!
 //! Beside a death's drops, the module holds the items that a script's `CreateObj`
@@ -1143,7 +1144,7 @@ pub struct Catalogue {
     /// The types of the quality 15 by their template's word 38, their family (the map
     /// `0xAD4428`), in `Weapon.pak`'s order.
     uniques: HashMap<i64, Vec<u32>>,
-    /// The records' own values of the uniques and the set pieces, which a drop raises.
+    /// The records' own values of each `Weapon.pak` type, which a raised drop scales.
     owned: HashMap<u32, crate::fight::ItemValues>,
     /// The groups of the classes' variants by the types of a group (`0x43CA20`), whose takers
     /// the use's test asks ([`crate::equipment::class_allows`], #3091).
@@ -1301,12 +1302,10 @@ impl Catalogue {
             if unique && let Some([family, ..]) = templates.looked_up(weapon.id) {
                 uniques.entry(family).or_default().push(weapon.id);
             }
-            if unique || record.set {
-                owned.insert(
-                    weapon.id,
-                    crate::fight::ItemValues::of_record(&weapon.words_84),
-                );
-            }
+            owned.insert(
+                weapon.id,
+                crate::fight::ItemValues::of_record(&weapon.words_84),
+            );
         }
         Self {
             categories,
@@ -1585,13 +1584,25 @@ pub struct LastJewel {
 /// `last` is the creature that made the last jewel, which a jewel made here becomes.
 pub fn drops<D: Dice>(
     death: &Death,
-    (rules, catalogue, templates): (&Rules, &Catalogue, &Templates),
+    tables: (&Rules, &Catalogue, &Templates),
     scripted: &[(u32, u32)],
     last: &mut LastJewel,
     dice: &mut D,
 ) -> Vec<Dropped> {
+    drops_with_random_runes(death, tables, scripted, last, dice).0
+}
+
+/// Like [`drops`], and also returns how many runes came from the random rune roll (`0x55A4BD`,
+/// excluding forced `SetDrop` runes).
+pub fn drops_with_random_runes<D: Dice>(
+    death: &Death,
+    (rules, catalogue, templates): (&Rules, &Catalogue, &Templates),
+    scripted: &[(u32, u32)],
+    last: &mut LastJewel,
+    dice: &mut D,
+) -> (Vec<Dropped>, usize) {
     if death.dead.class == HEROES {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let calls = rules.calls(death, dice);
     let mut dropping = Dropping {
@@ -1603,6 +1614,7 @@ pub fn drops<D: Dice>(
     };
     let chance = i64::from(rules.chance(death.dead.rank, death.kill.treasure));
     let mut out = Vec::new();
+    let mut random_runes = 0;
     // A boss's drops of its type, before the ordinary calls (`0x533E2E`, #2269).
     if death.dead.rank == Rank::Boss
         && let Some(case) = rules.boss_of(death.dead.creature)
@@ -1621,7 +1633,8 @@ pub fn drops<D: Dice>(
     }
     for _ in 0..calls.count {
         // The scripts' drops of the dead's type (`0x4B06D0`): the client's one entry makes its
-        // item when `rand() % 100 + 1` is at most its chance, ours each entry so (#930); the
+        // item when `rand() % 100 + 1` is at most its chance, ours each entry so
+        // (docs/decisions/netscript.md, "Scripts' drops per creature and item"); the
         // items made so are the call's type at each of its passes, in place of its random ones.
         let mut forced: Vec<u32> = scripted
             .iter()
@@ -1638,7 +1651,12 @@ pub fn drops<D: Dice>(
         let (mut bonus, mut misses, mut p) = (calls.bonus, 0, chance);
         while p > 0 {
             if forced.is_empty() {
-                out.extend(dropping.pass(p, &mut bonus, &mut misses, dice));
+                if let Some(drop) = dropping.pass(p, &mut bonus, &mut misses, dice) {
+                    if drop.kind == Kind::Rune {
+                        random_runes += 1;
+                    }
+                    out.push(drop);
+                }
             } else {
                 for &item in &forced {
                     out.push(dropping.forced(item, &mut bonus, dice));
@@ -1661,7 +1679,7 @@ pub fn drops<D: Dice>(
             }
         }
     }
-    out
+    (out, random_runes)
 }
 
 /// A death's drops in the making: what they read, and the creature that made the last jewel.
@@ -2367,10 +2385,10 @@ fn whole_level(x: f64) -> u32 {
     x.clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
-/// A unique's or a set's piece's drop raised from its record, of its type's level as the load
-/// works it out ([`Catalogue::new`]), to the level `lo` on `difficulty` (`0x5C29A0`,
-/// [`Templates::raise`]): its values and its own level; its record as it stands
-/// where its type has no template of its own. Its name is its type's.
+/// A drop raised from its record, of its type's level as the load works it out ([`Catalogue::new`]),
+/// to the level `lo` on `difficulty` (`0x5C29A0`, [`Templates::raise`]): its values and its own
+/// level; its record as it stands where its type has no template of its own. Its name is its
+/// type's.
 fn raised(
     drop: &mut Dropped,
     (catalogue, templates): (&Catalogue, &Templates),
@@ -2460,9 +2478,10 @@ pub fn thrown(
 /// `level` ([`crate::fight::Rules::script_level`]) on `difficulty` (`0x487AB0`…`0x487EB8`,
 /// docs/re/netscript.md, "The items' levels"), `None` where it leaves the item as its type's
 /// record holds it: gold, a potion and the categories 26, 28, 30 and 31, and a type that the items
-/// table does not hold. One of the tag `0x9E` (`raised_only`), or a unique (its own template's
-/// word 40 15, else its record's quality bits all set, where it has no template), is raised from
-/// its record to the level as a drop's unique is ([`raise_level`], `0x5C29A0`). Another is made
+/// table does not hold. One of the tag `0x9E` (`raised_only`), or a unique (the template `0x42CA70`
+/// looks up via [`Templates::looked_up`] has word 40 equal to 15, else its record's quality bits
+/// all set where that lookup finds no template), is raised from its record to the level as a drop's
+/// unique is ([`raise_level`], `0x5C29A0`). Another is made
 /// by the item maker at the level, of the key `min(16 − k, 10)` for a pass's key `k` of 2 to 15,
 /// else 0, `k` drawn with no bonus and the factor of the share 1 ([`Rules::key`],
 /// [`Rules::spread`]; the original's sum `(1 − ItemThrowFactor) + ItemThrowFactor`), its sockets
@@ -2491,8 +2510,8 @@ pub fn scripted(
         script: None,
     };
     let unique = templates
-        .word_40(item)
-        .map_or_else(|| catalogue.unique(item), |quality| quality == 15);
+        .looked_up(item)
+        .map_or_else(|| catalogue.unique(item), |[.., quality]| quality == 15);
     if raised_only || unique {
         raised(&mut drop, (catalogue, templates), (level, difficulty));
         return Some(drop);
@@ -2665,7 +2684,7 @@ fn socket(
         item: drop.item,
         category,
         family,
-        ranged: matches!(catalogue.weapon_kind(drop.item), 7 | 12 | 13 | 14),
+        ranged: crate::equipment::RANGED.contains(&catalogue.weapon_kind(drop.item)),
         level: drop.level,
         difficulty,
         table: sockets.table(family),
@@ -2705,6 +2724,9 @@ const JUMPS_FROM: u32 = 40;
 const JUMPS_MORE: u32 = 30;
 /// How fast a part thrown off rises at first (`0x550580`, the float `0x43160000`).
 const FLUNG_RISES: f32 = 150.0;
+/// How fast an item that a follower's put-back throws down rises at first (`0x5563D0`, the
+/// argument of `0x44DED0` at `0x55659C`).
+const PUT_BACK_RISES: f32 = 80.0;
 /// The height's fall in a second of a drop's flight, in units of the models' height a second,
 /// the share of its velocity along the ground that it loses in a second, and the share of that
 /// velocity that it moves by (`0x44DFE0` and its caller).
@@ -2797,6 +2819,26 @@ impl Flight {
             resting: false,
             arc: None,
             turns: false,
+        }
+    }
+
+    /// An item given to a follower that a put-back throws down from its place `(x, y)`
+    /// (`0x5563D0`, `0x44DED0` at `0x55659C`): at the height 0 of the world, as its model is
+    /// unloaded first (`0x44D7B0` at `0x55649F`), with the velocity `(R(−25, 25), R(−25, 25),
+    /// 80)` and the spin `R(−15, 15)` about each axis, drawn in that order; its velocity along the
+    /// ground turns back as a drop's (**hypothesis**, docs/re/ai.md, "A hireling's own items").
+    pub fn put_back(x: f32, y: f32, dice: &mut impl Dice) -> Self {
+        let mut roll = |half: u32| to_f32(dice.below(2 * half + 1)) - to_f32(half);
+        let velocity = [roll(25), roll(25), PUT_BACK_RISES];
+        let spin = [roll(15), roll(15), roll(15)];
+        Self {
+            at: [x, y, 0.0],
+            velocity,
+            angles: [0.0; 3],
+            spin,
+            resting: false,
+            arc: None,
+            turns: true,
         }
     }
 
@@ -2999,8 +3041,9 @@ fn single(value: f64) -> f32 {
     value as f32
 }
 
-/// The element stones (`Elementstein01.grn`, `0x428680`), which every mode collects.
-const ELEMENT_STONES: std::ops::RangeInclusive<u32> = 6008..=6017;
+/// The element stones (`Elementstein01.grn`, `0x428680`), which every mode collects and
+/// `cCreature::pickupItem` (`0x558080`) routes into the main quest items list even without `0x8E`.
+pub const ELEMENT_STONES: std::ops::RangeInclusive<u32> = 6008..=6017;
 /// The potions' and the runes' categories (`items.pak +0x2E`, `0x426220`).
 const POTION_CATEGORY: u8 = 9;
 const RUNE_CATEGORY: u8 = 28;

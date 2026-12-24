@@ -96,10 +96,10 @@ fn the_start_runs_the_quests_sections_in_the_middle_of_their_transitions() {
     let records = records(
         &runtime,
         ("TEST", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     // Quest 15004's giver after its first set-up alone; quest 1, set up and triggered, its
     // trigger through, entered with its novice; quest 2, never set up, not.
@@ -165,10 +165,10 @@ fn the_compasses_records_point_the_quests_markers() {
     records(
         &runtime,
         ("TEST", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     // The position waited for quest 1, whose `OnEnter` then pointed it at its novice.
     assert_eq!(
@@ -224,10 +224,10 @@ fn the_quest_books_records_write_the_logs_entries() {
     records(
         &runtime,
         ("TEST", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
     let entry = &state.quests.book()[0];
@@ -266,10 +266,10 @@ fn the_variables_hold_what_the_scripts_set_and_the_tests_read_them() {
     let records = records(
         &runtime,
         ("TYPE_NPC_GLADIATOR", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     let variables = &state.variables;
     assert_eq!(variables.get("bits"), Some(8));
@@ -326,10 +326,10 @@ fn the_tests_read_the_difficulty_and_the_heros_quest_bits() {
     let records = records(
         &runtime,
         ("TYPE_NPC_GLADIATOR", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     let named: Vec<String> = records
         .iter()
@@ -502,7 +502,7 @@ fn a_creature_or_object_made_of_a_colour_and_variant_starts_its_sparks() {
              F[\"grab\"] = function()\n\
              create_npc { _02 = 32, _04 = \"CPOS:HERO\", _79 = { 16711680, 1 } }\n\
              create_obj { _04 = \"CPOS:HERO\", _54 = 3, _79 = { 16777215, 4 } }\n\
-             create_obj { _04 = { 3236, 2511, 0 }, _54 = 0, _79 = { 16777215, 4 } }\n\
+             create_obj { _04 = { 3236, 2511, 2 }, _54 = 0, _79 = { 16777215, 4 } }\n\
              create_obj { _02 = 5171, _04 = { 3236, 2511, 0 }, _79 = { 16777215, 4 } }\n\
              create_obj { _02 = 5171, _04 = { 3236, 2511, 0 }, _79 = { 16777215, 0 } }\n\
              create_obj { _02 = 5171, _04 = { 3236, 2511, 0 } }\n\
@@ -513,11 +513,12 @@ fn a_creature_or_object_made_of_a_colour_and_variant_starts_its_sparks() {
     let mut live = live(runtime);
     let effects = live.run_named("grab");
     // A grave's monster in a red ring at the hero, its random items in white sparks, at the
-    // hero and at a cell; none for an object of a type (`BRUNNEN`'s potion), of the variant 0
-    // or without a colour.
-    let at = |at: Option<&str>, cell, colour, variant| Partikel {
+    // hero and at a cell on its floor; none for an object of a type (`BRUNNEN`'s potion), of the
+    // variant 0 or without a colour.
+    let at = |at: Option<&str>, cell, floor, colour, variant| Partikel {
         at: at.map(str::to_owned),
         cell,
+        floor,
         colour,
         variant,
         power_up: None,
@@ -525,9 +526,9 @@ fn a_creature_or_object_made_of_a_colour_and_variant_starts_its_sparks() {
     assert_eq!(
         effects.particles,
         [
-            at(Some("hero"), None, 0xFFFF_0000, 1),
-            at(Some("hero"), None, 0xFFFF_FFFF, 4),
-            at(None, Some((3236, 2511)), 0xFFFF_FFFF, 4),
+            at(Some("hero"), None, 0, 0xFFFF_0000, 1),
+            at(Some("hero"), None, 0, 0xFFFF_FFFF, 4),
+            at(None, Some((3236, 2511)), 2, 0xFFFF_FFFF, 4),
         ]
     );
 }
@@ -665,7 +666,8 @@ fn the_kills_and_the_items_collected_run_their_functions_once_counted() {
              F[\"bounty\"] = function()\n\
              set_on_kill { _02 = 691, _05 = \"ok_10252\", _0B = 2 }\n\
              set_drop { _02 = { 38, 6005 }, _0B = 75 }\n\
-             set_on_collect { _02 = 38, _0B = 1, _41 = \"oc_10250\" }\n\
+             set_drop { _02 = { 38, 6006 }, _0B = 50 }\n\
+             set_on_collect { _02 = 38, _0B = 2, _41 = \"oc_10250\" }\n\
              return true\n\
              end\n\
              F[\"OK_10252\"] = function()\n\
@@ -685,18 +687,118 @@ fn the_kills_and_the_items_collected_run_their_functions_once_counted() {
     // count tells its line, the last the text 17631 before the function's own.
     let first = live.kill(691);
     assert!(first.healths.is_empty());
-    assert_eq!(first.infos, [(3, "count:691:1:2".to_owned())]);
+    assert_eq!(first.infos, [(COUNT_MODE, "count:691:1:2".to_owned())]);
     assert!(live.kill(190).infos.is_empty());
     let last = live.kill(691);
     assert_eq!(last.healths.len(), 1);
-    assert_eq!(last.infos.first(), Some(&(3, "res:17631".to_owned())));
+    assert_eq!(
+        last.infos.first(),
+        Some(&(COUNT_MODE, "res:17631".to_owned()))
+    );
     assert!(live.kill(691).healths.is_empty());
-    // The drop of the creature 38 counts as its item is picked up; another item does not.
+    // Both `SetDrop` items of creature 38 satisfy creature-typed `SetOnCollect`; another item
+    // does not.
+    assert_eq!(live.wanted_collect(), [(vec![6005, 6006], 2)]);
     assert!(live.collect(1).is_none());
-    let collected = live.collect(6005).expect("6005 is counted");
+    let first_item = live.collect(6005).expect("6005 is counted");
+    assert!(first_item.healths.is_empty());
+    assert_eq!(
+        first_item.infos,
+        [(COUNT_MODE, "count:6005:1:2".to_owned())]
+    );
+    let collected = live.collect(6006).expect("6006 is counted");
     assert_eq!(collected.healths.len(), 1);
-    assert_eq!(collected.infos.first(), Some(&(3, "res:17643".to_owned())));
+    assert_eq!(
+        collected.infos.first(),
+        Some(&(COUNT_MODE, "res:17643".to_owned()))
+    );
     assert!(live.collect(6005).is_none());
+    assert!(live.collect(6006).is_none());
+}
+
+/// `scripts::collect` counts `TakenForCollect`, records it in `live.state.items` (using `"-1"`
+/// when unnamed so `QuestItems` does not lock up), runs `SetOnCollect` before `Take:`, and syncs
+/// `pickup::Wanted`; `take_for_quest` likewise uses `"-1"` for unnamed `0x8E` items.
+#[test]
+fn collect_and_take_for_quest_record_items_and_order_take_after_collect() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"gather\"] = function()\n\
+             set_on_collect { _02 = 6005, _0B = 1, _41 = \"oc_1\" }\n\
+             return true\n\
+             end\n\
+             F[\"oc_1\"] = function()\n\
+             set_var { _01 = \"order\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             F[\"take_1\"] = function()\n\
+             if test { _48 = { 1, \"order\" } } then set_var { _01 = \"order\", _0B = 2 } end\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    live.run_named("gather");
+    let initial_wanted = live.wanted_collect();
+    let mut app = bevy::app::App::new();
+    app.world_mut().insert_non_send(live);
+    app.init_resource::<ObjStates>()
+        .init_resource::<BuildingStates>()
+        .init_resource::<Healths>()
+        .init_resource::<WorldRecords>()
+        .init_resource::<HeroHome>()
+        .init_resource::<Infos>()
+        .init_resource::<Popups>()
+        .insert_resource(crate::pickup::Wanted(initial_wanted))
+        .add_message::<ScriptSound>()
+        .add_message::<ScriptLine>()
+        .add_message::<Partikel>()
+        .add_message::<crate::knockouts::KnockOut>()
+        .add_message::<crate::effects::ScriptBleeding>()
+        .add_message::<crate::compass::GroupAsked>()
+        .add_message::<Remark>()
+        .add_message::<crate::pickup::Given>()
+        .add_message::<crate::stashes::RandomItem>()
+        .add_message::<crate::rewards::QuestWon>()
+        .add_message::<crate::pickup::TakenForCollect>()
+        .add_message::<crate::pickup::TakenForQuest>()
+        .add_systems(Update, (collect, take_for_quest).chain());
+    app.world_mut()
+        .write_message(crate::pickup::TakenForCollect {
+            item: 6005,
+            name: None,
+            take: Some("take_1".into()),
+        });
+    app.world_mut().write_message(crate::pickup::TakenForQuest {
+        item: 6048,
+        take: None,
+        index: Some(0),
+        name: None,
+    });
+    app.world_mut().write_message(crate::pickup::TakenForQuest {
+        item: 6049,
+        take: None,
+        index: Some(1),
+        name: Some("res:6049".into()),
+    });
+    app.update();
+    let live = app.world().non_send::<Live>();
+    // `oc_1` ran before `take_1` (setting `order` 1 -> 2), and `Wanted` is now empty.
+    assert_eq!(live.variable("order"), 2);
+    assert!(app.world().resource::<crate::pickup::Wanted>().0.is_empty());
+    // Unnamed items use `"-1"` (no key-0 lockup, so subsequent items still enter the list).
+    assert_eq!(
+        live.quests_items(),
+        [
+            (6005, "-1".to_owned()),
+            (6048, "-1".to_owned()),
+            (6049, "res:6049".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -723,20 +825,29 @@ fn a_creature_that_its_deaths_function_heals_rises() {
         "start.luau",
         "local F = {}\n\
              F[\"StartCode\"] = function()\n\
+             set_on_kill { _02 = 691, _05 = \"ok_done\", _0B = 2 }\n\
              return true\n\
              end\n\
              F[\"tot2203\"] = function()\n\
+             set_hp { _01 = \"res:17260\", _0B = 0 }\n\
              set_hp { _01 = \"res:17260\", _0B = 50 }\n\
+             set_hp { _01 = \"res:99999\", _0B = 25 }\n\
              return true\n\
              end\n\
-             F[\"tot2\"] = function()\n\
-             set_hp { _01 = \"res:17260\", _0B = 0 }\n\
+             F[\"tot_low\"] = function()\n\
+             set_hp { _01 = \"res:17261\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             F[\"tot_undead\"] = function()\n\
+             set_var { _01 = \"undead_ran\", _0B = 1 }\n\
              return true\n\
              end\n\
              return F",
     )]);
+    let mut live = live(runtime);
+    live.run_named(START);
     let mut app = bevy::app::App::new();
-    app.world_mut().insert_non_send(live(runtime));
+    app.world_mut().insert_non_send(live);
     app.init_resource::<ObjStates>()
         .init_resource::<BuildingStates>()
         .init_resource::<Healths>()
@@ -755,34 +866,107 @@ fn a_creature_that_its_deaths_function_heals_rises() {
         .add_message::<crate::pickup::Given>()
         .add_message::<crate::stashes::RandomItem>()
         .add_message::<crate::rewards::QuestWon>()
-        .add_systems(Update, deaths);
-    let dying = |app: &mut App, function: &str| {
-        let mut functions = quests::DeathFunctions::default();
-        functions.add(function);
-        app.world_mut()
-            .spawn((
-                OnDeath(functions),
-                ScriptName("res:17260".into()),
-                Health {
-                    current: 0,
-                    most: 300,
-                    level: 10,
-                },
-                Dies::default(),
-            ))
-            .id()
-    };
-    // Its function gives it half its health: it rises, its function spent.
-    let target = dying(&mut app, "tot2203");
-    // Its function leaves it at 0: it stays dead.
-    let other = dying(&mut app, "tot2");
+        .add_systems(Update, (deaths, npcs::script_healths).chain());
+    let mut effects_with_bleed = crate::effects::Effects::default();
+    effects_with_bleed.add(opensacred_rules::fight::Effect::new(23, 10.0), 5.0);
+    effects_with_bleed.add(opensacred_rules::fight::Effect::new(7, 10.0), 5.0);
+    let mut target_fns = quests::DeathFunctions::default();
+    target_fns.add("tot2203");
+    let target = app
+        .world_mut()
+        .spawn((
+            OnDeath(target_fns),
+            ScriptName("res:17260".into()),
+            Health {
+                current: 0,
+                most: 300,
+                level: 10,
+            },
+            Dies::default(),
+            Mind::new(
+                bevy::math::Vec3::ZERO,
+                0,
+                (false, true),
+                None,
+                [70.0, 180.0],
+                (691, 2),
+            ),
+            effects_with_bleed,
+        ))
+        .id();
+    let mut low_fns = quests::DeathFunctions::default();
+    low_fns.add("tot_low");
+    let low = app
+        .world_mut()
+        .spawn((
+            OnDeath(low_fns),
+            ScriptName("res:17261".into()),
+            Health {
+                current: 0,
+                most: 50,
+                level: 1,
+            },
+            Dies::default(),
+        ))
+        .id();
+    let mut undead_fns = quests::DeathFunctions::default();
+    undead_fns.add("tot_undead");
+    let mut rising_dies = Dies::default();
+    rising_dies.rises = true;
+    let undead = app
+        .world_mut()
+        .spawn((
+            OnDeath(undead_fns),
+            ScriptName("res:17262".into()),
+            Health {
+                current: 0,
+                most: 200,
+                level: 5,
+            },
+            rising_dies,
+            Mind::new(
+                bevy::math::Vec3::ZERO,
+                0,
+                (false, true),
+                None,
+                [70.0, 180.0],
+                (691, 2),
+            ),
+        ))
+        .id();
+    let bystander = app
+        .world_mut()
+        .spawn((
+            ScriptName("res:99999".into()),
+            Health {
+                current: 200,
+                most: 200,
+                level: 10,
+            },
+        ))
+        .id();
     app.update();
     let world = app.world();
+    // `target` rose through `0x53E460(1)`: 100% HP (300, not 150), `Dies` gone, effect 23 cleared
+    // while effect 7 stays, `SetOnKill` still counted 1 of 2, and its `SetHP` entries consumed.
     assert!(!world.entity(target).contains::<Dies>());
-    assert_eq!(world.get::<Health>(target).map(|h| h.current), Some(150));
+    assert_eq!(world.get::<Health>(target).map(|h| h.current), Some(300));
     assert!(world.get::<OnDeath>(target).is_some_and(|d| d.0.is_empty()));
-    assert!(world.entity(other).contains::<Dies>());
-    assert_eq!(world.resource::<Healths>().0.len(), 2);
+    let kept_effects = world.get::<crate::effects::Effects>(target).unwrap();
+    assert!(!kept_effects.holds(23) && kept_effects.holds(7));
+    // `low` has `50 * 1 / 100 == 0`: stays dead and does not rise-then-die in `script_healths`.
+    assert!(world.entity(low).contains::<Dies>());
+    assert_eq!(world.get::<Health>(low).map(|h| h.current), Some(0));
+    // Class-5 rising undead skipped `SetOnKill`, yet still ran its `0x05` death function.
+    assert!(world.entity(undead).contains::<Dies>());
+    assert_eq!(world.non_send::<Live>().variable("undead_ran"), 1);
+    assert_eq!(
+        world.resource::<Infos>().0,
+        [(COUNT_MODE, "count:691:1:2".to_owned())]
+    );
+    // `SetHP` for another creature (`res:99999`) was not consumed and ran in `script_healths`.
+    assert_eq!(world.get::<Health>(bystander).map(|h| h.current), Some(50));
+    assert!(world.resource::<Healths>().0.is_empty());
 }
 
 #[test]
@@ -986,9 +1170,23 @@ fn a_cinema_that_a_function_leaves_on_holds_through_the_runs_after_it() {
         .map(|record| record.kind)
         .collect();
     assert_eq!(kinds, [72, 89]);
-    // Each `SetCinemaMode` and each `SetPlayMode` that ends the modes posted its flag to the
-    // interface, the last whatever the modes were (#2393).
+    // Each `SetAnimMode`, `SetCinemaMode` and `SetPlayMode` that ends the modes posted its flag
+    // to the interface, the last whatever the modes were (#2393).
     assert_eq!(live.flags, [true, false, false]);
+    // `SetAnimMode`..`SetPlayMode` emits `[true, false]` (not an unpaired `[false]`).
+    let anim_runtime = self::runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"span\"] = function()\n\
+             set_anim_mode {}\n\
+             set_play_mode {}\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut anim_live = self::live(anim_runtime);
+    anim_live.run("span", 0);
+    assert_eq!(anim_live.flags, [true, false]);
     // `SetAnimMode` turns the anim mode on alone.
     let tags = Tags(None);
     assert_eq!(
@@ -1196,6 +1394,16 @@ fn a_create_obj_of_0x61_gives_its_item_and_runs_its_function() {
              create_obj { _01 = \"Res:6050\", _02 = 6050, _04 = \"CPOS:hero\", _41 = \"go11a2\", _62 = true }
              return true
              end
+             F[\"noop\"] = function()
+             return true
+             end
+             F[\"go11a2_between\"] = function()
+             if test { _48 = { 1, \"done_between\" } } then return true end
+             set_var { _01 = \"done_between\", _0B = 1 }
+             call(\"noop\")
+             create_obj { _01 = \"Res:6051\", _02 = 6051, _04 = \"CPOS:hero\", _41 = \"go11a2_between\", _62 = true }
+             return true
+             end
              F[\"lays\"] = function()
              create_obj { _01 = \"Res:6046\", _02 = 6046, _04 = \"CPOS:hero\", _41 = \"take1001\", _61 = true, _8E = true }
              create_obj { _02 = 5218, _04 = { 3421, 3162, 1 }, _29 = \"chest\" }
@@ -1213,12 +1421,20 @@ fn a_create_obj_of_0x61_gives_its_item_and_runs_its_function() {
             .count()
     };
     // Both given with no object, the second's function run in its record's middle, whose
-    // own `CreateObj` of that function gives its item and lays its object (#1256).
+    // own `CreateObj` of that same `Take:` function skips `addMainQuestItem` (`0x48680B`) and
+    // lays its object instead (#1256).
     let effects = live.run_named("gives");
-    assert_eq!(effects.given, [6048, 6049, 6050]);
+    assert_eq!(effects.given, [6048, 6049]);
     let shares: Vec<u32> = effects.healths.iter().map(|set| set.share).collect();
     assert_eq!(shares, [11]);
     assert_eq!(objects(&effects), 1);
+    assert!(!live.state.items.holds("RES:6050"));
+    // After a nested call returns (`self.between == true`, `0x94E07C == -1`), the self-`Take:`
+    // check is bypassed and the item is given.
+    let between = live.run_named("go11a2_between");
+    assert_eq!(between.given, [6051]);
+    assert_eq!(objects(&between), 0);
+    assert!(live.state.items.holds("RES:6051"));
     // A quest's item to lie in the world, and a chest, give nothing and go to `npcs`.
     let effects = live.run_named("lays");
     assert!(effects.given.is_empty());
@@ -1594,10 +1810,10 @@ fn the_hero_on_a_base_trigger_runs_its_functions_and_is_teleported() {
     records(
         &runtime,
         ("TEST", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     let started = Started {
         assets: PathBuf::new(),
@@ -1611,6 +1827,7 @@ fn the_hero_on_a_base_trigger_runs_its_functions_and_is_teleported() {
         infos: Vec::new(),
         mode: Mode::default(),
         resumed: false,
+        ran: Vec::new(),
     };
     let mut live = Live::new(runtime, started);
     // The cave's entrance puts the hero at its target, on the ground.
@@ -1633,11 +1850,19 @@ fn the_hero_on_a_base_trigger_runs_its_functions_and_is_teleported() {
     assert!(live.step_on((4083, 83), 0).teleports.is_empty());
     assert!(live.step_on((3048, 2893), 0).teleports.is_empty());
     // The triggers of functions are keyed, whether their quests are set up or not, to refuse a
-    // first step after a placement (docs/re/movement.md, "The first step after a placement").
-    assert!(live.keyed((3047, 2893), 1));
-    assert!(live.keyed((3205, 2910), 0));
-    assert!(!live.keyed((4083, 83), 0));
-    assert!(!live.keyed((3048, 2893), 0));
+    // first step after a placement (docs/re/movement.md, "The first step after a placement"),
+    // looked up in `from`'s sector (`+0x18`, `0x6230C0`).
+    assert!(live.keyed((3047, 2893), (3047, 2893), 1));
+    assert!(live.keyed((3205, 2910), (3205, 2910), 0));
+    assert!(!live.keyed((4083, 83), (4083, 83), 0));
+    assert!(!live.keyed((3048, 2893), (3048, 2893), 0));
+    // Stepping across a sector boundary from (63, 10) into a box in sector (1, 0) at (64, 10)
+    // checks sector (0, 0) and returns false; stepping within sector (1, 0) returns true.
+    live.state
+        .triggers
+        .set("Wolfattack", (64, 10, 0), Some((65, 10)));
+    assert!(!live.keyed((63, 10), (64, 10), 0));
+    assert!(live.keyed((64, 10), (65, 10), 0));
     // Two places under one corner's tag, its box from one to the other (#2588).
     for cell in [(4824, 387), (4825, 387)] {
         assert_eq!(
@@ -1705,6 +1930,7 @@ fn regions_live(resumed: bool) -> Live {
         infos: Vec::new(),
         mode: Mode::default(),
         resumed,
+        ran: Vec::new(),
     };
     Live::new(runtime, started)
 }
@@ -1818,10 +2044,10 @@ fn a_loaded_start_takes_the_saves_scripts_and_none_of_its_windows() {
     records(
         &runtime,
         ("TEST", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     let mut started = Started {
         assets: PathBuf::new(),
@@ -1836,6 +2062,7 @@ fn a_loaded_start_takes_the_saves_scripts_and_none_of_its_windows() {
         infos: vec![(1, "a tip".into())],
         mode: Mode::default(),
         resumed: false,
+        ran: Vec::new(),
     };
     // The save's: a variable and a quest of its play, a function done, its `rand()` on.
     let mut played = quests::Scripts::default();
@@ -1905,6 +2132,7 @@ fn a_place_that_a_function_not_run_defines_is_known_from_the_start() {
         infos: Vec::new(),
         mode: Mode::default(),
         resumed: false,
+        ran: Vec::new(),
     };
     let mut live = Live::new(runtime, started);
     assert_eq!(
@@ -1947,6 +2175,7 @@ fn a_saves_places_lie_over_those_that_the_trees_load_knows() {
         infos: Vec::new(),
         mode: Mode::default(),
         resumed: false,
+        ran: Vec::new(),
     };
     let mut played = quests::Scripts::default();
     played.positions.define("moved", &[5, 6]);
@@ -1962,6 +2191,11 @@ fn a_saves_places_lie_over_those_that_the_trees_load_knows() {
     assert_eq!(loaded.get("moved"), Some(&[1, 2][..]));
 }
 
+/// The scripts of `sources` after their start script ran, for tests in sibling modules.
+pub(crate) fn live_of(sources: &[(&str, &str)]) -> Live {
+    live(runtime(sources))
+}
+
 /// The scripts of `runtime` as they go on after its start script ran.
 fn live(runtime: Runtime) -> Live {
     let mut state = quests::Scripts::default();
@@ -1969,10 +2203,10 @@ fn live(runtime: Runtime) -> Live {
     records(
         &runtime,
         ("TEST", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     let started = Started {
         assets: PathBuf::new(),
@@ -1986,6 +2220,7 @@ fn live(runtime: Runtime) -> Live {
         infos: Vec::new(),
         mode: Mode::default(),
         resumed: false,
+        ran: Vec::new(),
     };
     Live::new(runtime, started)
 }
@@ -2111,10 +2346,10 @@ fn the_scripts_drops_take_their_creature_by_its_category() {
     records(
         &runtime,
         ("TEST", &creatures),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     assert_eq!(state.drops.of(38).collect::<Vec<_>>(), [(6005, 75)]);
     assert_eq!(state.drops.of(99).collect::<Vec<_>>(), [(1355, 75)]);
@@ -2144,14 +2379,15 @@ fn a_region_change_keeps_its_areas_pairs_for_the_create_npcs_after_it() {
              return F",
         )]);
     let mut state = quests::Scripts::default();
+    state.quests.set_up(45, &mut |_| true);
     let mut rng = Rng::of(0, 0, SEED);
     let made = records(
         &runtime,
         ("TEST", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     // `GoodToBad`'s second record of area 5 replaced its first; the one after the call added.
     let lists = &state.area_types;
@@ -2208,10 +2444,10 @@ fn a_loop_of_the_start_runs_through_its_names_built_as_it_runs() {
     records(
         &runtime,
         ("TEST", &HashSet::new()),
-        START,
-        0,
+        (START, 0),
         &mut state,
         &mut rng,
+        &mut Vec::new(),
     );
     assert_eq!(state.variables.get("grvarNr"), Some(194));
     assert_eq!(state.variables.get("grabstein_dialog_0"), Some(7));
@@ -2243,6 +2479,19 @@ fn a_records_texts_and_names_built_as_it_runs_are_expanded() {
     assert_eq!(expanded["_48"], text("grabstein_dialog_+Var(GNr)"));
     let plain = std::collections::BTreeMap::from([("_1E".to_owned(), text("GRAB_OFFEN"))]);
     assert!(expanded_tags(&plain, &variables).is_none());
+    // An unset variable expands to empty, a variable set to 0 expands to "0", and bare `+` is
+    // stripped (`ConstructVar`, `0x460720`, #5867).
+    let mut vars = quests::Variables::default();
+    assert_eq!(expand("STATUE_POWERUP_0+Var(s)", &vars), "STATUE_POWERUP_0");
+    vars.set("s", 0);
+    assert_eq!(
+        expand("STATUE_POWERUP_0+Var(s)", &vars),
+        "STATUE_POWERUP_00"
+    );
+    assert_eq!(
+        expand("POOL1_HQ_+Var(PoolDLG)+_+Var(s)", &vars),
+        "POOL1_HQ__0"
+    );
 }
 
 #[test]
@@ -2282,8 +2531,8 @@ impl opensacred_scripts::Host for Quiet {
         Handled::Done
     }
 
-    fn var(&mut self, _: &str) -> i32 {
-        0
+    fn var(&mut self, _: &str) -> Option<i32> {
+        None
     }
 }
 
@@ -2326,4 +2575,1087 @@ fn a_shared_file_loads_from_the_tree_that_holds_it() {
     }
     assert_eq!(live.files(), 2);
     std::fs::remove_dir_all(&assets).unwrap();
+}
+
+#[test]
+fn a_bare_games_scripts_run_nothing_as_the_hero_walks_and_the_clock_turns() {
+    let Ran { tree, started } = bare(
+        Path::new(""),
+        ("TEST", 0),
+        HashSet::new(),
+        crate::seed::Game(0),
+    );
+    assert!(tree.start.is_empty() && tree.functions.is_empty());
+    assert!(started.begins.is_empty() && started.infos.is_empty());
+    // Its runtime asks for no file.
+    let runtime = Runtime::new("TEST", started.index.clone(), |file| {
+        panic!("{file} read");
+    })
+    .expect("a runtime over an empty index");
+    let mut live = Live::new(runtime, started);
+    assert_eq!(live.walk((50, 50), 0), Effects::default());
+    assert_eq!(live.walk((51, 50), 3), Effects::default());
+    assert_eq!(live.clock(720), Effects::default());
+    assert_eq!(live.clock(780), Effects::default());
+    assert_eq!(live.step_on((3232, 3232), 0), Effects::default());
+    assert_eq!(live.run_named("StartCode"), Effects::default());
+}
+
+#[test]
+fn the_functions_begun_are_taken_in_their_order_the_loads_apart() {
+    let runtime = runtime(&[(
+        "a.luau",
+        "local F = {}\n\
+             F[\"First\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"DQTrgRegion1\"] = function()\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    live.loaded = vec![START.to_owned()];
+    live.run_named("First");
+    // A function that the runner refuses begins not.
+    live.run_named("DQTrgRegion1");
+    assert_eq!(live.take_loaded(), [START]);
+    assert!(live.take_loaded().is_empty());
+    assert_eq!(live.take_ran(), ["First"]);
+    assert!(live.take_ran().is_empty());
+    // The coverage's functions: the tree's, but those refused.
+    assert_eq!(live.functions().collect::<Vec<_>>(), ["First"]);
+}
+
+#[test]
+fn the_trees_quests_are_its_quests_files_each_with_whether_it_can_be_lost() {
+    let runtime = runtime(&[
+        (
+            "quests/12.luau",
+            "local F = {}\n\
+             F[\"QIS_Trigger12\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"QIS_OnLose12\"] = function()\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "quests/150.luau",
+            "local F = {}\n\
+             F[\"QIS_Trigger150\"] = function()\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "sectors.luau",
+            "local F = {}\n\
+             F[\"Sector1Init\"] = function()\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        // A quest's file of no trigger is no quest's.
+        (
+            "quests/0.luau",
+            "local F = {}\n\
+             F[\"stray\"] = function()\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+    ]);
+    let live = live(runtime);
+    assert_eq!(
+        live.quests_held(),
+        BTreeMap::from([(12, true), (150, false)])
+    );
+}
+
+#[test]
+fn step_on_runs_base_triggers_queued_by_cell_trigger_while_hero_stands() {
+    use bevy::prelude::{App, MinimalPlugins, Transform, Update, Vec3};
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             set_base_trigger { _01 = \"line_trip\", _0C = { 3, 0, 0 }, _0D = { 3, 0, 0 } }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "triggers.luau",
+            "local F = {}\n\
+             F[\"OMO-1line_trip\"] = function()\n\
+             set_var { _01 = \"tripped\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+    ]);
+    let mut live = live(runtime);
+    live.run_named(START);
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .init_resource::<ObjStates>()
+        .init_resource::<BuildingStates>()
+        .init_resource::<Healths>()
+        .init_resource::<WorldRecords>()
+        .init_resource::<HeroHome>()
+        .init_resource::<Infos>()
+        .init_resource::<Popups>()
+        .add_message::<ScriptSound>()
+        .add_message::<ScriptLine>()
+        .add_message::<Remark>()
+        .add_message::<crate::pickup::Given>()
+        .add_message::<crate::stashes::RandomItem>()
+        .add_message::<Partikel>()
+        .add_message::<crate::knockouts::KnockOut>()
+        .add_message::<crate::effects::ScriptBleeding>()
+        .add_message::<crate::compass::GroupAsked>()
+        .add_message::<crate::rewards::QuestWon>()
+        .add_message::<CellTrigger>()
+        .insert_resource(Heights::row(&[0x40; 8]))
+        .insert_non_send(live)
+        .add_systems(Update, step_on);
+    let here = paths::centre((1, 0));
+    app.world_mut().spawn((
+        Transform::from_translation(Vec3::new(here.x, 0.0, here.y)),
+        crate::hero::Body::standing(),
+    ));
+    // First update records the hero's starting cell (1, 0); hero stays standing there.
+    app.update();
+    assert_eq!(
+        app.world()
+            .non_send::<Live>()
+            .state
+            .variables
+            .get("tripped"),
+        None
+    );
+    // Queueing CellTrigger for (3, 0) runs its base trigger without moving the hero.
+    app.world_mut().write_message(CellTrigger {
+        cell: (3, 0),
+        layer: 0,
+    });
+    app.update();
+    assert_eq!(
+        app.world()
+            .non_send::<Live>()
+            .state
+            .variables
+            .get("tripped"),
+        Some(1)
+    );
+}
+
+#[test]
+fn case_mismatched_and_nested_calls_obey_quest_guards_and_timer_limits() {
+    let long_name = "a".repeat(64);
+    let long_source = format!(
+        "local F = {{}}\n\
+         F[\"{long_name}\"] = function()\n\
+         set_var {{ _01 = \"long_ran\", _0B = 1 }}\n\
+         return true\n\
+         end\n\
+         return F"
+    );
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+             F[\"caller\"] = function()\n\
+             call(\"auftrag22\")\n\
+             call(\"AUFTRAG22\")\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "quests/22.luau",
+            "local F = {}\n\
+             F[\"auftrag22\"] = function()\n\
+             set_var { _01 = \"q22\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "quests/7.luau",
+            "local F = {}\n\
+             F[\"QIS_Trigger7\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"late7\"] = function()\n\
+             set_var { _01 = \"q7\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "quests/0.luau",
+            "local F = {}\n\
+             F[\"stray\"] = function()\n\
+             set_var { _01 = \"q0\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        ("long.luau", &long_source),
+    ]);
+    let mut live = live(runtime);
+    // Case-mismatched top-level and nested calls into unset-up quest 22 do not run.
+    live.run_named("AUFTRAG22");
+    live.run_named("caller");
+    assert_eq!(live.variable("q22"), 0);
+    // `quests/0.luau` (`+0x48 == 0`) is not gated on quest 0.
+    live.run_named("STRAY");
+    assert_eq!(live.variable("q0"), 1);
+    // Case-mismatched timer for finished quest 7 and `>= 64`-byte timer name do not run.
+    live.transition(Transition::SetUp, 7);
+    live.transition(Transition::Trigger, 7);
+    live.transition(Transition::Exit, 7);
+    live.state.timers.set(1, "LATE7", 5);
+    live.state.timers.set(2, &long_name, 5);
+    live.clock(0);
+    live.clock(10);
+    assert_eq!(live.variable("q7"), 0);
+    assert_eq!(live.variable("long_ran"), 0);
+    // `run_function` canonicalizes before checking `SET_UP`.
+    let mut world = World::new();
+    world.init_resource::<ObjStates>();
+    world.init_resource::<BuildingStates>();
+    world.init_resource::<Healths>();
+    world.init_resource::<WorldRecords>();
+    world.init_resource::<HeroHome>();
+    world.init_resource::<Infos>();
+    world.init_resource::<Popups>();
+    world.insert_non_send(live);
+    let lines = run_function(&mut world, "AUFTRAG22").expect("canonicalizes");
+    assert!(lines[0].contains("waits for its quest 22"), "{lines:?}");
+    assert_eq!(world.non_send::<Live>().variable("q22"), 0);
+}
+
+#[test]
+fn finished_quest_gates_nested_rewards_and_create_obj_unless_between_calls() {
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\n\
+             F[\"caller\"] = function()\n\
+             call(\"done7\")\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "quests/7.luau",
+            "local F = {}\n\
+             F[\"QIS_Trigger7\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"done7\"] = function()\n\
+             add_gold { _0B = 100 }\n\
+             add_exp { _0B = 200 }\n\
+             prize { _0B = 1 }\n\
+             create_obj { _01 = \"res:6048\", _02 = 6048, _04 = \"CPOS:hero\", _61 = true }\n\
+             create_obj { _02 = 5218, _04 = { 1, 2, 0 } }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+        (
+            "quests/65.luau",
+            "local F = {}\n\
+             F[\"QIS_Trigger65\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"QIS_OnExit65\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"Exit65\"] = function()\n\
+             exit_quest { _0B = 65 }\n\
+             add_gold { _0B = 100 }\n\
+             add_exp { _0B = 200 }\n\
+             prize { _0B = 1 }\n\
+             create_obj { _02 = 5218, _04 = { 1, 2, 0 } }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+    ]);
+    let mut live = live(runtime);
+    for q in [7, 65] {
+        live.transition(Transition::SetUp, q);
+        live.transition(Transition::Trigger, q);
+    }
+    live.transition(Transition::Exit, 7);
+    // Nested call from a non-quest caller into finished quest 7 blocks rewards and `CreateObj`.
+    let blocked = live.run_named("caller");
+    assert!(blocked.given.is_empty());
+    assert!(
+        blocked.records.is_empty(),
+        "expected no reward or create_obj records, got {:?}",
+        kinds(&blocked.records)
+    );
+    // `Exit65` calls `exit_quest` whose `QIS_OnExit65` returns (`0x94E07C == -1`, `between == true`),
+    // so subsequent rewards and `CreateObj` still emit.
+    let post_exit = live.run_named("Exit65");
+    let record_kinds = kinds(&post_exit.records);
+    for expected in [18_u16, 17, 125, 8] {
+        assert!(
+            record_kinds.contains(&expected),
+            "expected record kind {expected} in {record_kinds:?}"
+        );
+    }
+}
+
+#[test]
+fn recorder_record_and_defer_expand_plus_var_operands() {
+    let runtime = runtime(&[
+        (
+            "start.luau",
+            "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
+        ),
+        (
+            "expand.luau",
+            "local F = {}\n\
+             F[\"go\"] = function()\n\
+             set_var { _01 = \"GNr\", _0B = 11 }\n\
+             create_npc { _01 = \"npc_+Var(GNr)\", _02 = 76, _04 = { 10, 20, 0 } }\n\
+             region_change { _69 = \"+Var(GNr)\", _02 = { 100, 200 } }\n\
+             set_anim_mode { _0B = 1 }\n\
+             call(\"fn\", { _01 = \"npc_+Var(GNr)\" })\n\
+             set_anim_mode { _0B = 0 }\n\
+             return true\n\
+             end\n\
+             F[\"fn\"] = function() return true end\n\
+             return F",
+        ),
+    ]);
+    let mut live = live(runtime);
+    let effects = live.run_named("go");
+    assert_eq!(live.state.area_types.turn(11, 100).map(|t| t.to), Some(200));
+    assert_eq!(live.state.area_types.turn(0, 100), None);
+    let npc_name = effects.records.iter().find_map(|r| {
+        if r.kind != 1 {
+            return None;
+        }
+        let Body::Operands(ops) = &r.body else {
+            return None;
+        };
+        ops.iter().find_map(|o| match (o.tag, &o.value) {
+            (0x01, Value::Str(s)) => Some(s.as_str()),
+            _ => None,
+        })
+    });
+    assert_eq!(npc_name, Some("npc_11"));
+    let deferred_target = effects.records.iter().find_map(|r| {
+        if r.kind != CALL_FUNCTION {
+            return None;
+        }
+        let Body::Operands(ops) = &r.body else {
+            return None;
+        };
+        match ops.as_slice() {
+            [_, op] => match &op.value {
+                Value::Str(s) => Some(s.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    });
+    assert_eq!(deferred_target, Some("npc_11"));
+}
+
+#[test]
+fn exit_and_lose_quest_ignore_quest_zero_and_scan_all_operands() {
+    let make_live = || {
+        let mut index = Index::default();
+        index.quest_names.insert("main_five".into(), 5);
+        index.quest_names.insert("side_six".into(), 6);
+        live(runtime_of(
+            &[
+                (
+                    "start.luau",
+                    "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
+                ),
+                (
+                    "quests/0.luau",
+                    "local F = {}\nF[\"Stray\"] = function() return true end\nreturn F",
+                ),
+                (
+                    "quests/5.luau",
+                    "local F = {}\n\
+                     F[\"QIS_Trigger5\"] = function() return true end\n\
+                     F[\"QIS_OnEnter5\"] = function() return true end\n\
+                     F[\"QIS_OnExit5\"] = function() return true end\n\
+                     F[\"QIS_OnLose5\"] = function() return true end\n\
+                     F[\"end_zero\"] = function()\n\
+                     exit_quest { _0B = 0 }\n\
+                     return true\n\
+                     end\n\
+                     return F",
+                ),
+                (
+                    "quests/6.luau",
+                    "local F = {}\n\
+                     F[\"QIS_Trigger6\"] = function() return true end\n\
+                     F[\"QIS_OnEnter6\"] = function() return true end\n\
+                     F[\"QIS_OnExit6\"] = function() return true end\n\
+                     F[\"QIS_OnLose6\"] = function() return true end\n\
+                     return F",
+                ),
+                (
+                    "ops.luau",
+                    "local F = {}\n\
+                     F[\"end_second_num\"] = function()\n\
+                     exit_quest { _0B = { 9999, 6 } }\n\
+                     return true\n\
+                     end\n\
+                     F[\"lose_by_name\"] = function()\n\
+                     lose_quest { _01 = { \"unknown\", \"Main_Five\" } }\n\
+                     return true\n\
+                     end\n\
+                     F[\"end_bad_name_good_num\"] = function()\n\
+                     exit_quest { _01 = \"unknown\", _0B = 6 }\n\
+                     return true\n\
+                     end\n\
+                     return F",
+                ),
+            ],
+            index,
+        ))
+    };
+    // 1. With `quests/0.luau` present, `exit_quest { _0B = 0 }` in quest 5 falls back to quest 5.
+    let mut live1 = make_live();
+    live1.transition(Transition::SetUp, 5);
+    live1.transition(Transition::Trigger, 5);
+    live1.run_named("end_zero");
+    assert_ne!(live1.state.quests.flags(5) & quests::FINISHED, 0);
+    assert_eq!(live1.state.quests.flags(0) & quests::FINISHED, 0);
+
+    // 2. Second `_0B` finishes quest 6, and second `_01` loses quest 5.
+    let mut live2 = make_live();
+    for q in [5, 6] {
+        live2.transition(Transition::SetUp, q);
+        live2.transition(Transition::Trigger, q);
+    }
+    live2.run_named("end_second_num");
+    assert_ne!(live2.state.quests.flags(6) & quests::FINISHED, 0);
+    live2.run_named("lose_by_name");
+    assert_ne!(live2.state.quests.flags(5) & quests::FINISHED, 0);
+
+    // 3. Invalid `_01` with valid `_0B` finishes quest 6.
+    let mut live3 = make_live();
+    live3.transition(Transition::SetUp, 6);
+    live3.transition(Transition::Trigger, 6);
+    live3.run_named("end_bad_name_good_num");
+    assert_ne!(live3.state.quests.flags(6) & quests::FINISHED, 0);
+}
+
+#[test]
+fn num_str_variable_expression_deletes_unset_inner_and_keeps_negative_default() {
+    let matched = |vars: &[(&str, i32)], func: &str| -> bool {
+        let mut live = live(runtime(&[
+            (
+                "start.luau",
+                "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
+            ),
+            (
+                "cmp.luau",
+                "local F = {}\n\
+                 F[\"check_expr\"] = function()\n\
+                 if test { _48 = { var(\"A+Var(B)\", -1), \"X\" } } then\n\
+                 set_var { _01 = \"matched\", _0B = 1 }\n\
+                 end\n\
+                 return true\n\
+                 end\n\
+                 F[\"check_lit\"] = function()\n\
+                 if test { _48 = { var(\"OUTER\", -1), \"X\" } } then\n\
+                 set_var { _01 = \"matched\", _0B = 1 }\n\
+                 end\n\
+                 return true\n\
+                 end\n\
+                 return F",
+            ),
+        ]));
+        for &(k, v) in vars {
+            live.state.variables.set(k, v);
+        }
+        live.run_named(func);
+        live.state.variables.get("matched") == Some(1)
+    };
+    // 1. B unset, A = 5 -> RHS is A (5), not A0.
+    assert!(matched(&[("A", 5), ("A0", 99), ("X", 5)], "check_expr"));
+    assert!(!matched(&[("A", 5), ("A0", 99), ("X", 99)], "check_expr"));
+    // 2. B = 1, A1 unset -> RHS stays -1 (not 0).
+    assert!(!matched(&[("B", 1), ("X", 0)], "check_expr"));
+    assert!(matched(&[("B", 1), ("X", -1)], "check_expr"));
+    // 3. Literal-only second string (no `+`) keeps -1 when unset, uses value when set.
+    assert!(!matched(&[("X", 0)], "check_lit"));
+    assert!(matched(&[("X", -1)], "check_lit"));
+    assert!(matched(&[("OUTER", 9), ("X", 9)], "check_lit"));
+}
+
+#[test]
+fn set_base_trigger_supports_repeated_numeric_corners_and_mixed_order() {
+    let mut live = live(runtime(&[
+        (
+            "start.luau",
+            "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
+        ),
+        (
+            "trig.luau",
+            "local F = {}\n\
+             F[\"repeated_0c\"] = function()\n\
+             set_base_trigger { _01 = \"t_0c\", _0C = { { 10, 20, 0 }, { 12, 22, 0 } } }\n\
+             return true\n\
+             end\n\
+             F[\"repeated_04\"] = function()\n\
+             set_base_trigger { _01 = \"t_04\", _04 = { { 30, 40, 0 }, { 32, 42, 0 } } }\n\
+             return true\n\
+             end\n\
+             F[\"mixed_ordered\"] = function()\n\
+             set_base_trigger { _01 = \"t_mix\", _04 = { 52, 62, 2 }, _0C = { 50, 60, 1 }, order = { 0x01, 0x0C, 0x04 } }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+    ]));
+    live.run_named("repeated_0c");
+    assert_eq!(live.state.triggers.at((11, 21), 0), Some("t_0c"));
+    assert!(live.state.triggers.at((9, 21), 0).is_none());
+
+    live.run_named("repeated_04");
+    assert_eq!(live.state.triggers.at((31, 41), 0), Some("t_04"));
+
+    live.run_named("mixed_ordered");
+    // `_04` was last in `order`, so its layer (2) sets the trigger's floor.
+    assert_eq!(live.state.triggers.at((51, 61), 2), Some("t_mix"));
+    assert!(live.state.triggers.at((51, 61), 1).is_none());
+}
+
+#[test]
+fn set_trigger_state_evaluates_tags_in_record_order() {
+    let mut live = live(runtime(&[
+        (
+            "start.luau",
+            "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
+        ),
+        (
+            "trig.luau",
+            "local F = {}\n\
+             F[\"open_then_bar_marks\"] = function()\n\
+             set_trigger_state { _01 = \"a\", _06 = true, _0F = true, marks = { 0x0F, 0x06 } }\n\
+             return true\n\
+             end\n\
+             F[\"bar_then_open\"] = function()\n\
+             set_trigger_state { _01 = \"b\", _06 = true, _0F = true, marks = { 0x06, 0x0F } }\n\
+             return true\n\
+             end\n\
+             F[\"open_then_word_zero\"] = function()\n\
+             set_trigger_state { _01 = \"c\", _0B = 0, _0F = true, order = { 0x01, 0x0F, 0x0B } }\n\
+             return true\n\
+             end\n\
+             F[\"word_one_then_bar\"] = function()\n\
+             set_trigger_state { _01 = \"d\", _06 = true, _0B = 1, order = { 0x01, 0x0B, 0x06 } }\n\
+             return true\n\
+             end\n\
+             F[\"sorted_bar_word_open\"] = function()\n\
+             set_trigger_state { _01 = \"e\", _06 = true, _0B = 1, _0F = true, marks = { 0x06, 0x0F } }\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+    ]));
+    // [0x0F, 0x06] -> 0x8000 (barred=true, open=false).
+    let eff = live.run_named("open_then_bar_marks");
+    assert_eq!(
+        eff.states,
+        vec![ObjState {
+            name: "a".into(),
+            barred: Some(true),
+            open: Some(false),
+            signal: false,
+            trigger: true,
+        }]
+    );
+    // [0x06, 0x0F] -> 0x8001 (barred=true, open=true).
+    let eff = live.run_named("bar_then_open");
+    assert_eq!(
+        eff.states,
+        vec![ObjState {
+            name: "b".into(),
+            barred: Some(true),
+            open: Some(true),
+            signal: false,
+            trigger: true,
+        }]
+    );
+    // [0x0F, 0x0B(0)] -> 0x0000 (barred=false, open=false).
+    let eff = live.run_named("open_then_word_zero");
+    assert_eq!(
+        eff.states,
+        vec![ObjState {
+            name: "c".into(),
+            barred: Some(false),
+            open: Some(false),
+            signal: false,
+            trigger: true,
+        }]
+    );
+    // [0x0B(1), 0x06] -> 0x8000 (barred=true, open=false).
+    let eff = live.run_named("word_one_then_bar");
+    assert_eq!(
+        eff.states,
+        vec![ObjState {
+            name: "d".into(),
+            barred: Some(true),
+            open: Some(false),
+            signal: false,
+            trigger: true,
+        }]
+    );
+    // [0x06, 0x0B(1), 0x0F] (sorted tags, no `order`, sorted `marks`) -> 0x0001 (barred=false, open=true).
+    let eff = live.run_named("sorted_bar_word_open");
+    assert_eq!(
+        eff.states,
+        vec![ObjState {
+            name: "e".into(),
+            barred: Some(false),
+            open: Some(true),
+            signal: false,
+            trigger: true,
+        }]
+    );
+}
+
+#[test]
+fn set_npc_state_uses_last_tag_for_name_knockout_bleeding_and_home_and_defers_anim_create_obj_sparks()
+ {
+    let mut live = live(runtime(&[
+        (
+            "start.luau",
+            "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
+        ),
+        (
+            "m4.luau",
+            "local F = {}\n\
+             F[\"last_wins\"] = function()\n\
+             set_npc_state {\n\
+               _01 = { \"npc_first\", \"HERO\" },\n\
+               _8C = { 100, 500 },\n\
+               _84 = { { 10, 60 }, { 25, 120 } },\n\
+               _4D = { { 10, 20, 0 }, { 30, 40, 2 } },\n\
+             }\n\
+             return true\n\
+             end\n\
+             F[\"last_not_hero\"] = function()\n\
+             set_npc_state {\n\
+               _01 = { \"HERO\", \"other_npc\" },\n\
+               _8C = 500,\n\
+               _4D = { 10, 20, 0 },\n\
+             }\n\
+             return true\n\
+             end\n\
+             F[\"deferred_obj_sparks\"] = function()\n\
+             set_anim_mode {}\n\
+             create_obj {\n\
+               _01 = { \"obj_a\", \"actor_b\" },\n\
+               _02 = 6001,\n\
+               _04 = { 100, 200, 0 },\n\
+               _54 = 0,\n\
+               _79 = { 0x00FF00, 1 },\n\
+             }\n\
+             set_play_mode {}\n\
+             return true\n\
+             end\n\
+             return F",
+        ),
+    ]));
+    // #6020: last `_01` ("HERO"), last `_8C` (500), last repeated `_84` (25, 120), last `_4D` (30, 40, 2).
+    let eff = live.run_named("last_wins");
+    assert_eq!(eff.knock_outs.len(), 1);
+    assert_eq!(eff.knock_outs[0].art, 500);
+    assert_eq!(
+        eff.bleedings,
+        vec![crate::effects::ScriptBleeding(Some((25.0, 120.0)))]
+    );
+    assert_eq!(
+        eff.home,
+        Some(Teleport {
+            cell: (30, 40),
+            layer: 2,
+            heading: None,
+        })
+    );
+
+    // Last `_01` is not HERO -> hero branches skipped.
+    let eff = live.run_named("last_not_hero");
+    assert!(eff.knock_outs.is_empty());
+    assert!(eff.home.is_none());
+
+    // #6021: deferred `CreateObj` with `_79` + `_54 >= 0` under anim mode does NOT emit `Partikel`
+    // immediately during script execution (left for kind-13 queuing in `npcs`).
+    let eff = live.run_named("deferred_obj_sparks");
+    assert!(eff.particles.is_empty());
+}
+
+#[test]
+fn dec_var_subtracts_literal_or_var_defaults_to_one_clamps_zero_and_creates_missing() {
+    let mut live = live_of(&[(
+        "decvar.luau",
+        "local F = {}\n\
+         F[\"run\"] = function()\n\
+           set_var { _01 = \"hp\", _0B = 10 }\n\
+           dec_var { _01 = \"hp\", _0B = 3 }\n\
+           set_var { _01 = \"after_lit\", _01_copy = true }\n\
+           return true\n\
+         end\n\
+         F[\"step_default\"] = function()\n\
+           dec_var { _01 = \"hp\" }\n\
+           return true\n\
+         end\n\
+         F[\"step_var\"] = function()\n\
+           set_var { _01 = \"step\", _0B = 4 }\n\
+           dec_var { _01 = { \"hp\", \"step\" } }\n\
+           return true\n\
+         end\n\
+         F[\"clamp\"] = function()\n\
+           dec_var { _01 = \"hp\", _0B = 99 }\n\
+           dec_var { _01 = \"missing_var\", _0B = 5 }\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    live.run_named("run");
+    assert_eq!(live.state.variables.get("hp"), Some(7));
+    live.run_named("step_default");
+    assert_eq!(live.state.variables.get("hp"), Some(6));
+    live.run_named("step_var");
+    assert_eq!(live.state.variables.get("hp"), Some(2));
+    live.run_named("clamp");
+    assert_eq!(live.state.variables.get("hp"), Some(0));
+    assert_eq!(live.state.variables.get("missing_var"), Some(0));
+}
+
+#[test]
+fn if_0x48_loc_rg_checks_def_pos_x_or_missing_true_and_0x3a_ands_repeated_pairs() {
+    let mut live = live_of(&[(
+        "if_gaps.luau",
+        "local F = {}\n\
+         F[\"check_loc\"] = function()\n\
+           if test { _48 = { 0, \"LOC_RG1_ZIEL1\" } } then\n\
+             set_var { _01 = \"missing_zero\", _0B = 1 }\n\
+           end\n\
+           if test { _48 = { 99, \"loc_rg1_ziel1\" } } then\n\
+             set_var { _01 = \"missing_99\", _0B = 1 }\n\
+           end\n\
+           def_pos { _01 = \"LOC_RG1_ZIEL1\", _0B = { 3205, 2910 } }\n\
+           if test { _48 = { 0, \"LOC_RG1_ZIEL1\" } } then\n\
+             set_var { _01 = \"set_zero\", _0B = 1 }\n\
+           end\n\
+           if test { _48 = { 3205, \"LOC_RG1_ZIEL1\" } } then\n\
+             set_var { _01 = \"set_x\", _0B = 1 }\n\
+           end\n\
+           if test { _48 = { 2910, \"LOC_RG1_ZIEL1\" } } then\n\
+             set_var { _01 = \"set_y\", _0B = 1 }\n\
+           end\n\
+           if test { _6D = { 0, \"LOC_RG1_ZIEL1\" } } then\n\
+             set_var { _01 = \"gt_loc\", _0B = 1 }\n\
+           end\n\
+           return true\n\
+         end\n\
+         F[\"check_3a\"] = function()\n\
+           if test { _3A = { { \"HERO\", \"res:17527\" }, { \"HERO\", \"res:17526\" } } } then\n\
+             set_var { _01 = \"both_held\", _0B = 1 }\n\
+           else\n\
+             set_var { _01 = \"both_held\", _0B = 0 }\n\
+           end\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    live.run_named("check_loc");
+    assert_eq!(live.state.variables.get("missing_zero"), Some(1));
+    assert_eq!(live.state.variables.get("missing_99"), Some(1));
+    assert_eq!(live.state.variables.get("set_zero"), None);
+    assert_eq!(live.state.variables.get("set_x"), Some(1));
+    assert_eq!(live.state.variables.get("set_y"), None);
+    assert_eq!(live.state.variables.get("gt_loc"), None);
+
+    // Repeated `_3A` requires both items to be held (logical AND).
+    live.run_named("check_3a");
+    assert_eq!(live.state.variables.get("both_held"), Some(0));
+
+    live.state.items.add(6001, "res:17527");
+    live.run_named("check_3a");
+    assert_eq!(live.state.variables.get("both_held"), Some(0));
+
+    live.carried.insert("res:17526".into());
+    live.run_named("check_3a");
+    assert_eq!(live.state.variables.get("both_held"), Some(1));
+}
+
+#[test]
+fn tags_spot_resolves_cpos_for_hero_creatures_and_non_creature_objects() {
+    let mut app = App::new();
+    app.add_plugins(bevy::prelude::MinimalPlugins)
+        .init_resource::<ObjStates>()
+        .init_resource::<BuildingStates>()
+        .init_resource::<Healths>()
+        .init_resource::<WorldRecords>()
+        .init_resource::<HeroHome>()
+        .init_resource::<Infos>()
+        .init_resource::<Popups>()
+        .add_message::<ScriptSound>()
+        .add_message::<ScriptLine>()
+        .add_message::<Partikel>()
+        .add_message::<crate::knockouts::KnockOut>()
+        .add_message::<crate::effects::ScriptBleeding>()
+        .add_message::<crate::compass::GroupAsked>()
+        .add_message::<Remark>()
+        .add_message::<crate::pickup::Given>()
+        .add_message::<crate::stashes::RandomItem>()
+        .add_message::<crate::rewards::QuestWon>();
+    app.world_mut().insert_non_send(live_of(&[(
+        "cpos.luau",
+        "local F = {}\n\
+         F[\"use_cpos\"] = function()\n\
+           set_base_trigger { _01 = \"tr_cpos\", _0C = \"CPOS:crate_obj\", _0D = \"CPOS:npc_one\" }\n\
+           teleport { _01 = \"HERO\", _04 = \"CPOS:crate_obj\" }\n\
+           return true\n\
+         end\n\
+         return F",
+    )]));
+    let hero = app
+        .world_mut()
+        .spawn((
+            crate::hero::Body::standing(),
+            Transform::from_translation(iso::ground(10.5, 10.5)),
+        ))
+        .id();
+    app.world_mut().spawn((
+        ScriptName("npc_one".into()),
+        Transform::from_translation(iso::ground(25.5, 35.5)),
+    ));
+    app.world_mut().spawn((
+        npcs::ObjectName("crate_obj".into()),
+        Transform::from_translation(iso::ground(20.5, 30.5)),
+        crate::buildings::Layered {
+            building: None,
+            layer: 2,
+            open: false,
+        },
+    ));
+    run_function(app.world_mut(), "use_cpos").unwrap();
+    let live = app.world().get_non_send::<Live>().unwrap();
+    assert_eq!(live.state.triggers.at((22, 32), 2), Some("tr_cpos"));
+    let hero_pos = app.world().get::<Transform>(hero).unwrap().translation;
+    assert_eq!(paths::cell_of(hero_pos.x, hero_pos.z), (20, 30));
+}
+
+#[test]
+fn replace_spawn_keeps_tag_0x74_in_word() {
+    let mut live = live_of(&[(
+        "rs74.luau",
+        "local F = {}\n\
+         F[\"rs74\"] = function()\n\
+           replace_spawn { _02 = { 10, 20 }, _69 = \"1\", _74 = true }\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    live.run_named("rs74");
+    let fill = opensacred_rules::spawning::Fill {
+        per_area: (1, 1, 1),
+        entries: vec![opensacred_rules::spawning::Entry {
+            creature: 10,
+            weight: 1,
+            hostile: true,
+        }],
+        hostile: true,
+        word: 0,
+    };
+    let out = live.state.replacements.fill(1, &fill);
+    assert_eq!(out.entries[0].creature, 20);
+    assert_eq!(out.word, 0x800_0000);
+}
+
+#[test]
+fn teleport_0x20_play_sound_0x16_info_player_alt_tags_and_set_play_mode_with_name() {
+    let mut live = live_of(&[(
+        "lf1.luau",
+        "local F = {}\n\
+         F[\"run_all\"] = function()\n\
+           teleport { _01 = \"HERO\", _20 = { 5367, 10733, 2 } }\n\
+           play_sound { _01 = \"IGNORED\", _16 = \"SOUND_FX_VERRUECKTER_SFX\" }\n\
+           info_player { _0B = 1, _1E = \"KEY_1E\" }\n\
+           info_player { _0B = 2, _1D = 17643 }\n\
+           info_player { _0B = 10, _16 = \"witz1.bmp\" }\n\
+           set_cinema_mode {}\n\
+           set_play_mode { _01 = \"npc_one\" }\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    let eff = live.run_named("run_all");
+    assert_eq!(
+        eff.teleports,
+        vec![Teleport {
+            cell: (100, 200),
+            layer: 2,
+            heading: None,
+        }]
+    );
+    assert_eq!(eff.window.sounds, vec!["SOUND_FX_VERRUECKTER_SFX"]);
+    assert_eq!(
+        eff.infos,
+        vec![
+            (1, "KEY_1E".into()),
+            (2, "17643".into()),
+            (10, "witz1.bmp".into()),
+        ]
+    );
+    assert!(!live.mode.anim && !live.mode.cinema);
+}
+
+#[test]
+fn dlgnpc_speaker_persists_across_talk_and_answer_and_resolves_morph() {
+    let mut live = live_of(&[(
+        "dlgnpc.luau",
+        "local F = {}\n\
+         F[\"Dialog:dlg_morph\"] = function()\n\
+           morph { _01 = \"DLGNPC\", _02 = 183 }\n\
+           set_button { _01 = { \"ok\", \"btn_morph\" } }\n\
+           return true\n\
+         end\n\
+         F[\"btn_morph\"] = function()\n\
+           set_anim_mode {}\n\
+           morph { _01 = \"dlgnpc\", _02 = 184 }\n\
+           set_play_mode {}\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    let morph_name = |records: &[Record]| -> Option<String> {
+        records.iter().find_map(|r| {
+            (r.kind == MORPH).then(|| match &r.body {
+                netscript::Body::Operands(ops) => {
+                    ops.iter().find_map(|o| match (o.tag, &o.value) {
+                        (0x01, Value::Str(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })?
+        })
+    };
+    let eff = live.talk_as("dlg_morph", Some("Res:17100")).unwrap();
+    assert_eq!(morph_name(&eff.records).as_deref(), Some("res:17100"));
+    // Speaker stays DLGNPC through the button's `answer` function too (`0x499DA0`).
+    let ans = live.answer("btn_morph");
+    assert_eq!(morph_name(&ans.records).as_deref(), Some("res:17100"));
+    // Talking without a speaker clears DLGNPC so `Morph` resolves to an empty name.
+    let no_speaker = live.talk_as("dlg_morph", None).unwrap();
+    assert_eq!(morph_name(&no_speaker.records).as_deref(), Some(""));
+}
+
+#[test]
+fn has_trigger_and_has_due_timer_gate_quiet_ticks() {
+    let mut live = live_of(&[(
+        "gate.luau",
+        "local F = {}\n\
+         F[\"setup\"] = function()\n\
+           set_base_trigger { _01 = \"tr_a\", _0C = { 10, 20, 0 }, _0D = { 11, 21, 0 } }\n\
+           set_timer { _01 = \"later\", _0B = 1, _38 = 5 }\n\
+           return true\n\
+         end\n\
+         F[\"OMO-1tr_a\"] = function()\n\
+           return true\n\
+         end\n\
+         F[\"later\"] = function()\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    assert!(!live.has_trigger((10, 20), 0));
+    assert!(!live.has_due_timer(100));
+
+    live.clock(10);
+    live.run_named("setup");
+    assert!(live.has_trigger((10, 20), 0));
+    assert!(live.has_trigger((11, 21), 0));
+    assert!(!live.has_trigger((12, 20), 0));
+    assert!(!live.has_trigger((10, 20), 2));
+    assert!(!live.has_due_timer(10));
+    assert!(!live.has_due_timer(14));
+    assert!(live.has_due_timer(15));
+}
+
+#[test]
+fn trigger_bindings_follow_startcode_order_and_runtime_move_over() {
+    let mut index = Index {
+        triggers: vec![
+            ("tr_door".into(), "OMO-1z_first".into()),
+            ("tr_door".into(), "OMO-1a_second".into()),
+        ],
+        ..Index::default()
+    };
+    index
+        .leads
+        .insert("OMO-1z_first".into(), Lead::Cell(100, 200, 0));
+    index
+        .leads
+        .insert("OMO-1a_second".into(), Lead::Cell(300, 400, 0));
+    index
+        .leads
+        .insert("SelfTriggerQuest42".into(), Lead::Cell(500, 600, 0));
+    let runtime = runtime_of(
+        &[
+            (
+                "start.luau",
+                "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                   set_up_quest { _0B = 42 }\n\
+                   return true\n\
+                 end\n\
+                 F[\"OMO-1z_first\"] = function()\n\
+                   return true\n\
+                 end\n\
+                 F[\"OMO-1a_second\"] = function()\n\
+                   return true\n\
+                 end\n\
+                 return F",
+            ),
+            (
+                "quests/42.luau",
+                "local F = {}\n\
+                 F[\"QIS_Trigger42\"] = function()\n\
+                   return true\n\
+                 end\n\
+                 F[\"QIS_OnEnter42\"] = function()\n\
+                   move_over { _01 = \"TR_Runtime\" }\n\
+                   return true\n\
+                 end\n\
+                 F[\"SelfTriggerQuest42\"] = function()\n\
+                   return true\n\
+                 end\n\
+                 return F",
+            ),
+        ],
+        index,
+    );
+    let mut live = live(runtime);
+    // `Index::triggers` keeps `StartCode` order (`z_first` before `a_second`).
+    assert_eq!(live.lead("tr_door"), Some((100, 200)));
+    assert_eq!(live.lead("tr_runtime"), None);
+    // Runtime `MoveOver` (type 39) binds the trigger to `SelfTriggerQuest<quest>`.
+    live.run_named("QIS_OnEnter42");
+    assert_eq!(live.lead("tr_runtime"), Some((500, 600)));
 }

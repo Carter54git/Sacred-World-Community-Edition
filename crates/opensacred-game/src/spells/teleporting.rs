@@ -3,11 +3,17 @@
 
 use super::*;
 
-/// The hero teleporting: where to, and how long until it is put there.
+/// The hero teleporting: where to, how long until it is put there, and the caster's level kept
+/// for `0x5FCCB0` at arrival (docs/re/movement.md, "The first step after a placement").
 #[derive(Component, Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Teleporting {
+    /// Target world position.
     pub(super) to: Vec3,
+    /// Seconds remaining until the arrival fires.
     pub(super) left: f32,
+    /// Caster's level at cast time, resolved through `0x5FCCB0` on arrival.
+    #[serde(default)]
+    pub(super) level: crate::terrain::Level,
 }
 
 impl bevy::ecs::entity::MapEntities for Teleporting {
@@ -37,6 +43,7 @@ impl crate::doings::Saves for Teleporting {
 pub(super) fn teleport(
     mut commands: Commands,
     time: Res<Time>,
+    heights: Option<Res<crate::terrain::Heights>>,
     mut heroes: Query<(
         Entity,
         &mut Transform,
@@ -53,7 +60,11 @@ pub(super) fn teleport(
             teleporting.left -= dt;
             if arrived.contains(&hero) || teleporting.left <= -crate::teleports::LATE {
                 debug!("spells: the hero teleports to {}", teleporting.to);
-                body.teleport(&mut transform, teleporting.to);
+                if let Some(heights) = heights.as_deref() {
+                    body.teleport_at(&mut transform, teleporting.to, teleporting.level, heights);
+                } else {
+                    body.teleport(&mut transform, teleporting.to);
+                }
                 commands.entity(hero).remove::<Teleporting>();
             }
         }

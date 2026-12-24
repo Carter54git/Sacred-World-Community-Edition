@@ -88,12 +88,12 @@ pub const DEMON_FIRE: u16 = 50;
 
 /// What a big demon casts at a decision of its melee (`0x4D5B95`), standing: in one decision of
 /// three (a roll `rand() % 3` of 0, `0x4D5D96`–`0x4D5E94`) with a straight way to its target
-/// (`way`), the eye lasers in two cases of three (`choice`, a `rand() % 3` below 2) or the fire, with
-/// no deadline; without the way, none, and it fights hand to hand at once, with no walk about its
-/// target (`0x4D5E99`–`0x4D5F2D`; docs/decisions/ai.md, "A big demon without a way fights at
+/// (`way`), the eye lasers in two cases of three (`choice`, a `rand() % 3` not 0) or the fire,
+/// with no deadline; without the way, none, and it fights hand to hand at once, with no walk about
+/// its target (`0x4D5E99`–`0x4D5F2D`; docs/decisions/ai.md, "A big demon without a way fights at
 /// once").
 pub fn big_demon_casts(roll: u32, way: bool, choice: u32) -> Option<u16> {
-    (roll.is_multiple_of(3) && way).then_some(if choice % 3 < 2 {
+    (roll.is_multiple_of(3) && way).then_some(if !choice.is_multiple_of(3) {
         EYE_LASERS
     } else {
         DEMON_FIRE
@@ -372,6 +372,9 @@ pub const HOMING_TURN: f32 = 3.0;
 pub const DEMON_FIRE_CHARGE: f32 = 2.5;
 pub const DEMON_FIRE_SIZE: f32 = 70.0;
 
+/// The slot of a spell's cast that no list names, Anducar's and his demon's always (`0x522030`).
+pub const CAST_SLOT: u16 = 154;
+
 /// The clip's slot that a creature of type `creature` casts the spell `spell` with, on foot
 /// (`0x522030`): by the spell, a few types their own, the dragons (`dragon`, `Creature.pak`'s
 /// class 10) always 81, Anducar (182) and his demon (183) always 154. A trap's is its model's
@@ -393,7 +396,7 @@ pub fn clip(spell: u16, creature: u32, dragon: bool) -> u16 {
         return 81;
     }
     if matches!(creature, 182 | 183) {
-        return 154;
+        return CAST_SLOT;
     }
     let ice = matches!(creature, 140 | 146);
     match spell {
@@ -413,7 +416,7 @@ pub fn clip(spell: u16, creature: u32, dragon: bool) -> u16 {
         49 => 144,
         50 => 145,
         53 => 84,
-        _ => 154,
+        _ => CAST_SLOT,
     }
 }
 
@@ -462,6 +465,17 @@ pub fn deadline(level: u32, elite: bool, hostiles: u32, roll: u32) -> u32 {
     let level = 1.0 - f64::from(level) / 300.0;
     let elite = if elite { 0.8 } else { 1.0 };
     whole((base * level * elite).floor())
+}
+
+/// The deadline a creature is made with (`0x52DFDF`) and that a knock's slide leaves at its end
+/// (`0x594F02`): a second of the real clock before any, passed at once ([`deadline_passed`]).
+pub const NO_DEADLINE: f64 = -1.0;
+
+/// Whether a caster's deadline `deadline`, whole seconds of the real clock, has passed at `now`,
+/// the real clock's seconds: below the whole seconds of the moment (`0x4D5622`, `0x4D57CF`,
+/// `0x4D939B`), so that a wait of [`deadline`]'s `D` s passes `D` to `D + 1` s after its renewal.
+pub fn deadline_passed(deadline: f64, now: f64) -> bool {
+    deadline < now.floor()
 }
 
 /// Whether a caster of the mark 1 casts at a decision (`0x4D51ED`): a roll `rand() % 3` of 2, a
@@ -592,6 +606,11 @@ const MARKS: &[(std::ops::RangeInclusive<u32>, u16)] = &[
     (700..=700, 0x8),
     (701..=701, GENERIC_MARK),
 ];
+
+/// The mark whose creatures cast, shoot or spit as they come on and at their decisions, the
+/// dragons, the big demons, the spiders, the crab queen and the fire ghoul (`0x4E1F5C`,
+/// `0x4D5B95`).
+pub const MARK_4: u16 = 4;
 
 /// The mark of a creature of type `creature` (`0x43C540`), 0 for none.
 pub fn mark(creature: u32) -> u16 {
@@ -739,10 +758,16 @@ pub fn mage_run(creature: u32) -> f32 {
 }
 pub const MAGE_RUN_STANDS: u8 = 3;
 
-/// Whether a magician's cast keeps no deadline in effect (`0x4D4670(1)` halved or quartered as an
-/// absolute time): the god (144), Anducar (182) and his demon (183).
-pub fn mage_has_no_deadline(creature: u32) -> bool {
-    matches!(creature, 144 | 182 | 183)
+/// The divisor of a magician's renewed deadline `⌊(n + D) / div⌋` on a cast (`0x4D6A12`,
+/// `0x4D6A2F`, `0x4D6F42`, `0x4D6F5F`; docs/re/ai.md, "The casters' deadline"): 2 for the god
+/// ([`GOD`]) and Anducar ([`ANDUCAR`]), 4 for Anducar's demon ([`ANDUCARS_DEMON`]), and 1 for any
+/// other magician.
+pub fn mage_deadline_divisor(creature: u32) -> f64 {
+    match creature {
+        GOD | ANDUCAR => 2.0,
+        ANDUCARS_DEMON => 4.0,
+        _ => 1.0,
+    }
 }
 
 /// The raising (43) of the black magicians 263 and 264, Anducar's demon's rings of flames (69)
@@ -793,7 +818,8 @@ pub fn at_the_hero(distance: f32) -> bool {
     distance < AT_THE_HERO_WITHIN
 }
 
-/// The summon (`SUMMONBEAR`, 3).
+/// The summon (`SUMMONBEAR`, 3), the Wood Elf's of her unicorn among them (`0x523413`), its
+/// creature's level held by the game's `followers::MOST_LEVEL`.
 pub const SUMMON: u16 = 3;
 
 /// The creature that a summon by a creature of type `creature` makes (`0x426F60`), `coin` a
@@ -834,31 +860,38 @@ pub fn summoned(creature: u32, coin: u32) -> u32 {
     }
 }
 
-/// Where a creature's summon makes its creature (the chooser `0x4D31C0`'s spell 3): about its
-/// target at `target` at the caster's distance `distance` from it, the whole units of the rounded
-/// root, at the first of the angles from `start + 1` degrees on, a degree at a time and round
-/// once, `start` a `rand() % 361`, whose point `stands` lets a creature stand on; none where none
-/// does, and it casts none. Its π is the original's 3.1415.
+/// Where a creature's summon makes its creature (the chooser `0x4D31C0`'s spell 3,
+/// `0x4D3927`–`0x4D3A23`): on the circle about the caster at `caster` through its target,
+/// `radius` the rounded distance between the two, at the first whole degree from `start + 1` on, a
+/// degree at a time modulo 360 until `start` comes again, `start` a `rand() % 361`, whose point,
+/// each coordinate truncated, `stands` lets the caster stand on; none where none does. A start of
+/// 360 goes round once from 1 (docs/decisions/ai.md, "A summon with no place to stand casts
+/// nothing"). Its π is the original's 3.1415.
 pub fn summon_point(
-    target: (f32, f32),
-    distance: f32,
+    caster: (f32, f32),
+    radius: f32,
     start: u16,
     stands: impl Fn((f32, f32)) -> bool,
 ) -> Option<(f32, f32)> {
-    let mut angle = start + 1;
-    for _ in 0..360 {
-        let radians = f32::from(angle) * SUMMON_PI / 180.0;
-        let point = (
-            target.0 + distance * radians.cos(),
-            target.1 + distance * radians.sin(),
-        );
-        if stands(point) {
-            return Some(point);
-        }
-        angle = (angle + 1) % 360;
-    }
-    None
+    let tries = if start < SUMMON_STARTS_ROUND {
+        359
+    } else {
+        360
+    };
+    (1..=tries)
+        .map(|step| {
+            let radians = f32::from((start + step) % 360) * SUMMON_PI / 180.0;
+            (
+                (caster.0 + radius * radians.cos()).trunc(),
+                (caster.1 + radius * radians.sin()).trunc(),
+            )
+        })
+        .find(|&point| stands(point))
 }
+
+/// The summon's start of a search that meets no start again, `rand() % 361`'s last value: the
+/// original's goes round without end (`0x4D391A`).
+const SUMMON_STARTS_ROUND: u16 = 360;
 
 /// The π of the summon's angles (the chooser `0x4D31C0`'s), short of the true one.
 #[expect(
@@ -867,13 +900,21 @@ pub fn summon_point(
 )]
 const SUMMON_PI: f32 = 3.1415;
 
+/// The mark of the prince's guards (`187`, `205..=208`, `253..=255`, `330..=332`; `0x43C540`),
+/// which cast the plant cage and do not part (`0x5454E5`–`0x545B2A`).
+pub const PRINCES_GUARDS_MARK: u16 = 0x218;
+
 /// Whether a dead creature may be raised (`0x523220`): hostile to the hero, not of the black
-/// magicians 263 and 264, not of the mark 8, not of `Creature.pak`'s class 10 (the dragons); a
-/// priest (312) raises none.
-pub fn raisable(caster: u32, (creature, class): (u32, u8), hostile: bool) -> bool {
-    // Not followed (#5418): the dead taken has no scripts' spell 43 (`+0x2B6`;
-    // `0x523252`–`0x5232ED`).
-    caster != 312 && hostile && !matches!(creature, 263 | 264) && !mark_8(creature) && class != 10
+/// magicians 263 and 264, not of the mark 8, not of `Creature.pak`'s class 10 (the dragons), and
+/// without the script's raising spell [`RAISING`] (`+0x2B6`, `0x523252`–`0x5232ED`); a priest
+/// (312) raises none.
+pub fn raisable(caster: u32, (creature, class): (u32, u8), hostile: bool, spell: u8) -> bool {
+    caster != 312
+        && hostile
+        && !matches!(creature, 263 | 264)
+        && !mark_8(creature)
+        && class != 10
+        && u16::from(spell) != RAISING
 }
 
 /// Anducar's demon's rings of flames (`0x528B72`): their radii and counts about the target's
@@ -1048,8 +1089,9 @@ pub fn trap_of(creature: u32) -> u16 {
 }
 
 /// Whether `spell` is a trap that a creature throws as a pseudo-spell of its casts, as the
-/// flowers leap ([`FLOWER_LEAP`]): ordered at the hero's place, made as the Dark Elf's executor
-/// makes it (`0x4FD0F0`, `0x506770`).
+/// flowers leap ([`FLOWER_LEAP`]): made as the Dark Elf's executor makes it (`0x4FD0F0`,
+/// `0x506770`), at the creature's own target (docs/decisions/fight.md, "The dark elves' and
+/// 701's arts at their own target").
 pub fn throws_trap(spell: u16) -> bool {
     matches!(spell, VENOM | BOMB)
 }
@@ -1341,9 +1383,10 @@ pub fn special_passes(b: u32, difficulty: crate::drops::Difficulty, roll: u32) -
 /// (`0x4D4EF6`–`0x4D51AC`, #2563): none, `0x200`, `0x400`, `0x800`, `0x1000`, `0x212` and
 /// `0x217`.
 pub const KEEPS_BACK: [u16; 7] = [0, 0x200, 0x400, 0x800, 0x1000, 0x212, 0x217];
-/// Its terms: whole while it misses less than a twelfth of its most health; it comes on by the
-/// band's entry ([`leaves_band`], its own copy of the test at `0x4D501A`–`0x4D5054`); else it
-/// walks to 280 from the hero at a random angle and stands 25 decisions; each keep-back stands 2.
+/// Its terms: whole while it misses less than a twelfth of its most health; it walks into its
+/// band by the band's entry ([`leaves_band`], its own copy of the test at `0x4D501A`–`0x4D5054`);
+/// else it walks to [`KEEP_BACK`] from the hero at a random angle and stands [`KEEP_STANDS`]
+/// decisions; its band's walk and its turn stand [`KEEP_PAUSE`] after (`0x4D500F`).
 pub const KEEP_SHARE: u32 = 12;
 pub const KEEP_BACK: f32 = 280.0;
 pub const KEEP_STANDS: u8 = 25;
@@ -1364,8 +1407,8 @@ pub const FLANK_STEPS: u32 = 8;
 pub const FLANK_TURN: f32 = 45.0;
 
 /// The queen's circle (`0x4DAB44`): 480 from the hero, at its own angle from the hero turned by
-/// 0.4 rad, one way for an odd id and the other for an even one; its walk kept while it is 100 or
-/// more from its point.
+/// 0.4 rad, one way for an odd id and the other for an even one; its walk kept while its rounded
+/// distance to its way's next point is 100 or more.
 pub const QUEEN_CIRCLE: f32 = 480.0;
 pub const QUEEN_TURN: f32 = 0.4;
 pub const QUEEN_KEEPS: f32 = 100.0;
@@ -1426,7 +1469,7 @@ pub fn druid_blink(angle_roll: u32, reach: f32) -> (f32, f32) {
 /// at the spell's level `L/5 + 1` of its own level `L`, and five about it, 100 from it at 0, 72,
 /// 144, 216 and 288 degrees, at `L/7 + 1`; each an offset of its centre and its spell's level.
 pub fn druid_thorns(level: u32) -> Vec<((f32, f32), u32)> {
-    let mut groups = vec![((0.0, 0.0), level / 5 + 1)];
+    let mut groups = vec![((0.0, 0.0), crate::fight::creature_spell_base(level))];
     groups.extend((0_u16..5).map(|k| {
         let angle = f32::from(k * 72).to_radians();
         (
@@ -1449,12 +1492,6 @@ pub const DRUID_SCATTER: (f32, u32) = (0.0, 101);
 /// else its target.
 pub fn on_itself(spell: u16) -> bool {
     matches!(spell, HOLY_SHIELD | BLADES)
-}
-
-/// Whether the launch test refuses `spell` on a target that holds an effect keyed by it
-/// (`0x51D840`, `0x582B00`), as it refuses the hero's ([`crate::spells::locked_by`], #3237).
-pub fn refused_while_keyed(spell: u16) -> bool {
-    !crate::spells::locked_by(spell).is_empty()
 }
 
 /// What the ice elf casts within its reach and 30 (`0x4D4E50`, mark `0x208`), by a roll of 1 in 3
@@ -1651,11 +1688,8 @@ pub fn princes_guard_place(first: Spot, facing: Spot, index: usize, size: u32) -
 }
 
 /// How near its place a prince's guard turns as its group's first member faces, the rounded root
-/// of the squares, and the decisions it stands after that turn and after its walk there
-/// (`0x4DA88C`–`0x4DA908`).
+/// of the squares (`0x4DA88C`).
 pub const PLACE_NEAR: f32 = 10.0;
-pub const PLACE_TURN_STANDS: u8 = 10;
-pub const PLACE_WALK_STANDS: u8 = 25;
 
 /// The heal and the shields a magician casts on a friend (`0x4D31C0`): `HEILKRAFT` (7), the fire
 /// skin (24) and the stone skin (2).
@@ -1669,24 +1703,32 @@ pub fn on_a_friend(spell: u16) -> bool {
     matches!(spell, HEAL | FIRE_SKIN | STONE_SKIN)
 }
 
-/// How far a magician's friends are that it aids (`0x4D31C0`): the hero's hostiles within 700.
+/// How far a magician's friends are that it aids (`0x4D31C0`): the hero's hostiles nearer than
+/// 700 ([`friend_near`]).
 pub const FRIENDS_WITHIN: f32 = 700.0;
 
+/// Whether a creature `distance` from a magician is near enough to be its friend: the distance
+/// rounded, under [`FRIENDS_WITHIN`] (`0x4D360F`–`0x4D3614`).
+pub fn friend_near(distance: f32) -> bool {
+    distance.round() < FRIENDS_WITHIN
+}
+
 /// The chance of 101 by which a magician of type `creature` aids a friend instead of its type's
-/// spell (`0x4D31C0`): 30, 60 for the priestess (311) and the priest (312); none for the types of a
-/// choice of their own (183, 127, 143, 144, 182, 212, 697).
-pub fn aid_chance(creature: u32) -> Option<u32> {
+/// spell (`0x4D31C0`): 30, 60 for the priestess (311) and the priest (312) without a script's spell
+/// (`scripted` 0, `0x4D33B2`, `0x4D3422`); none for the types of a choice of their own (183, 127,
+/// 143, 144, 182, 212, 697).
+pub fn aid_chance(creature: u32, scripted: u16) -> Option<u32> {
     match creature {
         183 | 127 | 143 | 144 | 182 | 212 | 697 => None,
-        311 | 312 => Some(60),
+        311 | 312 if scripted == 0 => Some(60),
         _ => Some(30),
     }
 }
 
 /// What a magician casts on a friend (`0x4D31C0`), with a roll `rand() % 101` below its chance
 /// ([`aid_chance`]): the heal on a friend under three quarters of its health (`wounded`), else on
-/// one that fights (`fighting`) the fire skin in two cases of three (`shield`, a `rand() % 3` below
-/// 2) or the stone skin; none without such a friend.
+/// one that fights (`fighting`) the fire skin in two cases of three (`shield`, a `rand() % 3` not
+/// 0) or the stone skin; none without such a friend.
 pub fn aid(roll: u32, chance: u32, (wounded, fighting): (bool, bool), shield: u32) -> Option<u16> {
     if roll % 101 >= chance {
         return None;
@@ -1694,7 +1736,7 @@ pub fn aid(roll: u32, chance: u32, (wounded, fighting): (bool, bool), shield: u3
     if wounded {
         Some(HEAL)
     } else if fighting {
-        Some(if shield % 3 < 2 {
+        Some(if !shield.is_multiple_of(3) {
             FIRE_SKIN
         } else {
             STONE_SKIN
@@ -1704,7 +1746,8 @@ pub fn aid(roll: u32, chance: u32, (wounded, fighting): (bool, bool), shield: u3
     }
 }
 
-/// Sharifa (697), whose heal goes to the hero under a third of his health (`0x4D31C0`).
+/// Sharifa (697), who casts her heal where the hero is under a third of his health, on the
+/// friend of the least share about her or on herself, never on the hero (`0x4D31C0`).
 pub const SHARIFA: u32 = 697;
 /// Sharifo (700), who flees a target that fights it at its stand's end whatever else holds
 /// (`0x4E0B4C`).
@@ -1720,17 +1763,19 @@ pub fn hero_low(health: u32, most: u32) -> bool {
     health < most / 3
 }
 
-/// The friend of the least share of health for the heal of a magician's type's choice
-/// (`0x4D3580`…`0x4D36CD`): of `candidates`, each its health and its most, the first of the
-/// least share, the caster's own first in the list; none of an empty list.
-pub fn least_share<T: Copy>(candidates: &[(T, u32, u32)]) -> Option<T> {
+/// The friend that the heal or a shield of a magician's type's own choice goes to
+/// (`0x4D3580`…`0x4D36CD`): of `candidates`, each its health and its most, the caster's own first
+/// in the list, the first of the least share of health for the heal ([`HEAL`]) and of the
+/// greatest for a shield; none of an empty list.
+pub fn by_share<T: Copy>(spell: u16, candidates: &[(T, u32, u32)]) -> Option<T> {
     let share = |health: u32, most: u32| f64::from(health) / f64::from(most.max(1));
+    let heal = spell == HEAL;
     candidates
         .iter()
-        .fold(None, |least: Option<(T, f64)>, &(who, health, most)| {
+        .fold(None, |kept: Option<(T, f64)>, &(who, health, most)| {
             let this = share(health, most);
-            match least {
-                Some((_, low)) if this >= low => least,
+            match kept {
+                Some((_, held)) if if heal { this >= held } else { this <= held } => kept,
                 _ => Some((who, this)),
             }
         })
@@ -1745,7 +1790,7 @@ pub fn wounded(health: u32, most: u32) -> bool {
 
 /// The spell a magician of type `creature` casts (the chooser `0x4D31C0`): by its type, a script's
 /// spell (`+0x2B6`, `scripted`) first for the others, `hero_low` whether the hero's health is under
-/// a third of its most (Sharifa's heal of him), `followers` its followers; none, and it stops.
+/// a third of its most (Sharifa's heal), `followers` its followers; none, and it stops.
 /// The spells 4, 30, 32 and 33 become 13 and 35 becomes 11; a type of no spell takes 5 in one case
 /// of four, else 3 in one of five, else 34 or 43; the summon (3) while it has followers becomes 5
 /// in four cases of five, else 43. The friends' heals and shields of the others' chance (30, 60
@@ -1837,8 +1882,91 @@ fn whole(value: f64) -> u32 {
     value.max(0.0) as u32
 }
 
+/// The rows of the demon prince's fan of flames, out from him (the count tested at `0x52929F`, in
+/// the act's case `0x528FD9`).
+const FAN_ROWS: u8 = 10;
+/// The rows over which the fan widens by a flame on each side (the two divisions at
+/// `0x52907B`–`0x52908B` and `0x52908D`–`0x5290A3`).
+const FAN_WIDENS: u8 = 3;
+/// The step between the fan's rows, in the world's units (the float `0x890998`, at `0x5290B3`).
+const FAN_STEP: f32 = 100.0;
+/// The turn between neighbouring flames of a row of the fan, in radians (the float `0x8907C4`, at
+/// `0x529102`).
+const FAN_TURN: f32 = 0.25;
+/// The demon prince's fan's wave, its flames' life (rise, burn, fade) and their size
+/// (`0x7C0CC0`).
+const FAN_WAVE: f32 = 550.0;
+pub const FAN_LIFE: f32 = 1.5;
+pub const FAN_SIZE: f32 = 70.0;
+/// The prince's types and the one kind of damage of each one's fan (the byte table `0x5B25BC`):
+/// 185 poison, 250 fire, 251 magic, 252 physical.
+const FAN_KINDS: [(u32, usize); 4] = [(185, 3), (250, 1), (251, 2), (252, 0)];
+
+/// A flame of the demon prince's fan of flames (`0x528FD9`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FanFlame {
+    /// Its turn from the line to the target, in radians.
+    pub turn: f32,
+    /// Its distance out from the prince along the turned line, in world units.
+    pub along: f32,
+    /// The seconds it waits for the wave from the prince to come to it.
+    pub wait: f32,
+}
+
+/// The flames of the demon prince's fan, row by row out from him (`0x528FD9`; docs/re/arts.md,
+/// "The creatures' own spells"): [`FAN_ROWS`] rows [`FAN_STEP`] apart, each widening by a flame on
+/// either side every [`FAN_WIDENS`] rows, its flames [`FAN_TURN`] apart; each waits its distance
+/// over [`FAN_WAVE`]. The caller lays one where it may be walked on.
+pub fn fan_flames() -> impl Iterator<Item = FanFlame> {
+    (0..FAN_ROWS).flat_map(|k| {
+        let side = i8::try_from(k / FAN_WIDENS).unwrap_or(0);
+        let along = f32::from(k) * FAN_STEP;
+        (-side..=side).map(move |j| FanFlame {
+            turn: FAN_TURN * f32::from(j),
+            along,
+            wait: along / FAN_WAVE,
+        })
+    })
+}
+
+/// The damages that the fan's flames of a prince of the type `creature` strike with, of its
+/// `damages` (`0x5B1AF0`): those of the one kind of its type ([`FAN_KINDS`]), all four for any
+/// other type.
+pub fn fan_damages(creature: u32, damages: [f32; 4]) -> [f32; 4] {
+    match FAN_KINDS.iter().find(|&&(of, _)| of == creature) {
+        Some(&(_, kind)) => {
+            let mut one = [0.0; 4];
+            one[kind] = damages[kind];
+            one
+        }
+        None => damages,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_princes_fan_lays_its_rows_widening_every_three_and_strikes_its_types_one_kind() {
+        let flames: Vec<FanFlame> = super::fan_flames().collect();
+        // 1, 1, 1, 3, 3, 3, 5, 5, 5 and 7 flames, out to 900.
+        assert_eq!(flames.len(), 34);
+        let row = |along: f32| flames.iter().filter(|f| f.along == along).count();
+        assert_eq!(
+            [0.0, 200.0, 300.0, 500.0, 600.0, 900.0].map(row),
+            [1, 1, 3, 3, 5, 7]
+        );
+        let last = flames.last().copied().expect("a flame");
+        assert!((last.turn - 0.75).abs() < 1e-6 && (last.along - 900.0).abs() < 1e-3);
+        assert!((last.wait - 900.0 / super::FAN_WAVE).abs() < 1e-6);
+        assert!(flames.iter().any(|f| (f.turn + 0.75).abs() < 1e-6));
+        let damages = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(super::fan_damages(185, damages), [0.0, 0.0, 0.0, 4.0]);
+        assert_eq!(super::fan_damages(250, damages), [0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(super::fan_damages(251, damages), [0.0, 0.0, 3.0, 0.0]);
+        assert_eq!(super::fan_damages(252, damages), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(super::fan_damages(76, damages), damages);
+    }
+
     #[test]
     fn the_marks_by_type() {
         assert!(super::mark(76) != 0 && super::mark(118) != 0);
@@ -1927,22 +2055,38 @@ mod tests {
     }
 
     #[test]
-    fn a_summon_makes_its_casters_creature_about_the_target_at_its_distance() {
+    fn a_summon_makes_its_casters_creature_about_it_through_its_target() {
         // The black magician 264 of level 30 made a 567 (seen in the original).
         assert_eq!(summoned(264, 0), 567);
         assert_eq!(summoned(264, 1), 543);
         assert_eq!(summoned(312, 1), 68);
         assert_eq!(summoned(311, 0), 545);
         assert_eq!(summoned(5, 0), 72);
-        // The first point that stands, a degree on from the start.
+        // About the caster, the first point that stands a degree on from the start, each
+        // coordinate truncated.
         let all = |_| true;
-        let (x, y) = summon_point((1000.0, 1000.0), 200.0, 359, all).unwrap_or_default();
-        assert!((x - 1200.0).abs() < 0.1 && (y - 1000.0).abs() < 0.1);
+        assert_eq!(
+            summon_point((1000.5, 1000.5), 200.0, 359, all),
+            Some((1200.0, 1000.0))
+        );
+        // At 60 degrees of the original's π, 200 off: its cosine a little above a half.
+        assert_eq!(
+            summon_point((0.0, 0.0), 200.0, 59, all),
+            Some((100.0, 173.0))
+        );
         // Nothing stands on the side y above 1000: it turns on to the first that does.
         let below = |(_, y): (f32, f32)| y <= 1000.0;
         let (_, y) = summon_point((1000.0, 1000.0), 200.0, 0, below).unwrap_or_default();
         assert!(y <= 1000.0);
         assert_eq!(summon_point((0.0, 0.0), 100.0, 0, |_| false), None);
+        // The start itself is left untested, but by a start of 360, which goes round once from 1.
+        let east = |(x, y): (f32, f32)| x > 0.0 && y == 0.0;
+        assert_eq!(summon_point((0.0, 0.0), 100.0, 0, east), None);
+        assert_eq!(summon_point((0.0, 0.0), 100.0, 5, east), Some((100.0, 0.0)));
+        assert_eq!(
+            summon_point((0.0, 0.0), 100.0, 360, east),
+            Some((100.0, 0.0))
+        );
     }
 
     #[test]
@@ -1972,9 +2116,11 @@ mod tests {
     #[test]
     fn a_big_demon_casts_its_lasers_or_its_fire_standing_and_coming_on() {
         assert!(big_demon(53) && big_demon(94) && !big_demon(52));
-        // Standing: one decision of three with a way, the lasers in two cases of three.
+        // Standing: one decision of three with a way, the lasers in two cases of three (`choice`
+        // not 0 of 3, `0x4D5D96`–`0x4D5E94`, #5578).
+        assert_eq!(big_demon_casts(0, true, 0), Some(DEMON_FIRE));
         assert_eq!(big_demon_casts(0, true, 1), Some(EYE_LASERS));
-        assert_eq!(big_demon_casts(3, true, 2), Some(DEMON_FIRE));
+        assert_eq!(big_demon_casts(3, true, 2), Some(EYE_LASERS));
         assert_eq!(big_demon_casts(1, true, 0), None);
         assert_eq!(big_demon_casts(0, false, 0), None);
         // Coming on: from 371, by a roll below 5 of 101; beyond 500 the lasers, nearer the fire
@@ -2074,8 +2220,6 @@ mod tests {
             Some(crate::spells::LIGHTNING)
         );
         assert!(prince_far(120.1, 90.0) && !prince_far(120.0, 90.0));
-        assert!(refused_while_keyed(17) && refused_while_keyed(40) && !refused_while_keyed(13));
-        assert!(refused_while_keyed(3) && refused_while_keyed(72) && !refused_while_keyed(73));
         assert!(on_itself(BLADES) && !on_itself(CHAIN));
     }
 
@@ -2118,22 +2262,31 @@ mod tests {
 
     #[test]
     fn a_raising_stands_up_a_hostile_monster_of_no_magician_nor_dragon() {
-        assert!(raisable(263, (36, 5), true));
-        assert!(!raisable(263, (36, 5), false));
-        assert!(!raisable(263, (264, 2), true) && !raisable(263, (266, 2), true));
-        assert!(!raisable(263, (52, 10), true) && !raisable(312, (36, 5), true));
+        assert!(raisable(263, (36, 5), true, 0));
+        assert!(raisable(263, (36, 5), true, 42));
+        assert!(raisable(263, (36, 5), true, 44));
+        assert!(!raisable(263, (36, 5), true, 43));
+        assert!(!raisable(263, (36, 5), false, 0));
+        assert!(!raisable(263, (264, 2), true, 0) && !raisable(263, (266, 2), true, 0));
+        assert!(!raisable(263, (52, 10), true, 0) && !raisable(312, (36, 5), true, 0));
         assert!(sprinter(211) && sprinter(349) && !sprinter(212));
     }
 
     #[test]
     fn a_magician_aids_a_wounded_or_fighting_friend_by_its_chance() {
-        assert_eq!(aid_chance(127), None);
-        assert_eq!(aid_chance(312), Some(60));
-        assert_eq!(aid_chance(266), Some(30));
+        assert_eq!(aid_chance(127, 0), None);
+        assert_eq!(aid_chance(127, 5), None);
+        assert_eq!(aid_chance(311, 0), Some(60));
+        assert_eq!(aid_chance(312, 0), Some(60));
+        assert_eq!(aid_chance(311, 5), Some(30));
+        assert_eq!(aid_chance(312, 5), Some(30));
+        assert_eq!(aid_chance(266, 0), Some(30));
+        assert_eq!(aid_chance(266, 5), Some(30));
         assert_eq!(aid(29, 30, (true, true), 0), Some(HEAL));
         assert_eq!(aid(30, 30, (true, true), 0), None);
         assert_eq!(aid(0, 30, (false, true), 1), Some(FIRE_SKIN));
-        assert_eq!(aid(0, 30, (false, true), 2), Some(STONE_SKIN));
+        assert_eq!(aid(0, 30, (false, true), 2), Some(FIRE_SKIN));
+        assert_eq!(aid(0, 30, (false, true), 0), Some(STONE_SKIN));
         assert_eq!(aid(0, 30, (false, false), 0), None);
         assert!(wounded(74, 100) && !wounded(75, 100));
         assert!(on_a_friend(HEAL) && !on_a_friend(5));
@@ -2281,12 +2434,25 @@ mod tests {
         assert!(hero_low(99, 300) && !hero_low(100, 300));
         // Sharifa at 90 of 100, the hero at 40 of 150, a follower at 50 of 60.
         assert_eq!(
-            least_share(&[(0, 90, 100), (1, 40, 150), (2, 50, 60)]),
+            by_share(HEAL, &[(0, 90, 100), (1, 40, 150), (2, 50, 60)]),
             Some(1)
         );
         // None below the caster's own: herself.
-        assert_eq!(least_share(&[(0, 10, 100), (1, 40, 150)]), Some(0));
-        assert_eq!(least_share::<u8>(&[]), None);
+        assert_eq!(by_share(HEAL, &[(0, 10, 100), (1, 40, 150)]), Some(0));
+        assert_eq!(by_share::<u8>(HEAL, &[]), None);
+    }
+
+    #[test]
+    fn a_magicians_own_shield_goes_to_the_friend_of_the_greatest_share_its_heal_to_the_least() {
+        // The caster at 50 of 100, friends at 80 of 100, 40 of 50 and 30 of 100.
+        let friends = [(0, 50, 100), (1, 80, 100), (2, 40, 50), (3, 30, 100)];
+        assert_eq!(by_share(FIRE_SKIN, &friends), Some(1));
+        assert_eq!(by_share(STONE_SKIN, &friends), Some(1));
+        assert_eq!(by_share(HEAL, &friends), Some(3));
+        // None above the caster's own share, or below it: itself.
+        assert_eq!(by_share(FIRE_SKIN, &[(0, 90, 100), (1, 45, 50)]), Some(0));
+        assert_eq!(by_share(HEAL, &[(0, 45, 50), (1, 90, 100)]), Some(0));
+        assert!(friend_near(699.4) && !friend_near(699.5) && !friend_near(700.0));
     }
 
     /// Dice that answer `rolls` in turn, each below its `n`.
@@ -2376,5 +2542,14 @@ mod tests {
         assert_eq!(faces(ANDUCAR), 3);
         assert_eq!(faces(ANDUCARS_DEMON), 3);
         assert!(mage_turns(127, || panic!("no roll for another magician")));
+    }
+
+    #[test]
+    fn the_god_and_anducar_halve_and_his_demon_quarters_their_cast_deadline() {
+        use super::{ANDUCAR, ANDUCARS_DEMON, GOD, mage_deadline_divisor};
+        assert_eq!(mage_deadline_divisor(GOD), 2.0);
+        assert_eq!(mage_deadline_divisor(ANDUCAR), 2.0);
+        assert_eq!(mage_deadline_divisor(ANDUCARS_DEMON), 4.0);
+        assert_eq!(mage_deadline_divisor(266), 1.0);
     }
 }

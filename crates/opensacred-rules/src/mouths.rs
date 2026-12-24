@@ -128,11 +128,11 @@ pub struct Ways {
 
 impl Ways {
     /// Where a marker points from the hero's cell `hero` toward its target's cell `target`
-    /// (`0x4A5980`): the way in where the target's sector is hidden and the hero's is not, or
-    /// `fixed` in its place where given ([`fixed_way`]), the way out where the hero's is hidden
-    /// and the target's is not, the target itself otherwise or where no way is found; `hidden`
-    /// answers whether a sector is hidden (`crate::explored::hidden`), `dungeon` whether it is a
-    /// dungeon's.
+    /// (`0x4A5980`; docs/decisions/interface.md, "Compass points at the way out of a dungeon"):
+    /// the way in where the target's sector is hidden and the hero's is not, or `fixed` in its
+    /// place where given ([`fixed_way`]), the way out where the hero's is hidden and the target's
+    /// is not, the target itself otherwise or where no way is found; `hidden` answers whether a
+    /// sector is hidden (`crate::explored::hidden`), `dungeon` whether it is a dungeon's.
     pub fn toward(
         &mut self,
         triggers: &Triggers,

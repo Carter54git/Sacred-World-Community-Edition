@@ -1,12 +1,13 @@
 // The models' shadows' shader (`shadows::ShadowMaterial`): a model's mesh flattened onto the
 // plane at its root's height along the original's light (`cGranny::renderShadow`, `0x406FF0`),
-// black at its texture's alpha, every pixel of one shadow darkened once (docs/re/drawing.md,
-// "The models' shadows"; docs/decisions/drawing.md, "Models' shadows by depth, not stencil"), its
-// edges soft by the mask of the shadows blurred about the pixel (#2624; "The models' shadows'
-// soft edges"), whose copies the same vertex stage flattens and `mask` draws, the nearest's
-// caster's number kept where they overlap, so that a shadow's edge is blurred by its own
-// silhouette and those of the shadows in front of it alone (#2722, #2737), over a level of the
-// mask at close zooms (`shadow_levels.wesl`, #2739).
+// writing its coverage into the per-view shadow coverage buffer (`Rg8Unorm`, `Max`-blended, dry
+// in red and sunk in green) for `shadow_composite.wesl` to darken every pixel at most once
+// (docs/re/drawing.md, "The models' shadows"; docs/decisions/drawing.md, "Models' shadows by
+// coverage, not stencil"), its edges soft by the mask of the shadows blurred about the pixel
+// (#2624; "The models' shadows' soft edges"), whose copies the same vertex stage flattens and
+// `mask` draws, the nearest's caster's number kept where they overlap, so that a shadow's edge is
+// blurred by its own silhouette and those of the shadows in front of or at its plane alone
+// (#2722, #2737, #5905), over a level of the mask at close zooms (`shadow_levels.wesl`, #2739).
 //
 // The vertex stage is Bevy's own (`bevy_pbr::render::mesh`, MIT OR Apache-2.0) but for the
 // flattening, as the models' is (`models.wesl`).
@@ -38,7 +39,9 @@ import package::order;
 /// in its red and green and their shares of it, of [`WHOLE`], in its blue and alpha.
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var shadow_level: texture_2d<u32>;
 /// Its x 1 for the soft edges, at the highest detail, 0 for the original's sharp ones (#2628);
-/// its y the level of the mask that the blur reads, 0 for the mask's own pixels (#2739).
+/// its y the level of the mask that the blur reads, 0 for the mask's own pixels (#2739); its z 1
+/// for a sunk model's shadow (`Layer::UnderLiquids`, green coverage channel) and 0 for a dry one
+/// (`Layer::Shadows`, red coverage channel, #5905).
 @group(constants::MATERIAL_BIND_GROUP) @binding(5) var<uniform> soft: vec4<f32>;
 
 /// How far a point moves along X on the plane per unit of its height above it: the original's
@@ -52,9 +55,6 @@ const SQUEEZE: f32 = 0.01;
 /// How far behind the plane the shadow lies, in units of the model's own depth: the model's
 /// soles, on the plane, cover it, as the original draws a model over its shadow.
 const BEHIND: f32 = 1.0;
-/// The shadow's alpha: its texture's (`WEATHER_RAIN01.TGA`, black at 170 everywhere) times its
-/// vertices' (opaque black), 170 / 255.
-const DARKNESS: f32 = 0.6666667;
 /// The spread of a shadow's edge, in world units: the blur's standard deviation, a pixel and a
 /// half at zoom 1 (1.2649 pixels a unit), so that the edge ramps over some four pixels, about as
 /// the statics' stretched silhouettes do, and scales with the zoom as they do. `shadows.rs`
@@ -218,8 +218,10 @@ fn caster_of(texel: vec4<f32>) -> u32 {
 }
 
 /// Whether the shadow of `caster` in the pixel row `row` is of the shadow `own`'s mask: one for
-/// its own silhouette or a nearer shadow's, none for a shadow behind its plane, or for 0, none.
-fn counts(caster: u32, row: f32, own: Plane) -> f32 {
+/// its own silhouette or a nearer or equal-depth shadow's (such as a mounted rider and horse,
+/// #5905), none for a shadow strictly behind its plane, or for 0, none. `ours` is the precomputed
+/// `plane_depth` of `own` on `row`.
+fn counts(caster: u32, row: f32, own: Plane, ours: f32) -> f32 {
     if caster == 0u {
         return 0.0;
     }
@@ -228,8 +230,7 @@ fn counts(caster: u32, row: f32, own: Plane) -> f32 {
     }
     let tag = caster - 1u;
     let theirs = plane_depth(row, anchors[tag], grounds[tag].y, floors[tag].z);
-    let ours = plane_depth(row, own.anchor, own.ground, own.sunk);
-    return select(0.0, 1.0, theirs > ours);
+    return select(0.0, 1.0, theirs >= ours);
 }
 
 /// The share of the mask at `at` that is the shadow `own`'s: its own silhouette, and those of the
@@ -247,12 +248,30 @@ fn covered(at: vec2<f32>, own: Plane) -> f32 {
     let corner = vec2<i32>(floor(place));
     let part = place - floor(place);
     var share = 0.0;
+    var has_ours = false;
+    var ours = 0.0;
     for (var k = 0; k < 4; k++) {
         let offset = vec2(k & 1, k >> 1u);
-        let pixel = clamp(corner + offset, vec2(0), size - 1);
         let across = select(1.0 - part.x, part.x, offset.x == 1);
         let down = select(1.0 - part.y, part.y, offset.y == 1);
-        share += across * down * counts(caster_of(textureLoad(shadow_mask, pixel, 0)), row, own);
+        let weight = across * down;
+        if weight <= 1e-6 {
+            continue;
+        }
+        let pixel = clamp(corner + offset, vec2(0), size - 1);
+        let caster = caster_of(textureLoad(shadow_mask, pixel, 0));
+        if caster == 0u {
+            continue;
+        }
+        if caster == own.caster {
+            share += weight;
+        } else {
+            if !has_ours {
+                ours = plane_depth(row, own.anchor, own.ground, own.sunk);
+                has_ours = true;
+            }
+            share += weight * counts(caster, row, own, ours);
+        }
     }
     return share;
 }
@@ -271,14 +290,42 @@ fn covered_on(at: vec2<f32>, own: Plane, level: u32) -> f32 {
     let corner = vec2<i32>(floor(place));
     let part = place - floor(place);
     var share = 0.0;
+    var has_ours = false;
+    var ours = 0.0;
     for (var k = 0; k < 4; k++) {
         let offset = vec2(k & 1, k >> 1u);
-        let block = clamp(corner + offset, vec2(0), size - 1);
         let across = select(1.0 - part.x, part.x, offset.x == 1);
         let down = select(1.0 - part.y, part.y, offset.y == 1);
+        let weight = across * down;
+        if weight <= 1e-6 {
+            continue;
+        }
+        let block = clamp(corner + offset, vec2(0), size - 1);
         let texel = textureLoad(shadow_level, block, 0);
-        let mine = f32(texel.z) * counts(texel.x, row, own) + f32(texel.w) * counts(texel.y, row, own);
-        share += across * down * mine / WHOLE;
+        var mine = 0.0;
+        if texel.x != 0u {
+            if texel.x == own.caster {
+                mine += f32(texel.z);
+            } else {
+                if !has_ours {
+                    ours = plane_depth(row, own.anchor, own.ground, own.sunk);
+                    has_ours = true;
+                }
+                mine += f32(texel.z) * counts(texel.x, row, own, ours);
+            }
+        }
+        if texel.y != 0u {
+            if texel.y == own.caster {
+                mine += f32(texel.w);
+            } else {
+                if !has_ours {
+                    ours = plane_depth(row, own.anchor, own.ground, own.sunk);
+                    has_ours = true;
+                }
+                mine += f32(texel.w) * counts(texel.y, row, own, ours);
+            }
+        }
+        share += weight * mine / WHOLE;
     }
     return share;
 }
@@ -309,13 +356,16 @@ fn coverage(pixel: vec2<f32>, own: Plane) -> f32 {
         reach = min(i32(ceil(4.0 * step / apart)), MOST_SAMPLES);
     }
     let far = 2.0 * spread * texel;
-    var probes = 0.0;
-    for (var i = -1; i <= 1; i++) {
+    var inside = true;
+    for (var i = -1; i <= 1 && inside; i++) {
         for (var j = -1; j <= 1; j++) {
-            probes += covered_on(at + vec2(f32(i), f32(j)) * far, own, level);
+            if covered_on(at + vec2(f32(i), f32(j)) * far, own, level) < 0.999 {
+                inside = false;
+                break;
+            }
         }
     }
-    if probes >= 8.999 {
+    if inside {
         return 1.0;
     }
     // A block's share spreads a part of the mask over the block, and the weighing between the
@@ -323,13 +373,16 @@ fn coverage(pixel: vec2<f32>, own: Plane) -> f32 {
     // squared, which the mask's own pixels add too.
     let block = f32(1u << level);
     let variance = 4.0 * step * step + 0.25 * (1.0 - block * block);
+    let inv_2var = -0.5 / variance;
     var sum = 0.0;
     var weights = 0.0;
     for (var i = -reach; i <= reach; i++) {
+        let ox = f32(i) * apart;
+        let wx = exp(inv_2var * ox * ox);
         for (var j = -reach; j <= reach; j++) {
-            let offset = vec2(f32(i), f32(j)) * apart;
-            let weight = exp(-0.5 * dot(offset, offset) / variance);
-            sum += weight * covered_on(at + offset * texel, own, level);
+            let oy = f32(j) * apart;
+            let weight = wx * exp(inv_2var * oy * oy);
+            sum += weight * covered_on(at + vec2(ox, oy) * texel, own, level);
             weights += weight;
         }
     }
@@ -341,12 +394,14 @@ fn fragment(in: Flattened) -> Shade {
     var out: Shade;
     // Half at the silhouette's edge, full a few pixels within, none a few pixels beyond, where the
     // vertices moved out of the silhouette still reach; sharp, as the original's, below the
-    // highest detail.
+    // highest detail. Dry shadows write red, sunk shadows write green, merged by `Max` blending
+    // into the per-view coverage target (#5905).
     var share = 1.0;
     if soft.x > 0.5 {
         share = coverage(in.position.xy, plane_of(in));
     }
-    out.colour = vec4(0.0, 0.0, 0.0, DARKNESS * share);
+    let wet = soft.z > 0.5;
+    out.colour = vec4(select(share, 0.0, wet), select(0.0, share, wet), 0.0, 0.0);
     out.depth = plane_depth(in.position.y, in.anchor, in.ground, in.sunk);
     return out;
 }
@@ -361,4 +416,16 @@ fn mask(in: Flattened) -> Shade {
     out.colour = vec4(1.0, f32(caster & 0xFFu) / 255.0, f32(caster >> 8u) / 255.0, 1.0);
     out.depth = plane_depth(in.position.y, in.anchor, in.ground, in.sunk);
     return out;
+}
+
+/// Writes only the dry shadow's plane depth into `shadows::FRINGE_DEPTH` (`Depth32Float`) so
+/// `sprites.wesl`'s `Pass::Fringe` can darken translucent sprite edges that lie behind a shadow
+/// (#6198). Discards expanded soft-edge skirt fragments with zero `Rg8Unorm` coverage so a nearer
+/// shadow's skirt cannot supply a nearer depth for a further shadow behind an intervening fringe.
+@fragment
+fn depth_only(in: Flattened) -> @builtin(frag_depth) f32 {
+    if soft.x > 0.5 && coverage(in.position.xy, plane_of(in)) < 0.5 / 255.0 {
+        discard;
+    }
+    return plane_depth(in.position.y, in.anchor, in.ground, in.sunk);
 }

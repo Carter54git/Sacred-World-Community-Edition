@@ -24,19 +24,21 @@ bcdec_rs = "0.2.1"
 # The engine of the game (ADR-04). The default collections ("2d", "3d", "ui", "audio") minus: the
 # Wayland backend, whose client-side decorations pull the unmaintained ttf-parser (Linux runs
 # through X11 and XWayland); zstd_rust, whose ruzstd 0.8 has RUSTSEC-2026-0344 (zstd_c decodes
-# the KTX2 tone-mapping tables and the game's textures instead); webgl2, the browser version
-# being dropped (PLAN.md §1.1); Bevy's audio (sound goes through Kira, ADR-07); 2D rendering, the
-# picking of meshes and sprites, and Bevy's UI widgets, until they are needed. Of the picking
-# stays that of the interface's nodes, which the menus' items take their pointing and clicks
-# from; png, which common_api holds already, writes the frames that `--screenshot` and
-# `--record` save. Plus the Remote Protocol of `--remote` (docs/10 §8) and the system's
-# clipboard, which the console pastes from.
+# the KTX2 tone-mapping tables and the game's textures instead); webgl2 (the browser target
+# planned for M8 targets WebGPU, not WebGL2, and awaits M8's architecture work, #5893, #5894);
+# Bevy's audio (sound goes through Kira, ADR-07); 2D rendering, the picking of meshes and sprites,
+# and Bevy's UI widgets, until they are needed. Of the picking stays that of the interface's nodes,
+# which the menus' items take their pointing and clicks from; png, which common_api holds already,
+# writes the frames that `--screenshot` and `--record` save. Plus the Remote Protocol of `--remote`
+# (docs/10 §8), the system's clipboard, which the console pastes from, and the stepping, whose
+# skips keep a held frame of the fixed step to the world's building (`fixed_step`).
 bevy = { version = "0.20.0", default-features = false, features = [
     "async_executor",
     "bevy_anti_alias",
     "bevy_asset",
     "bevy_clipboard",
     "bevy_core_pipeline",
+    "bevy_debug_stepping",
     "bevy_gilrs",
     "bevy_gizmos_render",
     "bevy_gltf",
@@ -148,7 +150,7 @@ winreg = "0.56.0"
 zstd = { version = "0.14.3", default-features = false }
 
 [workspace.lints.rust]
-# No unsafe in our code (CLAUDE.md): opensacred-oracle's Unicorn wrapper needs none either.
+# No unsafe in our code (AGENTS.md): opensacred-oracle's Unicorn wrapper needs none either.
 unsafe_code = "deny"
 
 [workspace.lints.rustdoc]

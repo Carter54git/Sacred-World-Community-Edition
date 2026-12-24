@@ -6,12 +6,13 @@
 //! game under it (`0x618090`): the line `UI_BUSY_PAUSE` over an OK alone, the OK or P again going
 //! on, Esc doing nothing (seen).
 
-use bevy::picking::events::PointerClick;
+use bevy::picking::events::{PointerClick, PointerOut, PointerOver};
 use bevy::prelude::*;
 
 use crate::bar;
 use crate::choice::{self, Atlases};
 use crate::controls::{Action, Keys};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, FONT};
 use crate::lines::Texts;
 use crate::pause::{Busy, Play};
@@ -40,6 +41,10 @@ pub(crate) const OK_ALONE: Rect =
 /// The darkening of the screen behind the dialog (**estimate**, seen: the world dimmed by about
 /// half).
 const DARKENED: Color = Color::linear_rgba(0.0, 0.0, 0.0, 0.5);
+/// The buttons' label colour under the pointer (`0xFFFFFF80`; `cUI_Button2`'s `+0xAC`, set by
+/// `cUI_BusyDlg` at `0x7228CA`, `0x722B25` and `0x722C0B`, drawn at `0x72C241`;
+/// docs/re/menus.md, "The busy dialog").
+const HOVER: Color = Color::linear_rgb(1.0, 1.0, 128.0 / 255.0);
 /// The pause's line (`UI_BUSY_PAUSE`) and the OK's text (1024), with the words where the texts
 /// lack them.
 const PAUSE: (&str, &str) = ("UI_BUSY_PAUSE", "Pause");
@@ -71,12 +76,12 @@ pub(crate) fn screen() -> Node {
 /// while the game is paused: the buttons and their answers, to observe.
 pub(crate) fn spawn<B: Component + Copy>(
     commands: &mut Commands,
-    (images, assets, texts): (&choice::Images, &AssetServer, Option<&Texts>),
+    (ui, assets, texts): (&bar::UiImages, &AssetServer, Option<&Texts>),
     (marker, line): (impl Bundle, (&str, &str)),
     buttons: &[(B, Rect, (&str, &str))],
 ) -> Vec<(Entity, B)> {
-    let atlases = Atlases::load(images, assets);
-    let font: Handle<Font> = assets.load(FONT);
+    let atlases = Atlases::load(ui, assets);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let lettering = |size: f32| TextFont {
         font: font.clone().into(),
         font_size: FontSize::Px(size),
@@ -143,6 +148,8 @@ pub(crate) fn spawn<B: Component + Copy>(
                                 )],
                             ))
                             .observe(click)
+                            .observe(hover_in)
+                            .observe(hover_out)
                             .id();
                         spawned.push((button, answer));
                     }
@@ -152,11 +159,39 @@ pub(crate) fn spawn<B: Component + Copy>(
 }
 
 /// A button's own click as the left button presses it: each of the dialog's buttons is a
-/// `cUI_Button2`, whose sound (`+0x18`) its makers set to `UI_CLICK01` (`0x72A932`, `0x731C90`)
-/// and whose input plays it (`0x72B560`; seen, the pause's OK and the quit's Cancel, #1671).
+/// `cUI_Button2`, whose sound (`+0x18`) its makers set to `UI_CLICK01` (`0x72A95C`, `0x72AA63`,
+/// `0x731C90`) and whose input plays it (`0x72B560`; seen, the pause's OK and the quit's Cancel,
+/// #1671).
 fn click(click: On<PointerClick>, mut sounds: MessageWriter<crate::sfx::Play>) {
     if click.button == PointerButton::Primary {
         crate::inventory::play(&mut sounds, crate::inventory::CLICK);
+    }
+}
+
+/// Lights a button's label under the pointer (`cUI_Button2::draw`, `0x72C241`).
+fn hover_in(over: On<PointerOver>, children: Query<&Children>, mut colours: Query<&mut TextColor>) {
+    paint_label(over.entity, HOVER, &children, &mut colours);
+}
+
+/// Restores a button's label when the pointer leaves it (`cUI_Button2::draw`, `0x72C24D`).
+fn hover_out(out: On<PointerOut>, children: Query<&Children>, mut colours: Query<&mut TextColor>) {
+    paint_label(out.entity, Color::WHITE, &children, &mut colours);
+}
+
+/// Paints each [`TextColor`] child of `button` with `colour`.
+fn paint_label(
+    button: Entity,
+    colour: Color,
+    children: &Query<&Children>,
+    colours: &mut Query<&mut TextColor>,
+) {
+    let Ok(children) = children.get(button) else {
+        return;
+    };
+    for child in children.iter() {
+        if let Ok(mut text) = colours.get_mut(child) {
+            text.0 = colour;
+        }
     }
 }
 
@@ -192,14 +227,14 @@ fn pause_key(
 fn show(
     mut commands: Commands,
     busy: Res<Busy>,
-    (images, assets, texts): (Res<choice::Images>, Res<AssetServer>, Option<Res<Texts>>),
+    (ui, assets, texts): (Res<bar::UiImages>, Res<AssetServer>, Option<Res<Texts>>),
 ) {
     if !busy.0 {
         return;
     }
     let buttons = spawn(
         &mut commands,
-        (&images, &assets, texts.as_deref()),
+        (&ui, &assets, texts.as_deref()),
         (PauseWindow, PAUSE),
         &[(GoOn, OK_ALONE, OK)],
     );
@@ -328,5 +363,66 @@ mod tests {
         assert_eq!(play(&app), Play::Running);
         press(&mut app, KeyCode::Escape);
         assert_eq!(play(&app), Play::Running);
+    }
+
+    #[test]
+    fn busy_dialog_buttons_highlight_under_the_pointer_and_restore_on_leave() {
+        // docs/re/menus.md, "The busy dialog" (`0x722500`, `0x72C241`, #5904): `cUI_Button2`
+        // labels highlight to `0xFFFFFF80` under the pointer and return to white when it leaves.
+        use bevy::picking::events::Pointer;
+        use bevy::picking::pointer::PointerId;
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .insert_state(AppState::InGame)
+        .add_plugins((crate::pause::PausePlugin, BusyDialogPlugin))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<choice::Images>()
+        .init_resource::<bar::UiImages>()
+        .add_message::<crate::sfx::Play>();
+        app.update();
+        app.world_mut().resource_mut::<Busy>().0 = true;
+        app.world_mut()
+            .resource_mut::<NextState<Play>>()
+            .set(Play::Paused);
+        app.update();
+        let button = app
+            .world_mut()
+            .query_filtered::<Entity, With<GoOn>>()
+            .single(app.world())
+            .expect("pause dialog spawns its OK button");
+        let label = app
+            .world()
+            .get::<Children>(button)
+            .and_then(|children| children.first().copied())
+            .expect("button has a label child");
+        assert_eq!(app.world().get::<TextColor>(label).unwrap().0, Color::WHITE);
+        let location = bevy::picking::pointer::Location {
+            target: bevy::camera::NormalizedRenderTarget::None {
+                width: 1024,
+                height: 768,
+            },
+            position: Vec2::ZERO,
+        };
+        let pointer = Pointer::new(PointerId::Mouse, location);
+        let hit = bevy::picking::backend::HitData::new(Entity::PLACEHOLDER, 0.0, None, None);
+        app.world_mut().trigger(PointerOver {
+            entity: button,
+            pointer: pointer.clone(),
+            hit: hit.clone(),
+        });
+        assert_eq!(app.world().get::<TextColor>(label).unwrap().0, HOVER);
+        app.world_mut().trigger(PointerOut {
+            entity: button,
+            pointer,
+            hit,
+        });
+        assert_eq!(app.world().get::<TextColor>(label).unwrap().0, Color::WHITE);
     }
 }

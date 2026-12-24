@@ -3,7 +3,7 @@
 Read from the GOG `Sacred.exe` 2.28.
 Distances are in world units, 53.66563 a cell.
 Status: **confirmed** on the code unless marked otherwise.
-Implemented in `opensacred-game` (`ai`, `ai/behaviours`, `ai/houses`, `ai/partners`, `ai/pursuit`, `ai/struck`, `attack`, `backbreaker`, `bolts`, `command`, `creature_arts`, `creature_casts`, `crowd`, `debug`, `effects`, `fight`, `flight`, `followers`, `groups`, `hero`, `hero_held`, `knock_down`, `lines`, `mercenaries`, `npcs/records`, `npcs/running`, `npcs/tests/standing`, `npcs/walking`, `riding`, `spells`, `spider_leaps`) and `opensacred-rules` (`arts`, `casts`, `fight`, `horses`, `minds`, `quests`, `ways`) (generated from the code's citations of this note).
+Implemented in `opensacred-game` (`ai`, `ai/behaviours`, `ai/houses`, `ai/partners`, `ai/pursuit`, `ai/struck`, `attack`, `backbreaker`, `bolts`, `command`, `creature_arts`, `creature_casts`, `creature_casts/hero_spells`, `creature_casts/pseudo`, `creature_casts/summons`, `crowd`, `debug`, `effects`, `fight`, `flight`, `followers`, `groups`, `hero`, `hero_held`, `knock_down`, `lines`, `making`, `making/flights`, `mercenaries`, `npcs/records`, `npcs/running`, `npcs/tests/standing`, `npcs/walking`, `pickup`, `riding`, `spells`, `spider_leaps`) and `opensacred-rules` (`arts/wood_elf`, `casts`, `drops`, `equipment`, `fight/rules`, `fight/strikes`, `horses`, `minds`, `quests`, `ways`) (generated from the code's citations of this note).
 
 ## Two states
 
@@ -39,21 +39,24 @@ A dormant creature's own timer that wakes it then takes the jitter off what it k
 ## Dormant and awake
 
 An idle creature (AI 0) is dormant in its sub-state 0 and looks about in 1; there is no other sleep.
-Three things wake it:
+Four things wake it:
 
-- its own timer: an accumulator (`+0x208`) against its period (`+0x204`: 5 s, 2.5 s for a hostile creature of `CreateNPC`), for a creature whose flags word (`+0x1F4`) has the bits `0x3` or `0x408` (`0x53949A`, `0x5394EE`);
+- its own timer: an accumulator (`+0x208`) against its period (`+0x204`), for a creature whose flags word (`+0x1F4`) has the bits `0x3` or `0x408` (`0x53949A`, `0x5394EE`);
+  the period is 5 s as a creature is made (`0x52E0A8`), 0.3 s for a player's hero (`0x52E049`), and 2.5 s for a creature of `CreateNPC` whose word has bit 0 (`0x483A28`), so not for one of its mode 2 alone, nor for a fill's creature;
+  the timer tests only `+0xFC` 0 and `+0xFE` 0 (`0x53947B`–`0x53948F`, `0x5394D0`–`0x5394E0`), not `+0x150`, so it wakes a fighter whose melee strike or shot plays (the action 3 or 5) too ("The guards' mode on a hostile creature" below);
   a firing that finds the creature dormant wakes it and adds `1.5 − 0.1·(rand() % 31)` to the count, so that the next firing comes 1 to 4 s later for the period 2.5 s and 3.5 to 6.5 s later for 5 s;
   a firing that finds it awake wakes nothing and adds no jitter, the next coming a period later;
   **seen** for a thief of the period 2.5 s, the next firing 0.97 to 4.05 s after a wake and 2.38 to 2.50 s after a firing that woke nothing (docs/re/evidence/fight.md, "An archer's wakes between its shots: the hero standing, walking and far");
 - `sdk_WAKE` (`0x59F580`), which `CreateNPC` calls for its creatures of the flags' bit 0, so that they look once as they are made (it skips a creature of `+0x200` bit `0x40000`), and which runs a creature's sight function (`+0x1F4` bit `0x400000`, `CreateNPC`'s, `SetNPCState`'s and `SetGroupState`'s tag `0x60`) when the local hero stands within 600 along x and 400 along y, within 1 rad of the creature's heading on the screen's plane (`0x59F810`, about ±57°) and by a straight way (`0x4FCC80`, asked as a line of sight, its flag 1: docs/re/movement.md, "The straight way"): its first `See:` entry runs with the creature as the walker's object, which no `See:` function of the class trees takes (none acts on its own creature unnamed), and the bit clears (`0x59F78F`), the entry staying (**confirmed** by code; **seen** for quest 43's orc champion);
-  it wakes only a creature in the AI's state 0 and its sub-state 0, and sets its timer's count to the period (`0x59F5AC`–`0x59F5CF`), so that the timer fires at the creature's next update, wakes nothing, and starts its period again from there;
+  it wakes only a creature in the AI's state 0 and its sub-state 0, reading no `+0x150`, and sets its timer's count to the period (`0x59F5AC`–`0x59F5CF`), so that the timer fires at the creature's next update, wakes nothing, and starts its period again from there;
+  a group's wake-only alarm (`0x46B336`) and the hero's look's peaceful branch (`0x547944`, `0x547B3F`) therefore wake a creature in mid-strike or mid-shot too;
   **seen**: a thief that the standing hero's looks woke after each shot had its timer fire in the tick of each of 112 such wakes, and was never woken by it (docs/re/evidence/fight.md, "An archer's wakes between its shots: the hero standing, walking and far");
   its 16 callers are the hero's look (`0x547070`: a hostile creature of the bit 0 nearer than 800, no farther than 400 while the hero walks, not fighting, at `0x547839`, its fight being the AI's state 4 or 8 with a target or the action 3 or 5 or the AI's state 6 or 11 with the action's target, `0x5477EF`–`0x547831`; one not hostile while the hero's AI state is 0, at `0x547B3F`), `CreateNPC` and `SetNPCState` for the bit 0, the group alarm, the hiring and a few others, never the creature's own timer; the sixteen are (**confirmed** by code, the references of `0x59F580`; not seen):
   - the look's two (`0x547839`, `0x547B3F`, above);
   - `CreateNPC` (`0x483A03`), for a creature whose word has bit 0, as it is made;
   - `SetNPCState` (`sdk_DIALOG_APPLY`, `0x461DE6`), where the word it writes has bit 0;
   - the group's alarm (`0x46B336` in `0x46AE70`), at each idle member that takes no target ("Foes among the creatures" below);
-  - the hiring (`sdk_HIRE`): a hero's (`0x54CFD6`) and a creature's (`0x54D0BB`), at the creature hired;
+  - the hiring (`sdk_HIRE`): a creature's (`0x54CFD6`, a hirer of an id above 16) and a hero's (`0x54D0BB`), at the creature hired;
   - the creatures' events' handler (`0x52E590`), three: the event `0x10B` of the kind 4 with a master, `CreateNPC`'s companions of the tags `0x37` and `0x71` ("Followers" below), in its three branches (`0x52E7F8`, `0x52EB64`, `0x53043B`), the creature taking its master and the flag 4 first;
     and one in the block of a player's hero struck by a foe (`0x535FAD`): each follower of that hero's list of the flags' bit 4 with a scripts' spell (`+0x2B6`, "The creatures' spells") of 1 to 72 within 350 of the hero is stopped (`0x54E6D0(1, 0)`) and woken, the tail of the strike at the master ("Followers", "Its foes");
   - the death's action (`0x53ECA0`), four: the undead's rising in its lying sub-mode (`0x541A8F`, `0x541F0F`, `0x5423C1`, `0x542543`), each after the risen one's health, its stance and its states 0 (docs/re/fight.md, "The undead that rise again");
@@ -65,6 +68,7 @@ Three things wake it:
   The peaceful branch takes too any creature with a script's order queued (`+0x588`), hostile or not, and does nothing to it (`0x5478E0`–`0x5478FF`).
   For a creature of the peaceful branch it asks, in this order: the hero's AI's state (`+0xFC`) 0 (`0x547905`); the creature simulated by the hero's client (its byte `+0x39` the hero's id, `0x547912`–`0x54791C`; every creature in the single player's game); the creature's slot 18 (`+0x1EC`) not the hero, so not the hero's mount (`0x547922`; docs/re/horses.md, "The types and the links").
   Where they pass, a creature within 90 of the hero (`0x54792E`) that moves under an order of its own (its action and its AI's state both other than 0) is stopped, and does not step aside (below); any other nearer than 4,000 (`0x547B31`), so any in range, is woken (`0x547B3F`).
+  The stop asks nothing of the crowd about the creature: the cell's test (`0x54FCB0`, "The peaceful creatures' behaviours") is none of the look's calls.
   Where one fails, the creature gets nothing in the single player's game, neither the wake nor the idle action; on a network the branch at `0x547B49` runs (not read).
   So the look wakes no peaceful creature, and stops none, while the hero's AI's state is other than 0, whatever the creature does ("The hero's AI's state at the looks" below).
   The hostile branch wakes those of an id above 16 with bit 0 of their flags nearer than 800, and no farther than 400 while the hero walks, while the hero is not held (its `+0x200` bit `0x40000`, `0x5474AB`; the gate `0x54749D`–`0x5474E4`).
@@ -88,10 +92,73 @@ Three things wake it:
   That a step aside was meant is a **hypothesis**: the search for a reachable point, which the handler reads only as not 0, suggests it, and so do three other senders of the event 4 of the mode 0 that compute a point too, the standing action's two (`0x545750`, which sets the gait 2 first, and `0x545C19`, an owned horse's, at the first of 24 points 15° apart that the way-maker `0x4F7710` reaches) and the quests' goal check (`0x4723C7` in `0x471790`, which takes a follower out of its master's party and sends it so to an object's place).
   The walks ordered by the event 4 elsewhere carry the mode 1 or 2, which the handler copies into the order (`+0x100`, the moving action's `+0x154` after it, "The guards' mode on a hostile creature" below), and one of the point 0 leaves the AI's state 2 for 0 and puts a moving creature's action in its sub-state 100 (`0x52F19F`–`0x52F1C1`; the event's vtable `0x89095C`, the kind 4; the whole case: "An order to walk: the event 4" below).
   **Seen**: docs/re/evidence/ai.md, "Quest 1's novice and the townsfolk walking into the standing hero".
+- its standing action (`0x544890`) where it shares its cell with another: its parting and the crowded wake, which write the sub-state 1 and keep its timer's count ("The peaceful creatures' behaviours" below).
 
 Awake (`0x542B20`), a creature farther from the hero than 1,500 along the grid's x or 1,000 along its y goes dormant again.
 Its count (`+0x208`) is put to −3 s (`0x544426`) and its AI's sub-state to 0 (`0x544430`), so that its timer next fires 3 s and a period later, 8 s for the period 5 s and 5.5 s for 2.5 s.
 The test is strict, beyond 1,500 or 1,000 (`0x542FC6`–`0x542FEE`), and comes before every other of the awake handler's, the bit 0's of a guard among them ("The guards' mode on a hostile creature").
+
+**The awake part's gate** (**confirmed** by code and **seen** where marked).
+
+- The idle handler runs its awake part only for a creature in its sub-state 1 whose action's sub-state is below 100 and whose flags word holds a bit of `0x1006DCFB`: the behaviours' bits `0x1006DCF8` with the bits `0x1` and `0x2` (`0x542CAE`–`0x542CD4`).
+- Every other update, a dormant creature's included, goes to the handler's end (`0x54443E`): the black horse's block, the rule of the word 0 ("The peaceful creatures' behaviours" below, its flags) and the sub-state 0 (`0x5445DF`).
+- So a creature woken with none of those bits goes dormant again at its next update, having done nothing.
+- In the awake part, a creature without bit 0, or one in the action 3 or 5 (a fighter in mid-strike or mid-shot, whatever its bit 0; jumped before the bit-0 clear at `0x543091`–`0x54310E`), goes to `0x544303` (`0x543069`–`0x54308B`).
+  With bit `0x2` it asks for a fellow's fight where it has a group (`0x46B370`) and takes the fellow's target, or the local hero in one case of three (`0x544338`–`0x54434A`), in the AI's state 4 or 8 (`0x5443E0`–`0x5443F5`), else stays awake (docs/re/fight.md, "At range: the AI's state 8").
+  Without bit `0x2` it takes its behaviour where its word has a behaviour's bit and its action's sub-state is below 100 (the AI's state 2, `0x544401`–`0x54440F`), and goes dormant either way (`0x544418`).
+- So a hostile creature whose word holds neither bit 0, bit `0x2` nor a behaviour's bit never takes a target of its own, the hero or another.
+- Its own timer never fires for it (its word lacks `0x3` and `0x408`), and the hero's look gives it the idle action alone (below): it stands, steps and fidgets, and raises its group's alarm while a fellow fights ("The idle action").
+- **Seen**: goblins hostile with the flags 0 stood and stepped one to ten cells from the hero through the 27 to 57 s polled, in the AI's state 0 and never taking her (docs/re/evidence/ai.md, "Hostile goblins of the flags 0 after the effect 14, and a fill's soldier").
+- Such a creature comes at a foe only where something sends it or gives it bit 0:
+  - a blow that the strike's tail reaches, which gives it bit 0 and, hostile to its attacker, takes the attacker for its target, whoever struck ("Foes among the creatures" below; **seen** for the hero's click-strike, its flags 1 and its fight within 1.7 s, docs/re/evidence/ai.md, "Hostile goblins of the flags 0 after the effect 14, and a fill's soldier");
+  - its group's alarm, which sends it the raiser's target where the raiser fights, or the local hero where the raiser is dead, by the event `0x100` ("Groups" below); the alarm's wake alone does nothing to it;
+  - a script's `Attack`, which sends it the event `0x100` with its target (docs/re/netscript.md, "The other kinds, the waits and the cinema");
+  - a word of `SetNPCState` or `SetGroupState` that holds bit 0, their tag `0x12`, or a behaviour's bit (docs/re/netscript.md, "`SetNPCState`"; docs/re/netscript.md, "`SetGroupState`, `DelNPC`, `SetOnKill` and `SetOnCollect`");
+  - the rule of the word 0, for a creature that an `Enter` function made and whose word is 0 ("The peaceful creatures' behaviours" below).
+
+**The trees' hostile creatures of no bit 0** (**confirmed** on the scripts' data; the hostility of a record of neither `0x08` nor `0x0E` taken from its type's default side, a **hypothesis**).
+A fill's hostile creature has bit 0 (below), and so the scripts' alone are such: of the Seraphim's tree's 6,412 `CreateNPC`s, 210 make a hostile creature whose word holds neither bit 0, bit `0x2` nor a behaviour's bit, and of the add-on's 3,576, 24.
+
+| Of them | Base tree | Add-on | What sends them at a foe |
+|---|---|---|---|
+| a sector's `Enter`, the word 0 (the 239s of the tag `0x24`) | 5 | 5 | the rule of the word 0, at their first update |
+| a later `SetGroupState` or `SetNPCState` of their group or name gives a mode | 26 | 0 | that record (whether it comes after was not checked) |
+| an `Attack` of their own function at the hero | 20 | 0 | that `Attack` |
+| another `Attack` of their own function that names them or their group | 104 | 1 | that `Attack`, against another; the hero only as below |
+| none | 55 | 18 | a blow, their group's alarm or a script alone |
+
+- The other `Attack`s are the staged battles of the orcs 37, 38 and 67 against the undead 32 to 34, 44, 48 and 66 (`OMO-1rg24g1_start` and their like), quest 55's groups (`OMO55KhoradNurTor`, `OMO55WP_KhoradNur`) and quest 52's zombies 33.
+  Among them is quest 10252's boss (`0x2000000`), whose `Attack` never acts (docs/re/netscript.md, "The other kinds, the waits and the cinema").
+- Those of none are the start's 24 rabbits 516 of one group (the tags `0x08` and `0x14`) and one 50 (`StartCode`), 6 of quest 56's 12 gate soldiers 296, 5 of `OMO-1rg25g1_start`, `rede222`'s 132 (`0x8002000`) and `HornLiegt74`'s 6114.
+  With them stand the sectors' `Init` functions' 17: the hornets 335 and 336 of `Sector73098Init`, the 125s and 126s of five others, a 597 and a 348; in the add-on, the same 17 and quest 7616's 48 (`0x2000000`).
+
+The creatures of the last two rows come at the hero only once a blow gives them bit 0, hers, her follower's or another creature's, or by their group's alarm once a fellow fights her or dies, or by another script.
+
+**The writers of bit 0** (**confirmed**: every store at `+0x1F4` in `Sacred.exe` that can set it).
+
+| Writer | Addresses | Whose word |
+|---|---|---|
+| the creature maker of the fills | `0x480FAC`, `0x480FBE`, `0x4810A7` | a hostile fill's creature, the word 1 ("The peaceful creatures' behaviours" below) |
+| the fill's black rider | `0x47EA26`–`0x47EA4C` | the rider, `0x80001`; its horse 0 (docs/re/horses.md, "The pair's making") |
+| `CreateNPC` | `0x4839F6` | its tags' word, bit 0 by the tag `0x12` (docs/02 §7.3) |
+| `SetNPCState`, `SetGroupState` | `0x4616B2`, `0x4620EF`, `0x462114`, `0x462121`, `0x462264`, `0x462AA4`, `0x462AAC`; `0x49F0F1` | the word of the record's tags, bit 0 by `0x12` |
+| `RegionChange` | `0x4AC2BD` in `0x4ABFE0` | the record's word, `0x2000` kept (docs/re/netscript.md, "`ReplaceSpawn` and `RegionChange`: the world's changes") |
+| the hire by a creature | `0x54CFBA` | the hired, the whole word 1 ("Followers") |
+| `FillChest`'s ghost | `0x4A0876` | the ghost of a grave or a shrine (docs/re/containers.md) |
+| the attack's young | `0x4E58DE` | the type 75 that a creature spawns as it attacks |
+| the strike's tail | `0x535AC0`, `0x535DA0` | a struck creature hostile to the local hero, or that hero's follower |
+| the rising undead | `0x54041F` | the risen one (docs/re/fight.md, "The undead that rise again") |
+| the rule of the word 0 | `0x5445D9` | an `Enter` function's creature of the word 0, hostile to the hero |
+| the type 53 | `0x544EEA`, `0x54605A` | a creature of the type 53 (not read further) |
+| the summoning | `0x5B46BF` in `0x5B4680` | the summoned, before the hire's mask `0xEFF62000` clears it ("Followers") |
+| the event 7 | `0x52FCB8` | a player's hero, at its own left click's order |
+| the event `0x214` | `0x531D88` | the creature that a disarming blow (`0x4E9900` at `0x4EA7D0`) sends it 2 s later through the kernel (`0x4EA7E7`–`0x4EA855`), taking the AI's state 13 with the thrown item its target (**hypothesis**: the disarmed one) |
+| the AI's states 12 and 13 | `0x4EAB3A`, `0x4EAC32` | the whole word 1, after `0x200` at `0x4EAAB3` (not read further; docs/re/items.md, "The automatic pick-up (the AI's state 12)") |
+
+`0x56F25E` gives a creature the bits `0x201` and the side of the stats' owner (not read further).
+A save's stream (`0x54B713`), a sector's kept creatures (`0x493C7C`, `0x493EF2`), the straight way's test (`0x4FCED4`, `0x4FD09C`, `0x4FD0C8`) and an effect's end that gives a creature its type back (`0x5880AE`) write back a word kept before; every other store ANDs bits away or ORs others in, the constructor's `0x1000000` and `0x200000` among them (`0x52E1EB`, `0x52E21B`, `0x52E246`, `0x52E2DC`).
+The timer, the hero's look, `sdk_WAKE`, a hero's hire (`0x54D094`–`0x54D0A7`, its mask `0xEFF62000` and `0x100`) and the end of the effect 14 (`0x58765E`, which clears its bit `0x40000` alone) give no bit 0.
+
 A peaceful one whose flags match `0x1006DCF8` takes its behaviour (AI 2, below).
 A hostile one first weighs a walk home (`0x543125`–`0x543272`), asked in this order:
 
@@ -165,6 +232,8 @@ The case takes it in this order:
    So an order to walk ends a creature's fight: its AI's state 4 or 8 gives way to the state 2, whose point overwrites the target's id at `+0x104`.
 
 At its next tick the state 2's handler copies the order into the moving action, its point within 2,000 of the creature along both axes (`0x4EE220`–`0x4EE2A0`; docs/re/arts.md, "A walk while an art plays"), and leaves the AI's state 0; a creature of a behaviour runs that instead ("The peaceful creatures' behaviours", "The guards' mode on a hostile creature").
+Before either, the handler drops the order where the creature's model is not loaded (`+0x14` bit `0x4000000`, `0x44C320` at `0x4EE05C`–`0x4EE063`) or its type is of the category `0x20` (`0x4EE073`–`0x4EE07B`), leaving the action 0, the AI's state 0.0 and `+0x200` bit `0x10` clear (`0x4EE2B6`–`0x4EE2EF`, "The bit `0x10` of `+0x200`").
+**Seen**: off-screen fill creatures with bit `0x4000000` clear dropped every event 4 of their groups' steps at `0x4EE2B6` and walked them once their models were loaded (docs/re/evidence/ai.md, "Named and unnamed members at their groups' steps about 47,39").
 The moving action takes the walk's mode as its `+0x164`: the mode `0x11` sets `+0x200` bit `0x800`, the walk backwards (`0x4F4F88`–`0x4F4F96`; docs/re/movement.md, "The walk backwards"), which the state 2's copy had cleared, and the mode 1 a flag of the walk's own (`0x4F4F7D`–`0x4F4F82`, not read).
 As the walk begins (`0x4F5158`–`0x4F51BC`) a creature of the heroes' class (`0x426650`), and a ridden horse (`+0x200` bit 8) whose query `0x12` (`0x556F50`) answers the local client's id (`0x7D84A0`'s `+0x14`; **hypothesis**: the local player's horse), takes its gait from the Shift key: a run (2) becomes a walk (1) while it is held, and a walk becomes a run while it is not; another creature keeps its gait (`+0x1F8`), the one its chase left.
 Nothing between the order and the walk's start writes the gait of another creature: the event 4 writes it for a horse alone (`0x52F194`), and the state 2's copy into the moving action writes none (`0x4EE220`–`0x4EE299`).
@@ -238,6 +307,12 @@ Past the alarm come the rolls (from `0x54EB23`):
   Every member, the stepper among them, is sent its own place moved by the step and `U[−50, 50]` along each axis by the event 4 (`0x54F712`), a member that walks already sent anew; nothing draws a group back to where its fill placed it.
   A member's home is set within 50 more of that place only where it bears no name of its own (`sdk_REFKEY` its type, `0x54F3FA`–`0x54F430`), so that a named member walks with its group's steps and keeps the home that its making gave it.
   A member of the confusion's bit `0x20000` is sent nothing, its home moved all the same where it bears no name (`0x54F436`).
+  A member made off-screen starts with its model unloaded (`+0x14` bit `0x4000000` clear) and its clip in play (`+0x64`) 0, so that the AI's state 2 drops every step sent to it (`0x4EE05C`, `0x4EE2B6`) while its standing action's sub-state 0 returns without loading it (`0x545300`–`0x545307`).
+  An unnamed member loads its own model off-screen at its first fidget: the standing action's sub-state `0x65` (`0x544B6A`–`0x544BAA`) runs before that check and plays the clip unblended (`+0x2C`, `0x5930B0`) where `+0x64` is 0, whose `0x44A6C0` (`0x5931F8`) calls `+0x28` with 1 (`0x5559E0` at `0x44A6D7`).
+  Refused at the gate 6, a named member never fidgets, so it drops every step of its group off-screen and stands on its cell until something loads its model: its first draw (`0x599910`, `0x599919`–`0x599929`), a stop (`0x54E6D0`, `0x54E761`–`0x54E778`) or another unblended clip (`0x5930B0`).
+  Once loaded, the model stays loaded while the creature's sector remains in the 3 × 3 about the hero (`0x44B9D0`; docs/re/movement.md, "No step in an idle sector"), and the named member walks every step of its group from then on, off-screen too, keeping its first home.
+  **Seen** (docs/re/evidence/ai.md, "Named and unnamed members at their groups' steps about 47,39"): in three off-screen groups, six named 267s and 269s (the key 17557) took every event 4 sent by their groups' steps (`0x52F13D`) and dropped all of them at `0x4EE2B6` while unloaded, standing on their cells.
+  **Seen** (docs/re/evidence/ai.md, "Named and unnamed members at their groups' steps about 47,39"): their unnamed fellows dropped their early steps alike until their first fidget loaded their models (`0x544B84`, `0x5559E0` from `0x44A6D7`), and once a paused draw (`0x599929`) loaded five of the named ones, all five walked their groups' steps off-screen while keeping their first homes.
   **Seen**: a 266 of the key 17557 walked some 27 cells in 7 s with its group's steps, refused at each of its own idle actions (docs/re/evidence/ai.md, "Named and unnamed fill creatures at the idle action about 48,38").
   So with the hero 800 to the look's range off, a pack whose members roll at each look (`1 − 0.775ⁿ` for `n` standing members of no name) walks nearly all the time, to and fro on an arc about the hero at its distance (**seen** with the thieves of 48,38).
   A creature of an `Init` function or the start script sends itself alone.
@@ -286,15 +361,88 @@ That firing wakes only a creature of the flags' bits `0x3` or `0x408` (`0x539491
 
 A creature's dialogue is `+0x245`, a number that `sdk_STAMP_IDX` (`0x5498F0`) writes, from `CreateNPC` and the scripts, and that `0x549920` gives as its talk (or, without one, its type's dialogue of `SetRgnDialog` for a creature of the townsfolk's classes, and in the regions 50 to 69 a generic line; docs/re/netscript.md, "Dialogues"); a creature with one is held by its talk: a guard does not stroll, a townsperson keeps still, a crowded creature does not part.
 
-A creature that stands idle (AI 0, the standing action `0x544890`) and shares its cell with another, in one tick of six, parts: it walks to a point within 100 of its home or of itself.
-The cell's test (`0x54FCB0`) counts every other creature in it, the types of the categories 2, 3 and `0x20` (`0x426610`), the hero among them, and, for a horse (`0x4266F0`) or a model wider than 60 or deeper than 110 (`0x428850`), in the eight cells about it too (a horse's, not a flyer's).
+A creature that stands idle (AI 0, the standing action `0x544890`) and is crowded by the cell's test below, in one tick of six, parts: it walks to a point within 100 of its home or of itself.
+The cell's test (`0x54FCB0`, its creature in `ECX`) answers 0 where the cell is crowded and 1 where it is free; the parting (`0x5454E5`), the crowded wake below (`0x54647A`) and the behaviours (`0x4F0570`, `0x4F099D`, `0x4F0D44`) call it alike, and nothing else does.
+It counts the other creatures of a cell's chain, the objects whose type is of the categories 2, 3 or `0x20` (`0x426610`, `items.pak +0x2E`), the hero among them, but neither the creature itself (`+0xC`) nor the one that its link `+0x570` names (docs/re/horses.md, "The types and the links"); one of them makes it crowded.
+It counts its own cell on its own layer (`+0x2C`; the cell of its place, `0x6224E0`, looked up by `0x634C50`).
+It counts the eight cells about it on the same layer too where its type is of the horses' class 4 (`0x4266F0`) or its type's `W` is above 60 or its `H` above 110, the first two sizes of `0x428850` (docs/re/interface.md, "The box"; `0x54FD71`–`0x54FD95`).
+The third size, `D`, is not read, and nothing asks whether the creature flies.
+The eight are the cells one off along x, y or both (the table `0x955F04`: the four sides, then the four corners); one that its layer's grid lacks holds nothing (`0x634C50` answering 0).
+So a type counts its own cell alone where "The box" gives it 60 and 110, 30 and 70, 20 and 20, 40 and 40, 60 and 70, 50 and 80, or 15 and 50: the flight lizard and 56 to 59 at the bound, the wolves, the pigs, the wild boars, the chickens and the crows among them.
+Every other type counts the eight cells about it: the default's 20 and 170 by its 170 (`0x428AC7`), the goblin warrior 76 among them (`0x428B55`).
+Every type of the class 4 (201, 261, 550 to 558; docs/re/horses.md, "The types and the links") counts them by its `H` of 160 or 170 alone, so that the class's test changes nothing (**confirmed** on the code and `Creature.pak`).
+**Seen**: goblin warriors 76 on neighbouring cells, none sharing its own, parted five times in three runs (docs/re/evidence/ai.md, "Goblins parting beside a held, a standing and a walking hero").
+A creature on a building's floor 1, the ground floor inside (its place's floor `+0x24` 1; docs/re/movement.md, "Positions and layers"), counts the ground's own cell and the eight about it too, whatever its type (`0x634AF0`, `0x54FE65`–`0x54FFA9`).
+That floor is the creature's own, whatever the hero's; on the ground or a higher floor it counts its layer's cells alone, by the rule above.
+The ground's cells are counted by the same rule as its layer's, the creature itself and its link left out.
+A ridden horse never meets its rider so, the rider being in no cell's chain (docs/re/horses.md, "The types and the links").
 The choice between home and itself measures, of each point, its y from its x, and takes the distance of the two differences (`0x545B30`), not the distance of the creature from home: between 30 and 400 it parts about home, else about itself, and past ±32,000 for either difference it does not measure and parts about itself, which the whole world but a band along its diagonal is.
-A creature of `+0x1F4` bit `0x8000000` (`CreateNPC`'s tag `0x74`), of `+0x200` bit `0x10` or of the bits `0x4007000` (the traders, below), one with a dialogue (`+0x245`) or one that a script holds (`0x4A71F0`) does not part.
-A creature of a behaviour that stands crowded wakes (`0x544890`, at `0x54647A`); an animal awake strolls at once where another shares its cell, as by its chance (`0x4EF150`), and the townsfolk's machine reads the cell too (at `0x4F0D44`).
+Its draw (`rand() % 6` of 4, only for an id above 16 in the AI's state 0) comes first; then it does not part (`0x5454E5`–`0x545B2A`, **confirmed** by code):
 
-The flags come from `CreateNPC`'s tags (`0x2B` 8, `0x2E` `0x10`, `0x30` `0x20`, `0x2F` and `0x31` `0x40`, `0x32` `0x80`, `0x42` `0x400`, `0x43` `0x800`, `0x44` `0x1000`, `0x46` `0x4000`, `0x4C` `0x8000`, handled as 8; docs/02 §7.3), from the creature maker's lists of types for a peaceful creature made without flags, as `FillSector` makes them (a hostile one bit 0 alone), from the word of the `ReplaceSpawn` entry that changed a fill's run, `0x4000` of its `0x46` (docs/re/spawning.md, "`FillSector`"), and, for a creature of an `Enter` function still without any at its first update, 1 if it is hostile to the hero, `0x20` for class 6, `0x10000000` for the jugglers (78, 79, 82, 104), else 8.
-In `0x542B20` the first update gives them only to a creature of id above 16, made by an `Enter` function (`+0x14` bit `0x80000000`) or of `+0x2B8` bit `0x80`, which the creature maker sets with that bit on a creature it makes while an `Enter` runs (`0x481178`–`0x4811B7`), and passes over one with a dialogue (`+0x245`), one with any of the `+0x200` bits `0x40077C0`, one of the horses' class 4 (`0x4266F0`; the heroes' is `0x426650`) and the type 1879.
-Those bits are the hero's `0x40` (docs/re/motions.md), `0x100` and `0x200` of `CreateNPC`'s tag `0x1A`, `0x200` of its tags `0x70`, `0x71` and `0x72` and of `sdk_JOIN` too (`0x482510`), the traders' `0x1000`, `0x2000`, `0x4000` and `0x4000000` (below), and `0x80` and `0x400` (not read).
+- where it is of `+0x1F4` bit `0x8000000` (`CreateNPC`'s tag `0x74`), of `+0x200` bit `0x10` or of the bits `0x4007000` (the traders, below);
+- where it is ridden (`+0x1EC` not 0), of the type 261 (the black horse) or of the mark `0x218` (`+0x25F`, the prince's guards);
+- where it has a dialogue (`+0x245` above 0) or a script holds it (`0x4A71F0`);
+- while the local hero (`0x603E30`) is in the AI's state 1 or 10, going to a target or talking;
+- where a script's order is queued (`+0x588`): its run then ends there (`0x545B1B`), with neither the crowded wake nor the turn below.
+
+Its walk is the moving action (`+0x150` 1, its sub-state 0 where the action was another) to the point (`+0x158`, `+0x15C`, the floor `+0x160`) at the gait 1 (`+0x1F8`), and it writes the AI's sub-state 1 (`0x545CD2`–`0x545D0D`), so that the parting wakes the creature too.
+**Seen**: a pig that parted stood in the AI's state 0.1 and the action 1 just after (docs/re/evidence/ai.md, "Two pigs in one cell, the hero held").
+It writes nothing more, outside a flyer's take-off: neither the timer's count (`+0x208`) nor a target, and it runs no sight (`0x545C99`–`0x545D1A`, the return at `0x54525D`).
+At the creature's next update its idle handler's awake part runs as at any wake, the parting's walk going on under it ("Dormant and awake", "The awake part's gate"):
+- a creature of a behaviour takes its behaviour;
+- a hostile one of bit 0 goes the hostile creatures' way, the hero its target, its walk's action 1 none of the 3 and 5 that turn it aside (`0x543076`–`0x54308B`): the walk home, the test of the levels, the held target, the 800 and the straight line;
+- one of neither goes dormant again at that update, having done nothing.
+
+**Seen** for goblin warriors 76 of bit 0 (docs/re/evidence/ai.md, "Goblins parting beside a held, a standing and a walking hero"): each that parted reached the awake part at the next tick, the hero its target, no wake of the look or of its timer between.
+- The hero held 273 and 322 off: the held target (`0x543E93`) left it dormant, and it walked on to its point.
+- The hero standing 912 and 979 off: the test of 800 (`0x543F43`) left it dormant, walking on.
+- The hero walking 677, 711 and 776 off, so that the look gave it the idle action and no wake: it took the AI's state 4 against the hero at that tick (`0x54427A`), came on and struck.
+
+**Seen**: a goblin hostile with the flags 0, its bit 0 lost under the effect 14, parted twice beside the held hero; at each next tick it reached the gate's test of the flags (`0x542CCA`) and nothing past it, dormant again and walking on (docs/re/evidence/ai.md, "Goblins parting beside a held, a standing and a walking hero").
+So a hostile creature of bit 0 crowded within 800 of a hero who walks 400 to 800 off, which the look leaves idle, comes at the hero once it parts.
+
+**The crowded wake** (`0x54646C`–`0x5464BF`; **confirmed** by code, **seen** where marked).
+A crowded creature that does not part is woken by its standing action in the same run, where:
+
+- the run reaches the block: the creature neither held (`+0x200` bit `0x40000`, `0x5448CA`) nor in a throw's flight (`+0x14` bit `0x100000`, `0x5448BE`), the action in a sub-state other than 0 and the fidgets' `0x65` and `0x67` (`0x544B6A`, the end of `0x66` falling through), and its model loaded (`+0x14` bit `0x4000000`, `0x44C320` at `0x545435`);
+- it is alive (its health `+0x4D8` not 0, `0x546060`) and not the local hero in the AI's state 0, whose own block runs instead (`0x5460EB`–`0x546115`); a horse of the class 4 reaches it where its own block (`0x5455A1`–`0x545E09`) does not end the run first;
+- its flags word holds a behaviour's bit (`+0x1F4` and `0x1006DCF8`: 8, `0x10` to `0x80`, `0x400`, `0x800`, `0x1000`, `0x4000`, `0x8000`, `0x20000`, `0x40000`, `0x10000000`);
+- its cell is crowded (`0x54FCB0` answering 0, at `0x54647A`);
+- its AI's state (`+0xFC`) is 0, whatever its sub-state;
+- no script's order is queued (`+0x588`): with one the run ends there (`0x5464AB`), with neither the wake nor the turn.
+
+It reads nothing else: not the dialogue, the tag `0x74`'s bit, `+0x200` bit `0x10`, the traders' bits, a script's hold, a rider, the local hero's AI's state nor the hero's distance, so that one that the parting's tests refuse is woken at each run that finds it crowded in the AI's state 0.
+It writes the AI's state 0 and the sub-state 1 (`+0xFC`, `+0xFE`; `0x5464B1`, `0x5464B8`) and nothing else: neither the timer's count (`+0x208`), the action nor the doing, and it runs no sight.
+So it is not `sdk_WAKE` (`0x59F580`, "Dormant and awake"), which wakes the sub-state 0 alone, sets the count to the period and runs the sight: one of the bits `0x3` or `0x408` woken so keeps its count, and its timer's next firing wakes it only where it is dormant again by then.
+The run then skips the dialogue's turn (to `0x54656A`), which comes at its next run where its AI's state is no longer 0 ("Range, dialogue and the far ones" below).
+In one update the AI's switch runs before the action's (`0x5375C0`), and in the standing action the parting before the wake: in one run a crowded creature parts or is woken, never both, and turns at neither.
+Woken, it takes its behaviour at its next update by the idle handler's awake part, as at any wake: the AI's state 2 where the hero is within 1,500 along x and 1,000 along y, else dormant again, its count −3 s; a hostile one of bit 0 goes the hostile creatures' way ("Dormant and awake", "The awake part's gate").
+Its behaviour (the AI's state 2, `0x4EE030`, `0x4EF150`) then runs at the update after that, two ticks after the wake:
+
+- an animal standing (the action 0), crowded still, strolls at once as by its chance where its branch's earlier tests take it nowhere (its far dormancy, its fear, a wild one's way home), to a point within 100 of home for a wild one and 150 for a farm one (`0x4F0570`, `0x4F099D`), which leaves it in the AI's state 0.0, walking;
+  one no longer crowded decides as at any wake and keeps the state 2 while it does nothing;
+- a guard decides as at any wake, its branch reading no cell, its stroll and its walk back to its post leaving it in 0.0 (the guards above);
+- a townsperson decides with its cell crowded: the day's way, not the evening's, and indoors it does not leave (`0x4F0D44`, "Deciding" below); a stop of its roll leaves it in 0.0 ("The roll" below), and the standing action of the same update parts or wakes it again while it stands crowded, so that it rolls at every second tick until it walks off.
+
+It goes dormant again as any awake creature does: farther than 1,500 along x or 1,000 along y at its next update, by its behaviour's far dormancy, or at the end of what its behaviour does; standing crowded in the AI's state 0 again, it is woken again at its next run.
+So a crowded creature farther than 1,500 along x or 1,000 along y, its model loaded, is woken or parted by its action and put dormant by its idle handler at every tick, its count held at −3 s, so that its own timer does not fire while that lasts.
+**Seen** with pigs (the flags `0x10`) beside a held hero, whose look woke nothing (docs/re/evidence/ai.md, "Two pigs in one cell, the hero held"): two made on one cell were woken there from the AI's state 0.0 one tick apart, each took its stroll two ticks after its wake, both to the next cells, and stood dormant there alone; a pig alone on its cell was never woken so.
+
+The flags come from `CreateNPC`'s tags (`0x2B` 8, `0x2E` `0x10`, `0x30` `0x20`, `0x2F` and `0x31` `0x40`, `0x32` `0x80`, `0x42` `0x400`, `0x43` `0x800`, `0x44` `0x1000`, `0x46` `0x4000`, `0x4C` `0x8000`, handled as 8; docs/02 §7.3), from the creature maker's lists of types for a peaceful creature made without flags, as `FillSector` makes them (a hostile one bit 0 alone), from the word of the `ReplaceSpawn` entry that changed a fill's run, `0x4000` of its `0x46` (docs/re/spawning.md, "`FillSector`"), and, for a creature that an `Enter` function made, from the rule of the word 0.
+
+**The rule of the word 0** (`0x5444B5`–`0x5445D9`; **confirmed** by code, **seen** where marked) runs at every update that skips the idle handler's awake part, a dormant creature's too ("Dormant and awake", "The awake part's gate"), and asks, in this order:
+
+- the flags word 0 exactly;
+- an id above 16, no dialogue (`+0x245`) and none of the `+0x200` bits `0x40077C0`;
+- not of the horses' class 4 (`0x4266F0`; the heroes' is `0x426650`), and not the type 1879;
+- made while an `Enter` ran: `+0x2B8` bit `0x80`, which the creature maker sets on a creature it makes while an `Enter` runs (`0x481178`–`0x4811B7`), or `+0x14` bit `0x80000000`, which `CreateNPC` sets so (`0x484FE8`–`0x485022`).
+
+Where all pass it writes the word: 1 where the local hero lives and the creature is hostile to it (`0x422820`, `0x423580`), else `0x20` for the class 6 (`0x426A30`), `0x10000000` for the jugglers (78, 79, 82, 104), else 8.
+So it gives such a creature its first flags at its first update, and gives them again whenever its word falls to 0, as a turned creature's does at its effect's end ("Foes among the creatures").
+**Seen**: a fill's soldier 279 whose effect 14 ended with its word 0 had the word 1 at its next update, 117 ms on, and shot at the hero within 0.5 s; 16 creatures about the hero took `0x20` in one tick (docs/re/evidence/ai.md, "Hostile goblins of the flags 0 after the effect 14, and a fill's soldier").
+A word of other bits alone takes nothing by it, as `0x2000` of the tag `0x45`, `0x8000000` of `0x74` or `0x2000000` of `0x85`; nor does a creature made while no `Enter` ran, as one of an `Init` function or of the start script.
+
+The bits `0x40077C0` are the hero's `0x40` (docs/re/motions.md), `0x100` and `0x200` of `CreateNPC`'s tag `0x1A`, `0x200` of its tags `0x70`, `0x71` and `0x72` and of `sdk_JOIN` too (`0x482510`), the traders' `0x1000`, `0x2000`, `0x4000` and `0x4000000` (below), and `0x80` and `0x400` (not read).
 So the merchant of 50,40 and the novice with a dialogue keep no flags and stand on their floors all day (**seen**: the merchant's `+0x200` `0x8002000`, the novice's dialogue `0x3BF`).
 A fill's critter is never without: it keeps the bit `0x1000000` of its constructor (docs/re/movement.md, "The objects in the way"), so that the rabbits' variants 592 and 593, on neither list below, take no behaviour and stand, parting as the crowded do (**seen**: their word `0x1000000` alone; one stood 32 s and took one step of a cell, another took one-cell steps within 2 cells with the hero beside it).
 The creature maker (`0x480D40`) gives `0x40` to the types 512 and 567 to 570 (the wolves), 513, 589 and 590 (the crows), 514, 515 and 594 to 596 (the bats), 516 (the first rabbit; not its variants 592 and 593), 530 to 533 (the deer), 536 to 538 (the bears), 540 and 541 (the bulls), 543 and 545 (the wild boars), and `0x10` to 520 to 528 (the pigs and the cows), 544 (the sheep), 550 to 558 (the horses), 560 to 563, 565 and 566 (the chickens); `CreateNPC` writes the word of its tags over them (`0x4839F6`), so that its creatures without a tag keep none.
@@ -371,7 +519,8 @@ Most of what they do ends in the AI's state 0, and they decide again at that fir
 
 - One with a dialogue keeps still: its talk (`0x549920`) and its own dialogue (`+0x245`) both above 0, the branch returns at once, its AI's sub-state 0 (`0x4F0A6A`–`0x4F0A81`, `0x4F00BB`), before every other test of the branch.
   So it never goes dormant by its distance nor is put into a house at dusk; it stands in the AI's state 2 and runs the branch again at each tick.
-  Its standing action (`0x544890`, at `0x5464C4`–`0x546565`; **confirmed** by code) turns it at once to the local hero's place at each of its runs (`0x603E30`, `0x44DD90` with the vector to the hero), with no range, where its id is above 16, its dialogue `+0x245` is from 1 to 99,999 (not the stables' and the trader's stamps), its type is no horse (`0x4266F0`, the class 4) and it is in the world's cells (`+0x14` bit 2 clear); one of the behaviours' flags `0x1006DCF8` at the AI's state 0, not crowded, is woken first and turns at the next run.
+  Its standing action (`0x544890`, at `0x5464C4`–`0x546565`; **confirmed** by code) turns it at once to the local hero's place at each of its runs (`0x603E30`, `0x44DD90` with the vector to the hero), with no range, where its id is above 16, its dialogue `+0x245` is from 1 to 99,999 (not the stables' and the trader's stamps), its type is no horse (`0x4266F0`, the class 4) and it is in the world's cells (`+0x14` bit 2 clear).
+  One of the behaviours' flags `0x1006DCF8` in the AI's state 0 whose cell is crowded is woken instead and turns at its next run ("The crowded wake" above).
   **Seen**: docs/re/evidence/ai.md, "The chapel's novice facing the hero".
 - Farther from the hero than 600 times the camera's zoom (`0x611400` at `0x4F0AA4`, the world view's `+0xB60`, 0.5 to 2; the float 600 at `0x891028`, the product at `0x4F0AC9`: 300 at the zoom 0.5, 1,200 at 2), in a straight line, it goes dormant (`0x4F0A87`–`0x4F0AD6`), its timer by the distance over 250 ("The peaceful creatures' behaviours", "A behaviour's far dormancy").
   The distance is `0x5370B0`'s rounded root to the local hero (`0x4F0AB8`); within the range the branch goes on to its danger (`0x4F0BDA`), beyond it to the dusk's put (`0x4F0ADC`).
@@ -382,19 +531,64 @@ Most of what they do ends in the AI's state 0, and they decide again at that fir
 
 - It is in danger when a creature of the hero's list of hostiles (`0xAD3CE0`, which the hero's look fills) is within 800 of it, the nearest such its threat, or when the nearest of that list fights, its threat then the fight's target (`0x4F0BDA`–`0x4F0C74`, the 800 at `0x4F0BFB`).
   The test runs only for a townsperson within the hero's range (`0x4F0AD6`, above; **confirmed**); **seen** at the zoom 2: two townsfolk 7 and 14 cells from a goblin warrior 30 cells from the hero ran 700 from it along the line (docs/re/evidence/ai.md, "Townsfolk in danger from a far goblin at the zoom 2").
-- With the hero within 500 and of type 9 (the Daemon), the Daemon is near (`0x4F0C2E`), whatever the count (`0x4F0C5B`); while the hero's count `+0x2CF` is below 25 (the count of its quests' rewards, `Gewinn`'s, raised at `0x4ACBB7`; docs/re/netscript.md, "The rewards: `AddExp`, `AddGold` and `Gewinn`"), it is in danger too (`0x4F0C65`–`0x4F0C6F`).
-  `+0x2CF` is raised by one at each `Gewinn` (`0x4AC940` at `0x4ACBB7`), beside `+0x2CD` (`0x4ACBBE`), cleared with it at `0x54B8B2`, and read only here and by the colour of the line below (`0x4F0C65`, `0x4F0DEE`); a scan of the image for the displacement finds no other reader or writer.
-  On a free cell, in one tick of three, it then shows a line of text over itself by key (`DaeAh1` to `6`): red below 25; yellow in two cases of three below 50; else green in two cases of three, and it walks up to the Daemon, to within 50 to 150 of it along each axis.
-  Its roll is `rand() % 3` of 0, and its colour reads the hero's `+0x2CF` only before the Daemon, 0 for another hero (`0x4F0DAC`–`0x4F0DF5`).
-- In danger a townsperson not running drops what it does but deciding, going in and arriving at a door.
+- **The Daemon near** (**confirmed** by code): the local hero (`0x603E30`) is of the type 9, the Daemon (its `+0x10`, `0x4F0C4F`), and its rounded straight distance (`0x5370B0`) is below 500 (`0x4F0C2E`), whatever the count below (`0x4F0C5B`).
+  The test comes after the hostiles' and, as they do, runs only within the hero's range, so that at the zoom 0.5, whose range is 300, the Daemon is near only within 300.
+- **The count** is the hero's word `+0x2CF`, the number of its quests' rewards (`Gewinn`'s; docs/re/netscript.md, "The rewards: `AddExp`, `AddGold` and `Gewinn`"), raised by one at each `Gewinn` (`0x4AC940` at `0x4ACBB7`), beside `+0x2CD` (`0x4ACBBE`) (**confirmed** by code).
+  It lies among the 253 bytes from `+0x1F0` that the creature's record keeps (docs/re/saves.md, "A creature's record"), so that a save and its load keep it; a record of a version below 23 clears it with `+0x2CD` (`0x54B686`, `0x54B8B2`).
+  The hero's file holds that record too (its creature `0xC7`, docs/02 §9), so that an exported hero brings its count into the game it is imported into.
+  A scan of the image for the displacement finds no other writer, and no reader but the two below (`0x4F0C65`, `0x4F0DEE`).
+- With the Daemon near and the count below 25 (`0x4F0C65`, unsigned), it is in danger too (`0x4F0C6F`), and the test of the nearest hostile's fight is passed over (`0x4F0C74`): this danger names no threat of its own, the threat staying the nearest hostile within 800, or none (**confirmed** by code).
+  With the count 25 or more the Daemon near puts it in no danger, and the test of the fight runs as without her (`0x4F0C79`).
+- In danger a townsperson not running (its gait `+0x1F8` not 2) drops what it does but deciding, going in and arriving at a door (the sub-states 0, 7 and 2): its sub-state becomes 0, so that it decides in the same tick (`0x4F0D1A`–`0x4F0D3B`, **confirmed** by code); the Daemon near alone drops nothing.
+- The danger is a flag of the tick, read by these steps of the branch, none of which reads the Daemon near (**confirmed** by code, every read of the flag in `0x4F0A6A`–`0x4F46D2`):
+
+  | Where | In danger | Out of danger |
+  |---|---|---|
+  | deciding (`0x4F0D90`) | the evening's way at any hour | without the Daemon near, the day's way by day |
+  | the evening's way (`0x4F0F72`) | the doing `+0x261` 8 | 7 |
+  | its way indoors from outdoors (`0x4F0F7F`) | never | in two ticks of seven, `rand() % 7` above 4 |
+  | outdoors, before the door's search (`0x4F1037`) | the doing 10 | 9 |
+  | every walk of the evening's way and of going in (`0x4F138D`, `0x4F1691`, `0x4F17B7`, `0x4F396D`, `0x4F3B61`, `0x4F3BD5`) | the gait 2, a run | 1, a walk |
+  | the walk without a door (`0x4F17BD`) | away from its threat where it has one, the doing 12 (`0x4F1875`) | to a point about itself, the doing 11 (`0x4F2FEB`) |
+  | the day's way's leaving (`0x4F1B23`) | refused | in five ticks of seven |
+
+  The day's way's test never finds danger: deciding hands that way a free cell only out of danger, and on a cell not free the way rolls before the test (`0x4F1B0F`).
+- The Daemon near is read by deciding alone (`0x4F0D96`, `0x4F0DA2`), which then draws the onlookers' rolls below (**confirmed** by code).
+  So before a Daemon whose count is 25 or more a townsperson takes the evening's way as out of danger: the doings 7, 9 and 11, the way indoors in two ticks of seven, every walk at the gait 1, and what it does kept until its sub-state is 0.
+
+**The onlookers' lines** (**confirmed** by code).
+Deciding with the Daemon near draws `rand() % 3` (`0x4F0DAC`): on 1 or 2 it takes the evening's way at once, with no line.
+On 0 it reads the count again (`0x4F0DC1`–`0x4F0DF5`; 0 for a hero not the Daemon, which the tick's test has ruled out) and, by it, shows a line of text over itself or none:
+
+| The count | A second roll (`rand() % 3`) | The line: its colour and its keys | Then |
+|---|---|---|---|
+| below 25 | none | always: red, `0xFFFF3030`, `DaeAh1` to `DaeAh6` (`0x4F0EA0`–`0x4F0F53`) | the evening's way, in danger |
+| 25 to 49 | `0x4F13B1`: 0 shows none | on 1 or 2: yellow, `0xFFFFFF30`, `DaeAh1a` to `DaeAh6a` (`0x4F13C6`–`0x4F1476`) | the evening's way |
+| 50 or more | `0x4F1486`: 0 shows none and takes the evening's way | on 1 or 2: green, `0xFF30FF30`, `DaeAh1b` to `DaeAh6b` (`0x4F149B`–`0x4F154B`) | the walk up, below |
+
+- The key is the `n`-th of its row's six, `n = rand() % 6 + 1`, drawn after the second roll (`0x4F0EA0`, `0x4F13C6`, `0x4F149B`; the keys' strings at `0x9557E0`–`0x95580F`, `0x9557B0`–`0x9557DF` and `0x955780`–`0x9557AF`).
+- The line is the event of the kind 6 ("The lines over the creatures"): its colour opaque, the townsperson's own place (`+0x1C`, `+0x20`), the key's text (its id with bit 31 by the text manager, `0x6725E0` and `0x672740`; 0 for a key with no text), the value 0 and `+0x1C` 0, so that it shows the text alone from the usual start.
+  The eighteen keys all name texts of `global.res` (**confirmed** on the data by `tools/analysis/formats/global_res_hash.py`).
+- So in each decision with the Daemon near: below 25 a red line in one of three and the evening's way in danger every time; 25 to 49 a yellow line in two of nine and the evening's way every time; 50 or more a green line and the walk up in two of nine, the evening's way in the other seven.
+- **The walk up** (`0x4F1556`–`0x4F1627`) follows the green line in place of the evening's way, no torch and no door: to the Daemon's place (`+0x1C`, `+0x20`) plus `s·(50 + rand() % 101)` along each axis, `s` −1 where a further `rand()` is odd and +1 where it is even, drawn as x's size, x's sign, y's size, y's sign.
+  It walks there at the gait 1 (`+0x1F8`), the action 1 in its sub-state 0, in the walk's mode 0 (`+0x164`), on the Daemon's floor (her `+0x24` into `+0x160`), its AI's state and sub-state 0 (`+0xFC`, `+0xFE`), its doing `+0x261` left as it was.
+  So its point lies in one of the four squares 50 to 150 off her along both axes, 71 to 212 from her, each square alike.
+  In the AI's state 0 it walks on dormant and decides again once woken ("Dormant and awake"), by the hero's look or its timer, by the rolls above while the Daemon is near.
+  **Hypothesis**, by the code, not seen: so the walk up lasts about until the hero's next look, at most 0.3 s on while her AI's state is 0, and then gives way to the evening's way in seven of nine decisions.
 
 ### Deciding
 
-Deciding (its sub-state `+0xFE` 0, `0x4F0D66`) takes the evening's way at dusk, by night, in danger or with the Daemon near, when its cell is free (`0x54FCB0`), and the day's way otherwise.
+Deciding (its sub-state `+0xFE` 0, `0x4F0D66`; **confirmed** by code):
+
+- on a cell that is not free (`0x54FCB0`), the day's way;
+- on a free one with the Daemon near, the onlookers' rolls ("Danger and the Daemon" above), whatever the hour and the danger (`0x4F0D96`, `0x4F0DA2`);
+- else, at dusk, by night or in danger, the evening's way, and the day's way otherwise (`0x4F0D70`–`0x4F0D9A`).
+
+So before the Daemon a townsperson takes the evening's way by day too, but in the decisions of the walk up.
 
 - The evening's way (`0x4F0F5E`: `+0x261` 8 in danger, 7 else), outdoors, in danger or in five ticks of seven (out of danger `rand() % 7` above 4 takes the way indoors, `0x4F0F83`–`0x4F0F93`; the torch's test follows, `0x4F0FA8`):
   - by night (not at dusk), in the single player's game, with its left hand empty and not of the types 71 or 512 to 600 or class 6, it takes a torch (`TORCH_SMALL_ON`, type `0x1600`, slot 12; any odd id or not);
-  - it seeks the nearest door (`0x4EE300` at `0x4F1056`, "Houses and doors" below), leaving out the one that `+0x124` names ("The door left out" below), and takes it only within 1,500 of itself, a test of the way's own on `0x5370B0`'s rounded straight distance (`0x4F1063`–`0x4F106D`);
+  - its doing becomes 10 in danger, 9 else (`0x4F1037`), and it seeks the nearest door (`0x4EE300` at `0x4F1056`, "Houses and doors" below), leaving out the one that `+0x124` names ("The door left out" below), and takes it only within 1,500 of itself, a test of the way's own on `0x5370B0`'s rounded straight distance (`0x4F1063`–`0x4F106D`);
   - every walk the way orders takes the gait 1, or 2 in danger, by the danger of the tick that orders it: the walks toward the door, to its outer and its inner point, and the walk without a door (`0x4F1691`, `0x4F138D`, `0x4F396D`, `0x4F17B7`);
   - farther than 350 from the door it clears `+0x124` (`0x4F16A5`) and walks to the door's outer point (`0x43B290` with the flag 1) on the ground (`+0x160` 0), its sub-state 1, which decides again once it stands (`0x4F333D`);
     farther than 1,000 it walks instead 700 toward the door and `rand() % 301 − 150` more along each axis (`0x4F16B1`–`0x4F173E`);
@@ -404,7 +598,9 @@ Deciding (its sub-state `+0xFE` 0, `0x4F0D66`) takes the evening's way at dusk, 
   - the sub-state 7 (`0x4F37F2`) waits for no arrival: the AI's state 2 runs the branch at every tick whatever the townsperson's action (`0x4EE030`), and at its next run the sub-state 7 sends the door the event `0x21` again if it is closed;
     it then walks to the door's inner point (`0x43B290` with the flag 0) on the building's floor, its sub-state 2 ("Going in" below), so that the walk to the outer point lasts one tick of the AI's state 2;
     with `+0x124` 0 or 1, or naming no object of a door's type, the sub-state 7 takes the AI's state 0 instead (`0x4F363D`);
-  - without a door it walks on the ground, its sub-state 1, to a point `rand() % 801 − 400` from itself along each axis, or, in danger with a threat at a distance above 0, 700 away from the threat along the line and `rand() % 201 − 100` more along each axis (`0x4F1749`–`0x4F186F`).
+  - without a door it walks on the ground, its sub-state 1, to a point `rand() % 801 − 400` from itself along each axis, or, in danger with a threat at a distance above 0, 700 away from the threat along the line and `rand() % 201 − 100` more along each axis (`0x4F1749`–`0x4F186F`);
+    its doing becomes 12 in danger (`0x4F1875`), 11 else (`0x4F2FEB`);
+    in danger with no threat, as from the Daemon alone, the threat's id 0 finds no object (`0x5FE000`, `0x4F17D9`), so that it runs to the point about itself.
 - The evening's way indoors (`0x4F1883`, where a creature on the first floor, `+0x24` 1, goes at once), or outdoors in two ticks of seven out of danger: it puts away what its left hand holds unless it is night outdoors (any item, not only a torch), and in 46 ticks of 101 walks to the farthest of 15 cells 2 to 9 cells from it under a building, on its floor.
 - The day's way (`0x4F1AB9`): outdoors by day, or indoors, it puts away what its left hand holds; indoors, out of danger, on a free cell, in five ticks of seven it leaves: through its door (`+0x124`, "The door left out" below), or the nearest, opened if closed, to the first of 15 cells within 4 or 5 of the door's cell outside the buildings; otherwise, standing, it rolls.
 
@@ -482,6 +678,9 @@ So an ordinary townsperson: in 26 rolls one partner, one animal, one partner and
     an open door that a hero marked ignores the event (docs/re/fight.md, "Doors in the way"); on the ground with its walk over, the sub-state 5 (`0x4F34AD`);
   - the sub-state 5 (`0x4F3650`), where `+0x124` names a door: the nearest other door farther than 150 that a way reaches on the ground (`0x4F7710`, a second try `R(0, 100) − 50` off along each axis), to whose own place it walks in the sub-state 1 at the gait it has (`0x4F37A6`–`0x4F37E4`); with no such door the AI's state 0, and with `+0x124` naming none the sub-state 0.
 - **Leaving** (the sub-state 3, `0x4F34B9`): once on the ground it takes the AI's state 0 and, where `+0x124` names a door, closes it as the sub-state 2 does and clears `+0x124` (`0x4F35EF`); on a floor, once it stands, the sub-state 0.
+- **No door-flapping guard** (**confirmed** by code): townsfolk send `cEvent_object` `0x21` through `sdk_SACRED_KERNEL_RECV` (`0x8092F0`) with delay 0, which dispatches synchronously to `0x44BCD0` and flips trigger `+0x0A` bit 0 immediately.
+  Each open site (`0x4F10CE`, `0x4F1BC5`, `0x4F1E6B`, sub-states 7 and 8) tests `(state & 1) == 0` first, and each close site (sub-states 2 and 3, `0x4F3356` and `0x4F34B9`) tests `(state & 1) != 0` once on arrival and clears `+0x124`.
+  Nothing coordinates two townsfolk crossing the same doorway, and ordinary doors have no cooldown or lock (docs/re/fight.md, "Doors in the way"), so a townsperson arriving in sub-state 2 or 3 right after another opened an unmarked door closes it at once.
 
 ### Partners
 
@@ -579,7 +778,9 @@ So an ordinary townsperson: in 26 rolls one partner, one animal, one partner and
   3. its partner found, it turns to it at once (`0x44DD90` at `0x4FC575`);
   4. the partner's action's sub-state `+0x152` at 100 or more ends it (`0x4FC57A`): this alone is the partner's idleness, read of no AI's state and no action;
      so a partner walking (the action 1 below its sub-state 100), a townsperson on its own way in the AI's state 2 among them, goes on, and one playing a clip once (the standing action's sub-states `0x65` to `0x67`, its own talk's among them) does not;
-  5. a creature with a dialogue of its own (`+0x245` above 0) ends it where its partner's talk (`0x549920`) bears an icon of 50 or less (`0x499E90` with no creature, `0x4FC588`–`0x4FC5A6`; docs/re/netscript.md, "The icons over the creatures"), the dialogues' and the trades' icons among them;
+  5. a creature with a dialogue of its own (`+0x245` above 0) ends it where its partner's talk (`0x549920`) bears an icon of 50 or less, compared unsigned (`0x499E90` with no creature, `0x4FC588`–`0x4FC5A6`; docs/re/netscript.md, "The icons over the creatures");
+     passing no creature skips the trade bits (`0x20` to `0x23`), a partner with no talk (`0`) reads entry 0 (`0`, `10` or `13` in the release's trees), a horse or horse-trader stamp gives `4`, an Underworld generic line (`54,321`) falls past the table to `0`, and every `SetRgnDialog` dialogue bears `13`, all 50 or less;
+     only a partner whose own dialogue's entry holds an icon above 50 or negative passes, in the 20 trees the 123 dialogues of `126` (the open side quests' `*_OFFEN` and Underworld `*_b` and `get_haduk_*` talks), the 19 NPC dialogues of `-1` (`0xFFFFFFFF`), and Underworld's `EndeVomLied` (`1062`);
   6. a partner of a trader's bit (`+0x200 & 0x7000`: the smiths' `0x1000`, the merchants' `0x2000`, the wizards' `0x4000`) ends it (`0x4FC5AC`): no turn of the partner, no doings and no clip;
   7. a partner alive (`0x549080`: its AI's state not 9, its action not 6, its health `+0x4D8` not 0), of none of the bits `0x490` of `+0x200` (`0x10` the holder's, `0x80` a dialogue's, `0x400` a script's text; "The bit `0x10` of `+0x200`") and riding nothing (`+0x14 & 2` clear) is stopped (`0x54E6D0(0, 0)`) and turned to the creature at once (`0x4FC5BB`–`0x4FC613`);
      any other is neither, and the steps below come either way;
@@ -626,7 +827,15 @@ A group's creatures do not follow one another: when one of a group of an `Enter`
 A fill's creature takes as its group a dword of the fill's data, `+0x18` from its entry's place (`0x47EFA9`–`0x47F002`; **hypothesis**: a number that the fill's record gives the entry), entered in the groups' map where it is above 0 (`0x4A9EF0` at `0x47EFD0`).
 So a fill's pack shares the alarm, and a creature of the group 0 has none.
 **Seen**: one roll of the fill of 48,38 made a pack of four 307s of one group and three creatures of another beside its creatures of no group, and another roll made none of a group (docs/re/evidence/fight.md, "A fill's pack between its shots: the group's alarm traced"; docs/re/evidence/fight.md, "A fill of no groups: a soldier's take-ups at its timer").
-Four calls raise the group's alarm (`0x46AE70`): a member's take-up of a target, in one case of two (`0x5442DC`); a member that a strike's event reaches (`0x5337CE`, and once more in one case of three at the handler's tail, `0x535DD3`; docs/re/fight.md, "At range: the AI's state 8"); and the idle action of a standing member while another fights (`0x54EB19`).
+Four calls raise the group's alarm (`0x46AE70`), each with the raiser's own group and id (docs/re/fight.md, "At range: the AI's state 8"):
+
+| Call | Its raiser | When |
+|---|---|---|
+| `0x5442DC` | a member that takes a target up in its idle handler | in one case of two, its AI's state 4 or 8 and its target written first |
+| `0x5337CE` | a member that a strike kills | at each such death, after the death's writes ("The strikes' alarms" below) |
+| `0x535DD3` | a member that a strike leaves alive | in one case of three, at the event 5's tail after its turn ("The strikes' alarms" below) |
+| `0x54EB19` | a standing member's idle action | at each, while another member fights |
+
 The idle action's alarm is raised only by a member that bears no name of its own ("The idle action" above, its gate 6).
 The alarm is a `__thiscall` on the script manager (`0xAACF80`), the group's number, a distance and the raiser's id on the stack; each of the four passes the distance 0, which takes the group's list from the manager's map (`+0x7510`).
 It passes over the raiser, and each member that is no creature, whose simulating client (`+0x39`) is not the local player, or whose AI's state is not 0 (`0x46B17F`).
@@ -637,10 +846,40 @@ Each member so reached:
 - else is woken (`sdk_WAKE` at `0x46B336`, "Dormant and awake" above), where the raiser is alive (`0x549080`: its AI's state not 9, its action not 6, its health `+0x4D8` not 0);
 - else, the raiser dead, takes the local hero by the event `0x100`, which carries the local client's id (`0x46B29F`–`0x46B31C`).
 
+Of the four calls only the death's (`0x5337CE`) finds its raiser dead by a strike: the take-up's raiser fights the target it has just taken, the idle action's stands in the AI's state 0 and the action 0 ("The idle action", its gate 4), which a strike's death never leaves, and the tail's lives.
+The third branch's event `0x100` writes what any event `0x100` writes, the member's AI's state, its sub-state 0 and the hero for its target, and tests neither the member's distance to the hero nor a hold ("Foes among the creatures" below).
 So the idle action's alarm, raised by a member that stands, only wakes.
 **Seen** in the pack: the idle action's alarm (`0x54EB19`) woke the archers between their shots through `sdk_WAKE` (`0x46B336`), and a member's take-up's alarm (`0x5442DC`) sent them the event `0x100`, which took them into the state 8 (`0x52FA63`) (docs/re/evidence/fight.md, "A fill's pack between its shots: the group's alarm traced").
 A group's list of more than 1,000 members is emptied, and the alarm reaches no one (`0x46B0D1`–`0x46B0DD`).
 A distance above 0 takes another branch, over the hero's list of hostiles within that distance, whose members of `+0x255` above 0 (`FillSector`'s `36:n`) in the AI's state 0 take the raiser's target; no caller takes it, so that `+0x255` serves nothing.
+
+**The strikes' alarms** (the event 5's case, `0x531DC8`; **confirmed** by code, and **seen** where marked).
+
+- The case resolves the strike (`0x56B130` at `0x532047`) and then goes by the struck creature's health (`0x549460(2)` at `0x532AA9`): above 0 by its living way (`0x534FAB`), else by its death's (`0x532AAF`).
+  The two ways meet again only at the network's message (`0x535FE4`), so that a strike raises one alarm of its struck creature at most, the death's or the tail's.
+- **The death's** (`0x5337AB`–`0x5337CE`) comes after the death's writes: the health 0 (`0x549480(0, 2)` at `0x53350F`) and, for an NPC, the AI's state 9 in its sub-state 0 (`0x533BAC`–`0x533BB5`) with its killer at `+0x100` (`0x533BC9`).
+  - The action stays as the strike found it, the action 6 not yet written.
+  - It takes no roll, and passes over a player's hero (`+0x200` bit `0x40`, `0x5337B6`) and a creature of no group (`0x5337C0`).
+  - Every way of an NPC's death reaches it where the struck creature is simulated here (`0x533490`, the flag of `0x531F0A`); one simulated elsewhere has its health set to 1 and raises none (`0x534F8D`–`0x534FA6`).
+  - The alarm's branches then go by the dead raiser's action: killed in its strike or its shot (the action 3 or 5) with a target at `+0x158`, it sends the idle members at that target; else `0x549080` finds it dead by its AI's state 9, and they take the local hero.
+  - **Seen**: a thief killed standing (the action 0) sent the six other members of its group, idle and 26 to 78 cells off, at the hero by the third branch, each then in the AI's state 4 against the hero (docs/re/evidence/ai.md, "The start's thieves: their group's alarm at deaths and blows").
+  - **Seen**: a thief killed in its strike at the hero sent the five idle members by the first branch at its strike's target, the hero (docs/re/evidence/ai.md, "The start's thieves: their group's alarm at deaths and blows").
+- **The tail's** (`0x535DA6`–`0x535DD3`) comes on the living way, after the tail's turn, its Fetzer's phase and its fall ("Foes among the creatures" below).
+  - A member of a group (`+0x249` not 0) draws `0x443B20(0, 2)` (`rand() % 3`, 0 to 2) and raises the alarm where it gives 2, so in one case of three.
+  - The roll is the tail's last, drawn at each strike that reaches the group's test, a hit's or a miss's, before the alarm reads any member; the phase's `0x443B20(0, 2)` (`0x535C5E`) and the fall's `0x443B20(0, 100)` (`0x535D24`) come before it where they are drawn.
+  - It is reached by an NPC that is no horse (`0x4266F0`, `0x535A83`), with no creature at `+0x1EC` or riding (`0x5359AF`–`0x5359C1`), and the local hero's follower or hostile to that hero (`0x535A89`–`0x535AAD`), whatever the tail then does with it.
+  - So the creatures that the tail does not turn reach it too: one held or in a throw's flight, in the AI's state 1, not hostile to its attacker, with a script's order queued, in mid-strike or mid-shot from an attacker of no mark `0x80`, casting or in its arts' action (`0x535B01`, `0x535B36`, `0x535B49`–`0x535B78`, `0x535BC2`, `0x535C89`–`0x535CCA`, `0x535D94`).
+  - A horse, a ridden horse, a creature neither the local hero's follower nor hostile to that hero (`0x535DDA`), a holder of `+0x200` bit `0x10` (`0x534FAB`), one simulated elsewhere (`0x535993`) and a player's hero outside the bit `0x20` of `0x182EE3C` (`0x5359C7`) never reach it.
+  - Its raiser lives, the case's entry dropping a strike at one dead or dying (docs/re/fight.md, "A strike's resolution").
+  - The raiser fights what the tail left it: its attacker where the tail turned it or gave it its attacker in the AI's state 4 or 8; its action's target in the AI's states 6 and 11.
+  - Else the raiser fights what it fought before, its target `+0x104` in the state 4 or 8 or its strike's or shot's `+0x158` in the action 3 or 5; with neither, its idle members wake.
+  - **Seen**: of 18 strikes of the hero at a thief of a group, each of which it lived through, all 18 reached the group's test and 5 the alarm, each from the tail (`0x535DD8`), none from the death's call (docs/re/evidence/ai.md, "The start's thieves: their group's alarm at deaths and blows").
+  - **Seen**: the thief, its own strike at the hero playing in the AI's state 0, sent the idle members by the first branch at the hero, its strike's target, at each of the 5 (docs/re/evidence/ai.md, "The start's thieves: their group's alarm at deaths and blows").
+- Neither reads the strike's kind: a melee's strike, an arrow, a bolt, a spell's or an art's object and a poison's tick (the kind 17) come by the same case (docs/re/fight.md, "A strike's resolution", "The poison").
+- **One a strike.** Each struck creature's event 5 is a call of its own handler, so that a blow or an art that reaches several creatures raises an alarm of each, and several strikes in one tick one each.
+  - The event `0x100` reaches each member's handler within the alarm (its virtual `+0x18`, `0x46B275`, `0x46B31C`), so that a member sent is in the AI's state 4 or 8 before the alarm returns, and a later alarm of the same tick passes it over (`0x46B17F`).
+  - A member woken stays in the state 0, and a later alarm reaches it again.
+  - **Seen**: in one frame the hero killed three members and missed one of them once; the first death's alarm sent the five idle members at the hero, and the three alarms after it, a tail's and two deaths', reached none (docs/re/evidence/ai.md, "The start's thieves: their group's alarm at deaths and blows").
 
 Whether another member of a group fights (`0x46B370`, a `__thiscall` on the script manager, the group's number and the asker's id on the stack) is answered by the target of the first member of the group's list, other than the asker, that fights, else 0 (`0x46B3ED`–`0x46B472`).
 
@@ -661,7 +900,7 @@ The groups' map is the script manager's `+0x7510` (`0xAB4490`, the manager at `0
 - Death takes no one out: a dead member stays in the list while its body lies, until the body's end destroys it (docs/re/fight.md, "The bodies' end").
 - `+0x249` is written by those callers alone (`0x47EFDD`, `0x47F002`, `0x483A4B`, `0x4629FB`, `0x493CC4`, `0x493F3E`) and by three more (**confirmed**: every store at `+0x249` in `Sacred.exe`):
   - the creature's stream (`0x54B77B`);
-  - a copy from another creature (`0x54CFC4`, not read further);
+  - the hire by a creature, which gives the hired its master's group (`0x54CFC4`, "Followers");
   - `GroupIsDead`'s 0 for a member that it takes out of the list (`0x48C860` at `0x48CB10`; docs/re/netscript.md, "Variables and groups").
 - So neither a mount, an owner's link (`0x55C640`), a purchase nor a sale changes a creature's group: a horse keeps under its rider and its owner the group its making gave it (docs/re/horses.md, "Fighting from horseback").
 - `CreateNPC`'s group is 0 where its record has no `0x11` (`0x482631`, tested at `0x483A39`), so that such a creature joins no list.
@@ -676,6 +915,8 @@ The creatures of hostile sides (docs/re/fight.md, "Sides") fight one another by 
   Its distance is straight from the guard, the integer square root rounded to the nearest (`0x4EEF25`–`0x4EEF4C`), and only one nearer than 10,000 is taken, where the best so far starts (`0x4EEE61`, `0x4EEF4D`).
   Within 500 of it (`0x5370B0`) it sends itself the event `0x100` with that creature at the event's `+0x14`, and sets `+0x261` to 4.
 - The event `0x100` (`0x52FA63`): a creature of `+0x200` bit `0x10` ignores it; a creature in the world (`+0x14` bit 2 clear) whose `+0x1EC` names a creature that is no horse (`0x4266F0`), a ridden horse its rider, sends it on to that creature (docs/re/horses.md); one in the AI's state 4 or 8, deciding (sub-state 0), keeps its fight; any other takes the AI's state 8 with a ranged weapon in a hand (`0x54A2A0`) or the `+0x200` bits `0x600000`, else 4, the sub-state 0, its target (`+0x104`) the event's creature.
+  It writes nothing else, and tests neither the creature's distance to the event's creature, nor a hold, nor that creature's life or side (`0x52FAD0`–`0x52FB2B`).
+  **Seen**: members of a group 26 to 78 cells from the hero took the AI's state 4 against him by its alarm (docs/re/evidence/ai.md, "The start's thieves: their group's alarm at deaths and blows").
   The group's alarm (`0x46AE70`) sends the same event.
   - The case (`0x52FA63`–`0x52FB2B`) tests no id: the creatures' handler reaches it for any living creature, past the AI's state 9 alone (`0x52E62B`, `0x52EC35`).
   - Its forward calls the other creature's own handler (`0x52E590`, its virtual `+0x18`, at `0x52FAC8`) with the same event, at once, testing nothing of that creature but that it is no horse: a player's hero riding a horse that the event reaches takes it so.
@@ -683,6 +924,7 @@ The creatures of hostile sides (docs/re/fight.md, "Sides") fight one another by 
   - In the AI's state 4 or 8 deciding it keeps its fight; else it takes the AI's state 4 in its sub-state 0, or 8, its target the event's creature, the state that a left click on that creature gives (docs/re/fight.md, "The hero's attack").
   - The event's creature is the alarm's foe, so that an alarm whose raiser fights the hero, or dies (the local client's id, "Groups" above), sends a hero so reached at itself (**hypothesis** for what its melee then does; not seen).
 - An idle hostile creature's target (`0x542B20`, from `0x543113` to `0x54361A`): one of the flags' bit 0 whose action is neither 3 nor 5 (one of bit 0 and of a behaviour, while the local hero lives and it is hostile to the hero, else it loses bit 0 and takes its behaviour).
+  A hostile creature without bit 0 takes no target here, and of none of the behaviours' bits nor `0x2` none at all ("Dormant and awake", "The awake part's gate").
   Its target is the local hero (in a network game the nearest player), whose distance from it is the straight one rounded to the nearest (`0x542FF4`–`0x54302B`).
   Then, in this order (`0x543113`–`0x5433D6`):
   1. the walk home, whose roll `rand() % 6` is drawn only where its other tests pass, and which, taken, ends the update with no look ("Dormant and awake");
@@ -718,15 +960,18 @@ The creatures of hostile sides (docs/re/fight.md, "Sides") fight one another by 
   - The state 2 (`0x4EE030`) passes it the bit, after every other behaviour's (the order of "The peaceful creatures' behaviours"), and the behaviour of `0x40000` (`0x4EF150`, its case at `0x4EFE3F`) takes the nearest creature of the local hero's list of hostiles (`0xAD3CE0`, the hero's look's, whose test of the hostility takes a creature of the bit `0x40000` as hostile, `0x5472FB`) other than itself and nearer than 1,000 (`0x5370B0`), and sends itself the event `0x100` with it, so that it fights it (above: the AI's state 4, or 8 with a ranged weapon); with none, it does nothing that tick.
   - So its foe need not fight, nor be awake, nor stand in its sector: any creature of the hero's list near it, the other goblins hostile to the hero and the other turned ones alike, the nearest first.
   - The hero's look wakes it as a hostile one (`0x5472FB`), so that after the confusion's stop (`0x54E6D0(1, 0)`) it decides at the next look's tick, a few tenths of a second.
-  - Its effect ended, its sides are its own again but its bit 0 is not given back, so it fights on against the foe it took and then takes its behaviour, until a wake gives it the bit again (**seen**).
+  - Its effect's end clears the bit `0x40000` alone (`0x58765E`): its sides are its own again, its bit 0 is not given back, and it fights on against the foe it took (**seen**).
+  - Then it takes the behaviour that its word still holds; with none, its word 0, one that an `Enter` function made takes bit 0 again by the rule of the word 0 at its next idle update and comes at the hero ("The peaceful creatures' behaviours"), and any other stands dormant until a blow, its group or a script sends it ("Dormant and awake", "The awake part's gate"); no wake gives the bit.
+  - **Seen**: a fill's soldier 279 had its bit 0 again 117 ms after its effect's end and shot at the hero; goblins made by the driver stood hostile with the flags 0 through the 27 to 57 s polled, and the hero's blow gave one its bit 0 and its fight (docs/re/evidence/ai.md, "Hostile goblins of the flags 0 after the effect 14, and a fill's soldier").
 - **A creature confused by the effect 13** (`+0x1F4` bit `0x20000`; **confirmed** by code and **seen**) keeps its foes and fights none of them: its idle handler, the hero hostile to it, takes its target as above (the hero, a fighter of another side or a creature of the bits `0x50000` of its sector, a turned one among them) and attacks, and the melee state stops it at its decision (`0x4E0509`, `0x4E05C5`: `0x54E6D0(1, 0)` and the sub-state 1), so that it stands between the AI's states 0.1 and 4.0 and strikes nothing while the effect lasts; the melee stops so a turned creature too whose target is a player (an id up to 16, `0x4E0515`).
   Its behaviour (`0x4EF150`, its case at `0x4EFD29`), which it reaches only without the bit 0 or against no hostile hero, plays its attack's clip once in one case of three, else walks or runs to a point at a random angle about it, each time its timer set to fire in 2 s.
 - **Seen** (docs/re/evidence/ai.md, "Three goblins under the Dark Elf's confusion"):
   - two goblins turned by the effect 14 went from the flags `0x40001` to `0x40000` within 0.27 s and took the AI's state 4 against the nearest other goblin;
   - the confused one, the hero its target, went between the AI's states 0.1 and 4.0 and struck nothing while its effect held;
-  - a turned goblin whose effect ended stood hostile with the flags 0, fought on against its target, and had its bit 0 again some 5 s later.
+  - a turned goblin whose effect ended stood hostile with the flags 0, fought on against its target, and had its bit 0 again some 5 s later (**hypothesis**: by a blow of the goblins about it, the strike's tail being the one writer of bit 0 that reaches a creature the driver made).
 - Its target taken, the test of the levels weighs it (the rider where its target is a ridden horse, docs/re/fight.md, "Who fights: the test of the levels"), and it attacks its target within 800 along a straight line as it does the hero, at the AI's state 4 or 8: a hostile creature joins a fight beside it rather than come at the hero.
-- A hit turns a defender hostile to the local hero, or that hero's follower, on its attacker, by the tail of its handler; the resolution (`0x56B130` to `0x56D54A`) writes neither the AI's state nor the target, and the defender's handler raises its group's alarm (`0x5337CE`, "Groups"); a defender of neither kind, as the start's boss below, is not turned.
+- A hit turns a defender hostile to the local hero, or that hero's follower, on its attacker, by the tail of its handler; the resolution (`0x56B130` to `0x56D54A`) writes neither the AI's state nor the target; a defender of neither kind, as the start's boss below, is not turned.
+  A defender that the tail reaches raises its group's alarm after the turn in one case of three; one that the blow kills, of any kind but a player's hero, raises it at its death instead (`0x535DD3`, `0x5337CE`; "Groups", "The strikes' alarms").
   The tail (`0x535A72`–`0x535C45`; **confirmed** by code and **seen**, below) runs where the handler's local flag holds, which the event 5 sets as it starts (`0x531F0A`): the struck creature's simulating client (`+0x39`) is the local player's (`0x7D84A0`'s `+0x14`), so in the single player's game every creature ("Two states"); then, for an NPC, where it has no creature at `+0x1EC` or rides (`+0x14` bit 2), so not a ridden horse, and for a player's hero only under the bit `0x20` of `0x182EE3C` (`0x535999`–`0x5359C9`).
   An NPC that is no horse, hostile to the local hero or that hero's follower, takes the flags' bit 0 there, and, hostile to its attacker, with no script's order queued (`+0x588`, docs/re/netscript.md), no cast (the action 4) and not in the action of its weapon arts (`0x955C74` by the class of `0x5500D0`, the same actions as `0x95583C`'s, "The other marks"), the AI's state 4, or 8 with a ranged weapon in a hand, deciding, the attacker its target; in the state 4 or 8 already it takes the attacker for its target, and in the states 1, 6 and 11 it keeps what it does.
   In `0x535B4F`–`0x535D89` (**confirmed** by code, and **seen** where marked) a creature in a throw's flight (`+0x14` bit `0x100000`, `0x44DED0`) or held (`+0x200` bit `0x40000`, the hold of a knock-back) is not turned either (`0x535B4F`, `0x535B5C`): it takes the flags' bit 0 and, in a group, the alarm, and keeps its state and its target ("A held creature" below; **seen**).
@@ -749,7 +994,7 @@ The creatures of hostile sides (docs/re/fight.md, "Sides") fight one another by 
     So the fall holds a bat of hers only while no foe comes at her.
     Where no event `0x100` follows, the fall lasts the hold's 3 s, its clip played out and its standing slot after (by code, not seen).
   One whose strike or shot plays (the action 3 or 5) does so only from an attacker of a mark with bit `0x80`, so from no hero, and of the creatures from the types 133, 319 to 321 and 326 (the mark `0x1FF`), 701 and a boss of the type 137 (`0x1FE`) and the Vampiress's distracting bat 595 (`0x80`; "The flyers", "Swooping").
-  Then, in a group, the alarm goes once more in one case of three (`0x535DD3`; docs/re/fight.md, "The shots' chain").
+  Then, in a group, the alarm goes in one case of three (`0x535DD3`; "Groups", "The strikes' alarms"; docs/re/fight.md, "The shots' chain").
   **Seen**: docs/re/evidence/ai.md, "Goblins struck by the Vampiress and her hired goblin".
   A struck creature that is a horse, or neither hostile to the local hero nor that hero's follower, is turned on nobody and is ordered off instead where it has no horse's link (`+0x570` 0, its own, `0x535DDA`–`0x535DE2`; for a horse its owner, for another its own horse, ridden or not: docs/re/horses.md, "The types and the links"; `0x535A72`–`0x535AAD`, `0x535DDA`–`0x535DE8`; **confirmed** by code): `0x539F60(0)` takes for what it runs from its target where it fights one (`+0x104` in the AI's state 4 or 8, `+0x158` in the actions 3 or 5 or the states 6 and 11), else itself, and orders the action 1 at the gait 2 to 700 beyond its place along the line from that one where it stands 10 to 1,000 off, else to a point within ±400 of itself along each axis (`rand() % 801 − 400`); a creature in the AI's state 4 already or of no player for its master (`+0x251` 0 or above 16) takes the AI's state 4 and its sub-state 3, the flight, and a player's follower keeps its own ("Followers", "Its flight").
   The order leaves the target (`+0x104`) as it was, sets the walk's distance to stop at 0 (`+0x174`) and makes the one it runs from its step's goal (`+0x259`), whose cell then does not stop its steps (docs/re/movement.md, "The creatures in the way"; **confirmed** by code).
@@ -771,10 +1016,13 @@ The creatures of hostile sides (docs/re/fight.md, "Sides") fight one another by 
 - **Seen**: docs/re/evidence/ai.md, "The start's boss and bears in their fight".
 - Of those bears: their flags word is their mode alone, `0x4000`, without bit 0, for `CreateNPC` writes its tags' word (`0x4839F6`) and adds no bit for a hostility, and wakes a creature of a word with bit 0 (`0x4839FC`: any word with it, not bit 0 alone).
   The hero's look tests the hostility by the sides (`0x548F30` with the hero, at `0x5472EC`) and gives a hostile creature without bit 0 the idle action alone (`0x54EA30`, which writes no AI state), and the update's timer wakes only the words of the bits `0x3` or `0x408` (`0x5375C0`), so neither wakes them.
-  Woken, a creature without bit 0, or one in the action 3 or 5 whatever its bit, takes its behaviour (`0x542B20`, the AI's state 2), whatever its side: so the bears' state 2 between their strikes, and their guards' behaviour attacks the nearest creature hostile to them within 500, the hero among them (`0x4EEE40`).
-  A struck creature in a group raises its group's alarm (`0x5337CE`, `0x46AE70`): each other member of the AI's state 0 takes the struck one's target where it fights (the event `0x100`), the local hero where it is dead, and else wakes (`sdk_WAKE`).
+  Woken, a creature without bit 0, or one in the action 3 or 5 whatever its bit, takes the behaviour that its word holds (`0x544401`–`0x54440F`, the AI's state 2), whatever its side, and one of no behaviour nor bit `0x2` goes dormant again ("Dormant and awake", "The awake part's gate"): so the bears' state 2 between their strikes, and their guards' behaviour attacks the nearest creature hostile to them within 500, the hero among them (`0x4EEE40`).
+  A struck creature in a group raises its group's alarm at its death, and alive in one case of three where it is hostile to the local hero or that hero's follower (`0x5337CE`, `0x535DD3`, `0x46AE70`; "Groups", "The strikes' alarms").
+  Each other member of the AI's state 0 takes the raiser's target where the raiser fights (the event `0x100`), else wakes (`sdk_WAKE`) while the raiser lives, and takes the local hero where the raiser died out of its strike or its shot.
   `sdk_WAKE`'s other callers are a dialogue's (`0x461DE6`), the hiring and the companions' (`0x54CFD6`, `0x54D0BB`, `0x52E7F8`, `0x53043B`), a struck master's followers of the flag 4 (`0x535FAD`), the risen dead's (`0x53ECA0`) and the giant spider's young (`0x4E58E4`).
-  Their group's alarm wakes them (**confirmed** in the original: the bears all woken in one frame about 0.3 s after the hero's look woke the boss, from `0x46B336` in `0x46AE70`): the start script's `CreateNPC` puts them in one group by its tag `0x11` and its number (`0x483A46`, `0x4A9EF0`, the switch of its tags at `0x4826CA`), so the boss's first strike at one of them wakes the others, which take their guards' behaviour.
+  Their group's alarm wakes them (**confirmed** in the original: the bears all woken in one frame about 0.3 s after the hero's look woke the boss, from `0x46B336` in `0x46AE70`).
+  The start script's `CreateNPC` puts them in one group by its tag `0x11` and its number (`0x483A46`, `0x4A9EF0`, the switch of its tags at `0x4826CA`).
+  So the boss's strikes at them wake the others, a struck bear's tail raising the alarm in one case of three, and the others take their guards' behaviour.
 
 ## The bit `0x10` of `+0x200`
 
@@ -975,7 +1223,7 @@ The ticks below count from the tick of the entry to the update whose action's sw
 | a guard's attack (`0x4EF150` of the bit `0x4000`, the event `0x100` sent to itself) | its own update, in the AI's state 2 | 2 | 1 |
 | a turned creature's behaviour (`0x4EF150` of the bit `0x40000`, its case at `0x4EFE3F`, the event `0x100` sent to itself) | its own update, in the state 2, which its idle handler gives it at the tick before | 3 from that idle update, 2 from the event | 2 and 1 |
 | a follower's behaviour taking its master's target (`0x4F4044`–`0x4F4248`, the event `0x100`) | its own update, in the state 2 | 2 | 1 |
-| a group's alarm (`0x46AE70`, the event `0x100` to each idle member) | the raiser's update: its take-up's (`0x54428E`–`0x5442DC`) or the one in which it is struck (`0x5337CE`) | 1 for a member updated after the raiser, 2 for one before | 0 and 1 |
+| a group's alarm (`0x46AE70`, the event `0x100` to each idle member) | the raiser's update: its take-up's (`0x54428E`–`0x5442DC`) or the one in which a strike kills it or leaves it alive (`0x5337CE`, `0x535DD3`) | 1 for a member updated after the raiser, 2 for one before | 0 and 1 |
 | a struck creature's turn on its striker (the event 5's tail, `0x535C32`–`0x535C45`) | where the blow lands: a strike's, and a gun's shot's at its start (docs/re/fight.md, "A gun's shot"), in its striker's update; an arrow's, a bolt's or an effect's object's between two ticks | a strike or a gun's shot: 1 for a creature updated after the striker, the hero's strike always, 2 for one before; a missile: 2 | a strike or a gun's shot: 0 and 1; a missile: 1 |
 | a follower's alert of a creature coming at its master (`0x4E0010`) and a struck master's call (`0x535E8F`) | the update of the creature that comes at the master or strikes it | 1 after it, 2 before | 0 and 1 |
 
@@ -1026,7 +1274,30 @@ A run changed by an entry of `0x0E` and `0x46` makes peaceful creatures of the w
 - Left in the AI's state 2 by 5, it stands on guard: the behaviour runs again at every tick, so that it attacks the nearest foe that comes within 500, where the idle handler would send it at the hero from 800, and leaves the state by an attack, by its stroll, once in 101 ticks or some 11 s, as the hero goes farther than 1,500, or as it is struck (the defender's handler, "Foes among the creatures").
   Nothing that wants the AI's state 0 reaches it meanwhile: not the idle action (`0x54EA30`), not `sdk_WAKE` (`0x59F580`) and so not the hero's look within 800, not its group's alarm (`0x46B17F`).
   A step leaves it so where its point lies within 90 of it along both axes and beyond 30 along one, 2° to 5° of the arc's 30 either way at 1,000 from the hero: about one step in eight (**estimate**, for a creature alone).
-- Woken while its strike or its shot plays (the action 3 or 5), which its timer does, and its group's alarm where that only wakes, and the hero's look does not (`0x54782F`), it takes its behaviour as a creature without bit 0 does (`0x543076`–`0x54308B`, `0x54440F`), and the guards' behaviour sends it at the nearest foe within 500; a hostile creature of no behaviour so woken does nothing.
+- **A fighter woken in mid-strike** (**confirmed** by code).
+  A melee strike's order sets `+0xFC` 0 and `+0xFE` 0 (dormant) with `+0x150` 3 and `+0x152` below 100 (docs/re/fight.md, "Melee: the AI's state 4"), as a shot's order does with `+0x150` 5 (`0x4DC9C6`–`0x4DC9CD`).
+  While the strike plays, the creature is woken by its own timer (`0x53947B`–`0x539524`, for words with `0x3` or `0x408`), by its group's wake-only alarm (`0x46B17F`, `0x46B336` calling `sdk_WAKE`), and for a peaceful fighter by the hero's look's peaceful branch (`0x547944`, `0x547B3F` calling `sdk_WAKE`), none of which tests `+0x150`.
+  Only the hero's look's hostile branch skips a creature in the action 3 or 5 with a target (`0x5477EF`–`0x547839`, action 3 or 5 at `0x54782F`).
+  Awake, the idle handler jumps at `0x543076`–`0x54308B` (before the bit-0 clear `0x543091`–`0x54310E`) to `0x544303` whether the creature fights or not and whatever its bit 0:
+  - with bit `0x2`, it takes a fighting fellow's target (`0x46B370`), or the local hero in one case of three (`0x544338`–`0x54434A`), into the AI's state 4 or 8 (`0x5443E0`–`0x5443F5`), else stays awake;
+  - without bit `0x2`, any creature whose word holds a behaviour's bit (`0x1006DCF8`) takes the AI's state 2 in its sub-state 0 (`0x544401`–`0x544418`), and one of no behaviour goes dormant again and does nothing.
+  At the next tick, unless the strike ended in the wake's own tick, the AI's state 2 (`0x4EE030`) runs before the action's switch while the action 3 still plays:
+  - in the guards' mode (`0x4000`, `0x4EE1A4` into `0x4EF972`), which tests no `+0x150`, it goes far-dormant beyond 1,500 blending its standing clip over the strike (`0x4EF98D`–`0x4EFA26`, action 3 left running), handles its torch for odd ids (`0x4EFA2B`–`0x4EFAFD`), and searches `0x4EEE40` for the nearest living hostile within 500 (`0x4EFB0C`–`0x4EFB2B`);
+  - with a foe within 500, it sets `+0x261` to 4 and sends itself the event `0x100` (`0x4EFB31`–`0x4EFBD0`), which writes the AI's state 4 (or 8 with a ranged weapon) in its sub-state 0 and that nearest foe at `+0x104` (`0x52FB12`–`0x52FB25`);
+  - without a foe within 500, in one case of 101 without a dialogue it orders a stroll (`0x4EFC4F`–`0x4EFC6B`), or else farther than 90 from home along an axis a walk home (`0x4EFCEC`–`0x4EFD08`), either of which overwrites `+0x150` with 1 and `+0xFC` and `+0xFE` with 0 and cuts the strike; within 90 of home along both axes it does nothing and stays in the AI's state 2;
+  - of the other behaviours (`0x4EE0B3`–`0x4EE21F`): an escort (`0x4`) sees `+0x150` not 0 and resets `+0xFC` to 0 (`0x4EE0BF`–`0x4EE0DD`), animals (`0x10` to `0x80`) return keeping `+0xFC` 2 (`0x4EE129`–`0x4EE1A3`), and `0x800` and `0x1000` write `+0x261` 6 keeping `+0xFC` 2 (`0x4F46C9`);
+  - a turned creature (`0x40000`) sends itself the event `0x100` within 1,000 else keeps `+0xFC` 2 (`0x4EFE3F`–`0x4EFF43`);
+  - a fighting follower (`0x100`, testing `+0x150 == 1` alone at `0x4F3E65`), a townsperson or juggler (`0x8`, `0x400`, `0x8000`, `0x10000000` at `0x4F0A6A`) and a confused creature (`0x20000` at `0x4EFD29`) run without checking for the action 3 and can send the event `0x100`, cast, or overwrite `+0x150` and cut the strike.
+  While the AI's state 4 in its sub-state 0 runs on later ticks of the strike (`0x4E0300`, reached from a guard's or group alarm's event `0x100` or from bit `0x2`), sub-state 0 leaves the action 3 running (`0x4E06DD`–`0x4E06E8`) and clears `+0x128` to `+0x12B` and `+0x18C` (`0x4E070F`–`0x4E072A`).
+  It still checks target life, hostility and sight (`0x4E09D7`–`0x4E0A45`, stopping the strike if dead or unseen), bow switch (`0x4E0C63`) and wounded flight (`0x4E0EF9`–`0x4E1180`, cutting the strike into a walk in one tick of eight).
+  It skips the dodge (sub-state 6 alone) and the band and specials (`0x4E1351`–`0x4E1361`), and for an NPC (`0x426650` false) resets `+0x210` to 1.0 (`0x4E14EF`) and stays in 4.0.
+  At the strike's end (`0x4E4CF0`), which never reads `+0xFC` or `+0xFE`, every non-chaining exit unconditionally overwrites `+0xFC` and `+0xFE`, whatever state stood (`0`, `2`, or `4.0`).
+  A chaining exit (`0x4E76A6`, `0x4E7CD5`, `0x4E8346`) leaves `+0xFC` and `+0xFE` untouched across chained strikes (docs/re/fight.md, "Melee: the AI's state 4", "The strike's end and its chain").
+  For a marked NPC (`+0x25F` not 0) with a straight line, `0x4E81E8`–`0x4E820D` writes 4.6 and restores `+0x104` from `+0x158`.
+  For an unmarked NPC (`+0x25F` 0) with a straight line, the early end `0x4E7B36`–`0x4E7B9F` writes 4 (or 0) in sub-state 0 without writing `+0x104`, keeping any target that an event `0x100` wrote there during the strike.
+  An NPC's shot's end (`0x4DFD47`–`0x4DFD4E`) likewise never reads `+0xFC` and unconditionally writes 0.0.
+  **Seen**: a marked undead guard (`1064`, type 34, `0x4001`) was woken by its timer 25 times in mid-strike, took 2.0, ran its guards' behaviour at the next tick into 4.0, kept 4.0 across 4 chains, and had 4.0 overwritten by 4.6 at `0x4E81EB` in all 24 completed episodes (docs/re/evidence/ai.md, "Quest 58's undead of the guards' mode woken in mid-strike").
+  **Seen**: an unmarked one (`1025`, type 32, `0x4001`) did the same across 15 mid-strike wakes, once chaining early at `0x4E76AC` in the wake's tick keeping 2.0, chaining 56 times in 4.0, and ending all 15 at `0x4E7B74` (docs/re/evidence/ai.md, "Quest 58's undead of the guards' mode woken in mid-strike").
 - Under Alt it shows its doing's icon, the guards' 5 or the fight's 4, once its behaviour has run (docs/re/interface.md, "The labels on Alt").
 - Its side is none of the mode's doing: the creature maker gives a fill's creature its type's class, or 2 to a hostile one whose class is not hostile to its player or is the animals' 6, and 3 to a peaceful one whose class is hostile and not 6 (`0x480F24`–`0x48109A`), and reads no word for it, where `CreateNPC` and `SetNPCState` put a guard on the sides 14 and 7.
 
@@ -1043,7 +1314,7 @@ A run changed by an entry of `0x0E` and `0x46` makes peaceful creatures of the w
 A follower is a creature in its master's list (`+0x39C`) with its master at `+0x251`, which `sdk_HIRE` (`0x54CF70`) makes so: hired by the scripts (`SetNPCState`'s and `CreateNPC`'s tags `0x37`, `0x4B` and `0x71`, docs/re/netscript.md), summoned (the Wood Elf's unicorn of the spell 3, the Vampiress's wolf of 1026 and 1027, both by `0x5B4680`), or raised (the Vampiress's 1034 and the raised dead's kills).
 
 - **The list.** Records of 9 bytes: the creature's id, a kind (0 hired, by `SetNPCState` too, 1 the flag 4's of `CreateNPC`'s event `0x10B`, 100 a worn item) and a byte that keeps it at the engine's start (`0x60BAFC`, **hypothesis**: a load; the records without it, the summoned and the raised, have their creatures removed); duplicates are skipped, there is no limit, and a list of 100 or more reads as empty; the mercenaries' window shows at most 4 kept records (the byte is `sdk_HIRE`'s third argument, docs/re/interface.md, "The followers' entries").
-  `sdk_HIRE` also keeps the hired creature's worn items in its own list, which its letting go puts back on (`0x54B200`, `0x5563D0`).
+  `sdk_HIRE` also lists the hired creature's worn items in its own list, which keeps them its own while it follows ("A hireling's own items" below).
 - **Hiring by a hero** (`sdk_HIRE`): its level the greater of the hero's and the middle of its sector's range, set again for a kept one to `max(1, ⌊H·(1 + P/100) + B + 0.5⌋)` of the hero's level `H` (`0x54D14C`), `P` and `B` the difficulty's `OffLevelProz` and `BaseOffLevel` (`0xAD5648`, `0xAD5660`; "The scripts' hired followers" below).
   Its master is the hero, its flags word kept to the bits `0xEFF62000` with `0x100`, its side 3 where it was 6 or hostile to the hero, woken.
   A summoned creature takes the flags' bit 0 too, by which it is first tested against the hero as a hostile one is, and then follows.
@@ -1098,6 +1369,9 @@ A follower is a creature in its master's list (`+0x39C`) with its master at `+0x
   Its callers: the behaviour beyond 1,500, the moving action beyond 1,500 from a player, the master standing with `+0x200` bit `0x40` for every follower beyond 2,000 even fighting, `sdk_ENGINE_TP` for every follower of the hero it moves, and the horse's call (docs/re/horses.md, "The horse's button, the call and the horse left alone").
   Those of the 1,500 and the 2,000 take the distance along the world's x and y alone (`0x5370B0`, and a root of its own at `0x545F30`–`0x545FCD`), so a master straight above or below his follower on another floor is near it.
 - **A dead master.** A hero's followers stay, following its corpse's place, and its rising (`0x53E460`) fills every listed follower's health; a creature's (of an id above 16) are dismissed (`0x54D380`: its master −1, its record removed, stopped, its home moved to it beyond 600).
+  That is the first run of its AI's dying state (`0x53E7C0`, at `0x53EAD6`–`0x53EBFE`), for a list of fewer than 100 records: it dismisses the creature of its first record, or drops a record of no creature, until the list is empty, so that a dead hireling's records of its own items go too.
+  The run tests only the dead creature's id, above 16 (`0x53EAD6`), and its health, still 0 (`0x53E964`: a health above 0 by then, as where a script bound to its death has risen it at `0x53E94D`, skips the rest of the run); neither its master nor `+0x2B7` is read there.
+  So a follower that `+0x2B7` bit 8 keeps to rise loses its records as any other: the bit's own test (`0x53EA11`) makes its butterflies and its voice's line and falls through to the loop.
   The dismissal (**confirmed** by code) stops it only where it does not fight (the AI's state 4 or 8 with a target at `+0x104`, the actions 3 or 5 or the states 11 or 6 with one at `+0x158`), and moves its home to its place where that lies farther than 600 from it.
 - **The raised dead** (1034, `+0x1F4 |= 0x2000000`): its kill of a creature of an id above 16 raises the victim as the raiser's follower in one case of two (`0x52F4CD`), its level the killer's less 1, without the effect 29's timer, so that the raising chains.
   The one case of two is the game's roll between two bounds, `0x443B20(0, 1)`, a 0 leaving the victim dead, in both paths that raise: the death of the event 9 (`0x52F528`) and the death of a strike's resolution (`0x534DBE`), each after the master is found (**confirmed** by code), and **seen**: ten kills by raised creatures of a master, all in the resolution's path, rolled 0, 0, 1, 0, 1, 1, 0, 1, 0, 1, and the five of 1 rose as the hero's followers (docs/re/effects.md, "The Vampiress's domination and raising").
@@ -1128,7 +1402,7 @@ A follower is a creature in its master's list (`+0x39C`) with its master at `+0x
     the bits it keeps hold on: the kept body's `0x2000` ("The kept body's bit" below), the confusion's `0x20000` and the effect 14's `0x40000`, the flyer's `0x200000`, a sight pending `0x400000`, the raised dead's `0x2000000`, the parting's hold `0x8000000` (the tag `0x74`) and the rest of the high bits (**confirmed** by code, `0x54D088`–`0x54D094`; **seen**: the Dark Elf's first quest's master, his word `0x2000`, took the word `0x2100` hired, docs/re/evidence/ai.md, "The Dark Elf's first quest's master hired");
   - its side becomes 3 where it was 6, or where it is alive and hostile to the hero (`0x548F30`);
   - it is woken (`sdk_WAKE` `0x59F580`: the AI's state 0 takes the sub-state 1 where it was 0, 0);
-  - the record `(id, kind 0, keep 1)` goes into the hero's list (`0x54B200`, skipped if already there), and its worn items (19 slots at `+0x1A4`, those without `+0xB0` bit `0x10`) take `+0xB0` bit 8 and go into its own list as records of kind 100.
+  - the record `(id, kind 0, keep 1)` goes into the hero's list (`0x54B200`, skipped if already there), and its worn items go into its own list as records of the kind 100 ("A hireling's own items" below).
 - **The meaning of `0x200`**: it only keeps the word's `0x100`, so `0x4B` makes the fighting follower of "Followers"; `0x37` and `0x71` then clear `0x100` and set 4 (`0x462A99`), even when no hero was found.
   `0x71`'s `0x800` marks it in the first quest of the table (`+0x31C`) whose creature list (records of `0x2C` at `+0x1C`) holds it: the quest's `+0x10` goes from bit 1 to bit 2, and the record's `+4` from `0x20` to `0x40` (`0x462AC2`).
 - **`CreateNPC`'s** differ (`0x484774`): `0x4B` calls `sdk_HIRE` the same way; `0x37` and `0x71` instead send the creature the event `0x10B` (`+0x14` 4, `+0x18` the given master's id or the local player's).
@@ -1175,8 +1449,10 @@ A follower is a creature in its master's list (`+0x39C`) with its master at `+0x
 - **Fights**: it never fights by its own decisions, and the alert gives an event `0x100` only to followers of `0x100`.
   An idle hostile's look picks it only if it fights or holds `+0x1F4` bits `0x50000`, so it is no target of theirs, but for the looks of the type 75 and, where it is not of the sides 3, 5 and 6, of the side 5 ("Foes among the creatures"); a hostile's guard behaviour (`0x4EEE40`) may take it as the nearest creature hostile to it within 500 (**hypothesis**).
   Struck, it does not answer by its own decisions; the tail of the event 5's handler turns it on an attacker that it is hostile to as any follower of the local hero (**confirmed** by code for the followers, "Foes among the creatures"; not seen for a partner).
-- **Its death**: at the death's step (`0x53FB40`) its master dismisses it (`0x54D380`: master −1, `+0x1F4 &= 0xDFFFFEFB`, record removed, worn items put back), so a dead hired follower leaves the hero's list.
+- **Its death**: at the death's step (`0x53FB40`) its master dismisses it (`0x54D380`: master −1, `+0x1F4 &= 0xDFFFFEFB`, record removed, its given items thrown down, "A hireling's own items" below), so a dead hired follower leaves the hero's list.
   With `+0x2B7` bit 8 (`SetNPCState`'s `0x6B` above 0) and a player for its master, it stays and rises 20 s after its death (`0x53E460` at `0x53FBDC`).
+  The step dismisses a follower whose master is a creature (above 16) or a player without that bit (`0x53FB40`–`0x53FB63`, `0x54D380` at `0x53FB8F`), and one of no master not at all.
+  Kept so, it is not dismissed, so that its given items stay on it, none thrown; but the dying state's first run has emptied its own list ("A dead master" above), so that it rises with its given items and no record of its own ones ("A hireling's own items" below).
   As it falls so, the AI's dying state makes the butterflies' object 874 at it for those 20 s and asks its voice the line of one that falls unconscious (`0x53E9FA`–`0x53EAD1`; docs/re/sound.md, "The fight's sounds").
   With that bit and no player for its master, the strike's resolution skips the fall of its health (`0x56F859` to `0x56F9B0`), which stays as it was: the strikes leave it unharmed (**confirmed** by code).
   **Seen**: docs/re/evidence/ai.md, "Sharifa unharmed by the hero's strikes".
@@ -1191,7 +1467,7 @@ A follower is a creature in its master's list (`+0x39C`) with its master at `+0x
 - **Letting go** (`0x462BB9`, the bit `0x400` without `0x100`):
   1. it calls the quests' hook `0x471790(master, id, 2, +0x94)`: in a quest of the type 1 whose record of the creature has the flag 8, the quest takes `+0x10` bit `0x80`, or, its byte `+9` being 0, goes from the state 2 to 4 through `0x471000` (**hypothesis**: an escort delivered);
   2. it then sends the creature, as controlled by the local player, the event `0x10B` with no master;
-  3. the handler has the master's `sdk_PARTY_REMOVE` drop its record (the last moved into its place) and put its worn items back on (`0x5563D0`), rises it where it has `+0x2B7` bit 8, sets its master to −1 and clears `+0x1F4` bits 4 and `0x100`;
+  3. the handler has the master's `sdk_PARTY_REMOVE` drop its record (the last moved into its place), throw its given items down and put its own back on (`0x5563D0`, "A hireling's own items" below), rises it where it has `+0x2B7` bit 8, sets its master to −1 and clears `+0x1F4` bits 4 and `0x100`;
      its three copies are alike: a living creature's (`0x530309`–`0x530380`), a dead one's (the AI's state 9, `0x52E6DE`–`0x52E755`), and a dead one's that keeps its body (`+0x1F4` bit `0x2000`) or has a dialogue of the table (`0x52EA4A`–`0x52EAC1`);
   4. the rise (`0x53E460(0)` at `0x530352`, `0x52E727` and `0x52EA93`) tests the bit alone, neither the creature's life, its action, its AI's state nor its master, so a living creature of the bit rises too:
      - its AI's state and sub-state become 0 and its action 0, the action's sub-state 0 where the action was another or the sub-state above 1;
@@ -1222,7 +1498,69 @@ The flags word's `0x2000` is the tag `0x45` of `CreateNPC` and `SetNPCState` (do
 - the scripts' writers of the word keep it as they write the rest (`0x4616A4`, `0x4AC2AF`: `(F & 0x2000) | new`), and so does the hire (`0x54D094`, `0xEFF62000`, above).
 So the bit is a body kept where it lies, its talk and its script with it, until a script lets it go; the quest 2101's five bodies are such (docs/re/netscript.md, its tags `0x45` and `0x80`).
 
-Not read: what reads a record's kind (0, 1 or 100); the quests' hook beyond the branches above; the creature's `+0x5C`, which a rise sets to 0.
+Not read: what reads a record's kind 0 or 1 (the kind 100: "A hireling's own items" below); the quests' hook beyond the branches above; the creature's `+0x5C`, which a rise sets to 0.
+
+### A hireling's own items
+
+**Confirmed** by code unless marked otherwise.
+**Seen**: docs/re/evidence/ai.md, "A hireling's own crossbow".
+
+- **Listed at the hire** (`0x54B200`, which `sdk_HIRE`, `CreateNPC`'s event `0x10B` and the rebuild of the local hero's list at `0x60BAFC` call): after the master's list takes the record, or finds it there already, it walks the hired creature's 19 slots (`+0x1A4`).
+  Each item there without `+0xB0` bit `0x10` takes bit 8 and goes into the creature's own list (`+0x39C`) as `(the item's id, kind 100, keep 0)` (`0x54B30D`–`0x54B3B5`).
+  Nothing comes off and the stats are not recomputed, so the items stay on its model and in its stats.
+  A second walk over one creature lists again its items that still lack `0x10`, and nothing takes such a duplicate away.
+  **Seen**: a garrison archer's heavy crossbow (the type 1731, of the kind 12), its one item, stayed in its left hand, and its damage stayed as it was but for its level's new value (docs/re/evidence/ai.md, "A hireling's own crossbow").
+- **Bit 8 holds an item back**: the take-off of a slot (`0x556A30`) empties the slot, unfastens its item and recomputes the stats as for any item, but answers 0 for one of bit 8 (`0x556E91`).
+  So its caller gets nothing, and the item stays out of the world, held by its record alone.
+  The bit's other readers are a thrown item's flight and landing (`0x44E396`, `0x44E487`, `0x44F5CE`); its writers are the hire, `sdk_EQUIP` below and `0x4D94AF`, a dagger's (not read further).
+- **`sdk_EQUIP` on a follower** (`0x555E00`, a creature of `+0x1F4` bits `0x104`): the item put on takes `+0xB0` bit `0x10`, the mark of a given item (`0x556305`).
+  Where the slot's old item came off with an answer and lacks `0x10`, its id goes into the follower's own list as kind 100, the new item takes bit 8 (`0x55633D`–`0x556351`; **hypothesis**: a slip for the old one), and `sdk_EQUIP` answers 0.
+  An own item answers 0 as it comes off, so only an item that neither the hire nor a giving marked reaches that branch, such as a hand's default item of a hero's type (`0x426580`).
+- **Put back** (`0x5563D0`, its `this` the master or the follower itself, its argument the follower's id):
+  1. each slot whose item has `0x10` is taken off (`0x556A30(slot, 1)`), and an item that it answers is thrown from the follower's place:
+     - its model is made anew (`0x44D7B0` at `0x55649F`), which unloads it (`+0x14` bit `0x4000000` cleared) and sets its float place `+0x7C`, `+0x80`, `+0x84` to 0, and its `+0x2C` and `+0x34` are set to 0 (`0x4498F0(0, 0)`, `0x449940(0)`);
+     - it goes into the world at the follower's own place `+0x18`, its cell and floor, with no offset (`0x5FCCB0` at `0x5564C3`);
+     - the lift `0x44D520(0, 6.0)` (`0x5564D1`) returns at once, the model not being loaded, so that the 6 is never written, as a death's drop's 60 is not (docs/re/items.md, "On the ground");
+     - five rolls of the runtime's `rand()` (`0x849B40`) follow in this order: `vx = rand() % 51 − 25` (`0x5564D6`) and `vy = rand() % 51 − 25` (`0x5564F2`), each a whole number from −25 to 25, then `rand() % 31 − 15` three times (`0x556516`, `0x556532`, `0x55654E`), each a whole number from −15 to 15;
+     - the mark `+0xB0` bit `0x8000000` is set after the fifth roll (`0x556565`) and takes none;
+     - the throw `0x44DED0(vx, vy, 80, s₁, s₂, s₃)` (`0x55659C`, 80 the float `0x42A00000`) stores the velocity `(vx, vy, 80)` at `+0xB4`, `+0xB8`, `+0xBC` and the spin about the three axes `(s₁, s₂, s₃)` at `+0xC0`, `+0xC4`, `+0xC8`, in the units of a death's drop's;
+     - its fourth argument is never −1000, so that it flies by its velocities, not along an arc to a point;
+     - the flight starts at the zeroed float place (`0x44DED0` copies `+0x7C` to `+0x84` into `+0xCC` to `+0xD4`), at the height 0 of the world, not over the ground, as a death's drop's does;
+     so it is a death's drop's throw (`0x559BF0`) with other numbers: the velocity `(R(−25, 25), R(−25, 25), 80)` against the drop's `(10·R(−75, 75), 10·R(−75, 75), 190)`, and the spin `R(−15, 15)` against `R(−6, 6)`;
+     on the ground at 0 it rises to `80²/(2·290.81)`, about 11.0, at 0.275 s and is back at 0 at 0.55 s, moving at most about 1.4 along the ground; on ground higher than its first step, some 1.3 at 60 frames a second, it lies on the ground at its first frame (**estimate**, by the step of docs/re/items.md, "On the ground");
+     that its velocity along the ground turns back at every frame, as a death's drop's does from the same start, is a **hypothesis**, not seen;
+     in a network game the event `0x140` tells of it (`0x5565AD`);
+  2. an own item put back on earlier, of both bits, comes off there answering 0 and is not thrown;
+  3. each record of the kind 100 (`0x556791`, the only compare of a record's kind with 100) whose id names an item goes by `sdk_EQUIP(slot, id, 1)` into the first of the 19 slots that takes it (`0x43EFC0`), and the item that it answers is taken out of the world (`0x5FC8B0`, unless its `+0x14` bit 2) and destroyed (`0x5FBDB0`);
+     the slots are tried from 0 to 18 (`0x5567E7`–`0x556801`), and `sdk_EQUIP` puts the item into the one found (`0x556809`), whatever hand it came off and whatever the follower's skills;
+     `0x43EFC0` gives no slot below 12 an item of the categories 5 (the weapons) or 13 (the shields), so that a weapon or a shield goes into a hand:
+     - the left hand (12) takes a shield, a weapon of the kinds 7 (the bows), 12 (the crossbows), 13 (the pistols) and 14 (the muskets) (`0x427E30`: 7 or 13; `0x427E80`: 12 or 14), and the torches 5632 and 5633, which no other slot takes;
+     - the right hand (13) takes a weapon of any other kind: those of one hand (1), the daggers (5), the blades (10), the two-handed (2), the two-handed axes (3), the staves (4) and the throwing weapons (6);
+     so an own sword, mace or axe goes back into the right hand, a shield into the left, a bow or a crossbow into the left with no test of the right hand, and the skill of two weapons plays no part;
+     that hand is the one the client gives a type (`0x54ACC0`: a shield and the kinds 7 and 12 the left, any other weapon the right) but for the pistols and the muskets, which `0x54ACC0` gives the right and no creature of the campaigns holds (docs/re/fight.md, "The archers");
+  4. no record leaves the list, so the own items go back on at every put-back;
+  5. two items of one kind of slot each go into the first such slot, in the list's order, which is the hire's walk of the slots from 0 to 18: the second's `sdk_EQUIP` takes the first off (`0x556A30(slot, 0)` at `0x55605B`), which answers 0 for it (its bit 8), so that the first stays out of the world, held by its record, and nothing is destroyed (not seen);
+     so of two rings the second goes into the first's slot and the first is left out;
+     where the second still sits in a slot of its own, as a ring worn since the hire, nothing takes it out of that slot, `sdk_EQUIP` seeking the item in no other slot (**hypothesis**: it is then held in both; not seen);
+     and of two own weapons of one hand, one in each hand, the left one goes into the right hand first and the right one then takes its place, so that where both hands were empty before, as at the update's put-back, the left hand stays empty (whether a creature wears two at its hire is not read).
+- **When**:
+  - the letting go (`sdk_PARTY_REMOVE`, at `0x551389`);
+  - the dismissal of a dead follower (`0x54D380`, at `0x54D471`), after the first run of its dying state has dropped its records ("A dead master" above), so that it throws the given items and puts nothing back;
+  - the follower's update (`0x5375C0`, at `0x53954F`–`0x539597`), on itself, at every tick where its master `+0x251` is a player (1 to 16), both its hands (the slots 12 and 13, `+0x1D4` and `+0x1D8`) are empty and its own list is not.
+  **Seen**: a press on the archer's entry with the cursor empty took its crossbow off with the answer 0, the cursor holding nothing, and the update put the crossbow back in the same frame (docs/re/evidence/ai.md, "A hireling's own crossbow").
+- **So in the play**:
+  - the player never takes a hireling's own item: a press on its entry lifts it onto nothing ("A hireling's hands" below), and it is back at the hireling's next update unless a given item holds a hand;
+  - a given item of one hand that empties the other hand of an own item of both hands leaves that one off, held by its record (**seen**: the archer took a sword into its right hand, its crossbow came off with the answer 0, and its damage became the sword's; docs/re/evidence/ai.md, "A hireling's own crossbow");
+  - the letting go throws the given items to the ground and puts the own ones back on;
+  - its death throws the given items to the ground and drops its records, so that an own item it lost to a given one stays out of the world for good;
+    the own ones it wears stay on its body, but for those that a put-back put on again, of both bits, which the dismissal takes off and nothing puts back;
+    **seen**: the sword lay on the ground at the hero's feet, two cells from the body, and the crossbow, still out of the world, was saved with no owner (docs/re/evidence/ai.md, "A hireling's own crossbow");
+  - the death of one that `+0x2B7` bit 8 keeps to rise, its master a player, drops its records and throws nothing ("Its death" above), so that, risen (**confirmed** by code, not seen):
+    it keeps its given items and the own ones it wears, and an own item it lost to a given one stays out of the world for good;
+    its update never puts anything back, its own list being empty, so that a press that lifts an own item off its hand loses that item;
+    a letting go throws its given items and puts nothing back, and an own item that a put-back had put on again, of both bits, comes off there for good;
+  - a save keeps the list and the bits with the creature (docs/re/saves.md, "A creature's record"; **seen**: after a save and its load the second archer's crossbow came off and went back on as before, and that archer's saved record was 9 bytes, one record, longer than its fellows'; docs/re/evidence/ai.md, "A hireling's own crossbow").
+  **Seen**: the load of that save ran no hire's walk of the items, so not the rebuild at `0x60BAFC` (docs/re/evidence/ai.md, "A hireling's own crossbow").
 
 ### A hireling's hands
 
@@ -1235,12 +1573,13 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
 `0x6D6760`:
 
 - **The cursor empty.** The item of the right hand (the slot 13), else of the left (12), comes off (`0x556A30(slot, 1)`) onto the cursor.
+  An own item ("A hireling's own items" above) comes off onto nothing, its take-off answering 0, so that the press goes on to the left hand after a right hand of an own item, and the follower's next update puts both back where both hands are then empty.
   A creature of no hero's type has no default item in a hand (`0x426580` answers the types 1, 2, 3, 6 and 8 alone), so an emptied hand stays empty.
 - **An item held** that the follower may not use (`0x54ABE0`): the event (8, `0x11`, the follower's id), which the sound manager plays nothing for (docs/re/sound.md), and nothing else.
-- **An item held that it may use.** Its grip: `0x5CEC00` answers 1 for the kinds 3, 7 and 12, 3 for 0, 1, 5, 6 and 10, else 2, and 2 for the types 4067 to 4072 by their record's parent, else their own (`+0x24`); a shield's is 1; the grips 2 and 3 take the right hand, 1 the left.
+- **An item held that it may use.** Its grip: `0x5CEC00` answers 1 for the kinds 3, 7 and 12, 3 for 0, 1, 5, 6 and 10, else 2 (the pistols, 13, and the muskets, 14, among them), and 2 for the types 4067 to 4072 by their record's parent, else their own (`+0x24`); a shield's is 1; the grips 2 and 3 take the right hand, 1 the left.
   `0x5CECD0` marks an item of both hands: the kinds 2, 3, 4, 7 and 12 and those six types.
   - An item of one hand goes into the hand of its grip (`sdk_EQUIP`, `0x555E00`), or, with the follower's skill of two weapons (6, `0x582450`, its level above 0), into the right where the left holds an item or the right none, else into the left.
-    The item the hand held comes off onto the cursor; where it held none, an item of both hands comes off the left, else the right.
+    The item the hand held comes off onto the cursor; where it held none, an item of both hands comes off the left, else the right; an own item comes off onto nothing.
   - An item of both hands goes into the hand of its grip where one hand is empty, the other hand's item first coming off onto the cursor; with both hands full nothing moves and the cursor keeps it.
   - The remark: the event (8, `0x10`, the follower's id, `⌊100·s⌋`), `s = (v/(v₁₂ + v₁₃) − 1)/2 + 1/2` held between 0 and 1 (`0x6D6660`, the float 100.0 `0x890998`), `v` the item's query 4 and `v₁₂`, `v₁₃` the hands' old items', each at least 1; a weapon's query 4 is the sum of its record's four most damages (`+0x24` to `+0x2A`, `cWeapon3D`'s `0x5CED50`), any other item's 0 (`0x5C70C0`).
     It is posted after any item held that it may use, also where both hands were full and nothing moved.
@@ -1262,6 +1601,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   A caster keeps a band from its target (the special mode, `+0x128` bit 0; its entry and its walk below), and stands facing it for `+0x129` decisions of the melee's sub-state 6 (docs/re/fight.md, "The stand under the special mode").
   It casts by a roll where a straight way (`0x4FCC80`) leads to the target and its own deadline `+0x24D` has passed; else it walks to a point 280 about the target (the mark 8 300, at a run but for a type of class 5) or stands.
   The mark 1's run (`0x4D5845`–`0x4D58E3`): the count 10, a point 280 about its target at `rand() % 360` degrees, the stop mode 1 within 20, the gait `+0x1F8` 1 for every type (`0x4D58B4`, `0x4D58DB`), its sub-state kept, the answer 1.
+  It runs only by a second roll `rand() % 3` of 2, not walking, with its deadline passed, and renews the deadline as a cast does (`0x4D57AB`–`0x4D57D5`, `0x4D584E`).
   The mark 8's run writes the gait `2 − 0x426A80(type)` (`0x4D6C00`–`0x4D6C12`), a walk for a type of the class 5 and a run for any other; the demon prince's run (`0x4D85B5`–`0x4D8652`) and the ice druid's stroll (`0x4D7DC2`–`0x4D7E55`) join that tail (`0x4D6C00`, `0x4D6BF6`), a run for their types.
   Of the mark 1 the class 5 holds the mummies 44, 64, 65 and 66 and the magic skeletons 48 and 80; of the mark 8 the goblin mage 143.
   - **The band's entry** (the mark 1's, `0x4D54FD`–`0x4D5543`): nearer its target than 240 with an order given (`+0x12B` 2), or farther than 300, while its moves `+0x12A` stay below 25 and its clips' factor `+0x2C9` is above the float 0.1 (`0x8907DC`), it takes the melee's sub-state 1 (`+0xFE` 1), and the specials answer 1.
@@ -1291,7 +1631,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
     So it takes the band's walk only farther than 600.
   - Walking (its action `+0x150` 1, whatever the walk's kind `+0x152` or its sub-state), it answers 1 there (`0x4D6234`): from the sub-state 6 it takes the sub-state 1 (`0x4D6C82`–`0x4D6C9C`), from any other it keeps it (`0x4D8976`); Anducar's copy answers 1 with its sub-state kept (`0x4D6D0A`, `0x4DB7D4`).
     So a walking caster may cast its plant cage and take its band's entry, but reaches none of what follows: the moves' reset, the deadline's cap, the dryad druid's blink, the cast's rolls, the run and the turn.
-  - Its target gone, it clears the mode and answers 0 (`0x4D6256`); else its moves go back to 0 (`0x4D625C`), and a deadline more than 100 s ahead is set to 0 (`0x4D6299`–`0x4D62AF`).
+  - Its target gone, it clears the mode and answers 0 (`0x4D6256`); else its moves go back to 0 (`0x4D625C`), and a deadline more than 100 s ahead is set to 0 (`0x4D6299`–`0x4D62AF`; "The casters' deadline" below).
   - The dryad druid (216) may blink about its target here, before the cast (`0x4D62E0`–`0x4D682F`).
     The blink (**confirmed** by code): after its deadline's reset and before the cast's roll, the dryad druid in one case of six (`rand() % 6` 0), with a straight way to its target (`0x4FCC80`) and its target fighting it (`0x4EB890`), blinks (`0x4D6350`…`0x4D6824`): about its target at `rand() % 361` degrees, three times the reach of the two (`0x4DBC60`'s mean) from the target's point, teleported there through `0x54D9D0` (the point over 53.67 a cell, its level and 1), and nothing more where it may not stand there.
     Blinked, it makes the battle fog's sight (868, the FX event `0x5C`) at the point it left and at the one it reached, sets its deadline to the real clock's whole seconds and 2 (`0x4D6760`), and sets thorns (`0x4D2E10`, called from nowhere else): a group at its target's point of the thorns' record at the spell's level `L/5 + 1` of its own level `L`, and five more at `L/7 + 1`, each 100 from it at 0, 72, 144, 216 and 288 degrees (π/180 at `0x890EC8`, 100 at `0x890EB8`).
@@ -1311,10 +1651,12 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
     - Anducar's copy, which keeps its sub-state while it walks (`0x4D6D0A`), decides at each update of a walk decided in the sub-state 6.
     So it stands 3 decisions as it runs, in which a target that fights it has it strike or flee (docs/re/fight.md, "The stand under the special mode").
   - Anducar's demon farther than 400 instead stays in two cases of three, its count 3 and its sub-state kept, neither turning nor walking (`0x4D706A`–`0x4D7097`).
-- The deadline `+0x24D` is whole seconds of the real clock (it runs on through a pause): now + `⌊(6 + rand()%3 + k)·(1 − level/300)·b⌋` (`0x4D4670(1)`), `b` 0.8 for a boss or a champion, `k` the hero's hostiles of the marks 8 and `0x200` fighting hand to hand; Anducar (182), his demon (183) and the god (144) halve or quarter the absolute deadline instead, so that in effect they cast without one.
-  It has passed where it is below the whole seconds of the moment (`0x4D5622`, `0x4D57CF` for the mark 1, `0x4D939B` for the minimummies), so `D` to `D + 1` s after its renewal for a wait of `D` s.
+- The deadline `+0x24D` is whole seconds of the real clock (it runs on through a pause), counted from the specials' first decision in the run of the game ("The casters' deadline" below): now + `⌊(6 + rand()%3 + k)·(1 − level/300)·b⌋` (`0x4D4670(1)`), `b` 0.8 for a boss or a champion, `k` the hero's hostiles of the marks 8 and `0x200` fighting hand to hand.
+  The god (144) and Anducar (182) halve the absolute deadline and Anducar's demon (183) quarters it instead, so that they cast as without one once the clock is past `D` (below).
+  It has passed where it is strictly below the whole seconds of the moment, at every test of it in the specials (below), so `D` to `D + 1` s after its renewal for a wait of `D` s.
   `k` (**confirmed** by code) walks the hero's list of hostiles (`0xAD3BC8`, `0xAD3CE0`) and counts a creature whose mark (`+0x25F`) is 8 or `0x200` as values, not bits, and whose AI's state (`+0xFC`) is 4, its melee.
 - The holds on the hero: a caster of the mark 1 (the flesh to stone, 25) or 8 (the plant cage, 40; Anducar's guard its fire 70 on the same path, a homing bolt rather than a hold, docs/re/arts.md "The creatures' own spells") casts at its target from 400 to 1,500 away by a roll of 1 in `k + 4` (`0x4D4670(2)`), its level above 5 (7) and at least the hero's, the hero not held already (`+0x1F4` bit `0x8000000`) and a way to it.
+  The hold tests no deadline, and its order renews the deadline as a cast does, the ice druid's and the prince's guards' cages too ("The casters' deadline" below).
   Where its target answers the query `0x4F` (the stats' `+0x4F0` bit `0x800`, set 52 at six pieces), the order of the hold, the mark 1's stone and the mark 8's, the ice druid's (`0x209`) and the prince's guards' (`0x218`) cages, is turned in one cast of three onto the caster itself or onto the hero's nearest hostile by a coin, its point still the hero's, while the mark 8's chooser's turn of its cage is lost (docs/re/sets.md, "The holds turned by set 52"; a **hypothesis** in play until seen).
 - The casters (types of `0x43C540`):
 
@@ -1345,7 +1687,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
 | 187, 205 to 208, 253 to 255, 330 to 332 the prince's guards | `0x218` | 40 |
 | 34 lich, 81 animated conjurer | `0x1000` | the Dark Elf's trap 1052 (1049 for 81) by the weapon arts' order |
 
-  The mark 8's chooser (`0x4D31C0`) picks by type, a non-zero `+0x2B6` (the scripts' tag `0x67`) being the spell itself; where its roll of 101 falls below 30 (60 for 311 and 312) it heals a friend under three quarters of its health (7) or shields one that fights (24 or 2) instead; the spells 4, 30, 32 and 33 become 13, and 35 becomes 11.
+  The mark 8's chooser (`0x4D31C0`) picks by type, a non-zero `+0x2B6` (the scripts' tag `0x67`) being the spell itself; where its roll of 101 falls below 30 (60 for 311 and 312 without a spell of `+0x2B6`, `0x4D33B2`, `0x4D3422`) it heals a friend under three quarters of its health (7) or shields one that fights (24 or 2) instead; the spells 4, 30, 32 and 33 become 13, and 35 becomes 11.
   The aid's chance (**confirmed** by code, `0x4D31FF`–`0x4D32AE`) is set only on the path of the types without a case of their own, so that the goblin mages 127 and 143, the god 144, Anducar 182, his demon 183, the terror sprinter mage 212 and Sharifa 697 never aid, and every other caster of the mark does, the dryad druid 216, the dark elf 693 and Sharifo 700 among them.
   Those three have their cases in the chooser's second switch, after the chance is set.
   A type whose own choice is the heal or a shield (7, 2, 24) gives up the aid for that decision, the chance put to −1 after the search (`0x4D36CD`); the aid's roll `rand() % 101` is drawn for every caster of the mark, the chance −1 included (`0x4D36D5`).
@@ -1353,7 +1695,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   The 700 is strict, of the rounded distance (`0x4D360F`–`0x4D3614`, `jae`).
   That list is the hero's look's of every 0.3 s: the creatures alive and hostile to the hero (`0x548F30`) or of the word `0x40000` (`0x5472C9`–`0x547305`), nearest the hero first, at most 55 (docs/re/motions.md, "The fight stance"); so the hero is never among the friends, and a caster on the hero's side has none.
   Where the type's choice is the heal 7 or a shield 2 or 24, the cast's target becomes the friend of the least share for the heal and of the greatest for a shield, the caster itself (and its own share) where none is below, or above, it.
-  The aid instead, in the chance's roll of 101 (30, 60 for 311 and 312): the first friend in the list under three quarters takes the heal 7; else the last that answers its query `0x11` (fights) takes the shield 24 in two cases of three (`rand() % 3` not 0), else 2.
+  The aid instead, in the chance's roll of 101 (30, 60 for 311 and 312 without a spell of `+0x2B6`): the first friend in the list under three quarters takes the heal 7; else the last that answers its query `0x11` (fights) takes the shield 24 in two cases of three (`rand() % 3` not 0), else 2.
   Sharifa (697) takes the heal 7 where the local hero's health (`0x549460(2)`) is under a third of its most (`0x549460(1)`), taken whole (`health < ⌊most/3⌋`, the most divided by 3 in integers, `0x4D345C`–`0x4D3480`), the hero's id at `+0x110` (`0x4D3482`–`0x4D3497`).
   The friends' search then makes the cast's target the friend of the least share, herself where none is below her (the hero, never in the list, is not healed).
   After the cast she takes the hero up by the event `0x100` against `+0x110`, which a hero not hostile to her leaves her idle (the state 6's end, above).
@@ -1368,7 +1710,29 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   - `CreateNPC`'s −1 (`ECS_NOSPELL`) clears the creature's mark (`+0x25F` 0, `0x483D01`), and its 255 of a name not known is kept (`0x483D0A`), which the chooser takes for a spell of none;
   - a rule's 255 clears the mark (`0x47F08A`), and its −1 is kept, its low byte 255 at `+0x2B6` (`0x47F09B`), the rule keeping the reader's whole value (`0x4AB940`);
   - a creature whose mark is cleared runs no specials and fights hand to hand ("The Underworld's bosses' specials", the default).
-  A summon (3) the chooser places about the target at the caster's distance from it, the rounded root of the squared distance: from an angle `rand() % 361 + 1` degrees on, a degree at a time and round once (its π 3.1415), the first point on which a creature may stand (`0x4EBC40`); with none it chooses again.
+  A summon (3) the chooser places on the circle about the caster that passes through its target: its radius `r` the rounded root of the squared distance between the two (`0x4D3927`–`0x4D3975`), its point `caster + r·(cos a, sin a)`, each coordinate truncated (`0x84A1F4`), `a` a whole degree times 3.1415/180 (the doubles at `0x890E08` and `0x890E00`).
+  Its search draws a start `s = rand() % 361` (`0x4D391A`) and tests from `s + 1` on, a degree at a time modulo 360, until it comes back to `s`, taking the first point on which the caster may stand (`0x4EBC40` with 1; `0x4D397D`–`0x4D3A23`).
+  For `s` from 0 to 359 it so tests once each of the 359 whole degrees but `s`, which it leaves untested.
+  For `s` 360 (90 of the 32,768 values of `rand()`) it starts at 361, which is 1°, never meets 360 again, and goes round until it finds a point, without end where there is none.
+  The tested point's floor byte is the low byte of the caster's `y` (`0x4D39AC`, `0x4D39E1`), not its floor `+0x24`: on a building's cells the test is of that building's floor of that number where it has one, and else, as everywhere off a building, of the ground's cells (`0x6354D0`; docs/re/movement.md, "Which cells may be walked on").
+  The point found becomes the order's place (`+0x108`, `+0x10C`), with the target's id, sector's word and floor byte (`0x4D3B4A`–`0x4D3B62`), as for every spell.
+  With none found, the chooser chooses again (`0x4D3A29`–`0x4D3A49`):
+  - it clears the AI's state and sub-state (`+0xFC`, `+0xFE`), jumps back to `0x4D3209`, the read of the type that begins its type's switch, and runs the whole choice again, the target read anew from the decision (`0x4D38ED`);
+  - only what comes before that read is not run again: the first look-up of the target, the mark's test and the chance's −1 (`0x4D31CD`–`0x4D31F9`);
+  - each pass draws anew, in this order:
+    - the type's switch and its rolls, or the spell of `+0x2B6`, the same at every pass (`0x4D3293`–`0x4D32AE`);
+    - the cage's turn, its `rand() % 3` and its coin (`0x4D3541`, `0x4D3552`);
+    - the aid's chance, set again on the path of the types without a case of their own (`0x4D3299`), its roll `rand() % 101` (`0x4D36D5`) and, where it finds a friend that fights and none under three quarters, the shield's `rand() % 3`;
+    - the rolls of a spell out of 1 to 72 (`0x4D37F7`–`0x4D386B`);
+    - the followers' turn of the summon into 43 where `rand() % 5` gives 1, else 5, for a caster of 1 to 99 followers (the count `(+0x3A0 − +0x39C)/9`, `0x4D3885`–`0x4D38EA`);
+    - the summon's start `rand() % 361` (`0x4D391A`);
+  - a type of no case of its own whose `+0x2B6` is 0 keeps the spell of the pass before (`+0x120`, which the caller sets 0 before the first pass, `0x4D698E`), so that once its rolls of a spell out of 1 to 72 have given the summon, every later pass keeps it;
+  - nothing bounds the loop, neither a counter nor a flag against the summon: a pass ends it only where its choice is not the summon when the placement comes, or where its search finds a point;
+  - each pass has the circle, the world and the followers of the one before, so that the same points fail but for the one degree that each search leaves untested;
+  - so a caster whose choice is always the summon (`+0x2B6` 3: 266 and 311 by `CreateNPC`, 311 and 312 by the rules that name it), with no followers and no point to stand on, leaves only by the aid: in 30 of its 101 rolls (311 and 312 too), to a friend under three quarters of its health (7) or one that fights (24 or 2);
+  - with no such friend, as for a caster on the hero's side or one with no other of the hero's hostiles within 700 (the friends above), the chooser never returns, nor the creatures' update that runs it;
+  - a pass that ends with another spell returns it with the AI's state and sub-state 0, which the caller does not write again (the state 6 written before the chooser, `0x4D6976`; its return `0x4D6A61`–`0x4D6A79`), so that the decision ends in the AI's state 0 with the order written, and the state 6 that would cast it does not run (**hypothesis**, not seen);
+  - the caster's deadline is renewed before the chooser (`0x4D69B1`–`0x4D6A2F`), whatever it chooses.
   The creature it makes is of `0x426F60` of the caster's type: 543 or 567 by a `rand()` for the black magicians 258 and 262 to 271, 68 or 70 for the priest 312, 76 or 118 for the goblin mage 127, 587 for the wood elf 02 (105) and 325, 142 for 143, 145 for the god (144), 545 for any other (the Wood Elf's unicorn 72 and the Vampiress's wolf 588 the heroes').
   **Seen**: docs/re/evidence/ai.md, "A black magician 264's summon".
   So the summoned creature stands of its caster's level and side (**hypothesis**, of the one case seen), and while it lives its caster counts it among its followers, by which its next summon becomes the fireball or the raising (**hypothesis**: the list `+0x39C` holds it, as the one summon in 40 s suggests).
@@ -1408,7 +1772,11 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
     An answer of 1, the spit's as any other, is turned into the places' sub-state 5 where the creature is the second, third or fourth of the hero's hostiles and stands nearer than the band to the first of them, the special mode `+0x128` being clear, as the spit leaves it (`0x4E13F4`–`0x4E1435`; docs/re/fight.md, "Melee: the AI's state 4").
   - The sub-state 9 runs the block of the coming-on spit (`0x4E3464`) at the next tick: the clip 0x4F, the attack action's sub-state 5, and the spit once 0.6 of the clip is left, or the giant spider's young in its place by a roll `rand() % 3` of 2, and the crab queen's ten cages on its target by an odd roll before its spit (docs/re/effects.md, "The creatures' spit"); the sub-state 10 then waits for the attack action's end, and the sub-state 6 decides again.
   - **Seen**: docs/re/evidence/ai.md, "A giant spider's and a crab queen's spits at the Seraphim".
-- The medium spider (75, `med_spider.grn`) shoots as a big demon casts coming on (**confirmed** by code): a creature of the mark 4 coming on to its target from 371 away, at each tick by a roll below 5 of 101 (`0x4E1F5C`), takes the melee's state 9 (`0x4E1FC4`, the big demons apart), whose block (`0x4E3464`) plays the clip 0x4F (`0x593320(0x4F, 0.25, 1, 1)`; the fire ghoul 73 its 0x50, the types 186 and 333 their 0x91), turns it to its target and, for the spider alone, makes the railgun's bolt 801 at it toward the target (the FX event `0x21`, its level the spider's over 3 plus 1, `0x4E369E`) and plays its shot's sound (docs/re/sound.md).
+- The medium spider (75, `med_spider.grn`) shoots as a big demon casts coming on (**confirmed** by code): a creature whose own mark word is 4, on its target's layer and coming on to it from 371 away, at each tick by a roll below 5 of 101, takes the melee's state 9 (`0x4E1FC4`, the big demons apart).
+  The test compares the creature's word `+0x25F` whole with 4 (`0x4E1F5C`, a word's equality), then its layer `+0x2C` with its target's (`0x4E1F6A`), the distance above 370 (`0x4E1F73`) and `rand() % 101` below 5 (`0x4E1F8B`); the type is read only after, for the big demons' cast (53, 94, `0x4E1FB7`–`0x4E1FBF`).
+  So a creature whose mark word is not 4 neither shoots nor casts as it comes on, whatever its type's mark of `0x43C540`, and one of another type given the word 4 takes the state 9.
+  Such words: 0 by `CreateNPC`'s −1 and a rule's 255 of the tag `0x67` (above) or by the Vampiress's raise 1034, which keeps the bits `0xF000` alone (docs/re/arts.md, "The Vampiress's"); a spider's `0x400` in a group (below); any of the scripts' tag `0x73`.
+  The state 9's block (`0x4E3464`) plays the clip 0x4F (`0x593320(0x4F, 0.25, 1, 1)`; the fire ghoul 73 its 0x50, the types 186 and 333 their 0x91), turns the creature to its target and, for the spider alone, makes the railgun's bolt 801 at it toward the target (the FX event `0x21`, its level the spider's over 3 plus 1, `0x4E369E`) and plays its shot's sound (docs/re/sound.md).
   The fire ghoul's state 9 shoots a fireball: its block makes an object 778 (`0x4E3A84`, `0x5FBA40`; **seen**: a ghoul of level 10 struck and left some 8 cells off shot three fireballs within six seconds, each system starting with the event's variant 1, the level 2 and `+0xA9` 2, the ghoul in the AI's state 4 of the sub-state 10 with the action 3 of 5 as it shot).
   The spider's shot of the ranged state (`0x4D3CD0`) comes to nothing in play: a creature takes the AI's state 8 with a ranged weapon or the `+0x200` bits `0x600000`, which no fill and no rule gives a spider (**seen**: a spider of level 10 struck by the Seraphim fought in the AI's state 4 alone, of the sub-states 6, 9 and 10, never 8).
   **Its melee is its shot** (**confirmed** by code and **seen**): the fight's specials (`0x4D4E50`, run at each decision of its melee, "The creatures' spells" above), whose case of the mark 4 (`0x4D5B95`) has the medium spider's own branch (`0x4D5BD9`), give a spider the sub-state 9, its shot, and answer 1 (`0x4D5BC8`, the value 9 set at `0x4D51D9`) where it has no group (`+0x249` 0, "Groups" above) or a roll `rand() % 3` gives 2.
@@ -1479,11 +1847,65 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
 - A weapon art ordered (the AI's state 11, `0x4FD0F0`) takes the order block (`+0x100` the target, `+0x108`/`+0x10C` its point, `+0x114` its floor, `+0x120` the art) and the action of `0x95583C` by `0x5500D0` of the type: 146, 190, 202, 203, 247, 344, 351, 352 and 354 the Dark Elf's action (10); 192, 204, 329, 342, 343, 350 and 363 the Gladiator's (8); 218 and 219 the Wood Elf's (11).
   `0x5500D0` (**confirmed** by code) gives a hero's type below 10 its own kind, 2 for the Gladiator's types above, 3 for 137 and 701, 1 for 141, 5 for 218 and 219, 7 for 80, and 4, the Dark Elf's, for 34, 48, 81, 186 and 202 by name and for every other type of 10 or more.
 - The casters of `0x1000`, the lich (34) and the animated conjurer (81) (**confirmed** by code and **seen**): their decision (`0x4DB689`…`0x4DB7B1`, from `0x4D4E50` through `0x4D74AD`, `0x4D9763` and `0x4DB67E`) takes a roll `rand() % 3`, and on any value but 1 goes to `0x4D5F33`, which clears the special mode and fights hand to hand; on 1, with its deadline `+0x24D` passed, it orders a weapon art (the state 11, `+0x110` the local hero, `+0x100` left 0 so that the art aims at the order's point, the hero's place of the moment), 1049 for 81 and 1052 for any other type of the mark (`0x4DB710`), sets the special mode (`+0x128`), the count 10 (`+0x129`) and `+0x12B` 2, and renews its deadline as the casters do (`0x4D4670(1)`); no test of the distance nor of the way.
+  Its deadline has passed strictly below the whole seconds of the moment, with no cap (`0x4DB6E5`–`0x4DB6F0`; "The casters' deadline" above).
   The count reaches no stand: the art's end gives the AI's state 0 and its sub-state 0, and the melee takes its target up again in its sub-state 0, which clears the count (docs/re/fight.md, "The stand under the special mode").
   The order is the Dark Elf's executor's (`0x5500D0` 4): the trap's record asks no distance, so the creature throws where it stands; its clip the first of the slots 109, 84 and 79 that its model has (`0x50A0FA`…`0x50A1A1`, 79 tried as the hero's path does not), at the blend 0.5 and the rate 1.0, and with less than 0.7 of it left the ball 867 from its right hand to the point (`0x509987`); the venom's ground poison 792 lies there `min(24 + L, 50)` s and strikes within 80 and the target's size once a second for `4 + 5L` physical and `4 + 5L` poison, through the caster's spells' factor (`0x5ABD80`, `0x56A800(5L − 2)`) and the traps' factor `F` of the caster's skills and third attribute (`0x5AC6E9` to `0x5AC7A3`; docs/re/arts.md, "The Dark Elf's").
   **Seen**: docs/re/evidence/ai.md, "A lich's and an animated conjurer's traps at a Daemon".
-  A creature's art level is `⌊L/5⌋ + 1`, times 1.4 for a boss and 1.2 for a champion.
+  `L` is the art's level: a creature's is `⌊M/5⌋ + 1` of its level `M`, times 1.4 for a boss and 1.2 for a champion.
 - The rolls that the difficulty scales take `p` of 20, 60, 80, 100 and 130 from bronze to niobium and pass where `R(1, 100)` falls below `⌊b·p/100⌋`: `b` 40 for a plain minimummy (`0x4D2D90(40)` at `0x4D8DA1`), 30 for `0x219` (`0x4D9C2F`), 50 for `0x217` and 30 for its type 344 (`0x4DA90D`), 15 for `0x21B` (`0x4DAA03`) and for `0x21C` (`0x4DAAA1`).
+
+### The casters' deadline
+
+**Confirmed** by code: every read and write of `+0x24D` in the specials (`0x4D4E50`–`0x4DB8A0`, a scan of the code, 49 accesses); the melee (`0x4E0300`) and the mark 8's chooser (`0x4D31C0`) touch it not.
+
+- **The clock.** Each test and each store takes the moment as `n = ⌊(t − t₀)/1000⌋`, `t` the timer's milliseconds at its last tick (the low 32 bits of `0x6413E0`'s count `+0x10` times 1,000 over its frequency `+0x20`, inline or by `0x4EB5C0`), the difference and the division unsigned.
+  `t₀` (`0xAB80B4`) is `t` at the first run of the specials in a run of the game: they write it where it is 0, and no other code writes it (`0x4D4EC0`–`0x4D4EF1`).
+  So the deadline counts the whole seconds since the first decision of a run, not since the computer's start.
+- **Its test.** Every test is signed and strict: the deadline has passed where `deadline < n`; the run's `k` of the mark 8, of Anducar's copy and of Anducar's guard takes its larger value where `deadline ≥ n`.
+- **Its cap.** The marks 1 and 8, Anducar's copy, `0x209`, `0x212` and `0x219` first put to 0 a deadline that lies more than 100 s ahead (`deadline > n` and `deadline − n > 100`, signed), and their tests read it after, so that it has passed in the same decision.
+  No store of a run lies so far ahead: `D` is at most 63, `k` counting at most the 55 of the hero's list; such a deadline comes from a load or from the field's other uses (below).
+- **Its stores.** Every store is `n + D` (`0x4D4670(1)`, taken to 16 bits), `n + 2`, 0 by the cap, or the halved or quartered `n + D`; none keeps a fraction of the second.
+
+| Mark | Where | Addresses | Its test or its store |
+|---|---|---|---|
+| 1 | the stone at the hero | `0x4D53C9` | `n + D` |
+| 1 | after its count, before its band's entry | `0x4D54DD`–`0x4D54F3` | the cap |
+| 1 | the cast | `0x4D5622`, `0x4D569E` | passed; `n + D` |
+| 1 | the run | `0x4D57CF`, `0x4D584E` | passed; `n + D` |
+| 8 | the plant cage | `0x4D616C` | `n + D` |
+| 8 | after its moves' reset | `0x4D6299`–`0x4D62AF` | the cap |
+| 8, the dryad druid 216 | the blink that moved it | `0x4D6760` | `n + 2` |
+| 8 | the cast | `0x4D6898`, `0x4D6A05` | passed, read after the cap; `n + D`, then for 144 `⌊(n + D)/2⌋` (`0x4D6A12`) and for 183 `⌊(n + D)/4⌋` (`0x4D6A2F`) |
+| 8 | the run's `k` | `0x4D6A7E` | 9 where `deadline ≥ n`, else 1 |
+| 8, Anducar's copy (182, 183) | after its moves' reset | `0x4D6D73`–`0x4D6D89` | the cap |
+| 8, Anducar's copy | the cast | `0x4D6DF3`, `0x4D6F35` | passed; `n + D`, halved for 182 (`0x4D6F42`) and quartered for 183 (`0x4D6F5F`) |
+| 8, Anducar's copy | the run's `k` | `0x4D6FAE` | 4 where `deadline ≥ n`, else 1 |
+| `0x209`, the ice druid | the plant cage | `0x4D7BAA` | `n + D` |
+| `0x209` | after its moves' reset | `0x4D7CB7`–`0x4D7CCB` | the cap; nothing of the mark reads it after |
+| `0x208`, the ice elf | the cast | `0x4D7EE1` | passed |
+| `0x208`, `0x20C`; `0x1FF`, `0x20A`, `0x20B` | the tail of their orders (`0x4D7F68`; `0x4D810B` into `0x4D7F95`) | `0x4D7FAF` | `n + D` |
+| `0x1FF`, the dark elves | the art | `0x4D8041` | passed |
+| `0x20D`, a plain minimummy | 1059 | `0x4D8EA8` | `n + 2` |
+| `0x20D`, a boss, a champion or Tuktuk | the blink that moved it | `0x4D9374` | `n + 2` |
+| `0x20D`, a boss, a champion or Tuktuk | the dagger | `0x4D939B`, `0x4D9480`, `0x4D9578` | passed, or Tuktuk; `n + 2` as it makes one and as it throws |
+| `0x219`, the brain-footers | the stare | `0x4D9D0E`–`0x4D9D26`, `0x4D9D8D`, `0x4DA3BE` | the cap, after its roll and its target's test and before the way's; passed; `n + D` |
+| `0x218`, the prince's guards | the plant cage | `0x4DA67F` | `n + D` |
+| `0x212`, Anducar's guard | its fire on the cage's path | `0x4DAF21` | `n + D` |
+| `0x212` | after its moves' reset | `0x4DAFDD`–`0x4DAFF3` | the cap |
+| `0x212` | its fire by its rolls | `0x4DB083`, `0x4DB177` | passed, read after the cap; `n + D` |
+| `0x212` | the run's `k` | `0x4DB251` | 9 where `deadline ≥ n`, else 1 |
+| `0x1000`, the lich and the animated conjurer | the trap | `0x4DB6E5`, `0x4DB7A6` | passed; `n + D` |
+
+- The demon prince's fan of flames, the god's child's casts and the ice elf champion's arts renew the deadline at their tails, which no path of theirs tests; a plain minimummy's store is tested by none of its paths; each renewal of `n + D` draws the `rand()` of `0x4D4670`.
+- A halved deadline `⌊(n + D)/2⌋` lies below the moment of its own store where `n` is above `D`, and a quartered one where `n` is above `D/3`, so that each has passed at the next decision; before, in a run's first seconds, each waits to its halved or quartered second.
+- **The field's other uses.** `+0x24D` is also the count of a creature's slide (docs/re/arts.md, "The kicks") and a peaceful creature's last partner ("Partners"), and a creature is made with −1 there (`0x52DFDF`), passed at its first decision.
+  - The kicks of the heroes' arts, the event 3 of a knock (`0x531AFC`), a slide of 150 that a strike's resolution starts (`0x56E6C2`, its case not read), the horses' knock (`0x5974D3`) and the roar 1014 (`0x4FFCC5`) write it on the creature they reach, a caster among them.
+  - A slide takes its steps from it and leaves −1 at its end (`0x594E82`, `0x594F02`), and a kick of 10 or less, or one that the target's bit `0x40` turns aside, leaves −1 at once (docs/re/arts.md, "The kicks"), so that a caster knocked back has its deadline passed once it fights again.
+  - The roar writes `52 + 4·L`, at least 10, on every creature it reaches and knocks only those that its roll passes (`0x4FFCC5`–`0x4FFD22`), so that a caster not knocked keeps that value for its deadline, passed once `n` is past it.
+- **A load.** The creature's record keeps the field raw among its 253 bytes from `+0x1F0` and the load copies it back as it was (`0x54B788`; docs/re/saves.md, "A creature's record"), and no part keeps `t₀`, so that the deadline stays whole:
+  - loaded in the run that saved it, it stands on the same clock, passed or nearer by the time since the save;
+  - loaded in another run, it stands as the saving run wrote it on the loading run's clock, ahead by the saving run's `n` at the save, its wait left added, less the loading run's own `n`;
+  - so ahead, a mark of the cap puts a deadline more than 100 s ahead to 0 at its first decision that reaches the cap and casts as if it had passed, and waits out one up to 100 s ahead; the marks without the cap (`0x1FF`, `0x208`, `0x20D`, `0x1000`) wait until the loading run's `n` passes it.
 
 ### The stand count's stores
 
@@ -1611,7 +2033,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   - It leaves the sub-state 0 only as no other hornet lives in its hero's list: its decision then fights in melee (`0x4D5F33`), and the end of a strike that does not chain gives it the sub-state 6 (docs/re/fight.md, "Melee: the AI's state 4").
 - **`0x215`, the insect larva 191 and the small slime worm 248** (`0x4D9789`): walking, or in one decision of three, it answers 1, walking on or standing that update; without a straight way to the hero (`0x4FCC80`) it stops, the AI's state 0 and the action 0 (`0x54E6D0(1, 0)`, `0x4D9A4F`), out of its fight until it takes it up again; from twice its reach on it fights in melee; nearer, by a coin or where the hero targets it, it hides: from `rand() % 360` degrees by 20° at a time, 18 tries, the point 800 from itself on the ground (`0x635C40`) that it may stand on, with no straight way from it to the hero, to which a path leads (`0x4F7710`); it runs there; with none it decides in melee.
   Each of these answers 1 with the count 10 under no mode, so that it decides again at its next update and stands none ("The stand count's stores" above).
-  The first test (**confirmed** by code) passes the larva's own id (`0x4D97EB`), so that no creature stops its line, and the hiding point's passes the hero's (`0x4D9950`), so that every other creature on the line from the point stops it (docs/re/movement.md, "The straight way").
+  The first test (**confirmed** by code) passes the larva's own id (`0x4D97EB`), so that no creature stops its line, and the hiding point's passes the hero's (`0x4D9950`) with the larva itself as the caller (`0x4D9995`), so that every creature on the line other than the larva and the hero stops it (docs/re/movement.md, "The straight way").
   - Its order of the hiding point (`0x4D99E6`–`0x4D9A40`) is made by the way's search of that test (`0x4F7710`): the action 1 to the point, its sub-state `+0x152` 0, at a run (`+0x1F8` 2), the stop mode 1 within 20, the hero's id at `+0x259` (**confirmed** by code).
   - Walking, it answers 1 before any roll or test (`0x4D97C7`–`0x4D97D0`): decided in the sub-state 6, it runs on to its hiding point unchanged, and draws its rolls anew only once its walk has ended (**confirmed** by code).
   - Decided in the sub-state 0, where it stays from its entry, each update stops its walk and decides again (`0x4E06DD`–`0x4E0726`), so that it is never walking there: at each update it stands that update in one case of three, else draws a new angle `rand() % 360` for a new hiding point and a new walk, or fights in melee, or stops out of its fight (**confirmed** by code).
@@ -1621,7 +2043,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
 
 ### The other marks
 
-- **9, `TYPE_NPC_TATZELANNOY` 56**, the one type of the mark (`0x43C540`), by the ninth entry of the table of the marks 1 to 10 (`0x4DB7E0`, `0x4D5AC8`; **confirmed** by code, not seen): in one decision of eleven (`rand() % 11` of 0), its target farther than 150 and nearer than 700 (`0x5370B0`) with a straight way to it that the creatures block (`0x4FCC80`, the flag 0), it takes the melee's sub-state 13 (`0x4D5B77`, `+0x150` 0, `+0x152` 1) and the decision is taken.
+- **9, `TYPE_NPC_TATZELANNOY` 56**, the one type of the mark (`0x43C540`), by the ninth entry of the table of the marks 1 to 10 (`0x4DB7E0`, `0x4D5AC8`; **confirmed** by code, not seen): in one decision of eleven (`rand() % 11` of 0), its target farther than 150 and nearer than 700 (`0x5370B0`) with a straight way to it that no creature blocks (`0x4FCC80` at `0x4D5B20`–`0x4D5B65`, its own id and the flag 0), it takes the melee's sub-state 13 (`0x4D5B77`, `+0x150` 0, `+0x152` 1) and the decision is taken.
   The sub-state 13 (`0x4E1522`–`0x4E1ADE`), its target a creature, turns it to the target (`0x44DD90`) and, within the two creatures' reach (`0x4DBC60`), takes the sub-state 2 and strikes it once with no clip (`0x4EA3F0`, a record of zeros), sends it the event 3 of the strength 60 (a knock-back and its hold, with its burning light: docs/re/arts.md, "The kicks"), and makes an object 842 at the target's place with the FX event `0x42` of the value 1002 at the target's neck, the green hit sparks (`0x4E166B`–`0x4E1716`; docs/re/effects.md, "The hit sparks").
   Beyond the reach it dashes: along the line of cells from its place to the target's (its steps the longer of the two distances, at most 110), at its first step and every 19th after it, six at most, it puts itself on that step's point (`0x5FCCB0`), on the ground (`0x44D520(1, 0)`), and makes an object 856 there with the FX event `0x50` of the variant 0 and the colour `0xFF842222`, a figure of red sparks standing where it was (`0x4E1A1F`; docs/re/effects.md, "The generic system's flashes"); so at each tick some 96 nearer, until the reach.
   **Seen**: docs/re/evidence/ai.md, "The type 56's dashes at the Vampiress".
@@ -1641,6 +2063,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   - **Seen**: its blows at itself missed three times in five and hit for 19 and 12, the last killing it; the two spiders of a 1006 at an immortal goblin warrior missed it ten times and killed themselves by six hits of 4 to 12 within 6 s (docs/re/evidence/ai.md, "The spider's leap").
   - On a ground or a floor higher than 15 (a building's floors 2 and 3, docs/re/movement.md, "The height"), the throw's first step would find the model under the ground, set it there with no velocity and end the flight, so that the sub-state 14 never strikes and holds the spider (**hypothesis**: not seen).
 - **`0x1FF`, the dark elves 133 and 319 to 321 and the elf magician 326** (`0x4D7FBA`, **confirmed** by code unless marked): it decides only where its target is a creature nearer than the two creatures' reach and 30 (`0x5370B0`, `0x4DBC60`), by `R(0, 2)` of 0, and with its deadline `+0x24D` below the seconds of the moment; else it takes the default (`0x4D5F33`) and fights hand to hand.
+  Its deadline has passed strictly below the whole seconds of the moment, with no cap (`0x4D8041`–`0x4D804C`; "The casters' deadline" above).
   It aims at the local hero where it and the hero are hostile either way (`0x548FB0`), else at its own target, both `+0x100` and `+0x110` (`0x4D8052`–`0x4D8096`); no test of a straight way.
   It orders the AI's state 11 with a weapon art by two more rolls (`0x4D80BB`–`0x4D80FB`): `R(0, 2)` not 0 gives 1068 or 1067 by `R(0, 1)` of 1 or 0, else `R(0, 2)` not 0 gives 1049 and 0 gives 1052, so 1067 and 1068 in a third of the orders each, 1049 in two ninths and 1052 in one.
   A type 701 would take 1002 instead (`0x4D80A4`), but no type of this mark is 701 (`0x43C540` gives 701 the mark `0x1FE`).
@@ -1667,7 +2090,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
 - **`0x20D`, the minimummies 192, 329, 342, 343 and Tuktuk 363** (`0x4D8C4F`): walking it walks on.
   A boss, a champion or Tuktuk (`+0x1F4` bit `0x80000`, `+0x2B8` bit `0x40`, the type 363; `0x4D8C64`–`0x4D8C84`) decides by its distance to its target (`+0x104`), `r` the reach of the two (`0x4DBC60`; **confirmed** by code unless marked):
   - Nearer than `⌊3·r/2⌋` it blinks: the teleport to `3·r` from its target at `R(0, 360)` degrees, the point over 53.67 a cell, on its own floor (`0x4D8F49`–`0x4D9070`; "The dispatch and the common ground" above).
-  - Where the teleport moved it, a battle fog 868 by the FX event `0x5C` at the place it left (variant 1) and at the one it took (variant 2; the event's `+0x3C`, docs/re/effects.md, "The battle fog"), and its deadline `+0x24D` 2 s on (`0x4D907D`–`0x4D9374`).
+  - Where the teleport moved it, a battle fog 868 by the FX event `0x5C` at the place it left (variant 1) and at the one it took (variant 2; the event's `+0x3C`, docs/re/effects.md, "The battle fog"), and its deadline `+0x24D` the whole seconds of the moment and 2 (`0x4D907D`–`0x4D9374`).
   - Either way the blink answers 0 keeping the mode (`0x4D5F37`, from `0x4D9077` and `0x4D937A`), so that the melee's decision writes the sub-state 2 where its band's test, made before the specials, found it in its band (`0x4E139C`), else 1 (`0x4E13C4`).
   - A blink that moved it so leaves it in the idle state with that sub-state: it stands until its idle handler takes its target up, and from `3·r` it then runs about its target or throws its daggers (below).
   - A blink whose point it may not stand on leaves it in its melee: it comes on and strikes hand to hand.
@@ -1682,6 +2105,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   A plain one in a group counts the other members whose action is the strike (3) or the action of the arts of its own class (8, the table `0x9555AC` by `0x5500D0`), along the group's list (`0x4D8C8A`–`0x4D8D99`).
   - At the second it runs to a point at `R(0, 360)` degrees about its target (`+0x104`), at `⌊3·r/2⌋`, `r` the reach of the minimummy and that second member (`0x4DBC60`), on its target's floor, by the goblins' tail `0x4DB628` (`0x4D8EB3`–`0x4D8F44`).
   - With fewer, or with no group, it makes the Gladiator's art 1059 by its roll (`b` 40), else fights hand to hand.
+    The art's order sets its deadline to the whole seconds of the moment and 2 (`0x4D8E80`–`0x4D8EA8`), which no path of a plain one tests.
   The run to 3·reach writes the sub-state 6 and stands 15 updates after it; the plain one's run round keeps its sub-state and stands 15 only where it was decided in the sub-state 6 ("The stand count's stores" above).
   The dagger's hit names no thrower (**confirmed** by code unless marked).
   For an item of `+0xB0` bit 8 the flight's hit (`0x44E487` to `0x44E4BD`) puts as the attacker of its event 5 the local hero's answer to the query `0x47` (`0x55D260`), the first creature of the hero's list of hostiles (`0xAD3CE0`); a hero's own throw puts the item's `+0x39` there (docs/re/arts.md, "The Gladiator's", 1013).
@@ -1701,7 +2125,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
 - **`0x212`, Anducar's guard 184 and 249** (`0x4DAD41`; **confirmed** by code, not seen): a copy of the mark 8's decision ("The mark 8's decision" above), its spell always its fire 70.
   - It sets the special mode, its count `+0x129` to 0 and counts a move (`0x4DAD4D`–`0x4DAD64`).
   - Its fire comes first on the plant cage's path: at its target from 400 to 1,500 by the roll of 1 in `k + 4`, its level above 7, the hero not held, a straight way to the hero and the hero's level no higher than its own (`0x4DAD6C`–`0x4DAF51`; "The creatures' spells" above, the holds).
-  - Its band's entry, its walk and its target gone are the mark 8's, its moves then set to 0 and a deadline more than 100 s ahead to 0 (`0x4DAF56`–`0x4DAFF3`).
+  - Its band's entry, its walk and its target gone are the mark 8's, its moves then set to 0 and a deadline more than 100 s ahead to 0 (`0x4DAF56`–`0x4DAFF3`), which its fire's test below reads after (`0x4DB083`).
   - It casts its fire where a roll `0x443B20(0, 2)` gives 1 with a straight way (`0x4FCC80`) and its deadline passed, or else, its target fighting it (`0x4D3140`, the test of `0x4EB890` on the target's id), where a second roll `0x443B20(0, 2)` gives 0 (`0x4DB020`–`0x4DB0AE`).
     These are the mark 8's two rolls: 5 decisions of 9 with the way and the deadline passed, 3 of 9 without them, where its target fights it.
   - Where its target is a creature that follows the local hero (its `+0x251` the hero's id) and is not the hero, it writes the hero's id over its target `+0x104` before the order, so that `+0x110`, whom it fights after the cast, is the hero, with no test of the distance (`0x4DB0B4`–`0x4DB10C`).
@@ -1712,7 +2136,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
     So it leaves the follower it burnt and fights the hero from then on, wherever the hero stands.
   - Not casting, where its target fights it and a third roll `0x443B20(0, 2)` gives 2, it sets to 0 the mark `+0x25F` of each creature in its group's list (`+0x249`, the script manager's map `0xAB4490`), its own among them, and answers 0 keeping the mode 1 (`0x4DB1AB`–`0x4DB24C`); with no group, or an empty list, it answers 0 alone, the mode kept.
     So that decision takes the band's walk ("The dispatch and the common ground" above), and at their next decisions it and every member of the mark 0 take the default, hand to hand, after the keep-back where they are bosses or champions (`0x4D51D8`–`0x4D51E0`).
-    The mark 0 also lets their strikes chain whenever the chain's other tests hold, and takes from the guard the mark's bit `0x10`, the dodge's (docs/re/fight.md, "The strike's end and its chain", "Melee: the AI's state 4").
+    The mark 0 also puts their strikes on the unmarked early chain of four cases in five, and takes from the guard the mark's bit `0x10`, the dodge's (docs/re/fight.md, "The strike's end and its chain", "Melee: the AI's state 4").
     The list holds whatever types joined it: one quest's group of the add-on puts two of the guard's champions 249 with four demon princes, whose marks the roll clears too (**confirmed** on the converted scripts).
   - Nothing of the fight gives the mark back (the stores to `+0x25F`, and to `+0x6F` of the block `+0x1F0`):
     - the one code that writes `0x212` over a group's marks, in one case of four at a strike of the types 184 and 249 (`0x4E683B`–`0x4E6931`), lies in the strike's branch of the heroes' class alone (`0x4E675E`; docs/re/fight.md, "Stepping off its target"), which neither type takes, and is never reached;
@@ -1726,6 +2150,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   - Every way but its target gone and the third roll ends in a roll `0x443B20(0, 10)`: it answers 1, but 0 in one case of eleven, the mode 1 kept (`0x4DB4A0`–`0x4DB4B2`).
     That answer takes the band's walk after the run, the turn, the walk and the band's entry, and drops the order of its fire ("The dispatch and the common ground" above).
 - **`0x219`, the brain-footers 203, 351 and 352** (`0x4D9C2F`): by its roll (`b` 30), with a straight line to the hero and its casters' deadline passed, it beams from its bone 24 to a bone of the hero (the beam's variants 10, 11 and 12), lengthens the regeneration of the hero's arts of its kinds by `10·w` seconds, `w` its strength by the levels' weighing (`0x551530`: 0.1 to 1), gives the hero the effect 57 (its regeneration frozen as long), stops and burns the hero's sight (816 `FX_BURNINGLIGHT`); 203 sounds 2074.
+  Its tests in order (`0x4D9C2F`–`0x4D9D95`): the roll, its target `+0x104` a creature, its deadline more than 100 s ahead put to 0 (`0x4D9D0E`–`0x4D9D26`), the straight way (`0x4FCC80`, the flag 1), and its deadline strictly below the whole seconds of the moment (`0x4D9D8D`); any failing takes the default (`0x4D5F33`).
   Its stare's tail renews its deadline and answers 1 with the count 15 under no mode, so that it decides again at its next update and stands none (`0x4DA352`–`0x4DA3C9`; "The stand count's stores" above).
 - **`0x21A`, `0x217` and `0x21B`, the Fetzers 202 and 344 and the queens 247 and 354**: a Fetzer starts of `0x21A` (`0x4D9A62`, `0x4D9BFA`, the struck reaction `0x535C78`) and takes, where another Fetzer of the hero's list fights the local hero, `0x21B` in one case of three if its own target fights it, else `0x217`.
   Where its own target fights another, it stops and takes the idle action, its mark kept; where no other Fetzer fights the hero, it takes `0x217` (below).
@@ -1742,7 +2167,9 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   The 350 is the rounded distance, strictly, and the band's path has no test of a walk; the mark 8's entry is another, nearer than 350 after an order or beyond 600 while its moves stay below 20 (`0x4D61F8`–`0x4D622E`).
   Else (`0x4D73E3`–`0x4D74A8`, **confirmed** by code), on a coin (`rand() % 2` of 1) it orders its ice splinters (34) at its target (`0x4D7412`–`0x4D746E`), and either way turns to face the target (`0x4D749E`); no deadline is tested.
 - **`0x208`, the ice elf 140**: within its reach and 30, by a roll of 1 in 3 with its deadline passed, it casts of nine the lightning at the hero in six, the holy light at the hero's place in two and the holy shield on itself in one (13, 15 and 22; `0x4D7E5A`–`0x4D7FB5`, **confirmed** by code).
+  Its deadline is passed strictly below the whole seconds of the moment (`0x4D7EE1`–`0x4D7EEC`), and its cast's tail renews it (`0x4D7F68`–`0x4D7FAF`), the tail that the demon prince's fan of flames takes too (`0x4D8573`).
 - **`0x209`, the ice druid 141**: it casts the plant cage as the mark 8's; then (`0x4D7C31`–`0x4D7E55`, **confirmed** by code) it keeps its band as the mark 8's (`0x4D7C3C` as `0x4D6203`), and nearer its target than five times the two's reach (`0x4DBC60`), by a roll `rand() % 3` of 0, orders itself: by a roll of 3 not 0 the blades of light about itself (the AI's state 6 at its own id), their key on it for their time, while which they are refused, else the Seraphim's art at the local hero (the state 11), 1018 by a roll of 6 not 0 and 1019 by 0 (`0x4D7D7E`); after either its count is 10 with an order given (`+0x129`, `+0x12B` 2), which reaches no stand, the order's end taking its melee up again in the sub-state 0 (docs/re/fight.md, "The stand under the special mode"); else, farther or by the roll, it sets out for a point 280 about its target at `rand() % 360` degrees, stopping within 20, and stands 3 decisions (`+0x129` 3), at the mark 8's run's gait, by its tail (`0x4D7E55` to `0x4D6BF6`–`0x4D6C12`): a run, 141 not of the class 5; no deadline and no straight way count.
+  Its cage's order renews its deadline (`0x4D7BAA`), which it caps as the mark 8 does after its moves' reset (`0x4D7C97`–`0x4D7CCB`) and tests nowhere.
   The arts are the Seraphim's executor's, whose clip is the slot 154 for the type 141 (docs/re/arts.md, "The Seraphim's"), and their effects 16 and 17 send it to fight at range, shooting their bolts ("A creature's shots with them" there).
   **Seen**: docs/re/evidence/ai.md, "Ice druids' orders by a Vampiress's start".
 - **`0x20B`, the god's child 145**: within its reach and 30, by a roll of 1 in 3, it casts the chain lightning at the hero in three cases of four, else the lightning (33 and 13), with no deadline's test (`0x4D81FC`–`0x4D82A8`, **confirmed** by code); the chain leaps as the hero's does, to the nearest other creature hostile to the god's child, the hero among them (docs/re/arts.md, `BLITZSCHLAG`).
@@ -1757,30 +2184,95 @@ The hell golems' and the minimummies' arts do not take their classes' slots (doc
 ## The lines over the creatures
 
 **Confirmed** by code unless marked; the start, the rise and the fade **seen**, below.
-The engine's event of the kind 6 shows a line of text over a creature: the experience that `addExperience` (`0x57E160`) gives, a reward's gold, the children's and the Daemon's onlookers' lines ("The townsfolk") and the Daemon's countdown (`0x5635BB`) all send it.
+The engine's event of the kind 6 shows a line of text over a creature; "The lines' senders" below gives every sender and what each puts in the event.
 
 - **The event**: `addExperience` builds a `cEvent_engine` (its virtual table `0x890B38`) at `0x57E850`–`0x57E8AD`: the kind 6, the colour `0xFFFFFF20` (yellow, opaque), the creature's world point (its `+0x1C`, `+0x20`), the text 0x42F (the game's word for experience), the value the points gained, and its `+0x1C` 0; it goes through the kernel (`0x808E50`, `0x8092F0`) to `cEngine_receiveEvent` (`0x618090`), whose case 6 (`0x619093`, by its table at `0x619AA0`) takes the first free of its slots (`0x619093`–`0x6190B0`) and fills it (`0x6190B5`–`0x61919B`).
 - **Its slot**: the engine keeps 32 lines (its `+0xBC`), and the event takes the first free one, whose `+0x8` bit 1 is clear.
-  With none free (`0x6190B0` to `0x6191A4`) a line is dropped (`0x6191AB`), but an experience's (the text 0x42F), which takes the first slot whose `+0x0` is 0 and is dropped where none is (`0x6191B1`–`0x6191CF`; the meaning of that word not read).
+  With none free (`0x6190B0` to `0x6191A4`) a line is dropped (`0x6191AB`), but an experience's (the text 0x42F), which takes the first slot whose text (`+0x0`, below) is 0, a bare number's such as a damage's, and is dropped where none is (`0x6191B1`–`0x6191CF`).
   The slot's constructor (`0x41E4D0`) gives it no speed across, a speed of −25 pixels a second down the screen (`0xC1C80000`), that is 25 up, and a fade of 60 of the alpha a second (`0x42700000`).
-- **Where it starts**: the creature's world point at the height 0, through the view's projection at the zoom 1 (`0x622620`; no height, so not over the head but over the ground point), moved 20 pixels right (the float at `0x890798`) and 120 up (`0x890B50`); a line whose event's `+0x1C` `n` is above 1 a further `90·n` up; the gold's word (the text 0x3EC) a further 20 up; an event without a text (−1) 80 up and no word.
-  So the experience line starts with its top 120 pixels over the creature's feet at the zoom 1, about a hero's chest, its middle 20 pixels right of them.
+- **Where it starts**: the creature's world point at the height 0 (`0x6190E7`), through the view's projection at the zoom 1 (`0x622620`), moved 20 pixels right (the float at `0x890798`) and 120 up (`0x890B50`).
+  The event carries no height and `0x622620` maps the plane's two coordinates alone, copying the third (`0x622620`–`0x622659`), so the line starts over the ground point, not over the head, whatever height the creature stands at.
+  By the event's text (`+0x14`, `0x619104`–`0x61912B`): the gold's word (the text 0x3EC) a further 20 up; the text −1 a further 80 up (the float at `0x89078C`), made the text 0 and so no word; any other, 0 among them, nothing more.
+  A line whose event's `+0x1C` `n` is above 1, by an unsigned test, goes a further `90·n` up (`0x619150`–`0x619175`, `n·5·9·2` in a word), and one of `n` 0 or 1 nothing more.
+  Only a pick-up sends an `n`, the picker's floor, the byte `+0x24` of its position (`+0x18`): 0 on the ground, 1 on a building's ground floor, `k` on its floor `k` (docs/re/movement.md, "Positions and layers").
+  So a pick-up's line starts 180 higher on a building's floor 2 and 270 on a floor 3, and no higher on the ground or a floor 1.
+  **Seen**: the hero's pick-ups sent `n` 1 in the start's chapel and on a house's floor 1, and 2 on its floor 2 (docs/re/evidence/ai.md, "The pick-ups' lines").
+  **Seen**: at the zoom 1 a gold pile's line started 200 pixels over an experience line sent with it on the floor 2, the gold's 20 and the floor's 180, and 20 over it on the floor 1 (docs/re/evidence/ai.md, "The pick-ups' lines").
+  **Seen**: on the house's floor 1 both lines stood over the hero's legs, and on its floor 2 the experience line over the floor far below her, the gold's at her chest (docs/re/evidence/ai.md, "The pick-ups' lines").
+  The slot keeps the text at its `+0x0` and the value at its `+0x4` (`0x41E800`).
+  So the experience line starts with its top 120 pixels over the creature's feet at the zoom 1, about a hero's chest, its middle 20 pixels right of them, and a strike's damage, of the text 0 and the `+0x1C` 0, there too (docs/re/fight.md, "A strike's resolution").
+  Each of these offsets is in the screen's pixels at the zoom 1, as the draw divides the start's distance from the view's point by the zoom (below): at the zoom `z` the base's 120 and 20 are `120/z` and `20/z`, the gold's 20 is `20/z`, the −1's 80 `80/z` and a floor's `90·n/z`; the rise alone is not scaled.
+  **Seen**: a reward's gold line stood 20 pixels over its experience line at the zoom 1 and 40 at the zoom 0.5 (docs/re/evidence/ai.md, "A reward's gold and experience lines at three zooms").
 - **Its run** (`0x41E520`, each frame of the render thread): its clock grows by the frame's time, its alpha falls by 60 times it, and the slot is freed once the alpha is below 0: from 255, after 4.25 s at a steady 60 frames a second, but the alpha is kept whole and truncated at each frame (below), so that its time hangs on the frame rate.
   The frame's time is the render thread's real time between two frames (`0x60E611`–`0x60E62F`), 1/24 s a frame while the game captures (`0x66EAF0`, `0x60E63C`), not the world's: the lines rise and fade while the world is paused.
 - **Its draw** (`0x41E590`, called for every slot at each frame, `0x60E8FE`): across, the point less the camera's, over the zoom, plus 512, the text centred on it by its width; down, the point less the camera's, over the zoom, plus 384, less 25 times its clock (the rise in pixels of the screen, which the zoom does not scale); the text's top at that line (`0x64E9C0`, of the flags `0x40`, which centres it across alone), in the event's colour at its alpha, in the font 1, AntiquaSSK of the size 13 (an em of 17 pixels; the font table at `0xA1CDB4`, records of `0x44` bytes).
   So a line rises 25 pixels a second and fades evenly from its first frame, half gone at 2.1 s at a steady 60 frames a second and sooner at the original's usual rate (below).
+  Its words: the value alone where the slot's text is 0 (`" %d "`, `0x8EB478`), the word alone where the value is 0, else the value and the word (`0x41E609`–`0x41E669`).
 - The gold's line, the children's and the onlookers' are the same event and rise and fade alike, the gold's 20 pixels higher.
+- **Several lines at once**: each starts at its own start, and nothing of the event's case moves one for another.
+  The render's layout alone does, anew at each frame, in the slots' order, which is that of the first free slots and not of the sending (docs/re/fight.md, "A strike's resolution", the layout).
+  It moves a line whose box touches one laid before it to its search's first free place, so that two lines of one place stand 14 pixels apart, the later in the slots' order up.
+  A gold line 20 over its experience line at the zoom 1, or 40 at the zoom 0.5, touches nothing and stays at its start.
+  At the zoom 2 the two start 10 apart and touch, and the search's try of 6 moves the later one, so that they stand 16 apart.
+  **Seen**: docs/re/evidence/ai.md, "A reward's gold and experience lines at three zooms".
 - **Seen**: docs/re/evidence/ai.md, "An experience line in the frames of a level-up".
 - **Seen**: docs/re/evidence/ai.md, "An experience line timed under the console's level".
   So it goes in some 3 s, not 4.25: the run keeps the alpha whole, at each frame the alpha less 60 times the frame's time truncated toward 0 (`0x41E54F`–`0x41E55C`, `_ftol`), so that a frame longer than 1/60 s takes 2 from it and a shorter one 1; with the two runs' frame times that leaves it below 0 after 173 frames (3.00 s) and 162 (2.93 s).
   Its time so hangs on the frame rate: some 255 frames where each takes 1, 4.25 s at 60 frames a second and 1.8 s at 144; some 128 where each takes 2, 2.2 s at 58 and 4.25 s at 30; between those where the frames' times fall about 1/60 s, as in the runs above (**estimate** from the code).
 
+### The lines' senders
+
+The event's senders are these, of all the references to its virtual table `0x890B38` and all the calls of its builder `0x4FC760` (kind, colour, point, text, value, `n`); each sends its creature's own point.
+So the Daemon's countdown alone sends the text −1, and the pick-ups alone an `n` above 1.
+
+| Sender | Where | Colour | Text (`+0x14`) | Value | `n` (`+0x1C`) |
+|---|---|---|---|---|---|
+| The experience gained (`addExperience`), for a receiver of the id 16 or below, a player's hero (`0x57E840`) | `0x57E850` | `0xFFFFFF20` | 0x42F | the points | 0 |
+| The network's experience event `0x10D`, over its receiver and over the creature that its `+0x14` names | `0x53182C`, `0x531921` | `0xFFFFFF20` | 0x42F | the points | 0 |
+| A strike's damage (docs/re/fight.md, "A strike's resolution") | `0x5325BD` | by the struck creature | 0 | the damage | 0 |
+| The sets' two numbers of a strike (docs/re/sets.md §5) | `0x5321F9` to `0x532520` | `0xFFFFFF00` and the bit's | 0 | the parts | 0 |
+| The Vampiress's burn under the sun (docs/re/arts.md, "The Vampiress's") | `0x560C27` | its own | 0 | the burn | 0 |
+| A script's `AddGold` (docs/re/netscript.md) | `0x48DC92` | `0xFFFFFF80` a gain, `0xFFFF4040` a loss | 0x3EC | the amount | 0 |
+| A script's `Gewinn`, its gold | `0x4ACF4B` | `0xFFFFFF80` | 0x3EC | the gold | 0 |
+| Gold picked up (`0x558080`'s branch 4; docs/re/items.md, "What becomes of the item (`0x558080`)") | `0x55841A` | `0xFFFFFF80` | 0x3EC | the pile's amount | the picker's floor |
+| An item picked up into a hand, the selected weapon set's half (branch 5) | `0x55862B` | `0xFFFFFF80` | the item's name (below) | 0 | the picker's floor |
+| An item picked up into a slot of the equipment (branch 5) | `0x558A09` | `0xFFFFFF80` | the item's name | 0 | the picker's floor |
+| An item picked up onto the cursor (branch 6) | `0x558B27` | `0xFFFFFF80`, red `0xFFFF0000` where the picker may not use it (below) | the item's name | 0 | the picker's floor |
+| An item of the category 14 picked up into its list (branch 8) | `0x558D18` | `0xFFFFFF80` | the item's name | 0 | the picker's floor |
+| An item picked up into the backpack (branch 9) | `0x559005` | `0xFFFFFF80`, red `0xFFFF0000` where the picker may not use it | the item's name | 0 | the picker's floor |
+| An element stone or an item of `+0x14` bit `0x800` picked up into the list of the main quest's items, the line before it (branch 2, `0x5590D3`) | `0x5591D4` | `0xFFFF80FF` | the item's name | 0 | the picker's floor |
+| `CreateObj`'s item given straight to the hero (docs/re/netscript.md) | `0x486854` | `0xFFFF80FF` | a key of its record | 0 | 0 |
+| The Daemon's onlookers ("Danger and the Daemon") | `0x4F0EC4`, `0x4F13E7`, `0x4F14BC` | `0xFFFF3030`, `0xFFFFFF30`, `0xFF30FF30` | a text by its key (`0x672740`) | 0 | 0 |
+| The children's line ("The townsfolk") | `0x4F2E3C` | `0xFF30FF30` | a text by its key | 0 | 0 |
+| The Daemon's countdown of her effect 50, in its last seconds (docs/re/arts.md, "The effects") | `0x5636AD` | yellow to red | −1 | the seconds | 0 |
+| An art's name, three times in the engine's frame input (`cEngine_scrollViewAndWarpCursor`, `0x6105B0`) | `0x610DC6`, `0x610F0A`, `0x611015` | `0xFFFFFF20` | the art's name (`0x4D2690`, `0x4D1D00`) | 0 | 0 |
+| A network packet's line (`0x7DC260`) | `0x7DDD9B` | `0xFF30FF30` | the packet's text | 0 | 0 |
+
+The pick-ups' lines (`0x558080`; **confirmed** by code, and **seen** where marked; docs/re/evidence/ai.md, "The pick-ups' lines"):
+
+- **The item's name** is `sdk_REFKEY` of the item (`0x44A1C0`): its key `+0x3C`, which its making sets to its type's name key and the namer may replace with a composed one (docs/re/items.md, "The made item's name"), else its type's name key.
+  With the value 0 the line shows that text alone (`0x41E609`–`0x41E633`), the name that its label on Alt and the hand's name show, without the difficulty's icon, the sockets or the set's name of its tooltip (docs/re/inventory.md §9).
+  **Seen**: the weapon 1711's line showed its made name, the armour 3080's and an element stone's their types' names (docs/re/evidence/ai.md, "The pick-ups' lines").
+- **The red** is the whole test of `0x54ABE0` (its second argument 0): the classes, the weapons' kinds and the requirements, the level asked, the four attributes and the skill (docs/re/inventory.md, "Who may use an item (`0x54ABE0`, `0x5BF810`)"), the test that tints the grid.
+  Red where it refuses the picker, else `0xFFFFFF80`; asked at the cursor's and the backpack's sites alone, as the hands' and the slots' branches take only an item that it allows.
+  **Seen**: the armour 3080, which the Seraphim's class's variant refuses her, red into the backpack and onto the cursor; the weapon 1711 pale yellow (docs/re/evidence/ai.md, "The pick-ups' lines").
+- **The gold's line** follows the gold's add (`0x57FD80`) with the pile's whole amount, whatever the purse held: a purse held at `0x7FFFFFFE` shows the amount all the same.
+- **No line**: a quest's item of `0x4AAAE0` (branch 1), an item that finds no room (branch 10, `0x5592B0`), and an item that `0x558080` refuses or does not take.
+- **The pickers**: `0x558080` asks nothing of its picker before the gold's line, so any creature that runs it shows its gold.
+  The items' lines need their branches' pickers: the hands and the slots a creature of the heroes' class (`0x426650`), the cursor the local player of that class, the backpack, the category 14 and the list an inventory entry (an id below 32).
+  Its callers are the state 1's take for a creature of `+0x200` bit 6, the state 12's for one of the heroes' class, in a network game, riding or without `PICKUPANIM`, and the network's creature event `0x20C`.
+  Another creature of the state 1 or 12 takes its target into the slot its type gives without it, and so without a line (docs/re/items.md, "The take", "The automatic pick-up (the AI's state 12)").
+  So in a game of one player the pick-ups' lines are the hero's.
+- **Several at once**: each call sends its line at once, as the kernel hands an event of the kind 6 of no delay straight to the engine (`0x8092F0`), so the collecting's pass over its 3 × 3 cells sends one line an item in one frame, in the order of its take, each at the picker's point, the layout stacking them ("Several lines at once" above).
+  **Seen**: two gold piles and the weapon 1711 taken by one collecting sent their three lines in one frame; 0.85 s on the weapon's line stood at its start, the first gold's 20 over it and the second gold's 14 over the first's (docs/re/evidence/ai.md, "The pick-ups' lines").
+
 ## Open
 
 The AI's states 13 and 14, 13 beyond its handing of its target on to 12 (docs/re/items.md, "The automatic pick-up (the AI's state 12)").
-Of the guards' mode on a hostile creature, none of them seen: the attack on a creature of another side made within 500, the waking in mid-strike, the loss of bit 0 before a dead hero and the icon under Alt (docs/re/evidence/ai.md, "Quest 58's undead of the guards' mode about the Seraphim").
+Of the guards' mode on a hostile creature, none of them seen: the attack on a creature of another side made within 500, the cut of a strike when woken with no foe within 500, the loss of bit 0 before a dead hero and the icon under Alt (docs/re/evidence/ai.md, "Quest 58's undead of the guards' mode about the Seraphim").
 Of the run off of a struck creature: what leaves a guard standing where its run ended with its foe gone beyond its reach (docs/re/evidence/ai.md, "A garrison's guards and the start's boss running off at their blows", the guard 34), and what takes a run's walk into a closed cell (docs/re/movement.md, "The walk's step into a closed cell").
 Of a behaviour's far dormancy ("The peaceful creatures' behaviours"): which clip a creature that walks on through it shows until its moving action's next leg plays its gait's slot again (`0x4F695B`–`0x4F69A2`), the walk's own plays (`0x5941A0`) not read.
+Of the crowded wake ("The crowded wake"): whether a creature farther than 1,500 or 1,000 from the hero keeps its model loaded (`+0x14` bit `0x4000000`), on which its alternation of wakes and dormancy at every tick rests; and a guard's and a townsperson's crowded wakes and the townsperson's roll at every second tick, read in the code alone.
 Which creatures carry a horse's link (`+0x570`) on foot, beside the heroes and the stables' trader, which keeps a struck one from its run off ("Foes among the creatures").
 Of the swoop: what the fall's hop is in units and in time, why a flyer standing 2 or 9 from its target's point ends each flight beyond it at once, and a Fetzer's phase taken by a blow, which no run has shown.
 Of the spider's leap ("The other marks", `0x40`): whether a spider over a ground or floor higher than 15 stands in its sub-state 14 without striking, and the unit of its spin.
@@ -1790,15 +2282,22 @@ Of the event `0x100` ("Foes among the creatures"): what a player's hero sent at 
 Of the stand count's stores: what took the orc shaman of docs/re/evidence/ai.md, "The stands after a decision of the sub-state 0", hand to hand beside one goblin, its probes at the specials' return and not at the mark 1's first test, which a later run with a goblin nearer the hero did not reproduce (docs/re/evidence/ai.md, "The mark 1's first test with a goblin nearer the hero").
 Of the bit `0x10` ("The bit `0x10` of `+0x200`"): what the engine's frame (`0x610380`) and the interface window `0x6D60E0` send `0x105` for, whom the network's events `0x207`, `0x209` and `0x20A` reach, and whether anything leaves a fighter at the health 0 or in the action 6 outside the AI's state 9, for the fights' resets to clear it.
 A caged wild animal's flight ("The peaceful creatures' behaviours"), the behaviours testing no factor: the cage's value 0 is made 1e-4 for the factor `+0x2C9` (docs/re/arts.md, "The spells' lock and their objects' tables"), the gait's speed takes that factor (`0x4F75F0`, docs/re/movement.md, "The speed"), and a factor of 0 freezes a creature in whatever it does ("A held creature", "The effect 15 of 0 does not hold either").
-Its moving action (`0x4F4770`) sets a clips' factor below 0.01 (`0x890F58`) back to 1 where the creature's list of effects holds no effect 15 (`0x4F4A44`–`0x4F4A80`), and multiplies a speed by the factor at `0x4F510F`, `0x4F551B`, `0x4F6DDC` and `0x4F761B`, so that an animal that a cage holds would flee at a pace of 1e-4 while the hold lasts (**hypothesis**: a caged animal's flight has not been seen).
+Its moving action (`0x4F4770`) sets a clips' factor below 0.01 (`0x890F58`) back to 1 where no effect 15 is held (`0x4F4A44`–`0x4F4A80`), but only on a ridden horse (`+0x1EC` non-zero and `+0x14` bit 2 clear, `0x4F480F`–`0x4F4821`), not on unmounted creatures (**confirmed** by code).
+`0x4F4770` multiplies a speed by the factor at `0x4F510F`, `0x4F551B`, `0x4F6DDC` and `0x4F761B`, so that an animal that a cage holds would flee at a pace of 1e-4 while the hold lasts (**hypothesis**: a caged animal's flight has not been seen).
 Of the flyers: which types take each model of the slot 179 beyond the crows and the bats (the flight lizards', the gargoyles', the harpies', `FDMN_`'s and `GHST_`'s), told only by the clips' names.
 Of the scripts' hired followers: whether any `CreateNPC` escort (the tags `0x37`, `0x71`) is of the side 6 or hostile to the hero, whose side and word the event `0x10B` keeps; and what a master's own `+0x2B6` of 7 is, which the alert's flight reads (`0x4E0230`), for a creature master with followers of its own.
 Of Sharifa (697): on which side the game makes her, and whether the event `0x100` at the hero after her heal turns a hostile Sharifa on him at once, her target already.
 Of the demon prince: whether his new point at each update, within his reach and 30 with a member counted, makes him twitch in place (**hypothesis** by code, not seen).
 Of the specials' answers 1: which paths beyond the mark 8's, the keep-back's and the black magician 10's turn the creature (`0x44DD90`), not read one by one.
-Of the casters' deadline: whether every other reader of `+0x24D` tests it strictly below the whole seconds of the moment, as the mark 1's and the minimummies' do; the mark 8's and the others' are not read one by one.
 Of the minimummies' daggers: whether the thrower's action 0 of some 0.1 to 0.2 s after each throw lets the far daggers miss the arts' roll ("The other marks", `0x20D`), which a run with the strike traced at 4 and at 6 cells would settle.
 Of the lines over the creatures: what a slot's first word (`+0x0`) holds, by which a 33rd experience line takes a slot.
+Of the lines' senders ("The lines' senders"): which key of its record `CreateObj`'s line names; which keys reach the arts' three lines of `0x6105B0` in a game of the release, sent beside the view's moves of 200 (`0x610932`); what the network's packet line of `0x7DDD9B` carries; and the −1's 80, read in the code alone.
+Of the Daemon's onlookers ("Danger and the Daemon"): none of it seen; how long a townsperson's walk up toward her lasts before a wake makes it decide again, and the yellow and green lines, which a Daemon of 25 and of 50 quests' rewards would show.
 Of the townsfolk's doors ("Houses and doors"): which of the two points of a gate, a fence or a dungeon's door a townsperson walks to, the point's call handed words that its way leaves unwritten; and what the day's way's leaving does with a `+0x124` that names the animal of a roll's 1, whose `+0x34` it reads for a trigger's index (`0x4F1E50`).
-Of the named members' walks ("The idle action"): why the two 267s of the key 17557 of a group stood on their cells for some minutes while its two 308s of no name passed the idle action's gates some 25 times each (docs/re/evidence/ai.md, "Named and unnamed fill creatures at the idle action about 48,38"); the group's steps and their sends were not traced.
 Of the partners ("Partners"): a follower standing by a partner's slot that an object of no creature took, and one walking after a dead or destroyed partner's object, neither seen; whether a meeting with a dead partner goes past its step 4, by the action's sub-state `+0x152` that a body holds (not read); and whether the partner's search (`0x4EE9C0`) takes a dead creature of the class 3, whose life it tests only for a type of the heroes' class.
+Of the writers of bit 0 ("Dormant and awake", "The writers of bit 0"): the type 53's two (`0x544EEA`, `0x54605A`), `0x56F25E`'s bits `0x201`, the event `0x214`'s receiver and the AI's states 12 and 13's whole word 1, none read past the store.
+Of the trees' hostile creatures of no bit 0 ("Dormant and awake"): whether each of the 26 later `SetGroupState`s and `SetNPCState`s that give a mode runs after its `CreateNPC`, and the default side by type of the 116 records of neither `0x08` nor `0x0E`, neither checked; none of these creatures seen in play.
+Of the group's alarm at a far hero ("The strikes' alarms"): what took four thieves sent at the hero 30 to 57 cells off by a death's alarm back to the AI's state 0 within 0.4 s of their world's running, while one 25 cells off came at him (docs/re/evidence/ai.md, "The start's thieves: their group's alarm at deaths and blows").
+Of the start's bears ("Foes among the creatures"): why the alarm that woke them found its raiser fighting no one, where a bear struck by the boss and hostile to him would take him for its target in its tail before its alarm, which then sends the others at him.
+Of the strikes' alarms, by code alone ("The strikes' alarms"): the tail's of a held member, of one in a throw's flight and of the local hero's follower, and the death's of a member killed in its cast or its art, which sends the others at the local hero.
+Of a hireling's own items ("A hireling's own items", "Its death"): the risen follower that `+0x2B7` bit 8 kept through its death keeping its given items and losing its own-item records, read in the code alone; whether the put-back's thrown item turns back along the ground at every frame; and whether a ring worn since the hire is held in two slots after a put-back; none seen.

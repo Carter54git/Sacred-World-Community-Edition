@@ -2,13 +2,13 @@
 """The host of the original's driver (#448, docs/03 §3.8): starts the developer's own Sacred.exe under Frida in the
 background and serves its remote control, as opensacred-game serves its own (docs/10 §8).
 
-Purpose: Claude Code sees how the running original behaves without disturbing the maintainer. The host checks
+Purpose: agent sessions see how the running original behaves without disturbing the maintainer. The host checks
 `Sacred.exe` against the manifest, sets the keys of `Settings.cfg` it needs, spawns the game suspended with its
 working directory the installation, loads `agent.js` and resumes the game once every guard of the maintainer's desktop
 is in place (else it kills it). The game lives in a job object that kills it when the host's handle closes, and the
 agent ends it when the host's heartbeat stops. One original runs on the machine: while the host runs it records its
-holder (`--holder`, the session's name) in `%LOCALAPPDATA%\\OpenSacred\\original-holder.json`, and a host started
-meanwhile refuses, naming that holder (#1398). The host serves JSON-RPC 2.0 over HTTP on 127.0.0.1 with the game's
+holder (optional `--holder`, plus the branch, worktree and host pid) in `%LOCALAPPDATA%\\OpenSacred\\original-holder.json`,
+and a host started meanwhile refuses, naming that holder (#1398). The host serves JSON-RPC 2.0 over HTTP on 127.0.0.1 with the game's
 own methods: `opensacred/state`, `opensacred/screenshot {path}`, `opensacred/logs {after}`, `opensacred/exec {line}`
 and `opensacred/input` (a key, text, a move, a click or the wheel), and with its own `original/trace` and
 `original/untrace`. `tools/game/remote.py --port 15703` is its client. Frames, logs and traces stay on this machine
@@ -17,7 +17,7 @@ With `--interactive` the maintainer plays it instead (#551): full screen through
 proportions kept, the maintainer's own mouse and keyboard reaching it while its window has the foreground.
 
 Example
-  uv run python -I tools/original/host.py --holder <session> --log-file <scratch>/original.log   # run_in_background
+  uv run python -I tools/original/host.py --log-file <scratch>/original.log          # in the background
   uv run python -I tools/original/host.py --interactive                              # the maintainer's play
   uv run python -I tools/game/remote.py --port 15703 shell                            # its commands by hand
   uv run python -I tools/game/remote.py --port 15703 state
@@ -399,11 +399,10 @@ def checkout_branch(root):
 
 
 def holder_record(holder, interactive):
-    """This host's record as the original's holder: the name the session gave, its Claude Code session, the branch and
-    the worktree the host runs from, the host's pid and the time."""
+    """This host's record as the original's holder: the optional label given, the branch and the worktree the host runs
+    from, the host's pid and the time."""
     return {'holder': holder or ('the maintainer (--interactive)' if interactive else None),
-            'session': os.environ.get('CLAUDE_CODE_SESSION_ID'), 'branch': checkout_branch(ROOT), 'worktree': ROOT,
-            'pid': os.getpid(), 'since': time.time()}
+            'branch': checkout_branch(ROOT), 'worktree': ROOT, 'pid': os.getpid(), 'since': time.time()}
 
 
 def read_holder(path):
@@ -418,9 +417,16 @@ def read_holder(path):
 
 def holding(record):
     """A holder's record in words: who and from where."""
-    who = record.get('holder') or (f"the Claude Code session {record['session']}" if record.get('session')
-                                   else 'a host given no --holder')
-    details = [f'{key} {record[key]}' for key in ('branch', 'worktree') if record.get(key)]
+    if record.get('holder'):
+        who = record['holder']
+        keys = ('branch', 'worktree')
+    elif record.get('branch'):
+        who = f"branch {record['branch']}"
+        keys = ('worktree',)
+    else:
+        who = 'a host given no --holder'
+        keys = ('worktree',)
+    details = [f'{key} {record[key]}' for key in keys if record.get(key)]
     details.append(f"host pid {record['pid']}")
     return f"{who} ({', '.join(details)})"
 
@@ -449,7 +455,7 @@ def claim(record, path):
                     continue
             elif held['pid'] != record['pid'] and alive(held['pid']):
                 raise SystemExit(f'error: the original is held by {holding(held)} for {held_for(held)}; one original '
-                                 'runs at a time: ask that session (ListAgents, SendMessage) to say when it is free')
+                                 'runs at a time: wait until that host finishes')
             try:
                 os.remove(path)
             except FileNotFoundError:
@@ -2087,14 +2093,15 @@ def main():
     parser.add_argument('--game-dir', default=installation.game_dir(),
                         help='the GOG installation (OriginalGame/, else the one the registry names)')
     parser.add_argument('--port', type=int, default=15703, help='the port of the remote control (15703 by default)')
-    parser.add_argument('--holder', help="who holds the original while the host runs, the session's name as "
-                                         "ListAgents shows it, which a host started meanwhile names as it refuses")
+    parser.add_argument('--holder', help="optional label for who holds the original while the host runs (the branch, "
+                                         "worktree and host pid are always recorded), which a host started meanwhile "
+                                         "names as it refuses")
     parser.add_argument('--place', choices=['offscreen', 'behind'], default='offscreen',
                         help='the window to the right of every monitor (by default) or behind the other windows')
     parser.add_argument('--interactive', action='store_true',
                         help="the maintainer's play (#551): the window borderless on a monitor, the game's frame scaled "
                              "into it by dgVoodoo2, the player's mouse and keyboard reaching it while it has the "
-                             "foreground; never for Claude Code's runs, which stay in the background")
+                             "foreground; never for an agent session's runs, which stay in the background")
     parser.add_argument('--monitor', type=int, default=0,
                         help="with --interactive, the monitor: 0 the primary (by default), else the n-th the log lists")
     parser.add_argument('--sound', action='store_true',

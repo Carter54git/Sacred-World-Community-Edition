@@ -54,14 +54,25 @@ impl crate::doings::Saves for Carried {
     }
 }
 
+/// Creature flags bit `+0x1F4 0x800_0000` set while carried (`0x59E151`, `0x4F47E0`,
+/// docs/re/netscript.md, "`PlayAnim`") and cleared unconditionally on put-down.
+const STAYS: u32 = 0x800_0000;
+
 /// What `carrier`'s `PlayAnim` of the slot 255 does to `carried` at its turn (`0x59E151`): puts it
-/// down where `carrier` carries it, else takes it up, its walk and its strike dropped, its hit clip
-/// looping.
+/// down where `carrier` carries it (copying the carrier's floor and clearing [`STAYS`]), else
+/// takes it up, stopping any active action/AI state and clearing `deaf` (`0x54E6D0`), setting
+/// [`STAYS`], and cutting its hit clip 175 in unblended.
 pub(crate) fn carry(commands: &mut Commands, carrier: Entity, carried: Entity) {
     commands.queue(move |world: &mut World| {
         let Some(place) = world.get::<Transform>(carrier).map(|at| at.translation) else {
             return;
         };
+        let carrier_level = world
+            .get::<crate::crowd::InTheWay>(carrier)
+            .and_then(|way| way.level);
+        let layered = world
+            .get_resource::<crate::terrain::Heights>()
+            .map(|heights| crate::buildings::Layered::at(heights, place.x, place.z, carrier_level));
         let Ok(mut entity) = world.get_entity_mut(carried) else {
             return;
         };
@@ -73,12 +84,35 @@ pub(crate) fn carry(commands: &mut Commands, carrier: Entity, carried: Entity) {
                     transform.translation = place;
                     transform.rotation = held.rotation;
                 }
+                if let Some(mut way) = entity.get_mut::<crate::crowd::InTheWay>() {
+                    way.level = carrier_level;
+                }
+                if let (Some(layered), Some(mut current)) =
+                    (layered, entity.get_mut::<crate::buildings::Layered>())
+                {
+                    *current = layered;
+                }
+                if let Some(mut mind) = entity.get_mut::<crate::ai::Mind>() {
+                    mind.flags &= !STAYS;
+                }
                 info!("carried: {carrier} puts {carried} down");
             }
             _ => {
                 let rotation = entity
                     .get::<Transform>()
                     .map_or(Quat::IDENTITY, |at| at.rotation);
+                let active_action = entity.contains::<crate::npcs::Walk>()
+                    || entity.contains::<crate::npcs::Strikes>();
+                let alive_for_stop = entity
+                    .get::<crate::fight::Health>()
+                    .is_none_or(|health| health.current > 1);
+                if let Some(mut mind) = entity.get_mut::<crate::ai::Mind>() {
+                    mind.flags |= STAYS;
+                    if alive_for_stop && (active_action || !mind.idle()) {
+                        mind.queue_goes_on();
+                        mind.waits(false, false);
+                    }
+                }
                 entity
                     .remove::<(crate::npcs::Walk, crate::npcs::Strikes)>()
                     .insert((
@@ -185,5 +219,56 @@ mod tests {
         let placed = root_for(root, root, hand);
         assert!(placed.translation.distance(hand.translation) < 1e-4);
         assert!(turned_as(placed.rotation, hand.rotation));
+    }
+
+    #[test]
+    fn carry_take_up_stops_and_clears_deaf_and_put_down_copies_floor_and_clears_stays() {
+        let mut world = World::new();
+        let floor = Some((2, 1, 1));
+        let carrier = world
+            .spawn((
+                Transform::from_xyz(30.0, 0.0, 40.0),
+                crate::crowd::InTheWay::of(0, 0, floor),
+            ))
+            .id();
+        let mut mind =
+            crate::ai::Mind::new(Vec3::ZERO, 0x1, (false, true), None, [70.0, 180.0], (76, 2));
+        assert!(mind.send_at_hero());
+        mind.thinks.emerges();
+        let carried = world
+            .spawn((
+                Transform::from_xyz(10.0, 0.0, 20.0),
+                crate::crowd::InTheWay::of(0, 0, None),
+                mind,
+                crate::fight::Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+            ))
+            .id();
+
+        // Take-up: clears fighting and `deaf`, sets `STAYS`, inserts carried unblended clip 175.
+        carry(&mut world.commands(), carrier, carried);
+        world.flush();
+        let m = world.get::<crate::ai::Mind>(carried).unwrap();
+        assert!(!m.fighting() && !m.thinks.deaf());
+        assert_ne!(m.flags & STAYS, 0);
+        assert!(world.get::<Carried>(carried).is_some());
+        assert_eq!(world.get::<ScriptClip>(carried).unwrap().slot(), HANGS);
+
+        // Put-down: copies carrier's `InTheWay.level` and clears `STAYS`.
+        carry(&mut world.commands(), carrier, carried);
+        world.flush();
+        assert!(world.get::<Carried>(carried).is_none());
+        assert!(world.get::<ScriptClip>(carried).is_none());
+        assert_eq!(
+            world.get::<crate::crowd::InTheWay>(carried).unwrap().level,
+            floor
+        );
+        assert_eq!(
+            world.get::<crate::ai::Mind>(carried).unwrap().flags & STAYS,
+            0
+        );
     }
 }

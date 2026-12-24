@@ -29,7 +29,6 @@ use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureFormat};
 use bevy::transform::TransformSystems;
-use bevy::ui_render::prelude::MaterialNode;
 use bevy::window::PrimaryWindow;
 
 use crate::bar::SCREEN;
@@ -268,7 +267,7 @@ pub(crate) fn target(pixels: UVec2) -> Image {
 
 /// A picture's camera's projection and place for its `size` in the original's pixels: a unit of
 /// the models a pixel of the original's screen from the picture's top left, the rows going down.
-fn view(size: Vec2) -> (Projection, Transform) {
+pub(crate) fn view(size: Vec2) -> (Projection, Transform) {
     (
         Projection::Orthographic(OrthographicProjection {
             scaling_mode: ScalingMode::Fixed {
@@ -317,15 +316,13 @@ pub(crate) fn camera(
 }
 
 /// Makes a picture's target `target` of `wanted` pixels where it is not, and writes each material
-/// that shows it (`nodes`), as an asset is marked changed only as it is written and its bind
-/// group holds the old texture till then (`ui_layers::bands`): whether it was made again. The
-/// items' pictures ([`WindowPixels`]) and the choice's figures (`choice`, #2698) follow the
-/// window's size by it.
+/// that shows it, as an asset is marked changed only as it is written and its bind group holds
+/// the old texture till then (`ui_layers::bands`): whether it was made again. The items' pictures
+/// ([`WindowPixels`]) and the choice's figures (`choice`, #2698) follow the window's size by it.
 pub(crate) fn resize(
     target: &Handle<Image>,
     wanted: UVec2,
     (images, layers): (&mut Assets<Image>, &mut Assets<Layer>),
-    nodes: &Query<&MaterialNode<Layer>>,
 ) -> bool {
     if images
         .get(target)
@@ -340,12 +337,12 @@ pub(crate) fn resize(
             depth_or_array_layers: 1,
         });
     }
-    for node in nodes {
-        if layers
-            .get(&node.0)
-            .is_some_and(|layer| layer.figures == *target)
-            && let Some(mut layer) = layers.get_mut(&node.0)
-        {
+    let ids: Vec<_> = layers
+        .iter()
+        .filter_map(|(id, layer)| (layer.figures == *target).then_some(id))
+        .collect();
+    for id in ids {
+        if let Some(mut layer) = layers.get_mut(id) {
             layer.figures = target.clone();
         }
     }
@@ -364,7 +361,6 @@ fn follow_window(
         &mut Transform,
     )>,
     (mut images, mut layers): (ResMut<Assets<Image>>, ResMut<Assets<Layer>>),
-    nodes: Query<&MaterialNode<Layer>>,
 ) {
     let Some(window) = window else {
         return;
@@ -379,7 +375,7 @@ fn follow_window(
         };
         let size = picture.size(whole);
         let wanted = pixels(size, scale(whole));
-        if resize(handle, wanted, (&mut images, &mut layers), &nodes) {
+        if resize(handle, wanted, (&mut images, &mut layers)) {
             (*projection, *place) = view(size);
         }
     }
@@ -415,6 +411,7 @@ impl Plugin for ItemPicturesPlugin {
 mod tests {
     use bevy::asset::AssetPlugin;
     use bevy::transform::TransformPlugin;
+    use bevy::ui_render::prelude::MaterialNode;
 
     use super::*;
 

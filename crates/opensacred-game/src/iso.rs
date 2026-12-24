@@ -204,12 +204,7 @@ fn projection(zoom: f32) -> Projection {
 /// The camera that looks at `target` at `zoom` (clamped to the original's range).
 pub fn camera(target: Vec3, zoom: f32) -> impl Bundle {
     (
-        // Its depth kept and given back to the untinted camera without the models' shadows
-        // (`untinted_depth`, #3901).
-        Camera3d {
-            depth_texture_usages: crate::untinted_depth::USAGES.into(),
-            ..default()
-        },
+        Camera3d::default(),
         // The art's texels reach the screen as they are, as in the original, which has no
         // display transform: Bevy's default tone mapping dulled the bright tones (#28).
         Tonemapping::None,
@@ -230,7 +225,7 @@ pub const UNTINTED: usize = 8;
 /// The camera of what the night leaves untinted (#1191, docs/re/effects.md): a child of the
 /// world's camera ([`camera`]) that draws the layer [`UNTINTED`] after it and its night's pass
 /// (`daynight::Night`) into the same frame, against the world's depth, which the cameras of one
-/// target share, given back without the models' shadows (`untinted_depth`, #3901), so that a fire
+/// target share, so that a fire
 /// keeps its colours by night and the fireflies add theirs to the darkened frame, as the original
 /// draws its effects without the tint; it has the world camera's
 /// projection, whose zoom `daynight` keeps it, and the interface, drawn by the last camera, lies
@@ -295,7 +290,8 @@ pub fn untinted() -> impl Bundle {
 pub const ZOOM: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 
 /// Zooms with the mouse wheel within the original's range, by a tenth a notch: the wheel turned
-/// forward brings the world closer.
+/// forward brings the world closer, kept between the original's steps
+/// (docs/decisions/interface.md, "Zoom kept between its steps").
 pub fn zoom(
     scroll: Res<bevy::input::mouse::AccumulatedMouseScroll>,
     mut projections: Query<&mut Projection, (With<Camera>, Without<Apart>)>,
@@ -312,11 +308,11 @@ pub fn zoom(
     }
 }
 
-/// The keypad's zoom (#1596; `cEngine_handleZoomInput`, `0x60DD20`, and `cEngine_receiveEvent`,
+/// The keypad's zoom (`cEngine_handleZoomInput`, `0x60DD20`, and `cEngine_receiveEvent`,
 /// `0x618090`): its `+` held without Shift brings the world closer and its `-` takes it farther,
 /// by 1.5 a second of the game's time, which stands still in a pause; its `*` the zoom back to 1.
 /// The original's zoom then settles on 0.5, 1 or 2, which the game's does not, as its wheel's
-/// does not.
+/// does not (docs/decisions/interface.md, "Zoom kept between its steps").
 pub fn zoom_keys(
     keys: crate::controls::Keys,
     time: Res<Time<Virtual>>,

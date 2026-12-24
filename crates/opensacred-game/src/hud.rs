@@ -23,6 +23,7 @@ use opensacred_data::texture;
 
 use crate::cursors::{Glow, Look, Shown};
 use crate::files;
+use crate::fixed_step::LoadTracked as _;
 
 /// The height of the original's screen, which the interface is laid out on.
 const SCREEN_HEIGHT: f32 = 768.0;
@@ -90,7 +91,7 @@ pub fn cursor_files(assets: &Path) -> HashMap<Look, PathBuf> {
 /// An interface image, read as stored: in the frame's sRGB values.
 pub fn image(assets: &AssetServer, path: impl Into<String>) -> Handle<Image> {
     assets
-        .load_builder()
+        .load_tracked_builder()
         .with_settings(|settings: &mut ImageLoaderSettings| settings.is_srgb = false)
         .load(path.into())
 }

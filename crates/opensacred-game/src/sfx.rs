@@ -15,21 +15,24 @@
 //! The volume falls and the pan follows the place from the hero as the original's `0x678260`
 //! gives them (docs/re/sound.md, "A sound's place", #731), by the volume at the listener that the
 //! camera's zoom sets ([`Listener`], #1181); a placed sound is placed again at every frame as it
-//! plays, following its entity and the hero ([`Placed`], #3334).
+//! plays, following its entity and the hero ([`Placed`], #3334; docs/decisions/sound.md, "Placed
+//! sounds placed again at every frame").
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::log::debug;
 use bevy::prelude::{
-    App, AssetServer, Assets, Camera, Entity, GlobalTransform, Handle, IntoScheduleConfigs,
-    Message, MessageReader, MessageWriter, OnExit, Plugin, Projection, Query, Res, ResMut,
-    Resource, Time, Update, Vec3, With,
+    App, AssetId, AssetServer, Assets, Camera, Entity, GlobalTransform, Handle,
+    IntoScheduleConfigs, Local, Message, MessageReader, MessageWriter, OnExit, Plugin, PostUpdate,
+    Projection, Query, Real, Res, ResMut, Resource, Time, Update, Vec3, With,
 };
 use bevy_kira_audio::prelude::{
-    Audio, AudioControl, AudioInstance, AudioSource, AudioTween, Decibels, PlaybackState,
+    Audio, AudioInstance, AudioSource, AudioTween, Decibels, PlaybackState,
 };
 use opensacred_data::sound::Sound;
 
+use crate::events::{PlayNoted, Played};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::Unpaused;
 use crate::hero::{self, Body};
 use crate::iso;
@@ -100,6 +103,10 @@ impl Missing {
     }
 }
 
+/// Maximum number of decoded SFX/voice samples kept strongly referenced in [`Sfx::samples`],
+/// preventing unbounded decoded PCM accumulation over long play sessions.
+const MAX_CACHED_SAMPLES: usize = 256;
+
 /// The profiles' sample variants and the samples loaded, and the dice.
 #[derive(Resource)]
 pub struct Sfx {
@@ -109,7 +116,11 @@ pub struct Sfx {
     named: HashMap<String, (u32, String)>,
     /// The sample files by their sound ids.
     files: HashMap<u32, String>,
-    samples: HashMap<u32, Handle<AudioSource>>,
+    /// Recently played samples (`(last_use, handle)`), capped at [`MAX_CACHED_SAMPLES`] and
+    /// cleared on leaving `AppState::InGame`.
+    samples: HashMap<u32, (u64, Handle<AudioSource>)>,
+    /// Monotonic counter used for LRU eviction in `samples`.
+    sample_tick: u64,
     pub(crate) dice: Rng,
 }
 
@@ -150,6 +161,7 @@ impl Sfx {
             named,
             files,
             samples: HashMap::new(),
+            sample_tick: 0,
             dice: crate::seed::dice(4),
         }
     }
@@ -175,12 +187,33 @@ impl Sfx {
         Some((id, self.files.get(&id)?.clone()))
     }
 
-    /// The sample of the sound `id`, loaded from `file` once.
+    /// The sample of the sound `id`, loaded from `file` once while resident in the bounded LRU
+    /// cache.
     pub fn sample(&mut self, id: u32, file: String, assets: &AssetServer) -> Handle<AudioSource> {
-        self.samples
-            .entry(id)
-            .or_insert_with(|| assets.load(file))
-            .clone()
+        self.cache_sample(id, || assets.load_tracked(file))
+    }
+
+    /// Inserts or refreshes `id` in `self.samples`, evicting the least-recently-used entry past
+    /// [`MAX_CACHED_SAMPLES`].
+    fn cache_sample(
+        &mut self,
+        id: u32,
+        load: impl FnOnce() -> Handle<AudioSource>,
+    ) -> Handle<AudioSource> {
+        self.sample_tick = self.sample_tick.wrapping_add(1);
+        let tick = self.sample_tick;
+        if let Some((used, handle)) = self.samples.get_mut(&id) {
+            *used = tick;
+            return handle.clone();
+        }
+        let handle = load();
+        if self.samples.len() >= MAX_CACHED_SAMPLES
+            && let Some((&oldest, _)) = self.samples.iter().min_by_key(|(_, (used, _))| *used)
+        {
+            self.samples.remove(&oldest);
+        }
+        self.samples.insert(id, (tick, handle.clone()));
+        handle
     }
 
     /// A number of `0..n` at random, as a float.
@@ -237,6 +270,7 @@ fn distance(x: i32, y: i32) -> i32 {
     reason = "a distance in pixels, far below 2^24"
 )]
 pub fn placed_by(x: i32, y: i32, listener: Listener, factor: f32) -> (f32, f32) {
+    // Not followed (#3989): 3D sound placement path for SOUNDQUALITY 2 (0x6785A0, 0x69381D, 0x6A00A5).
     let at_listener = listener.0;
     let hearing = HEARING * (1.5 - at_listener) * factor;
     let near = distance(x, y) as f32;
@@ -278,13 +312,6 @@ pub fn placed_by(x: i32, y: i32, listener: Listener, factor: f32) -> (f32, f32) 
         side - (side - 0.5) * centred
     };
     (volume, (pan * 2.0 - 1.0).clamp(-1.0, 1.0))
-}
-
-/// The volume's factor and the panning of a sample of `playSFX` with no object, placed in the
-/// middle (`0x693510`; docs/re/sound.md, "The effects' volume"): the volume at the listener and
-/// 0.25, 1 at the zoom 1.
-pub fn in_the_middle(listener: Listener) -> (f32, f32) {
-    (listener.0 + 0.25, 0.0)
 }
 
 /// The volume's factor and the panning of a sound at `at`, by the listener's place, the hero's:
@@ -371,7 +398,7 @@ fn listen(
 /// A placed sound as it plays, which [`replace`] places again at every frame by its entity's
 /// place, or its point, and the listener's, as the original's update places each placed channel
 /// again at each of the world's ticks (`0x6A0035`, `0x678260` at `0x6A006E`; docs/re/sound.md, "A
-/// sound's place", #3334).
+/// sound's place", #3334; docs/decisions/sound.md, "Placed sounds placed again at every frame").
 #[derive(Clone, Debug)]
 pub struct Following {
     handle: Handle<AudioInstance>,
@@ -385,6 +412,8 @@ pub struct Following {
     pub most: f32,
     /// How long its instance has been waited for, its sample loading.
     waited: f32,
+    /// Last applied `(volume, pan)` to avoid redundant per-frame `Assets<AudioInstance>` writes.
+    applied: Option<(f32, f32)>,
 }
 
 impl Following {
@@ -398,6 +427,7 @@ impl Following {
             factor: 1.0,
             most: f32::INFINITY,
             waited: 0.0,
+            applied: None,
         }
     }
 }
@@ -444,7 +474,8 @@ fn again(at: Vec3, listener: Vec3, gone: bool) -> Again {
 /// Whether a sound at `at` lies within the sound manager's records' reach of the listener at
 /// `listener`, 1,200 pixels whatever its factor (`+0xB790`, `0x68407F`), so that it starts, at
 /// the volume 0 where it lies beyond its hearing, and is placed again as it plays (`0x693D8C`,
-/// `0x6A0035`; #3344); with no listener, always.
+/// `0x6A0035`; #3344; docs/decisions/sound.md, "No sound started beyond the records' reach");
+/// with no listener, always.
 pub fn within_reach(at: Vec3, listener: Option<Vec3>) -> bool {
     listener.is_none_or(|listener| f64::from(screen_distance(at, listener)) <= f64::from(HEARING))
 }
@@ -461,11 +492,16 @@ fn replace(
     let listener = listeners.iter().next().map(GlobalTransform::translation);
     let dt = time.delta_secs();
     placed.0.retain_mut(|sound| {
-        let Some(mut instance) = instances.get_mut(&sound.handle) else {
+        let Some(instance) = instances.get(&sound.handle) else {
             sound.waited += dt;
             return sound.waited < STARTING;
         };
-        if matches!(instance.state(), PlaybackState::Stopped) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a placed sound let go once it stopped, which steers nothing of the play"
+        )]
+        let stopped = matches!(instance.state(), PlaybackState::Stopped);
+        if stopped {
             return false;
         }
         if let Some(of) = sound.of {
@@ -480,7 +516,13 @@ fn replace(
         match again(sound.at, listener, sound.of.is_none()) {
             Again::Placed => {
                 let (near, pan) = placed_at_by(sound.at, Some(listener), *volume, sound.factor);
-                set_miles(&mut instance, near.min(sound.most), pan);
+                update_miles(
+                    &mut instances,
+                    &sound.handle,
+                    &mut sound.applied,
+                    near.min(sound.most),
+                    pan,
+                );
                 true
             }
             Again::Kept => true,
@@ -489,15 +531,79 @@ fn replace(
     });
 }
 
-/// Lets go of the placed sounds as the game ends.
-fn forget(mut placed: ResMut<Placed>) {
-    placed.0.clear();
+/// How often [`prune_stopped_audio`] sweeps `Assets<AudioInstance>` for finished handles, in real
+/// seconds. Using a two-sweep window guarantees every `Update` system sees stopped instances for
+/// at least one full interval before a handle is removed.
+const PRUNE_INTERVAL: f32 = 1.0;
+
+/// Reclaims finished [`AudioInstance`] assets from `Assets<AudioInstance>` (`bevy_kira_audio`
+/// inserts every played sound with a UUID handle that is never removed on stop).
+fn prune_stopped_audio(
+    time: Res<Time<Real>>,
+    instances: Option<ResMut<Assets<AudioInstance>>>,
+    mut elapsed: Local<f32>,
+    mut seen_stopped: Local<HashSet<AssetId<AudioInstance>>>,
+) {
+    *elapsed += time.delta_secs();
+    if *elapsed < PRUNE_INTERVAL {
+        return;
+    }
+    *elapsed = 0.0;
+    let Some(mut instances) = instances else {
+        seen_stopped.clear();
+        return;
+    };
+    let mut to_remove = Vec::new();
+    let mut next_seen = HashSet::new();
+    for (id, instance) in instances.iter() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reclaims finished Kira audio instance assets; steers nothing of the play"
+        )]
+        let stopped = matches!(instance.state(), PlaybackState::Stopped);
+        if stopped {
+            if seen_stopped.contains(&id) {
+                to_remove.push(id);
+            } else {
+                next_seen.insert(id);
+            }
+        }
+    }
+    *seen_stopped = next_seen;
+    for id in to_remove {
+        instances.remove(id);
+    }
 }
 
-/// The volume's factor and the panning of a line by name (`0x693FE0`; docs/re/sound.md, "The
-/// speech's volume"): in the middle at the speech's level alone, whoever speaks and wherever, the
-/// zoom no matter, so that it never plays past its samples' full scale (#4009).
+/// Lets go of the placed sounds and cached decoded samples as the game ends.
+fn forget(mut placed: ResMut<Placed>, sfx: Option<ResMut<Sfx>>) {
+    placed.0.clear();
+    if let Some(mut sfx) = sfx {
+        sfx.samples.clear();
+    }
+}
+
+/// The volume's factor and the panning of an unplaced sound (`0x693510` with object −1;
+/// docs/re/sound.md, "The effects' volume") or a line by name (`0x693FE0`; docs/re/sound.md, "The
+/// speech's volume"): in the middle at full factor, whoever speaks and wherever, the camera zoom
+/// no matter, so that it never plays past its samples' full scale (#4009).
 pub const IN_THE_MIDDLE: (f32, f32) = (1.0, 0.0);
+
+/// The volume's factor and the panning of a sound queued for [`plays`]: placed sounds fall off
+/// and pan from the listener at `factor` (`0x678260`; docs/decisions/sound.md, "Placed sounds'
+/// non-1.0 factor applied from start"), while unplaced sounds (`0x693510` with object −1;
+/// docs/re/sound.md, "The effects' volume") play at [`IN_THE_MIDDLE`] independent of camera zoom.
+fn volume_of(
+    place: Option<Vec3>,
+    listener: Option<Vec3>,
+    volume: Listener,
+    factor: f32,
+) -> (f32, f32) {
+    match place {
+        Some(at) => placed_at_by(at, listener, volume, factor),
+        None => IN_THE_MIDDLE,
+    }
+}
 
 /// A level or a volume's factor as Miles plays it, in decibels: a channel's level is its 5/3
 /// power (`AIL_set_sample_volume_pan`, `0x2112AD60`; docs/re/sound.md, "From the manager's level
@@ -545,9 +651,29 @@ pub fn set_miles(instance: &mut AudioInstance, volume: f32, pan: f32) {
     instance.set_panning(pan, AudioTween::default());
 }
 
+/// Updates `handle`'s volume and pan as Miles plays them ([`set_miles`]) only when either changed
+/// from `last` by more than `1e-4`, skipping mutable asset lookups while unchanged.
+pub fn update_miles(
+    instances: &mut Assets<AudioInstance>,
+    handle: &Handle<AudioInstance>,
+    last: &mut Option<(f32, f32)>,
+    volume: f32,
+    pan: f32,
+) -> bool {
+    if last.is_some_and(|(v, p)| (v - volume).abs() <= 1e-4 && (p - pan).abs() <= 1e-4) {
+        return false;
+    }
+    let Some(mut instance) = instances.get_mut(handle) else {
+        return false;
+    };
+    set_miles(&mut instance, volume, pan);
+    *last = Some((volume, pan));
+    true
+}
+
 /// The swing's profile of the class of what a striker holds (`0x546F80`; the switch at
-/// `0x4EA6FD`): 0 and 5 the knife's, 1, 2 and 8 the sword's, 3 the axe's, 4 the staff's, 6 the
-/// thrown knife's, 9 and 10 the long staff's; none for the rest.
+/// `0x68266C`–`0x6828DB`, jump table `0x6851AC`): 0 and 5 the knife's, 1, 2 and 8 the sword's, 3
+/// the axe's, 4 the staff's, 6 the thrown knife's, 9 and 10 the long staff's; none for the rest.
 pub fn swing_profile(class: u8) -> Option<u32> {
     match class {
         0 | 5 => Some(503),
@@ -585,26 +711,29 @@ fn swing(class: u8, air: Option<f32>, w: f32) -> Option<(u32, f32)> {
 pub const OPEN: u8 = 1;
 pub const CLOSE: u8 = 3;
 
-/// The profile of a door of the type `door`, an object of category 10, as `0x695800` chooses it:
-/// the grid 603, the barn's 604, the dungeon's and the gate's 606, the prison's 607, the fence's
-/// 608, any other whose type's name holds `TYPE_OBJECT_DOOR` the wooden door 602; the secret door
-/// 5221 (`TYPE_OBJECT_S_DOOR`), the only door whose name does not, none.
-pub fn door_profile(door: u32) -> Option<u32> {
+/// The profile of a door of the type `door`, an object of category 10, as `0x695800` chooses it
+/// (`0x6958E4`, `0x695B00`): the grid 603, the barn's 604, the dungeon's and the gate's 606, the
+/// prison's 607, the fence's 608, the remaining types in `5650..=5758` the wooden door 602, and
+/// any other type whose name in `tables/type_names.ron` holds `TYPE_OBJECT_DOOR` the wooden door
+/// 602; the secret door 5221 (`TYPE_OBJECT_S_DOOR`) and any other non-door type, none.
+pub fn door_profile(door: u32, name: Option<&str>) -> Option<u32> {
     match door {
-        5221 => None,
         5674 => Some(603),
         5673 | 5749 => Some(604),
         5700..=5709 | 5740 | 5741 => Some(606),
         5720..=5729 => Some(607),
         5743 | 5745 => Some(608),
-        _ => Some(602),
+        5650..=5758 => Some(602),
+        _ => name
+            .is_some_and(|name| name.contains("TYPE_OBJECT_DOOR"))
+            .then_some(602),
     }
 }
 
 /// A sound of the world that a module asks for (#1166, #1167): a variant of a profile's group or
 /// a sound, at an object or a creature, by its place's volume and pan, or in the middle (the
-/// original's creature −1), at the volume 1 and a rate of its sample's of `playSFX`'s factor plus
-/// 0.5 (`0x693510`).
+/// original's creature −1, [`IN_THE_MIDDLE`]), at a rate of its sample's of `playSFX`'s factor
+/// plus 0.5 (`0x693510`).
 #[derive(Message, Clone, Copy, Debug)]
 pub struct Play {
     pub sound: Of,
@@ -626,7 +755,7 @@ pub struct PlayAt {
 }
 
 /// What a [`Play`] plays.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Of {
     /// A variant of a profile's group ([`Sfx::pick`]).
     Profile(u32, u8),
@@ -635,7 +764,7 @@ pub enum Of {
 }
 
 /// What a roll adds to a rate's factor.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Roll {
     None,
     /// `rand() % 10` / 90.
@@ -647,9 +776,9 @@ pub enum Roll {
 }
 
 /// What a striker holds, for its weapons' sounds: the class of it (`motions::class`), and the
-/// sound profile of its weapon, `items.pak +0x24` of the weapon's type or of its parent where it
-/// has no slot of its own (the heroes' starting weapons, #2488), 0 for one without (the types of
-/// #2496, silent), none for bare hands.
+/// sound profile of its weapon, `items.pak +0x24` of the weapon's type, its parent (#2488), or a
+/// weapon of its family (#2496, `npcs::holding::by_family`), 0 if none is found (silent), none
+/// for bare hands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Armed {
     pub class: u8,
@@ -683,6 +812,9 @@ pub enum Blow {
     Target {
         striker: Entity,
         target: Entity,
+        /// The thrown or fired weapon's item type (`0x56B32F`, `0x5BD2D0`), overriding the
+        /// striker's currently held weapon at impact when it resolves to a weapon.
+        weapon: Option<u32>,
         landed: bool,
         /// Whether the blow's physical part came through the resistance (the record's `+0x0C`),
         /// without which a hit of no weapon plays nothing (`0x5320E0`, #3471).
@@ -711,9 +843,9 @@ const PISTOLS: [u32; 2] = [1855, 1857];
 
 /// The gun's fire's sound (1172 `gunfire`, its start `0x7C3AC0`): its sample by the gun at the
 /// shooter, the rate's factor 0.4 and up to 0.2 more (`rand()` / 32767 · 0.2), so 0.9 to 1.1
-/// times the sample's; at the place's factor 5.0 ([`GUNFIRE_FACTOR`]), louder with its distance and
-/// heard to 1,200 pixels, taken from its start where the original's update takes it from its
-/// first tick (a sample once placed is not placed again, #3334).
+/// times the sample's; at the place's factor 5.0 ([`GUNFIRE_FACTOR`]), louder with its distance
+/// and heard to 1,200 pixels, taken from its start where the original's update takes it from its
+/// first tick (docs/decisions/sound.md, "Placed sounds' non-1.0 factor applied from start").
 fn gun_sample(kind: Option<u32>) -> u32 {
     if kind.is_some_and(|kind| PISTOLS.contains(&kind)) {
         PISTOL
@@ -799,7 +931,11 @@ fn blows(
         Res<Listener>,
         Option<Res<crate::volumes::Levels>>,
     ),
-    (assets, audio, mut placing): (Res<AssetServer>, Res<Audio>, ResMut<Placed>),
+    (assets, (audio, played), mut placing): (
+        Res<AssetServer>,
+        (Res<Audio>, Res<Played>),
+        ResMut<Placed>,
+    ),
 ) {
     let listener = listeners.iter().next().map(GlobalTransform::translation);
     let armed = |entity| armed_of(entity, hero.as_deref(), &heroes, &arms, npcs.as_deref());
@@ -824,10 +960,21 @@ fn blows(
             Blow::Target {
                 striker,
                 target,
+                weapon,
                 landed,
                 physical,
             } => {
-                let armed = armed(striker);
+                // A hurled weapon or arrow carries the weapon that threw or shot it (`0x56B32F`,
+                // `0x56B5F8`, `0x5BD2D0`), falling back to the striker's currently held weapon for
+                // plain melee or non-weapon hurled shields (`dynamic_cast<cWeapon3D>`).
+                let armed = match weapon.and_then(|item| npcs.as_deref()?.weapon_sound(item)) {
+                    Some((profile, kind)) => Armed {
+                        weapon: Some(profile),
+                        kind: Some(kind),
+                        ..Armed::default()
+                    },
+                    None => armed(striker),
+                };
                 // A hit of no weapon whose physical part came not through plays the type 0's
                 // sound, none (`0x5320E0`, `0x69357F`).
                 if landed && !physical && armed.weapon.is_none() {
@@ -875,7 +1022,7 @@ fn blows(
         for (id, file) in picked.into_iter().chain(extra) {
             let sample = sfx.sample(id, file, &assets);
             let handle = audio
-                .play(sample)
+                .play_noted(sample, &played)
                 .miles(volume, pan)
                 .with_playback_rate(f64::from(rate))
                 .handle();
@@ -904,7 +1051,11 @@ fn plays(
         Res<Listener>,
         Option<Res<crate::volumes::Levels>>,
     ),
-    (assets, audio, mut placing): (Res<AssetServer>, Res<Audio>, ResMut<Placed>),
+    (assets, (audio, played), mut placing): (
+        Res<AssetServer>,
+        (Res<Audio>, Res<Played>),
+        ResMut<Placed>,
+    ),
 ) {
     let listener = listeners.iter().next().map(GlobalTransform::translation);
     // Each sound at its place, an entity's or a point, at its factor, an entity's that is gone
@@ -931,10 +1082,7 @@ fn plays(
         .collect();
     let most = most(levels.as_deref());
     for (sound, place, rate, factor) in asked {
-        let (volume, pan) = match place {
-            Some((_, at)) => placed_at_by(at, listener, *volume, factor),
-            None => in_the_middle(*volume),
-        };
+        let (volume, pan) = volume_of(place.map(|(_, at)| at), listener, *volume, factor);
         let volume = volume.min(most);
         // A placed one silent where it lies beyond its hearing, but within the records' reach.
         if place.is_some_and(|(_, at)| !within_reach(at, listener)) {
@@ -950,7 +1098,7 @@ fn plays(
         let rate = sfx.rate(rate);
         let sample = sfx.sample(id, file, &assets);
         let handle = audio
-            .play(sample)
+            .play_noted(sample, &played)
             .miles(volume, pan)
             .with_playback_rate(f64::from(rate))
             .handle();
@@ -982,6 +1130,7 @@ pub struct SfxPlugin;
 
 impl Plugin for SfxPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         app.add_message::<Blow>()
             .add_message::<Gunfire>()
             .add_message::<Play>()
@@ -1005,7 +1154,8 @@ impl Plugin for SfxPlugin {
                     replace.in_set(Unpaused),
                 )
                     .chain(),
-            );
+            )
+            .add_systems(PostUpdate, prune_stopped_audio);
     }
 }
 
@@ -1181,18 +1331,40 @@ mod tests {
     }
 
     #[test]
+    fn unplaced_sounds_stay_in_the_middle_at_every_zoom() {
+        for zoom in [0.5, 1.0, 2.0] {
+            assert_eq!(
+                volume_of(None, Some(Vec3::ZERO), Listener::of_zoom(zoom), 1.0),
+                IN_THE_MIDDLE,
+                "zoom {zoom}"
+            );
+        }
+    }
+
+    #[test]
     fn a_door_sounds_by_its_type() {
-        assert_eq!(door_profile(5650), Some(602));
-        assert_eq!(door_profile(5674), Some(603));
-        assert_eq!(door_profile(5749), Some(604));
-        assert_eq!(door_profile(5709), Some(606));
-        assert_eq!(door_profile(5741), Some(606));
-        assert_eq!(door_profile(5720), Some(607));
-        assert_eq!(door_profile(5745), Some(608));
-        // The addon's dwarves' doors and the second desert gate by their names.
-        assert_eq!(door_profile(5766), Some(602));
-        assert_eq!(door_profile(5783), Some(602));
-        assert_eq!(door_profile(5221), None);
+        assert_eq!(door_profile(5650, None), Some(602));
+        assert_eq!(door_profile(5674, None), Some(603));
+        assert_eq!(door_profile(5749, None), Some(604));
+        assert_eq!(door_profile(5709, None), Some(606));
+        assert_eq!(door_profile(5741, None), Some(606));
+        assert_eq!(door_profile(5720, None), Some(607));
+        assert_eq!(door_profile(5745, None), Some(608));
+        // Addon dwarves' doors and the second desert gate match via `TYPE_OBJECT_DOOR` in
+        // `tables/type_names.ron`; types without that substring (secret door 5221 or non-doors)
+        // stay silent.
+        assert_eq!(
+            door_profile(5766, Some("TYPE_OBJECT_DOOR2_DWARF")),
+            Some(602)
+        );
+        assert_eq!(
+            door_profile(5783, Some("TYPE_OBJECT_DOOR_DESERT_GATE")),
+            Some(602)
+        );
+        assert_eq!(door_profile(5766, None), None);
+        assert_eq!(door_profile(5221, Some("TYPE_OBJECT_S_DOOR")), None);
+        assert_eq!(door_profile(5221, None), None);
+        assert_eq!(door_profile(9999, Some("TYPE_OBJECT_CHEST")), None);
     }
 
     #[test]
@@ -1205,7 +1377,7 @@ mod tests {
             gun: false,
         };
         assert_eq!(sword.at_target(), 500);
-        // A weapon of no profile, its parent's none either, is silent at the target (#2496).
+        // Profile 0 stays silent at the target.
         let starting = Armed {
             class: 1,
             weapon: Some(0),
@@ -1239,5 +1411,229 @@ mod tests {
         assert!(missing.0.contains(&1) && missing.0.contains(&2));
         assert!(!missing.0.contains(&3));
         assert!(misses(536) && misses(591) && !misses(572));
+    }
+
+    #[test]
+    fn update_miles_skips_unchanged_placement_and_missing_instances() {
+        let mut instances = Assets::<AudioInstance>::default();
+        let handle = Handle::<AudioInstance>::default();
+        // Missing instance: does not cache placement until the instance exists.
+        let mut applied = None;
+        assert!(!update_miles(
+            &mut instances,
+            &handle,
+            &mut applied,
+            0.5,
+            0.25
+        ));
+        assert_eq!(applied, None);
+        // Matching cached placement within tolerance skips `Assets::get_mut` altogether.
+        let mut cached = Some((0.5, 0.25));
+        assert!(!update_miles(
+            &mut instances,
+            &handle,
+            &mut cached,
+            0.50005,
+            0.25005
+        ));
+        assert_eq!(cached, Some((0.5, 0.25)));
+    }
+
+    #[test]
+    fn sample_cache_evicts_least_recently_used_and_clears_on_game_exit() {
+        let mut sfx = Sfx::new(&Sound {
+            samples: Vec::new(),
+            profiles: Vec::new(),
+            names: Vec::new(),
+            music: Vec::new(),
+        });
+        for id in 0..u32::try_from(MAX_CACHED_SAMPLES).unwrap() {
+            sfx.cache_sample(id, Handle::default);
+        }
+        assert_eq!(sfx.samples.len(), MAX_CACHED_SAMPLES);
+        // Touch id 0 so id 1 becomes the least recently used entry.
+        sfx.cache_sample(0, Handle::default);
+        sfx.cache_sample(999_999, Handle::default);
+        assert_eq!(sfx.samples.len(), MAX_CACHED_SAMPLES);
+        assert!(sfx.samples.contains_key(&0));
+        assert!(!sfx.samples.contains_key(&1));
+        assert!(sfx.samples.contains_key(&999_999));
+
+        let mut app = App::new();
+        app.init_resource::<Placed>()
+            .insert_resource(sfx)
+            .add_systems(Update, forget);
+        app.update();
+        assert!(app.world().resource::<Sfx>().samples.is_empty());
+    }
+
+    #[test]
+    fn blow_target_uses_carried_weapon_profile_and_kind_and_falls_back_for_shields() {
+        use bevy::asset::AssetApp;
+        use opensacred_data::sound::{Profile, Sound};
+        let profile = |slot: u32, hit: u32, miss: u32| Profile {
+            slot,
+            name: format!("p{slot}"),
+            // Group 0 = MISS, group 1 = HIT.
+            groups: vec![vec![miss], vec![hit]],
+        };
+        let sfx = Sfx::new(&Sound {
+            samples: vec![5001, 5003, 5011, 9001],
+            profiles: vec![
+                profile(500, 5001, 5003),
+                profile(501, 5011, 0),
+                profile(FIST, 9001, 0),
+            ],
+            music: Vec::new(),
+            names: Vec::new(),
+        });
+        let missing = Missing::of(&[opensacred_data::tables::TypeName {
+            kind: 7900,
+            name: "TYPE_WEAPON_SHORTSWORD".into(),
+        }]);
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::prelude::MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+        ))
+        .init_asset::<AudioSource>()
+        .init_resource::<Audio>()
+        .init_resource::<Played>()
+        .init_resource::<Placed>()
+        .insert_resource(Listener::default())
+        .insert_resource(sfx)
+        .insert_resource(missing)
+        // Sword 7900 -> profile 500; bow 7902 -> profile 501; shield 7910 (category 6 != WEAPON 5).
+        .insert_resource(crate::npcs::Npcs::with_weapon_sounds(&[
+            (7900, 5, 500),
+            (7902, 5, 501),
+            (7910, 6, 505),
+        ]))
+        .add_message::<Blow>();
+
+        let hero = app
+            .world_mut()
+            .spawn((Body::standing(), GlobalTransform::default()))
+            .id();
+        let animal = app
+            .world_mut()
+            .spawn((
+                GlobalTransform::default(),
+                crate::ai::Mind::new(
+                    Vec3::ZERO,
+                    0x1,
+                    (false, false),
+                    None,
+                    [70.0, 180.0],
+                    (536, 1),
+                ),
+            ))
+            .id();
+
+        let fire_blow = |app: &mut App, blow: Blow| -> Vec<u32> {
+            app.world_mut().resource_mut::<Sfx>().samples.clear();
+            app.world_mut().write_message(blow);
+            app.world_mut().run_system_cached(blows).unwrap();
+            let mut ids: Vec<u32> = app
+                .world()
+                .resource::<Sfx>()
+                .samples
+                .keys()
+                .copied()
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        let bare_hero = || {
+            hero::Hero::new(
+                String::new(),
+                [String::new(), String::new(), String::new()],
+                Vec3::ZERO,
+            )
+        };
+        // 1. Hurled sword 7900 while hero is unarmed plays sword HIT (5001), not FIST.
+        app.world_mut().insert_resource(bare_hero());
+        assert_eq!(
+            fire_blow(
+                &mut app,
+                Blow::Target {
+                    striker: hero,
+                    target: animal,
+                    weapon: Some(7900),
+                    landed: true,
+                    physical: true,
+                }
+            ),
+            [5001]
+        );
+
+        // 2. Mid-flight arrow from bow 7902 while hero now holds sword 7900 plays bow HIT (5011).
+        let mut armed_hero = bare_hero();
+        armed_hero.armed = Armed {
+            class: 1,
+            weapon: Some(500),
+            kind: Some(7900),
+            gun: false,
+        };
+        app.world_mut().insert_resource(armed_hero);
+        assert_eq!(
+            fire_blow(
+                &mut app,
+                Blow::Target {
+                    striker: hero,
+                    target: animal,
+                    weapon: Some(7902),
+                    landed: true,
+                    physical: true,
+                }
+            ),
+            [5011]
+        );
+
+        // 3. Hurled shield 7910 (non-weapon) while hero is unarmed falls back to FIST (9001).
+        app.world_mut().insert_resource(bare_hero());
+        assert_eq!(
+            fire_blow(
+                &mut app,
+                Blow::Target {
+                    striker: hero,
+                    target: animal,
+                    weapon: Some(7910),
+                    landed: true,
+                    physical: true,
+                }
+            ),
+            [9001]
+        );
+
+        // 4. Animal miss with carried sword 7900 (in Missing) plays sword MISS (5003), while
+        // carried bow 7902 (not in Missing) plays nothing.
+        assert_eq!(
+            fire_blow(
+                &mut app,
+                Blow::Target {
+                    striker: hero,
+                    target: animal,
+                    weapon: Some(7900),
+                    landed: false,
+                    physical: false,
+                }
+            ),
+            [5003]
+        );
+        assert!(
+            fire_blow(
+                &mut app,
+                Blow::Target {
+                    striker: hero,
+                    target: animal,
+                    weapon: Some(7902),
+                    landed: false,
+                    physical: false,
+                }
+            )
+            .is_empty()
+        );
     }
 }

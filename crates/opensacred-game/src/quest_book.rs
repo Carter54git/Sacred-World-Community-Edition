@@ -48,6 +48,7 @@ use opensacred_rules::quests::{Entry, Standing};
 use opensacred_rules::spawning::Rng;
 
 use crate::bar::{self, UiImages};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::HoldsControl;
 use crate::game::{AppState, FONT};
 use crate::hud::Pointer;
@@ -304,13 +305,14 @@ const ITEM_LINES: usize = opensacred_rules::quests::LINES;
 const CLOSES: u32 = 7104;
 const TURNS: u32 = 7106;
 
-/// The book's fonts (the table `0xA1CDB4`): 6, Carolingia 18, for the titles and the counts; 5,
-/// Carolingia 16, for a main quest's row; 1, AntiquaSSK 13, for a side quest's row and the text.
-/// Their sizes here, at which their words are about the original's width, their lines, the
-/// height of an 'A' of the original's (**measured**: the text's lines 20 apart, the right page's
-/// one line of title making its text start 8 lower), and how much lower than Bevy sets them the
-/// original sets its letters in their lines (**measured** by the frames of #1560). And 7,
-/// AntiquaSSK 8, for the game history's legend and labels (#1613), at the same scale.
+/// The book's fonts (the table `0xA1CDB4`; docs/decisions/interface.md, "Wrapped lines by Bevy's
+/// glyphs"): 6, Carolingia 18, for the titles and the counts; 5, Carolingia 16, for a main
+/// quest's row; 1, AntiquaSSK 13, for a side quest's row and the text. Their sizes here, at which
+/// their words are about the original's width, their lines, the height of an 'A' of the
+/// original's (**measured**: the text's lines 20 apart, the right page's one line of title making
+/// its text start 8 lower), and how much lower than Bevy sets them the original sets its letters
+/// in their lines. And 7, AntiquaSSK 8, for the game history's legend and labels, at the same
+/// scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Style {
     Title,
@@ -1463,6 +1465,9 @@ fn click(
             if arrow < 2 {
                 book.text_page = 0;
             }
+            // Turning the list or text page plays `UI_QUESTBOOK_TURN01` (7106; docs/re/sound.md,
+            // "The interface").
+            play(&mut sounds, TURNS);
         }
         (Over::Row(i, beside), _) => {
             if let Some((_, Row::Leaf(_), _)) = model.rows.get(i).copied() {
@@ -1483,14 +1488,17 @@ fn click(
             else {
                 return;
             };
-            // A side quest that runs tracked, the book built again (`0x49DAB0`).
-            let tracks = book.tab == 0 && !main && standing == Standing::Entered;
-            if tracks && let Some(live) = live.as_deref_mut() {
-                live.track(quest);
+            // A trackable running side quest is tracked and dirties the book (`0x49DAB0`,
+            // `0x4A5980`; docs/decisions/interface.md, "Quest book tracks what the pin follows").
+            let tracked = book.tab == 0
+                && !main
+                && standing == Standing::Entered
+                && live.as_deref_mut().is_some_and(|live| live.track(quest));
+            if tracked {
                 info!("quest book: the side quest {quest} tracked");
                 book.stale = true;
             }
-            if (left && beside) || tracks {
+            if (left && beside) || tracked {
                 let page = book.page;
                 book.selected.insert(page, i);
                 book.text_page = 0;
@@ -1574,7 +1582,7 @@ fn measure(
 fn lettering(assets: &AssetServer, style: Style) -> (TextFont, LineHeight) {
     (
         TextFont {
-            font: assets.load(style.font()).into(),
+            font: assets.load_tracked(style.font()).into(),
             font_size: FontSize::Px(style.size()),
             ..default()
         },
@@ -1949,7 +1957,7 @@ fn system_font(assets: &std::path::Path, server: &AssetServer) -> Option<Handle<
     let path = crate::fx::texture_path(assets, SYSTEM_FONT)?;
     Some(
         server
-            .load_builder()
+            .load_tracked_builder()
             .with_settings(|settings: &mut ImageLoaderSettings| {
                 settings.sampler = ImageSampler::nearest();
             })
@@ -2945,6 +2953,11 @@ fn reset(mut commands: Commands, game: Option<Res<crate::seed::Game>>) {
     commands.insert_resource(Book::rolled(&mut seed.dice(1560)));
 }
 
+/// Drops cached quest-book text-line measurements on leaving a game.
+fn clear_measures(mut measures: ResMut<Measures>) {
+    measures.0.clear();
+}
+
 /// The quest book.
 pub struct QuestBookPlugin;
 
@@ -2956,6 +2969,7 @@ impl Plugin for QuestBookPlugin {
             .init_resource::<Pointed>()
             .hold_clicks(off_the_book)
             .add_systems(OnEnter(AppState::InGame), reset)
+            .add_systems(OnExit(AppState::InGame), clear_measures)
             .add_systems(
                 PreUpdate,
                 toggle

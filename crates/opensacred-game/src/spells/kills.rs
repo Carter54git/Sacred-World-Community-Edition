@@ -26,14 +26,13 @@ pub(super) fn killed(
             &GlobalTransform,
             Option<&InTheWay>,
             Option<&crate::arrows::Size>,
-            (Has<crate::npcs::Talk>, Option<&crate::npcs::OnDeath>),
         ),
         Without<Body>,
     >,
     mut heroes: Query<(Entity, &mut Effects, Option<&Combat>), With<Body>>,
     mut points: MessageWriter<crate::sfx::PlayAt>,
 ) {
-    let Ok(((dies, rises), at, way, size, (talks, on_death))) = dead.get(died.entity) else {
+    let Ok(((dies, rises), at, way, size)) = dead.get(died.entity) else {
         return;
     };
     // A sudden death is no strike's kill (`0x52F3C3`, #4044); a changed skeleton warrior's new
@@ -98,12 +97,7 @@ pub(super) fn killed(
         crate::hums::Hum(TENTACLES_LOOP),
         DespawnOnExit(AppState::InGame),
     ));
-    // Not followed (#5607): a body that a dialogue or a script holds takes the burst's cloud and
-    // sound, then dies and lies as any, an undead so held rising as rolled (`0x4E9869`).
-    let held = talks || on_death.is_some_and(|on_death| on_death.0.holds());
-    if !held {
-        commands.entity(died.entity).insert(crate::undead::Bursts);
-    }
+    commands.entity(died.entity).insert(crate::undead::Bursts);
     debug!(
         "spells: a tentacle rises at {} for {damages:?}",
         died.entity

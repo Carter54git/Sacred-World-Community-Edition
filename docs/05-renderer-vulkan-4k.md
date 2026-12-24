@@ -2,7 +2,7 @@
 
 ## Summary
 
-* The renderer is written from scratch on **Bevy 0.20 / wgpu 30**: Vulkan by default on Windows and Linux, DX12 as the fallback on Windows, Metal on macOS, Vulkan or GLES on Android.
+* The renderer is written from scratch on **Bevy 0.20 / wgpu 30**: Vulkan by default on Windows and Linux, DX12 as the fallback on Windows, Metal on macOS, Vulkan or GLES on Android, WebGPU in the browser (M8, #5893).
   The code of the original renderer (D3D7) is not ported; only facts are taken from it: the projection, the diamond geometry, the order of passes.
 * The scene stays isometric under an orthographic camera with the original's angle, but becomes a real 3D scene: **the ground is a mesh from the heightmap**, objects are sprites in world space with depth, characters are skeletal glTF models with lighting and shadows.
 * **4K:** rendering at native resolution; by default the same area of the world is visible as in the original at zoom 1.0 (§3.4).
@@ -39,7 +39,7 @@ Details: the floor cell, the heights and the UV table in docs/02, §5.2–5.4; t
 | Ground quads offset along screen Y | a terrain mesh from the same heights in world coordinates, unlit, with the original's corner light as its vertex colour | no tile "jitter"; one depth for the ground, the sprites and the models |
 | 1024×768 and a fixed far plane | any resolution; depth is computed from the visible area | 4K and wide screens without clipping |
 | Per-vertex lighting only | the original's light and night colours, multiplied over the drawn frame in a fullscreen pass (docs/decisions/drawing.md, "Night as a pass over the frame"); a fixed directional light and an ambient light for the models | the original's look by day and by night |
-| Flat stencil shadows | the same flattened meshes for the models, the depth test in place of the stencil (docs/decisions/drawing.md, "Models' shadows by depth, not stencil"); the statics' shadows from the original's shadow atlas | Bevy's main pass has no stencil |
+| Flat stencil shadows | the same flattened meshes for the models, a coverage pass in place of the stencil (docs/decisions/drawing.md, "Models' shadows by coverage, not stencil"); the statics' shadows from the original's shadow atlas | Bevy's main pass has no stencil |
 | CPU skinning | Bevy GPU skinning | takes the load off the CPU |
 | Thousands of small draw calls | one ground mesh per sector, drawn from a pool of tile sheets that the loaded sectors share, one sprite mesh per page of 2,048 × 2,048 | 60 fps in 4K |
 | 256² GDI fonts | Bevy's text (parley) at native resolution; the original TTFs; a free Unicode font is planned | crisp text at any scale |
@@ -126,7 +126,7 @@ Where it departs from §2 and §3.1–3.4, it mostly draws as the original does,
 * **Water and lava:** each liquid cell shows the frames of its sector's liquid material (`B_WATER`, `C_LAVA`, …), a frame over 4 × 4 cells, cycling in 2,048 ms as the original does, each cell's surface flat at height 0 and each corner as opaque as the bed is deep there, the bed's height times the material's factor, and under the clear waters' surfaces their second layer, the frames again over 2 × 2 cells added to the frame, brighter over the deeper bed and gone by night (docs/re/liquids.md, docs/decisions/drawing.md, "Clear waters' second layer per cell").
 * **Streaming:** the 3 × 3 sectors around the hero's are built off the main thread, two at a time, and spawned one a frame; farther than two sectors they go.
 * **Characters:** the hero (`--class`: any of the eight heroes, the Seraphim, the Gladiator, the Battle Mage, the Wood Elf, the Dark Elf, the Daemon, the Dwarf and the Vampiress) as its glTF with idle, walk and run clips, starting at its start script's `StartPosition` blended by `AnimationTransitions`, at the creature's walk and run speeds (Shift held walks), round the cells it may not walk on by the client's rule and search, and through the doors onto the buildings' inside layers (docs/re/movement.md); the start script's NPCs in the clips the client plays standing by the class of what they hold (docs/re/motions.md), holding their weapons and shields as the client equips them (docs/re/equipment.md), and its objects (1,990 in the Seraphim's: barrels, chests, book stands, coffins, signposts); the NPCs of the quests the start enters, the Seraphim's novice walking into the chapel as the first quest sends her (docs/decisions/netscript.md, "NPCs sent by scripts walk the hero's way").
-  The hero, the NPCs and the chests, barrels and the like of the start script cast the original's shadows, their meshes flattened onto the ground at their height, leaning up and to the right (docs/re/drawing.md, "The models' shadows"; docs/decisions/drawing.md, "Models' shadows by depth, not stencil").
+  The hero, the NPCs and the chests, barrels and the like of the start script cast the original's shadows, their meshes flattened onto the ground at their height, leaning up and to the right (docs/re/drawing.md, "The models' shadows"; docs/decisions/drawing.md, "Models' shadows by coverage, not stencil").
 * **Creatures:** the creatures of the sectors' `Init` and `Enter` functions and of their `FillSector` records (docs/re/spawning.md), their life while no foe is near (docs/re/ai.md), and the fight between them and the hero (docs/re/fight.md); the buildings' doors open and close (#274).
   The damage numbers (their rise, fade and layout read for #4240 and #4255, docs/re/fight.md, "A strike's resolution") and the creatures' lines (#270) are interface text over the world, in `ANTQS__.TTF` (`fight.rs`, `lines.rs`).
 * **HUD:** the original's bar, the hero's portrait and the windows at the original's places (#1087, docs/re/interface.md; the windows' modules are listed in docs/11-code-map.md); the interface is laid out on a 768-pixel-high screen scaled to the window's height (`hud.rs`), its images assembled at the original's pixels and scaled once (`ui_layers`, §3.5), and the original's cursor (`MOUSE_MAIN` and the others, each in the top left 32 × 32 of its image) grows with the system's display scale exactly, 48 × 48 at 150 % (#2436; docs/decisions/interface.md, "Bar, portrait and cursor scaled").
@@ -213,6 +213,7 @@ An HD pack is a mod of the asset layer alone, built into a folder among the play
 | Linux | Vulkan | the same functionality |
 | macOS on Apple silicon | Metal | the same functionality (M8, #3956); a player's build from source drew the game on a Retina screen at the scale of 2 (#3937) |
 | Android | Vulkan; GLES as fallback | a smaller streaming radius; ASTC; touch controls |
+| Browser (WebAssembly) | WebGPU | M8 (#5893), architecture researched first (#5894); local converted assets only |
 
 ## 7. Testing
 

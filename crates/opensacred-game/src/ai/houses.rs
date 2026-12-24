@@ -40,7 +40,7 @@ pub(super) fn nearest_door(
 }
 
 /// A townsperson's walk to `target` on its level `level`, at a run where it `runs`, the gait 2 of
-/// its ways before the Daemon (`0x4F1691`, `0x4F396D`), else at a walk.
+/// its ways in danger before the Daemon (`0x4F1691`, `0x4F396D`), else at a walk.
 pub(super) fn townsfolk_walk(target: Vec3, level: Level, mind: &minds::Mind, runs: bool) -> Walk {
     if runs {
         Walk::run(target, level, mind.run)
@@ -91,7 +91,7 @@ pub(super) fn entering(
             (door, at, inner),
         ))
     } else {
-        Some(Entering::Through(door, inner))
+        Some(Entering::Through(door, inner, level))
     }
 }
 
@@ -115,8 +115,8 @@ pub(super) fn by_door_point(door: Option<(Entity, Vec3, Option<DoorPoints>)>, he
 pub(super) enum Entering {
     /// To the door's outer point, the door, where it stands and its inner point to go on to.
     ToDoor(Vec3, (Entity, Vec3, Vec3)),
-    /// Through the door to its inner point.
-    Through(Entity, Vec3),
+    /// Through the door to its inner point and its level.
+    Through(Entity, Vec3, Level),
 }
 
 /// The cell a townsperson goes in to by the door at `door` (`0x4EEFA0`): of 15 cells 2 to 9

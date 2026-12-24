@@ -303,12 +303,19 @@ fn fade(
     }
 }
 
+/// Drops cached faded sector minimap copies on leaving a game.
+fn clear_faded(mut made: ResMut<Faded>) {
+    made.0.clear();
+}
+
 /// The lens's faded pictures.
 pub struct MinimapPlugin;
 
 impl Plugin for MinimapPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Faded>().add_systems(Update, fade);
+        app.init_resource::<Faded>()
+            .add_systems(OnExit(crate::game::AppState::InGame), clear_faded)
+            .add_systems(Update, fade);
     }
 }
 
@@ -445,15 +452,21 @@ fn on_diamond(commands: &mut Commands, corner: Vec2, fill: impl Bundle) -> Entit
     squeezed
 }
 
+/// The sector key `(x, y)` of [`Explored`] for a signed sector coordinate, clamping out-of-range
+/// coordinates to `u16::MAX` (never present in the bitmap).
+fn sector_key(sector: (i32, i32)) -> (u16, u16) {
+    (
+        u16::try_from(sector.0).unwrap_or(u16::MAX),
+        u16::try_from(sector.1).unwrap_or(u16::MAX),
+    )
+}
+
 /// A sector's fog (`0x638F30`): black where its bitmap's bit is clear, opaque, or where `opaque`
 /// is false at the 4-bit alpha 8 of its texture's 15 (`0x8000` against `0xF000`), and clear
 /// where it is set.
 pub fn fog(explored: &Explored, sector: (i32, i32), opaque: bool) -> Image {
     let shade = if opaque { u8::MAX } else { HALF_FOG };
-    let sector = (
-        u16::try_from(sector.0).unwrap_or(u16::MAX),
-        u16::try_from(sector.1).unwrap_or(u16::MAX),
-    );
+    let sector = sector_key(sector);
     let mut texels = Vec::with_capacity(FOG_BITS * FOG_BITS * 4);
     for row in 0..FOG_BITS {
         for column in 0..FOG_BITS {
@@ -482,6 +495,19 @@ pub fn fog(explored: &Explored, sector: (i32, i32), opaque: bool) -> Image {
 /// The half fog's alpha: the 4-bit 8, as a byte.
 const HALF_FOG: u8 = 8 * 17;
 
+/// A sector's fog diamond spawned by [`spawn_fog`]: its sector, whether its fog is opaque, and
+/// the sector's explored bitmap as last drawn into its image, so [`refresh_fog`] replaces images
+/// only for sectors whose explored bits changed.
+#[derive(Component, Clone, Debug)]
+pub struct FogTile {
+    /// The sector this fog diamond covers.
+    sector: (i32, i32),
+    /// Whether unexplored cells are opaque black (`true`) or half black (`false`).
+    opaque: bool,
+    /// The sector's explored bitmap as last written to this node's image.
+    bits: Option<Vec<u8>>,
+}
+
 /// Spawns the fog over the ground about the iso plane's point `point` as the children of
 /// `parent`, whose top left corner stands at `origin` of the screen: each sector's fog texture on
 /// its diamond ([`on_diamond`]); opaque where `opaque` (the lens's call forcing it, or
@@ -499,9 +525,34 @@ pub fn spawn_fog(
             continue;
         }
         let image = images.add(fog(explored, sector, opaque));
-        let diamond = on_diamond(commands, corner - origin, ImageNode::new(image));
+        let tile = FogTile {
+            sector,
+            opaque,
+            bits: explored.bits(sector_key(sector)).map(ToOwned::to_owned),
+        };
+        let diamond = on_diamond(commands, corner - origin, (tile, ImageNode::new(image)));
         commands.entity(parent).add_child(diamond);
     }
+}
+
+/// Updates any [`FogTile`] whose sector's explored bitmap in `explored` differs from what its
+/// image was built with, replacing only those tiles' images; returns whether any tile changed.
+pub fn refresh_fog(
+    explored: &Explored,
+    images: &mut Assets<Image>,
+    tiles: &mut Query<(&mut FogTile, &mut ImageNode)>,
+) -> bool {
+    let mut updated = false;
+    for (mut tile, mut node) in tiles.iter_mut() {
+        let current = explored.bits(sector_key(tile.sector));
+        if tile.bits.as_deref() == current {
+            continue;
+        }
+        tile.bits = current.map(ToOwned::to_owned);
+        node.image = images.add(fog(explored, tile.sector, tile.opaque));
+        updated = true;
+    }
+    updated
 }
 
 #[cfg(test)]
@@ -665,5 +716,93 @@ mod tests {
             (view - Vec2::new(556.0, 204.0)).length() < 1.5,
             "the view's corner at {view}"
         );
+    }
+
+    #[test]
+    fn refresh_fog_replaces_only_the_images_of_sectors_whose_bits_changed() {
+        use opensacred_rules::explored::Stamp;
+
+        #[derive(Resource, Default)]
+        struct Land(Explored);
+        #[derive(Resource, Default)]
+        struct Updated(bool);
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Land>()
+            .init_resource::<Updated>();
+        let point = iso(crate::paths::centre((3236, 2511)));
+        let parent = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                let explored = world.resource::<Land>().0.clone();
+                let mut commands = world.commands();
+                spawn_fog(
+                    &mut commands,
+                    parent,
+                    (&explored, &mut images),
+                    (point, Vec2::ZERO),
+                    (true, None),
+                );
+            });
+        app.world_mut().flush();
+
+        let snapshot = |world: &mut World| -> HashMap<(i32, i32), AssetId<Image>> {
+            let mut query = world.query::<(&FogTile, &ImageNode)>();
+            query
+                .iter(world)
+                .map(|(tile, node)| (tile.sector, node.image.id()))
+                .collect()
+        };
+        let initial = snapshot(app.world_mut());
+        assert_eq!(initial.len(), 25);
+
+        app.add_systems(
+            Update,
+            |land: Res<Land>,
+             mut images: ResMut<Assets<Image>>,
+             mut tiles: Query<(&mut FogTile, &mut ImageNode)>,
+             mut updated: ResMut<Updated>| {
+                updated.0 = refresh_fog(&land.0, &mut images, &mut tiles);
+            },
+        );
+
+        // No bits changed: no tile updated, every handle kept.
+        app.update();
+        assert!(!app.world().resource::<Updated>().0);
+        assert_eq!(snapshot(app.world_mut()), initial);
+
+        // Stamping (3236, 2511) with Night (radius 7) touches only sector (50, 39).
+        app.world_mut()
+            .resource_mut::<Land>()
+            .0
+            .stamp((3236, 2511), Stamp::Night);
+        app.update();
+        assert!(app.world().resource::<Updated>().0);
+        let after = snapshot(app.world_mut());
+        assert_ne!(after[&(50, 39)], initial[&(50, 39)]);
+        for (&sector, &id) in &initial {
+            if sector != (50, 39) {
+                assert_eq!(after[&sector], id, "untouched sector {sector:?} replaced");
+            }
+        }
+        // The stamped texel (column 18, row 7) is now clear; texel (0, 0) stays opaque black.
+        let image = app
+            .world()
+            .resource::<Assets<Image>>()
+            .get(after[&(50, 39)])
+            .expect("updated fog image");
+        let data = image.data.as_ref().expect("fog texels");
+        assert_eq!(data[(7 * FOG_BITS + 18) * 4 + 3], 0);
+        assert_eq!(data[3], u8::MAX);
+
+        // Re-stamping the exact same cell changes no bits and replaces no handle.
+        app.world_mut()
+            .resource_mut::<Land>()
+            .0
+            .stamp((3236, 2511), Stamp::Night);
+        app.update();
+        assert!(!app.world().resource::<Updated>().0);
+        assert_eq!(snapshot(app.world_mut()), after);
     }
 }

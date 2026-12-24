@@ -7,7 +7,7 @@ Example
 
 Dependencies: standard library.
 """
-import io, json, sys, threading, unittest
+import io, json, subprocess, sys, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -161,12 +161,61 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(output.getvalue(), b'')
         self.server = FakeServer()
 
+    def test_cold_start_answers_initialize_immediately_and_opens_upstream_on_first_call(self):
+        ready = threading.Event()
+
+        def ensure():
+            self.ensured += 1
+            ready.set()
+
+        output = io.BytesIO()
+        bridge = mcp_bridge.Bridge(self.server.url, output, ensure, drain=10,
+                                   wait_ready=ready.wait, init_wait=0.01)
+        started = time.monotonic()
+        bridge.run(line(m) for m in [INITIALIZE, INITIALIZED, call(4)])
+        self.assertLess(time.monotonic() - started, 5.0)
+        answers = [json.loads(each) for each in output.getvalue().splitlines()]
+        self.assertEqual(answers[0]['id'], 0)
+        self.assertEqual(answers[0]['result']['protocolVersion'], VERSION)
+        self.assertEqual(answers[-1], {'jsonrpc': '2.0', 'id': 4, 'result': {'echo': call(4)['params']}})
+        self.assertEqual(self.ensured, 1)
+        self.assertEqual([p[0] for p in self.server.posts],
+                         ['initialize', 'notifications/initialized', 'tools/call'])
+        self.assertEqual(len([a for a in answers if a.get('id') == 0]), 1)
+
 
 class RepositoryTest(unittest.TestCase):
     def test_inside_repository(self):
         self.assertTrue(mcp_bridge.inside_repository(mcp_bridge.REPOSITORY))
-        self.assertTrue(mcp_bridge.inside_repository(mcp_bridge.REPOSITORY / '.claude' / 'worktrees' / 'x'))
-        self.assertFalse(mcp_bridge.inside_repository(mcp_bridge.REPOSITORY.parent))
+        self.assertTrue(mcp_bridge.inside_repository(mcp_bridge.REPOSITORY / 'worktrees' / 'x'))
+        with tempfile.TemporaryDirectory() as outside:
+            self.assertFalse(mcp_bridge.inside_repository(Path(outside)))
+
+    def test_external_worktree_is_inside_repository(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            repo = base / 'repo'
+            linked = base / 'linked-wt'
+            outside = base / 'outside'
+            outside.mkdir()
+            subprocess.run(['git', 'init', str(repo)], check=True, capture_output=True)
+            subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'], check=True)
+            subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+            (repo / 'a.txt').write_text('hi\n', encoding='utf-8')
+            subprocess.run(['git', '-C', str(repo), 'add', 'a.txt'], check=True)
+            subprocess.run(['git', '-C', str(repo), 'commit', '-m', 'init'], check=True, capture_output=True)
+            subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-b', 'wt', str(linked)],
+                           check=True, capture_output=True)
+            old_repo = mcp_bridge.REPOSITORY
+            try:
+                mcp_bridge.REPOSITORY = repo.resolve()
+                self.assertTrue(mcp_bridge.inside_repository(repo))
+                self.assertTrue(mcp_bridge.inside_repository(linked))
+                self.assertFalse(mcp_bridge.inside_repository(outside))
+            finally:
+                mcp_bridge.REPOSITORY = old_repo
+                subprocess.run(['git', '-C', str(repo), 'worktree', 'remove', '--force', str(linked)],
+                               capture_output=True)
 
 
 if __name__ == '__main__':

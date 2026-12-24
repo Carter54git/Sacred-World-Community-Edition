@@ -202,6 +202,7 @@ pub(crate) fn ask(
         Option<&crate::fight::Health>,
         Option<&crate::ai::Mind>,
         Has<crate::creature_casts::Casting>,
+        Option<&crate::creature_arts::Makes>,
         Has<crate::npcs::Dies>,
         Option<&crate::hero::Body>,
         Has<crate::npcs::Walk>,
@@ -222,7 +223,8 @@ pub(crate) fn ask(
     arts: Query<(&crate::making::Making, &crate::making::Playing)>,
 ) {
     for blow in blows.read() {
-        let Ok((health, mind, casting, dies, body, walks)) = creatures.get(blow.target) else {
+        let Ok((health, mind, casting, makes, dies, body, walks)) = creatures.get(blow.target)
+        else {
             continue;
         };
         // A walking NPC that a ranged weapon's shot strikes from afar stops and stands, and plays
@@ -250,8 +252,10 @@ pub(crate) fn ask(
         });
         let struck = Struckee {
             alive: !dies && health.is_none_or(|health| health.current > 0),
-            // `+0x200` bit `0x10`: a cast's, a deaf mind's, or an art's that sets it (`0x534FB2`).
+            // `+0x200` bit `0x10`: a cast's, a creature art's, a deaf mind's, or a hero art's that
+            // sets it (`0x534FB2`).
             spared: casting
+                || makes.is_some_and(crate::creature_arts::Makes::bars_walks)
                 || mind.is_some_and(|mind| mind.thinks.deaf())
                 || arts
                     .get(blow.target)
@@ -665,5 +669,48 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn a_creature_making_an_art_of_the_bit_0x10_is_spared_its_hit_clip() {
+        // docs/re/fight.md, "A strike at a holder of the bit `0x10`" (#5482): an ice druid making
+        // 1018 holds `+0x200` bit `0x10` (`Makes::bars_walks`) and plays no hit clip, whereas a
+        // strike art like 1059 does not spare it.
+        let run = |makes: Option<crate::creature_arts::Makes>| {
+            let mut app = App::new();
+            app.add_message::<Struck>().add_systems(Update, ask);
+            let attacker = app.world_mut().spawn_empty().id();
+            let mut creature = app.world_mut().spawn(crate::fight::Health {
+                current: 50,
+                most: 50,
+                level: 1,
+            });
+            if let Some(makes) = makes {
+                creature.insert(makes);
+            }
+            let target = creature.id();
+            app.world_mut().write_message(Struck {
+                target,
+                attacker: Some(attacker),
+                damage: 5,
+                health: 45,
+                most: 50,
+                shooter: None,
+                through: Some([5.0, 0.0, 0.0, 0.0]),
+            });
+            app.update();
+            app.world().get::<HitClipAsked>(target).is_some()
+        };
+        assert!(!run(Some(crate::creature_arts::Makes::for_test(
+            1018,
+            Entity::PLACEHOLDER,
+            true
+        ))));
+        assert!(run(Some(crate::creature_arts::Makes::for_test(
+            1059,
+            Entity::PLACEHOLDER,
+            false
+        ))));
+        assert!(run(None));
     }
 }

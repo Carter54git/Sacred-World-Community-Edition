@@ -259,8 +259,9 @@ pub const SPAWN_SOUND: u32 = 2050;
 /// `0x7962F0`; #1828), none for another variant: at its first update a ring about the system's
 /// place, of 150 particles of radius 25 and a size of 20 rising at 2 (variant 1), or of 500 of
 /// radius 10 and a size of 7 rising at 1 (variant 4), each at an angle θ round the ring, of a
-/// buoyancy of −(10 + 80·U) (they rise ever faster) and of a random angle; all living 2.45 s
-/// (−104), shrinking by 8 a second and turning by 3 radians a second, bouncing at the ground of
+/// buoyancy of −(10 + 80·U) (they rise ever faster) and of a random angle; living at most 2.45 s
+/// (−104; variant 4 shrinks out at 0.875 s from size 7), shrinking by 8 a second and turning by 3
+/// radians a second, bouncing at the ground of
 /// the system's frame (0); `PARTICLE_SPARK02` added in the colour (the flags `0x05`), a light of
 /// 150, or 100, while they live. The rolls' order within a particle is an **estimate**.
 pub fn generic_ring(variant: u8, colour: u32, dice: &mut impl Dice) -> Option<Burst> {

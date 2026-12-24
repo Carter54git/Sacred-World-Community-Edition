@@ -26,6 +26,7 @@ use opensacred_rules::spells::{
 };
 
 use crate::blended::Layer;
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::{Playing, Unpaused};
 use crate::game::Data;
 use crate::models::{Anchors, ModelMaterial, Pass, in_order};
@@ -175,31 +176,32 @@ impl Overlay {
 
 /// A creature that wears the raised dead's blood lines already ([`bloodlines`]).
 #[derive(Component)]
-struct Bloodlined;
+pub(crate) struct Bloodlined;
 
 /// Gives each creature of the raised dead's flag (`+0x1F4` bit `0x2000000`) its blood lines for
 /// good, once (the event `0x109` with 11 and `FX_BLOODLINES.TGA`; docs/re/effects.md, "The light
 /// strikes", #3447): the Vampiress's raised (1034, `0x511088`), the raised dead's kills that
 /// rise (`followers::chain`) and the scripts' creatures of `0x85` (`CreateNPC`'s `0x48343C`,
-/// `SetNPCState`'s `0x46176A`–`0x4618E7`); one of the scripts', no follower, takes the side 2 and
-/// the raising's pentagram at its feet too (866).
+/// `SetNPCState`'s `0x46176A`–`0x4618E7`); one of the scripts', no follower, takes the raising's
+/// pentagram at its feet too (866), its side already set by `minds::created_side` or
+/// `SetNPCState`.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
 )]
 fn bloodlines(
     mut commands: Commands,
-    mut creatures: Query<
+    creatures: Query<
         (
             Entity,
-            &mut crate::ai::Mind,
+            &crate::ai::Mind,
             &GlobalTransform,
             Has<crate::followers::Follower>,
         ),
         (Without<Bloodlined>, Without<crate::npcs::Dies>),
     >,
 ) {
-    for (entity, mut mind, at, follows) in &mut creatures {
+    for (entity, mind, at, follows) in &creatures {
         if mind.flags & crate::followers::RAISED == 0 {
             continue;
         }
@@ -208,14 +210,10 @@ fn bloodlines(
             .entity(entity)
             .insert((Bloodlined, Asked(Overlay::Bloodlines, 0.0)));
         if !follows {
-            mind.side = SCRIPTS_RAISED_SIDE;
             crate::vamp_sights::raise(&mut commands, entity, at.translation());
         }
     }
 }
-
-/// The side that a script's `0x85` puts its creature on (`0x48BE22`, `0x46176A`).
-const SCRIPTS_RAISED_SIDE: u8 = 2;
 
 /// An ask for a bearer's skin, of its seconds (`spells`, `stones`, a split blow's `fight`; a
 /// vision's for good, `npcs`).
@@ -366,6 +364,20 @@ pub(crate) fn emerge_again(creature: &mut EntityWorldMut<'_>, left: Option<f32>)
     }
 }
 
+/// Whether `entity` already wears the raised dead's blood lines ([`Bloodlined`]), so a load
+/// restores the overlay without re-spawning the raising pentagram (`0x46176A`, #6019).
+pub(crate) fn bloodlined(world: &World, entity: Entity) -> bool {
+    world.get::<Bloodlined>(entity).is_some()
+}
+
+/// Restores [`Bloodlined`] and its blood lines overlay on a loaded creature when its save kept
+/// it ([`bloodlined`]), without re-spawning pentagram 866.
+pub(crate) fn bloodline_again(creature: &mut EntityWorldMut<'_>, kept: bool) {
+    if kept {
+        creature.insert((Bloodlined, Asked(Overlay::Bloodlines, 0.0)));
+    }
+}
+
 /// Draws the Dark Elf whom seven pieces of set 26 hide in the water form's look while they hide
 /// him (`ai::unseen_hero` of his set alone), as his effect 63 forces his overlay state to 1 for
 /// his draw at every tick (`0x5396DB`, `0x599952`–`0x59997B`; docs/re/sets.md §4, "The effect
@@ -381,18 +393,24 @@ fn hidden_by_set(
         (
             Entity,
             Option<&crate::fight::Holding>,
-            (Has<crate::attack::Striking>, Option<&crate::attack::Attack>),
+            (
+                Has<crate::attack::Striking>,
+                Option<&crate::attack::Attack>,
+                Option<&crate::making::Making>,
+                Has<crate::making::Playing>,
+                Option<&crate::talk::Talking>,
+            ),
             Option<&mut Skin>,
         ),
         With<crate::hero::Body>,
     >,
 ) {
-    for (hero, holding, (striking, attack), skin) in &mut heroes {
-        let attacking = striking || attack.and_then(crate::attack::Attack::target).is_some();
+    for (hero, holding, (striking, attack, making, playing, talking), skin) in &mut heroes {
+        let activity = crate::ai::hero_activity(striking, attack, making, playing, talking);
         let hides = crate::ai::unseen_hero(
             kind.as_deref().map(|hero| hero.creature),
             (None, holding),
-            attacking,
+            activity,
         );
         match (hides, skin) {
             (true, Some(skin)) if skin.held => {}
@@ -519,11 +537,11 @@ fn texture(data: Option<&Data>, server: &AssetServer, overlay: Overlay) -> Optio
         return None;
     };
     if overlay == Overlay::Stone {
-        return Some(server.load(path));
+        return Some(server.load_tracked(path));
     }
     Some(
         server
-            .load_builder()
+            .load_tracked_builder()
             .with_settings(|settings: &mut ImageLoaderSettings| {
                 settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                     lod_max_clamp: 0.0,
@@ -682,6 +700,7 @@ fn dress(
                     tag.clone(),
                     ChildOf(entity),
                     RenderLayers::layer(crate::iso::UNTINTED),
+                    crate::shadows::NoShadow,
                 ));
                 if let Some(skinned) = skinned {
                     copy.insert(skinned.clone());
@@ -931,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn a_raised_creature_wears_the_blood_lines_and_a_scripts_takes_the_side_2() {
+    fn a_raised_creature_wears_the_blood_lines_without_clobbering_its_side() {
         let mut app = App::new();
         app.add_systems(Update, bloodlines);
         let mind = |flags| {
@@ -945,9 +964,11 @@ mod tests {
             )
         };
         let raised = crate::followers::RAISED;
+        let mut raised_peaceful = mind(raised | 0x1);
+        raised_peaceful.side = 3;
         let scripts = app
             .world_mut()
-            .spawn((mind(raised | 0x1), GlobalTransform::default()))
+            .spawn((raised_peaceful, GlobalTransform::default()))
             .id();
         let master = app.world_mut().spawn_empty().id();
         let followers = app
@@ -974,9 +995,10 @@ mod tests {
                 .get::<Asked>(scripts)
                 .is_some_and(|asked| asked.0 == Overlay::Bloodlines && asked.1 == 0.0)
         );
+        // `bloodlines` never overwrites `mind.side` (so `0x85` + `0x0E` stays peaceful).
         assert_eq!(
             world.get::<crate::ai::Mind>(scripts).map(|m| m.side),
-            Some(2)
+            Some(3)
         );
         assert!(world.get::<Bloodlined>(followers).is_some());
         assert_eq!(
@@ -1087,5 +1109,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved, "None");
+    }
+
+    #[test]
+    fn hidden_by_set_clears_water_overlay_on_art_play_talk_and_ctrl_attack() {
+        use bevy::ecs::system::RunSystemOnce;
+        let worn = opensacred_rules::set_bonuses::Worn::of((1..=7).map(|item| (item, 26)));
+        let mut holding = crate::fight::Holding::default();
+        holding.0.sets = opensacred_rules::set_bonuses::stats(
+            &worn,
+            opensacred_rules::drops::Difficulty::Bronze,
+            false,
+        );
+        let mut world = World::new();
+        let mut hero = crate::hero::Hero::new(String::new(), Default::default(), Vec3::ZERO);
+        hero.creature = opensacred_rules::ways::DARK_ELF;
+        world.insert_resource(hero);
+        let entity = world.spawn((crate::hero::Body::standing(), holding)).id();
+
+        // Standing/walking Dark Elf with set 26 gets held Water overlay.
+        world.run_system_once(hidden_by_set).unwrap();
+        assert!(world.get::<Skin>(entity).is_some_and(|skin| skin.held));
+
+        // Ordering a weapon art (`Making`, art >= 1000) clears the Water overlay.
+        world.entity_mut(entity).insert(crate::making::Making {
+            art: 1065,
+            target: Entity::PLACEHOLDER,
+            point: None,
+            level: None,
+        });
+        world.run_system_once(hidden_by_set).unwrap();
+        assert!(world.get::<Skin>(entity).is_none());
+
+        // Clearing Making restores overlay; Playing clears it.
+        world
+            .entity_mut(entity)
+            .remove::<crate::making::Making>()
+            .insert(crate::making::Playing::for_test());
+        world.run_system_once(hidden_by_set).unwrap();
+        assert!(world.get::<Skin>(entity).is_none());
+
+        // Approaching a talk keeps overlay; open Talking (action 7) clears it.
+        world
+            .entity_mut(entity)
+            .remove::<crate::making::Playing>()
+            .insert(crate::talk::Talking::with(Entity::PLACEHOLDER, false));
+        world.run_system_once(hidden_by_set).unwrap();
+        assert!(world.get::<Skin>(entity).is_some_and(|skin| skin.held));
+
+        world
+            .entity_mut(entity)
+            .insert(crate::talk::Talking::with(Entity::PLACEHOLDER, true));
+        world.run_system_once(hidden_by_set).unwrap();
+        assert!(world.get::<Skin>(entity).is_none());
+
+        // Ctrl-click Attack (target == None) clears overlay too.
+        world.entity_mut(entity).remove::<crate::talk::Talking>();
+        world.run_system_once(hidden_by_set).unwrap();
+        assert!(world.get::<Skin>(entity).is_some_and(|skin| skin.held));
+        world
+            .entity_mut(entity)
+            .insert(crate::attack::Attack::in_air(Vec3::ZERO));
+        world.run_system_once(hidden_by_set).unwrap();
+        assert!(world.get::<Skin>(entity).is_none());
     }
 }

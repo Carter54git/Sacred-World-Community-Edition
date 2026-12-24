@@ -127,6 +127,7 @@ fn burst(
         Query<&crate::fight::Health, Without<crate::npcs::Dies>>,
         Query<&crate::npcs::Dies>,
     ),
+    heroes: Query<(), With<crate::hero::Body>>,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
@@ -138,18 +139,20 @@ fn burst(
     let mut due: Vec<Spark> = Vec::new();
     for &spark in sparks.read() {
         if sparks_if_alive(spark.art) {
-            waiting.0.push(Waits {
-                spark,
-                frames: 0,
-                dead: false,
-            });
+            // A player's hero (an id up to 16) neither bursts nor takes the sight of 1004
+            // (`0x5BC8FE`–`0x5BC953`).
+            if !heroes.contains(spark.on) {
+                waiting.0.push(Waits {
+                    spark,
+                    frames: 0,
+                    dead: false,
+                });
+            }
         } else {
             due.push(spark);
         }
     }
     let resolved: Vec<Entity> = struck.read().map(|struck| struck.target).collect();
-    // Not followed (#5410): a player's hero (an id up to 16) takes no sight of 1004
-    // (`0x5BC8FE`–`0x5BC953`).
     waiting.0.retain_mut(|waits| {
         let on = waits.spark.on;
         if !waits.dead && resolved.contains(&on) {
@@ -363,6 +366,60 @@ mod tests {
         // At the creature left alive alone; the dead one waits for its death.
         assert_eq!(bursts(&mut app), 1);
         assert_eq!(app.world().resource::<Waiting>().0.len(), 1);
+    }
+
+    #[test]
+    fn the_explosive_arrows_sparks_spare_a_living_hero_and_burst_on_a_creature() {
+        // docs/re/arts.md, "The Wood Elf's" (`0x5BC8FE`–`0x5BC953`): a player's hero takes no
+        // sight of 1004, while a living creature does.
+        let mut both = app();
+        let hero = creature(&mut both, 50);
+        both.world_mut()
+            .entity_mut(hero)
+            .insert(crate::hero::Body::standing());
+        let goblin = creature(&mut both, 50);
+        for on in [hero, goblin] {
+            both.world_mut().write_message(Spark {
+                art: 1004,
+                by: on,
+                on,
+            });
+            both.world_mut().write_message(Struck {
+                target: on,
+                attacker: None,
+                damage: 10,
+                health: 40,
+                most: 50,
+                shooter: None,
+                through: None,
+            });
+        }
+        both.update();
+        assert_eq!(bursts(&mut both), 1);
+        assert!(both.world().resource::<Waiting>().0.is_empty());
+        // Only the hero gets no sparks when hit alone.
+        let mut alone_app = app();
+        let alone_hero = creature(&mut alone_app, 50);
+        alone_app
+            .world_mut()
+            .entity_mut(alone_hero)
+            .insert(crate::hero::Body::standing());
+        alone_app.world_mut().write_message(Spark {
+            art: 1004,
+            by: alone_hero,
+            on: alone_hero,
+        });
+        alone_app.world_mut().write_message(Struck {
+            target: alone_hero,
+            attacker: None,
+            damage: 10,
+            health: 40,
+            most: 50,
+            shooter: None,
+            through: None,
+        });
+        alone_app.update();
+        assert_eq!(bursts(&mut alone_app), 0);
     }
 
     #[test]

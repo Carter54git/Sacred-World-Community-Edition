@@ -38,7 +38,16 @@ pub(super) fn blade_bones(blade: Blade) -> [&'static str; 2] {
 )]
 pub(super) fn blades(
     tick: Res<WorldTick>,
-    mut heroes: Query<(Entity, &mut Playing, Option<&Blade>, Option<&Making>), Without<Dies>>,
+    mut heroes: Query<
+        (
+            Entity,
+            &mut Playing,
+            Option<&Blade>,
+            Option<&Making>,
+            Option<&Body>,
+        ),
+        Without<Dies>,
+    >,
     creatures: Query<
         (
             Entity,
@@ -46,16 +55,21 @@ pub(super) fn blades(
             &Mind,
             &Health,
             Option<&crate::arrows::Size>,
+            Option<&crate::crowd::InTheWay>,
         ),
         (Without<Dies>, Without<Body>),
     >,
     (children, bones, worn): (Query<&Children>, Query<(&Name, &GlobalTransform)>, Worn),
-    (mut hits, mut sparks): (MessageWriter<fight::Hit>, MessageWriter<Spark>),
+    (mut hits, mut sparks, mut blows): (
+        MessageWriter<fight::Hit>,
+        MessageWriter<Spark>,
+        MessageWriter<crate::sfx::Blow>,
+    ),
 ) {
     if tick.seconds.is_none() {
         return;
     }
-    for (hero, mut playing, blade, making) in &mut heroes {
+    for (hero, mut playing, blade, making, body) in &mut heroes {
         // From the first run past its clip's blend (docs/re/arts.md, "The wait for the clip's
         // blend"), which `styles::make` before this tells (`Playing::blended`).
         if playing.style != Style::Blades || playing.blend > 0.0 {
@@ -67,12 +81,14 @@ pub(super) fn blades(
         let Some(point) = bone(hero, &blade_bones(blade), &children, (&bones, &worn)) else {
             continue;
         };
-        // Not followed (#5408): the blade counts an object on her layer (`+0x24`) alone, and
-        // none flagged `+0x14` bit 4 (`0x600340`).
+        // Only living creatures on the hero's own layer (`+0x24`, `0x600340`).
+        let hero_level = body.and_then(Body::level);
         let touched = creatures
             .iter()
-            .filter(|&(.., health, _)| health.current > 0)
-            .map(|(entity, at, mind, _, size)| {
+            .filter(|&(.., health, _, way)| {
+                health.current > 0 && way.and_then(|way| way.level) == hero_level
+            })
+            .map(|(entity, at, mind, _, size, _)| {
                 let distance = (at.translation() - point).xz().length();
                 let size = size.map_or(opensacred_rules::arrows::SIZE, |size| size.0);
                 (entity, mind.hostile(), distance, size)
@@ -82,12 +98,17 @@ pub(super) fn blades(
         if let Some((entity, true, ..)) = touched
             && Some(entity) != playing.last
         {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
             hits.write(fight::Hit {
                 fixed: None,
                 kind: fight::Kind::Art,
                 word: fight::Word::None,
                 ward: false,
                 object: false,
+                weapon: None,
                 attacker: hero,
                 target: entity,
                 share: playing.factor,

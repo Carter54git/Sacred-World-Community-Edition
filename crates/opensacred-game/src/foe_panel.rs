@@ -16,6 +16,7 @@ use crate::ai::Mind;
 use crate::bar::{self, UiImages};
 use crate::cursors::Foe;
 use crate::fight::{Combat, Health, Ranked, Rules};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::Playing;
 use crate::game::{AppState, FONT};
 use crate::lines::Texts;
@@ -281,7 +282,7 @@ fn follow(
             },
             Text::new(shows.text.clone()),
             TextFont {
-                font: assets.load::<Font>(FONT).into(),
+                font: assets.load_tracked::<Font>(FONT).into(),
                 font_size: FontSize::Px(FONT_SIZE),
                 ..default()
             },

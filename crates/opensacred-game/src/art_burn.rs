@@ -107,18 +107,27 @@ fn play(
     }
 }
 
+/// Clears the burn timer and remembered hero form so a later game never fires on frame 1 or
+/// inherits an in-flight burn (`0x557040`, `0x6E4CA0`).
+fn reset(mut burn: ResMut<Burn>) {
+    *burn = Burn::default();
+}
+
 /// The art slots' burn.
 pub struct ArtBurnPlugin;
 
 impl Plugin for ArtBurnPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Burn>().add_systems(
-            Update,
-            (start, play)
-                .chain()
-                .after(bar::fill)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Burn>()
+            .add_systems(OnEnter(AppState::InGame), reset)
+            .add_systems(OnExit(AppState::InGame), reset)
+            .add_systems(
+                Update,
+                (start, play)
+                    .chain()
+                    .after(bar::fill)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 
@@ -136,5 +145,39 @@ mod tests {
         assert_eq!(frame_rect(0), Rect::new(0.0, 0.0, 64.0, 64.0));
         assert_eq!(frame_rect(5), Rect::new(64.0, 64.0, 128.0, 128.0));
         assert_eq!(frame_rect(15), Rect::new(192.0, 192.0, 256.0, 256.0));
+    }
+
+    #[test]
+    fn burn_resets_across_game_sessions_without_firing_on_new_day_form() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(AppState::InGame)
+            .init_resource::<Burn>()
+            .insert_resource(Forms::for_test(true))
+            .add_systems(OnEnter(AppState::InGame), reset)
+            .add_systems(OnExit(AppState::InGame), reset)
+            .add_systems(Update, start.run_if(in_state(AppState::InGame)));
+
+        // Night-form session records `night = Some(true)` and triggers an in-flight burn.
+        app.update();
+        assert_eq!(app.world().resource::<Burn>().night, Some(true));
+        app.world_mut().resource_mut::<Burn>().since = Some(Duration::from_millis(100));
+
+        // Leave to Menu, then re-enter InGame with a day-form hero.
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Menu);
+        app.update();
+        assert_eq!(app.world().resource::<Burn>().since, None);
+        assert_eq!(app.world().resource::<Burn>().night, None);
+
+        app.world_mut().insert_resource(Forms::for_test(false));
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::InGame);
+        app.update();
+        let burn = app.world().resource::<Burn>();
+        assert_eq!(burn.since, None);
+        assert_eq!(burn.night, Some(false));
     }
 }

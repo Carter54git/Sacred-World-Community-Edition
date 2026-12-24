@@ -12,6 +12,34 @@ use serde_json::{Value, json};
 use crate::sent_input::{self, Pending};
 use crate::{bar, ui_layers};
 
+/// The windows that the interface names, by the names of [`UiName`]: the windows that `events`
+/// tells shown and hidden and the coverage counts (#5759); a window named apart from these is
+/// told, and not counted.
+pub const WINDOWS: [&str; 7] = [
+    CHOICE, MAIN_MENU, EQUIPMENT, INVENTORY, PORTRAITS, STATISTICS, TASKBAR,
+];
+
+/// The choice of the hero (`choice`).
+pub const CHOICE: &str = "UI_CHARACTER";
+
+/// The main menu (`menu`).
+pub const MAIN_MENU: &str = "UI_MAINMENU";
+
+/// The equipment's window (`inventory`).
+pub const EQUIPMENT: &str = "UI_WND_EQUIPMENT";
+
+/// The inventory's window (`inventory`).
+pub const INVENTORY: &str = "UI_WND_INVENTORY";
+
+/// The portraits' column at the right edge (`bar`).
+pub const PORTRAITS: &str = "UI_WND_MERC";
+
+/// The statistics' window (`statistics`).
+pub const STATISTICS: &str = "UI_WND_STATS_CHAR";
+
+/// The bar along the bottom (`bar`).
+pub const TASKBAR: &str = "UI_WND_TASKBAR";
+
 /// The name of a window or a control of the interface: the original's where its driver's `ui`
 /// names one (`UI_WND_TASKBAR`, `UI_TB_INVENTORY`), else the game's own in lower case; and the
 /// second name that the driver gives a control whose name several share (`pedestal0`). A named

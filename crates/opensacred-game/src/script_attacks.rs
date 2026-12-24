@@ -130,11 +130,13 @@ enum Target {
     Creature(Entity),
 }
 
-/// Carries out the scripts' `Attack`s.
+/// Carries out the scripts' `Attack`s (`0x4A2B40`): group paths empty the attacker's and
+/// target's script queues before sending them into combat.
 fn attack(
+    mut commands: Commands,
     mut attacks: ResMut<ScriptAttacks>,
     mut dice: ResMut<Dice>,
-    heroes: Query<(), With<Body>>,
+    heroes: Query<Entity, With<Body>>,
     mut creatures: Creatures,
 ) {
     if attacks.0.is_empty() {
@@ -160,13 +162,16 @@ fn attack(
         };
         let attackers = party(&attack.attacker);
         let members = party(&attack.target);
+        let hero = heroes.iter().next();
+        let has_group =
+            matches!(attack.attacker, Party::Group(_)) || matches!(attack.target, Party::Group(_));
         let groups = matches!(
             (&attack.attacker, &attack.target),
             (Party::Group(_), Party::Group(_))
         );
         for attacker in attackers {
             let target = match &attack.target {
-                Party::Hero if !heroes.is_empty() => Target::Hero,
+                Party::Hero if hero.is_some() => Target::Hero,
                 Party::Hero => continue,
                 Party::Named(_) => match members.first() {
                     Some(&member) => Target::Creature(member),
@@ -185,6 +190,21 @@ fn attack(
             };
             if Target::Creature(attacker) == target {
                 continue;
+            }
+            if has_group {
+                commands
+                    .entity(attacker)
+                    .remove::<crate::npcs::ScriptQueue>();
+                match target {
+                    Target::Creature(entity) => {
+                        commands.entity(entity).remove::<crate::npcs::ScriptQueue>();
+                    }
+                    Target::Hero => {
+                        if let Some(hero) = hero {
+                            commands.entity(hero).remove::<crate::npcs::ScriptQueue>();
+                        }
+                    }
+                }
             }
             send(attacker, target, groups, &mut creatures);
         }
@@ -268,7 +288,12 @@ fn send(attacker: Entity, target: Target, groups: bool, creatures: &mut Creature
 )]
 fn phase(
     mut commands: Commands,
-    (time, heights, arts): (Res<Time>, Res<Heights>, Option<Res<crate::arts::HeroArts>>),
+    (time, heights, arts, rules): (
+        Res<Time>,
+        Res<Heights>,
+        Option<Res<crate::arts::HeroArts>>,
+        Option<Res<crate::fight::Rules>>,
+    ),
     (children, drawn): (Query<&Children>, Query<&ViewVisibility>),
     mut phasing: Query<
         (
@@ -276,6 +301,8 @@ fn phase(
             &mut Phase,
             &mut Transform,
             Option<&Mind>,
+            Option<&crate::fight::Combat>,
+            Option<&crate::fight::Ranked>,
             Option<&mut crowd::InTheWay>,
             Option<&mut buildings::Layered>,
         ),
@@ -292,7 +319,7 @@ fn phase(
     ),
 ) {
     let arrived: Vec<Entity> = arrives.read().map(|arrives| arrives.0).collect();
-    for (entity, mut phase, mut transform, mind, way, layered) in &mut phasing {
+    for (entity, mut phase, mut transform, mind, combat, ranked, way, layered) in &mut phasing {
         let here = transform.translation;
         match phase.left {
             None => {
@@ -305,10 +332,20 @@ fn phase(
                         at: Some(entity),
                         rate: (0.5, Roll::None),
                     });
-                    // Its end as it casts, on its own level, where the arrival's sight stands.
+                    // Its end as it casts, on its own level, where the arrival's sight stands; a
+                    // boss or champion takes its rank's spell factor (`0x580A10`, #5846).
                     if !phase.direct {
                         let level = way.as_ref().and_then(|way| way.level);
-                        let spell_level = mind.map_or(1, |mind| mind.level / 5 + 1);
+                        let rank = ranked.map_or(opensacred_rules::fight::Rank::Common, |r| r.0);
+                        let spell_level = mind.map_or(1, |mind| {
+                            rules.as_deref().map_or_else(
+                                || {
+                                    opensacred_rules::fight::Rules::of(None)
+                                        .creature_spell_level(mind.level, rank)
+                                },
+                                |rules| rules.creature_spell_level(mind.level, rank),
+                            )
+                        });
                         let points = arts
                             .as_ref()
                             .and_then(|arts| {
@@ -321,7 +358,9 @@ fn phase(
                     if let Some(y) = heights.standing(phase.to.x, phase.to.z, phase.level) {
                         phase.to.y = y;
                     }
-                    let rate = opensacred_rules::fight::CAST_SPEED / 100.0;
+                    let rate = combat
+                        .map_or(opensacred_rules::fight::CAST_SPEED, |combat| combat.0.cast)
+                        / 100.0;
                     phase.left = Some(spells::TELEPORT_TIME / rate);
                     let creature = mind.map_or(0, |mind| mind.creature);
                     let slot = opensacred_rules::casts::clip(
@@ -622,5 +661,170 @@ mod tests {
         let phase = Phase::to_cell((3252, 2583, 0), &heights).unwrap();
         assert!(!phase.direct && phase.left.is_none());
         assert_eq!(phase.to, iso::ground(3252.5, 2583.5));
+    }
+
+    #[test]
+    fn a_boss_or_champion_phasing_by_script_takes_its_ranks_teleport_reach() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Heights::row(&[0x40; 10]))
+            .insert_resource(crate::fight::Rules::default())
+            .insert_resource(crate::arts::HeroArts {
+                tables: std::sync::Arc::new(opensacred_data::tables::Arts {
+                    spells: vec![opensacred_data::tables::Spell {
+                        id: spells::TELEPORT,
+                        name: 0,
+                        description: 0,
+                        short_description: 0,
+                        icon: String::new(),
+                        sprites: [0; 3],
+                        launch: 0,
+                        regeneration: [0, 0],
+                        effects: [[0, 0]; 13],
+                        values: [[2, 1], [0, 0], [0, 0]],
+                        caps: [0; 3],
+                        element: 0,
+                        classes: 0,
+                        flags: 0,
+                    }],
+                    weapon_arts: Vec::new(),
+                }),
+                ..default()
+            })
+            .add_message::<Play>()
+            .add_message::<crate::teleports::Arrives>()
+            .add_systems(Update, phase);
+        let here = iso::ground(0.5, 0.5);
+        let target = here + Vec3::X * 500.0;
+        let spawn = |app: &mut App, rank: Option<opensacred_rules::fight::Rank>| {
+            let mut mind = Mind::new(here, 0, (false, true), None, [0.0; 2], (76, 0));
+            mind.level = 45;
+            let mut entity = app.world_mut().spawn((
+                Transform::from_translation(here),
+                Phase {
+                    to: target,
+                    level: None,
+                    direct: false,
+                    left: None,
+                },
+                mind,
+            ));
+            if let Some(rank) = rank {
+                entity.insert(crate::fight::Ranked(rank));
+            }
+            entity.with_child(ViewVisibility::VISIBLE).id()
+        };
+        let common = spawn(&mut app, None);
+        let champion = spawn(&mut app, Some(opensacred_rules::fight::Rank::Champion));
+        let boss = spawn(&mut app, Some(opensacred_rules::fight::Rank::Boss));
+        app.update();
+        let reach = |entity| (app.world().get::<Phase>(entity).unwrap().to - here).length();
+        // Level 45: base spell level 10 (points 12 -> 110 u); champion (1.2x -> 12, 14 -> 130);
+        // boss (1.4_f32 * 10 = 13.99999976 -> 13, 15 -> 140).
+        assert!((reach(common) - 110.0).abs() < 1e-3, "{}", reach(common));
+        assert!(
+            (reach(champion) - 130.0).abs() < 1e-3,
+            "{}",
+            reach(champion)
+        );
+        assert!((reach(boss) - 140.0).abs() < 1e-3, "{}", reach(boss));
+    }
+
+    #[test]
+    fn phase_uses_creatures_combat_cast_speed() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Heights::row(&[0x40; 10]))
+            .add_message::<Play>()
+            .add_message::<crate::teleports::Arrives>()
+            .add_systems(Update, phase);
+        let here = iso::ground(0.5, 0.5);
+        let combat = crate::fight::Combat(opensacred_rules::fight::Combat {
+            attack: 10.0,
+            defence: 10.0,
+            damage: [[1.0, 2.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+            resistance: [0.0; 4],
+            damping: [0; 4],
+            speed: 100.0,
+            pace: 100.0,
+            multipliers: [1.0; 4],
+            resistance_factors: [1.0; 4],
+            spells: [1.0; 4],
+            cast: 200.0,
+            attributes: [0.0; 6],
+            attack_factor: 1.0,
+            defence_factor: 1.0,
+        });
+        let fast = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(here),
+                Phase {
+                    to: here + Vec3::X * 100.0,
+                    level: None,
+                    direct: true,
+                    left: None,
+                },
+                Mind::new(here, 0, (false, true), None, [0.0; 2], (76, 0)),
+                combat,
+            ))
+            .with_child(ViewVisibility::VISIBLE)
+            .id();
+        app.update();
+        let left = app.world().get::<Phase>(fast).unwrap().left.unwrap();
+        assert!(
+            (left - spells::TELEPORT_TIME / 2.0).abs() < 1e-5,
+            "expected {}, got {left}",
+            spells::TELEPORT_TIME / 2.0
+        );
+    }
+
+    #[test]
+    fn group_attack_empties_attacker_and_target_script_queues() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ScriptAttacks>()
+            .init_resource::<Dice>()
+            .add_systems(Update, attack);
+        let attacker = app
+            .world_mut()
+            .spawn((
+                Mind::new(
+                    Vec3::ZERO,
+                    0x1,
+                    (false, true),
+                    Some(SCRIPT_GROUP | 10),
+                    [70.0, 180.0],
+                    (76, 2),
+                ),
+                crate::npcs::ScriptQueue::default(),
+            ))
+            .id();
+        let target = app
+            .world_mut()
+            .spawn((
+                ScriptName("target".into()),
+                Mind::new(Vec3::ZERO, 0x1, (false, true), None, [70.0, 180.0], (76, 3)),
+                crate::npcs::ScriptQueue::default(),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<ScriptAttacks>()
+            .0
+            .push(crate::npcs::ScriptAttack {
+                attacker: Party::Group(10),
+                target: Party::Named("target".into()),
+            });
+        app.update();
+        assert!(
+            app.world()
+                .get::<crate::npcs::ScriptQueue>(attacker)
+                .is_none()
+        );
+        assert!(
+            app.world()
+                .get::<crate::npcs::ScriptQueue>(target)
+                .is_none()
+        );
     }
 }

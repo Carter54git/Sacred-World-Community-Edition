@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""The ghidra MCP server of a Claude Code session, at hand whether the shared pyghidra-mcp runs or not (docs/03 §3.2).
+"""The ghidra MCP bridge for any stdio MCP client, at hand whether the shared pyghidra-mcp runs or not (docs/03 §3.2).
 
-Claude Code starts this script with every session as a stdio MCP server. When nothing answers on the server's port, it
-starts pyghidra-mcp hidden, through a launcher that exits at once, so that the server is no descendant of the session's
-process tree, which Claude Code ends with the session: it outlives the session and serves every later one. Then it
-passes the session's messages to the server over Streamable HTTP and the server's answers back. A server that dies or
-restarts during a session is started again and given a new MCP session, so that the next tool call goes through.
+An agent client starts this script as a stdio MCP server. When nothing answers on the server's port, it starts
+pyghidra-mcp hidden, through a launcher that exits at once, so that the server is no descendant of the client's process
+tree, which the client ends with the session: it outlives the session and serves every later one. Then it passes the
+client's messages to the server over Streamable HTTP and the server's answers back. A server that dies or restarts
+during a session is started again and given a new MCP session, so that the next tool call goes through.
 
-The server is started only for a session inside this repository or one of its worktrees; elsewhere the script only
-connects to a server that runs. A file `pyghidra-mcp.paused` in the project's directory keeps it from starting the
+The server is started automatically when the process working directory is this repository or one of its worktrees
+(including linked worktrees elsewhere on disk), or whenever `--auto-start` is passed (for global MCP client configs
+whose process working directory is not guaranteed to be the repository). When a cold JVM start is in flight, `initialize`
+is answered without blocking past client handshake timeouts and the real upstream MCP session is opened on the first
+request once the server answers. A file `pyghidra-mcp.paused` in the project's directory keeps it from starting the
 server, for the headless scripts of tools/ghidra/, which need the project unlocked.
 
 Example
-  claude mcp add --scope user ghidra -- uv run --no-project python -I <checkout>/tools/ghidra/mcp_bridge.py
+  uv run --no-project python -I <checkout>/tools/ghidra/mcp_bridge.py --auto-start
   uv run --no-project python -I tools/ghidra/mcp_bridge.py --start   # start the server if it is down, wait, exit
   uv run python -I -m unittest discover -s tools/ghidra -p "test_*.py"
 
@@ -36,7 +39,7 @@ CREATE_NO_WINDOW = 0x08000000
 
 
 def log(text):
-    """A line on stderr, which Claude Code keeps in its MCP log; stdout carries the protocol alone."""
+    """A line on stderr, which MCP clients keep in their server logs; stdout carries the protocol alone."""
     print(f'ghidra bridge: {text}', file=sys.stderr, flush=True)
 
 
@@ -52,13 +55,36 @@ def server_up(host, port):
         return False
 
 
+def git_common_dir(path):
+    """The canonical common `.git` directory of the repository or worktree containing `path`, or None."""
+    target = Path(path).resolve()
+    if target.is_file():
+        target = target.parent
+    if not target.exists():
+        return None
+    try:
+        done = subprocess.run(
+            ['git', '-C', str(target), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            capture_output=True, text=True, encoding='utf-8', timeout=5,
+            creationflags=CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0 or not done.stdout.strip():
+        return None
+    return Path(done.stdout.strip()).resolve()
+
+
 def inside_repository(path):
-    """Whether `path` is the repository or lies in it (its worktrees under .claude/worktrees/ included)."""
+    """Whether `path` is the repository, lies in it (its worktrees under `worktrees/` included), or is a linked
+    worktree of it anywhere on disk."""
     try:
         Path(path).resolve().relative_to(REPOSITORY)
         return True
     except ValueError:
-        return False
+        pass
+    repo_common = git_common_dir(REPOSITORY)
+    path_common = git_common_dir(path)
+    return repo_common is not None and path_common == repo_common
 
 
 def ghidra_install_dir():
@@ -153,29 +179,58 @@ class Server:
         parts = urlsplit(url)
         self.host, self.port = parts.hostname, parts.port or 80
         self.project_dir, self.may_start, self.timeout = Path(project_dir), may_start, timeout
+        self._lock = threading.Lock()
+        self._warm_done = threading.Event()
+        self._warm_done.set()
+
+    def warm_up(self):
+        """Start the server in a background thread when it is down and this bridge may start it."""
+        if not self.may_start or server_up(self.host, self.port):
+            return False
+        if (self.project_dir / 'pyghidra-mcp.paused').exists():
+            return False
+        self._warm_done.clear()
+
+        def run():
+            try:
+                self.ensure()
+            except Exception as e:  # noqa: BLE001 - logged; the first request reports it
+                log(str(e))
+            finally:
+                self._warm_done.set()
+
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+    def wait_warm(self, timeout):
+        """Wait up to `timeout` seconds for an in-flight warm-up; True once finished or when none ran."""
+        return self._warm_done.wait(timeout)
 
     def ensure(self):
         """Returns once the server answers; starts it when it is down and this session may."""
         if server_up(self.host, self.port):
             return
-        if not self.may_start:
-            raise RuntimeError(f'nothing answers on {self.host}:{self.port}, and a session outside '
-                               f'{REPOSITORY} does not start pyghidra-mcp')
-        paused = self.project_dir / 'pyghidra-mcp.paused'
-        if paused.exists():
-            raise RuntimeError(f'nothing answers on {self.host}:{self.port}, and {paused} keeps it from starting')
-        with StartLock(self.project_dir / 'pyghidra-mcp.start.lock', self.timeout):
+        with self._lock:
             if server_up(self.host, self.port):
                 return
-            started = time.monotonic()
-            pid = self._start()
-            while not server_up(self.host, self.port):
-                if not alive(pid):
-                    raise RuntimeError(f'pyghidra-mcp exited; see {self.project_dir / "pyghidra-mcp.err.log"}')
-                if time.monotonic() - started > self.timeout:
-                    raise TimeoutError(f'pyghidra-mcp does not answer after {self.timeout:.0f} s')
-                time.sleep(0.5)
-            log(f'pyghidra-mcp ({pid}) answers after {time.monotonic() - started:.0f} s')
+            if not self.may_start:
+                raise RuntimeError(f'nothing answers on {self.host}:{self.port}, and a session outside '
+                                   f'{REPOSITORY} does not start pyghidra-mcp (pass --auto-start to allow it)')
+            paused = self.project_dir / 'pyghidra-mcp.paused'
+            if paused.exists():
+                raise RuntimeError(f'nothing answers on {self.host}:{self.port}, and {paused} keeps it from starting')
+            with StartLock(self.project_dir / 'pyghidra-mcp.start.lock', self.timeout):
+                if server_up(self.host, self.port):
+                    return
+                started = time.monotonic()
+                pid = self._start()
+                while not server_up(self.host, self.port):
+                    if not alive(pid):
+                        raise RuntimeError(f'pyghidra-mcp exited; see {self.project_dir / "pyghidra-mcp.err.log"}')
+                    if time.monotonic() - started > self.timeout:
+                        raise TimeoutError(f'pyghidra-mcp does not answer after {self.timeout:.0f} s')
+                    time.sleep(0.5)
+                log(f'pyghidra-mcp ({pid}) answers after {time.monotonic() - started:.0f} s')
 
     def _start(self):
         install = ghidra_install_dir()
@@ -201,12 +256,14 @@ class SessionGone(Exception):
 class Bridge:
     """Passes a client's messages from stdin to the server, and the server's answers to stdout."""
 
-    def __init__(self, url, output, ensure, drain=0.2):
+    def __init__(self, url, output, ensure, drain=0.2, wait_ready=None, init_wait=2.0):
         parts = urlsplit(url)
         self.host, self.port, self.path = parts.hostname, parts.port or 80, parts.path or '/'
         self.output, self.ensure = output, ensure
-        # Claude Code ends the process tree 300 ms after it closes stdin, so the requests still running get this long.
+        # Some MCP clients end the process tree shortly after closing stdin, so requests still running get this long.
         self.drain = drain
+        self.wait_ready = wait_ready
+        self.init_wait = init_wait
         self.write_lock = threading.Lock()
         self.session_lock = threading.Lock()
         self.session = None     # Mcp-Session-Id
@@ -239,20 +296,50 @@ class Bridge:
             thread.join(timeout=max(0, deadline - time.monotonic()))
         self.close()
 
+    def answer_initialize_deferred(self, message):
+        """Answer `initialize` immediately while the upstream server is cold-starting, deferring the upstream MCP
+        handshake until the first subsequent request."""
+        params = message.get('params') or {}
+        version = params.get('protocolVersion') or '2025-03-26'
+        self.version = version
+        log('pyghidra-mcp is still starting; answering initialize now and opening the upstream session on first use')
+        if 'id' in message:
+            self.write({
+                'jsonrpc': '2.0',
+                'id': message['id'],
+                'result': {
+                    'protocolVersion': version,
+                    'capabilities': {'tools': {'listChanged': True}},
+                    'serverInfo': {'name': 'pyghidra-mcp', 'version': '0.2.7'},
+                },
+            })
+
     def forward(self, message):
         """Posts a message; a server down or restarted is brought back and the message posted again, once."""
+        method = message.get('method')
         try:
+            if method == 'initialize' and self.wait_ready is not None:
+                if not self.wait_ready(self.init_wait):
+                    self.answer_initialize_deferred(message)
+                    return
+            if self.session is None and self.initialize is not None and method != 'initialize':
+                if 'id' not in message and method == 'notifications/initialized':
+                    return
+                self.ensure()
+                self.reopen(None)
+                self.post(message, self.write)
+                return
             try:
                 self.post(message, self.write)
             except (ConnectionError, SessionGone) as e:
-                log(f'{message.get("method", "a response")}: {e}; bringing the server back')
+                log(f'{method or "a response"}: {e}; bringing the server back')
                 used = self.session
                 self.ensure()
-                if message.get('method') != 'initialize':
+                if method != 'initialize':
                     self.reopen(used)
                 self.post(message, self.write)
         except Exception as e:  # noqa: BLE001 - every request gets an answer, or the client waits for ever
-            log(f'{message.get("method", "a response")}: {e}')
+            log(f'{method or "a response"}: {e}')
             if 'id' in message and 'method' in message:
                 self.write({'jsonrpc': '2.0', 'id': message['id'],
                             'error': {'code': -32603, 'message': f'ghidra bridge: {e}'}})
@@ -345,19 +432,21 @@ def main():
     parser.add_argument('--project-dir', type=Path, default=default_project_dir(),
                         help='the Ghidra project\'s directory (default %%USERPROFILE%%\\GhidraProjects)')
     parser.add_argument('--timeout', type=float, default=120, help='seconds to wait for a starting server')
+    parser.add_argument('--init-wait', type=float, default=2.0,
+                        help='seconds `initialize` waits for a cold-starting server before answering immediately')
+    parser.add_argument('--auto-start', action='store_true',
+                        help='allow starting pyghidra-mcp regardless of working directory (for global MCP configs)')
     parser.add_argument('--start', action='store_true', help='start the server if it is down, wait for it, exit')
     args = parser.parse_args()
-    project = os.environ.get('CLAUDE_PROJECT_DIR') or Path.cwd()
-    server = Server(args.url, args.project_dir, args.start or inside_repository(project), args.timeout)
+    may_start = args.start or args.auto_start or inside_repository(Path.cwd())
+    server = Server(args.url, args.project_dir, may_start, args.timeout)
     if args.start:
         server.ensure()
         log(f'{args.url} answers')
         return
-    try:
-        server.ensure()
-    except Exception as e:  # noqa: BLE001 - the session goes on, and its first tool call tries again
-        log(str(e))
-    Bridge(args.url, sys.stdout.buffer, server.ensure).run(iter(sys.stdin.buffer.readline, b''))
+    server.warm_up()
+    Bridge(args.url, sys.stdout.buffer, server.ensure, wait_ready=server.wait_warm,
+           init_wait=args.init_wait).run(iter(sys.stdin.buffer.readline, b''))
 
 
 if __name__ == '__main__':

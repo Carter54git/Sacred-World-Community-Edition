@@ -126,7 +126,8 @@ pub enum Value {
 /// The keywords of the script compiler and the record type each compiles to, from its five
 /// resolvers in `Sacred.exe`: statements (`0x451BE0`, `0x452370`), quest directives
 /// (`0x452130`, `0x452200`, written with a colon in the source) and dialog commands
-/// (`0x4522C0`). Types 0, 39–42 and 47 have no keyword.
+/// (`0x4522C0`). The five resolvers hold 137 entries for 135 types (stripping trailing colons
+/// merges `Text` and `Text:` on type 26 into 136 entries); types 0, 39–42 and 47 have no keyword.
 pub const KEYWORDS: &[(&str, u16)] = &[
     ("CreateNPC", 1),
     ("SetObjState", 2),

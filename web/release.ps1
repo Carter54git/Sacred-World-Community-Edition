@@ -1,7 +1,8 @@
 param(
     [string]$Sdk = "$PSScriptRoot/../../emsdk",
     [string]$Data = "$PSScriptRoot/..",
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$Optimize
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/..").Path
@@ -9,15 +10,16 @@ $Data = (Resolve-Path $Data).Path
 
 $env:RUSTUP_TOOLCHAIN = "1.100.1"
 $env:CARGO_TARGET_DIR = if ($CheckOnly) { "$Data/engine-target" } else { "$Data/web-target" }
-$env:CARGO_BUILD_JOBS = "4"
+$env:CARGO_BUILD_JOBS = if ($env:WEB_JOBS) { $env:WEB_JOBS } else { "8" }
 $llvm = (Resolve-Path "$Sdk/upstream/bin").Path
 $sys = (Resolve-Path "$Sdk/upstream/emscripten/cache/sysroot").Path.Replace('\','/')
 $env:Path = "$llvm;$env:Path"
 $env:CC_wasm32_unknown_unknown = "$llvm/clang.exe"
 $env:CXX_wasm32_unknown_unknown = "$llvm/clang++.exe"
 $env:AR_wasm32_unknown_unknown = "$llvm/llvm-ar.exe"
-$env:CFLAGS_wasm32_unknown_unknown = "--sysroot=$sys"
-$env:CXXFLAGS_wasm32_unknown_unknown = "--sysroot=$sys -isystem $sys/include/c++/v1"
+$env:CFLAGS_wasm32_unknown_unknown = "--sysroot=$sys -msimd128"
+$env:CXXFLAGS_wasm32_unknown_unknown = "--sysroot=$sys -isystem $sys/include/c++/v1 -msimd128"
+$env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = "-C target-feature=+simd128"
 Push-Location $root
 try {
     if ($CheckOnly) {
@@ -38,6 +40,13 @@ try {
     if ($LASTEXITCODE) {throw "CPAL metadata failed"}
     & $bindgen --target web --out-dir web/staged --out-name opensacred_game "$env:CARGO_TARGET_DIR/game.wasm"
     if ($LASTEXITCODE) {throw "wasm-bindgen failed"}
+    $wasm = "web/staged/opensacred_game_bg.wasm"
+    # For a release alone: it takes longer than the build.
+    if ($Optimize) {
+        & "$llvm/wasm-opt.exe" $wasm -o "$wasm.opt" -O3 --enable-simd --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-call-indirect-overlong
+        if ($LASTEXITCODE) {throw "wasm-opt failed"}
+        Move-Item -Force "$wasm.opt" $wasm
+    }
     python web/runtime.py staged
     if ($LASTEXITCODE) {throw "WASM memory bridge failed"}
 } finally {

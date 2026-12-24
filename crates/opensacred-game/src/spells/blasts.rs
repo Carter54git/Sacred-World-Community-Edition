@@ -106,6 +106,7 @@ pub(super) fn blasts(
                 word: fight::Word::None,
                 ward: true,
                 object: true,
+                weapon: None,
             });
         }
         commands.entity(entity).despawn();

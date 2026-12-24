@@ -1,4 +1,4 @@
-//! The hero held: while the hero bears the effect 15 (`opensacred_rules::spells::HELD`), which a
+//! The hero held: while the hero bears the effect 15 (`opensacred_rules::fight::TIME`), which a
 //! creature's flesh to stone or plant cage gives it, the strike, art, cast or pick-up under way
 //! plays to its end, and then it stands frozen, its clips paused; its orders are dropped as they
 //! come, its walk, its attack, its art and its pick-up, so that it takes up none of them once
@@ -33,7 +33,7 @@ impl crate::doings::Saves for HeroHeld {
 
 /// Whether `effects` hold the hero.
 fn holds(effects: Option<&crate::effects::Effects>) -> bool {
-    effects.is_some_and(|effects| effects.holds(opensacred_rules::spells::HELD))
+    effects.is_some_and(|effects| effects.holds(opensacred_rules::fight::TIME))
 }
 
 /// Holds the hero while it bears the effect 15, and lets it go after: each frame its walk dropped,
@@ -144,7 +144,7 @@ mod tests {
     /// The stone's effect 15 for 17 s.
     fn stoned() -> crate::effects::Effects {
         let stone = opensacred_rules::fight::Effect {
-            id: opensacred_rules::spells::HELD,
+            id: opensacred_rules::fight::TIME,
             whole: 0,
             value: 0.0,
             art: u32::from(opensacred_rules::spells::STONE),
@@ -258,7 +258,7 @@ mod tests {
         assert!(!app.world().get::<Body>(hero).is_some_and(Body::ordered));
         // The effect over, it is free, and an order stands.
         if let Some(mut effects) = app.world_mut().get_mut::<crate::effects::Effects>(hero) {
-            effects.remove(opensacred_rules::spells::HELD);
+            effects.remove(opensacred_rules::fight::TIME);
         }
         app.update();
         send(&mut app);

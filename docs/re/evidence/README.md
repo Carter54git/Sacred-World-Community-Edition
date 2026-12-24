@@ -1,7 +1,7 @@
 # The evidence journal
 
 What a run of the original showed, a file per subsystem, named as its note of `docs/re/` is: `docs/re/evidence/<subsystem>.md` beside `docs/re/<subsystem>.md`.
-The note holds the result, marked **seen**, and cites the entry; the entry keeps how it was seen, so that the observation can be staged again and a conformance test can be written from it (CLAUDE.md, "Documentation").
+The note holds the result, marked **seen**, and cites the entry; the entry keeps how it was seen, so that the observation can be staged again and a conformance test can be written from it (AGENTS.md, "Documentation").
 
 ## An entry
 

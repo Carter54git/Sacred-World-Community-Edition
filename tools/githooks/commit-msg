@@ -1,0 +1,4 @@
+#!/bin/sh
+# Git's commit-msg hook (docs/03-toolchain.md, §3.4): a message that would close an issue in passing is refused
+# (#4016). $1 is the file that holds the message.
+exec uv run --no-project python -I tools/guards/merge_guard.py message "$1"

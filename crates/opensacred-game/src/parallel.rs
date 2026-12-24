@@ -18,10 +18,21 @@ pub enum Spread {
     Wide,
 }
 
-/// The threads that a frame's wait spreads over: half the logical cores, so that the render
-/// thread, the sound's and the rest of the system keep theirs.
+/// Upper bound on threads used by the waiting work pool so high-core-count CPUs avoid
+/// cross-CCD and OS-scheduler contention during sector-build waits.
+const MAX_WAITING_THREADS: usize = 8;
+
+/// The thread count for a machine with `cores` logical cores: half the cores, clamped to
+/// `1..=MAX_WAITING_THREADS`.
+fn waiting_threads_for(cores: usize) -> usize {
+    (cores / 2).clamp(1, MAX_WAITING_THREADS)
+}
+
+/// The threads that a frame's wait spreads over: half the logical cores capped at
+/// [`MAX_WAITING_THREADS`], so that the render thread, the sound's and the rest of the system
+/// keep theirs.
 fn waiting_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+    std::thread::available_parallelism().map_or(1, |cores| waiting_threads_for(cores.get()))
 }
 
 /// The pool of the frame's wait, made on its first use; none where it could not be made, and
@@ -97,6 +108,16 @@ mod tests {
         for spread in [Spread::Alone, Spread::Wide] {
             assert_eq!(join(spread, || 1, || "b"), (1, "b"));
         }
+    }
+
+    #[test]
+    fn waiting_threads_caps_high_core_counts() {
+        assert_eq!(waiting_threads_for(1), 1);
+        assert_eq!(waiting_threads_for(2), 1);
+        assert_eq!(waiting_threads_for(8), 4);
+        assert_eq!(waiting_threads_for(16), 8);
+        assert_eq!(waiting_threads_for(32), 8);
+        assert_eq!(waiting_threads_for(48), 8);
     }
 
     #[test]

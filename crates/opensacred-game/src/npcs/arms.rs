@@ -22,9 +22,21 @@ pub struct Arms {
     /// Whether it rides a horse, a fill's rider seated as it is made (`npcs::seat_rider`), whose
     /// riding skill weighs its `A` multiplier (`0x552660`, #2385).
     pub(super) mounted: bool,
+    /// For a horse whose `Balance.bin` horse-class row specifies a non-zero pace (`0x5796A0`,
+    /// #6143), that class's pace factor (`Row::pace_factor`), preserved across [`refit`] and
+    /// [`rearm`].
+    pub(super) horse_pace: Option<f32>,
 }
 
 impl Arms {
+    /// Its movement pace factor: for a horse with a `Balance.bin` horse-class pace, that pace
+    /// factor (unless stilled to 0); otherwise `values.0.pace_factor()` (#6143).
+    pub(super) fn pace_of(&self, values: &fight::Combat) -> f32 {
+        if values.0.pace <= f32::EPSILON {
+            return 0.0;
+        }
+        self.horse_pace.unwrap_or_else(|| values.0.pace_factor())
+    }
     /// The class of what it holds (`motions::class`, `0x546F80`).
     pub fn class(&self) -> u8 {
         let in_hands: Vec<InHand> = self.holding.iter().map(|&(held, _)| held).collect();
@@ -113,6 +125,7 @@ impl Arms {
             holding: Vec::new(),
             worn: vec![(0, 0, Some(values))],
             mounted: false,
+            horse_pace: None,
         }
     }
 
@@ -130,6 +143,7 @@ impl Arms {
                 .collect(),
             worn: Vec::new(),
             mounted: false,
+            horse_pace: None,
         }
     }
 
@@ -147,6 +161,7 @@ impl Arms {
                 .collect(),
             worn: Vec::new(),
             mounted: false,
+            horse_pace: None,
         }
     }
 
@@ -465,21 +480,26 @@ impl Rearms {
         }
     }
 
-    /// A hireling's hands changed through its portrait (`0x6D6760`, #1771): the items of the
-    /// hands' slots `off` (12 the left, 13 the right) taken off, and an item with its values put
-    /// into the slot of `takes`, which empties first.
-    pub(crate) fn handing(off: &[u8], takes: Option<(u32, u8, fight::ItemValues)>) -> Self {
-        let away = off
+    /// A hireling's hands changed through its portrait or by a put-back (`0x6D6760`, `0x5563D0`,
+    /// #1771): the items of the hands' slots `off` (12 the left, 13 the right) taken off, and each
+    /// item of `takes` put into its slot, which empties first, with its values where they are
+    /// given, else made at its level.
+    pub(crate) fn handing(off: &[u8], takes: &[(u32, u8, Option<fight::ItemValues>)]) -> Self {
+        let mut away: Vec<Hand> = Vec::new();
+        for hand in off
             .iter()
-            .copied()
-            .chain(takes.map(|(_, slot, _)| slot))
-            .filter_map(Hand::of_slot)
-            .collect();
+            .chain(takes.iter().map(|(_, slot, _)| slot))
+            .filter_map(|&slot| Hand::of_slot(slot))
+        {
+            if !away.contains(&hand) {
+                away.push(hand);
+            }
+        }
         Self {
             away,
             takes: takes
-                .and_then(|(item, slot, values)| Some((item, Hand::of_slot(slot)?, Some(values))))
-                .into_iter()
+                .iter()
+                .filter_map(|&(item, slot, values)| Some((item, Hand::of_slot(slot)?, values)))
                 .collect(),
             disarmed: false,
             wears: Vec::new(),
@@ -643,12 +663,7 @@ pub(super) fn throw_held(
     };
     bevy::log::debug!("npcs: {entity} is disarmed of {}", held.item);
     if world.get::<Dies>(entity).is_some() {
-        if let Some((model, _)) = model {
-            world.despawn(model);
-        }
-        if let Some(mut arms) = world.get_mut::<Arms>(entity) {
-            arms.holding.retain(|(other, _)| other.hand != held.hand);
-        }
+        unwield_hand(world, entity, held.hand);
     } else {
         world
             .entity_mut(entity)
@@ -659,6 +674,31 @@ pub(super) fn throw_held(
         ((held.item, level, values), (at, floor)),
     ) {
         bevy::log::warn!("npcs: {entity}'s weapon is not thrown down: {error}");
+    }
+}
+
+/// Takes what the dead `entity`'s hand of the equipment's slot `slot` holds off its body: the
+/// hand's model gone and the item out of its [`Arms`], nothing thrown down, its values left as
+/// its death left them (a dead follower's given item thrown down, `mercenaries`, `0x54D380`).
+pub(crate) fn unwield(world: &mut bevy::prelude::World, entity: Entity, slot: u8) {
+    if let Some(hand) = Hand::of_slot(slot) {
+        unwield_hand(world, entity, hand);
+    }
+}
+
+/// Takes what `entity`'s hand `hand` holds off its body ([`unwield`]).
+fn unwield_hand(world: &mut bevy::prelude::World, entity: Entity, hand: Hand) {
+    let mut wielded = world.query::<(Entity, &Wielded, &models::OrderedWith)>();
+    let models: Vec<Entity> = wielded
+        .iter(world)
+        .filter(|(_, held, by)| by.0 == entity && held.0 == hand)
+        .map(|(model, ..)| model)
+        .collect();
+    for model in models {
+        world.despawn(model);
+    }
+    if let Some(mut arms) = world.get_mut::<Arms>(entity) {
+        arms.holding.retain(|(other, _)| other.hand != hand);
     }
 }
 
@@ -815,7 +855,11 @@ pub(super) fn rearm(
         &mut Npc,
         &mut ai::Mind,
         &mut fight::Combat,
-        (Option<&mut Equipment>, Option<&WorldInstance>),
+        (
+            Option<&mut Equipment>,
+            Option<&WorldInstance>,
+            Option<&crate::effects::Effects>,
+        ),
         &Transform,
     )>,
     wielded: Query<(Entity, &Wielded, &models::OrderedWith)>,
@@ -828,7 +872,7 @@ pub(super) fn rearm(
         mut npc,
         mut mind,
         mut combat,
-        (equipment, instance),
+        (equipment, instance, effects),
         transform,
     ) in &mut armed
     {
@@ -919,9 +963,14 @@ pub(super) fn rearm(
             }
             None => {}
         }
-        let (values, hits) = arms.fight(grade, &npcs.fight);
-        // Its pace by what it holds now, and its walk and run by it.
-        repace(&mut mind, &mut npc, values.0.pace_factor());
+        let list = effects
+            .map(crate::effects::Effects::list)
+            .unwrap_or_default();
+        let (values, hits) = arms.fight_with(grade, &npcs.fight, &list);
+        // Its pace by what it holds now and its active effects (`0x5796A0`, `0x537160`, #6151).
+        let pace = arms.pace_of(&values);
+        let time = opensacred_rules::fight::time_factor(&list);
+        repace(&mut mind, &mut npc, pace, time);
         *combat = values;
         // A disarmed one keeps a share of them (`0x4E9900`, #2298).
         if rearms.disarmed {

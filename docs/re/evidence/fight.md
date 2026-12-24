@@ -1395,3 +1395,19 @@ The claims it bears: docs/re/fight.md, "A strike's resolution"; docs/re/effects.
 The long bow went into the slot 12, the left hand (docs/re/equipment.md), so that in "The Wood Elf's attack speed below 100" the long bow put on by the same command was in her left hand's slot 12, and the item 3809 in her right.
 
 The claims it bears: docs/re/fight.md, "An NPC's attack, defence and damage".
+
+## The guns' fall-off: the Dwarf's musket and pistol near and far
+
+**Seen** 2026-12-20 for #5802 under the driver (docs/03 §3.8), in two games on bronze under the god mode.
+- The first: a Dwarf's new game of the Ancaria campaign, the hero of the level 1 at 3470,2779; the driver's `wear 1853` put a musket 1853 of its type's record into his slot 13, and his `stats` gave each kind's least and most 0.
+- Goblin warriors 76 of the level 1, made hostile and immortal by the driver's `spawn` and held still by its `hold`; the hero's plain shots by clicks on a goblin, his `Attacke` 1080 by the driver's `arts make`, the hero moved off for the far shots by the driver's `cell`.
+- Traced: the presets `strike` and `chance`; probes at `0x56D219` (the sum `[esp + 0x30]` and the attacker `EBP`), at `0x56D2B7` (the distance in `EAX`) and at `0x56D47C` (the sum).
+- From 143, the musket: `A` 25.5 against `D` 13.39; the physical 15 against the resistance 6.618, the other kinds 0; the sum 10.4078 at both probes; four hits of 10.
+- From 675 (the hero at 3470,2764, the goblin at 3471,2777), the musket: `A` 21.8875; the physical 15.062, 15 times the survival's raise after the first minute played; the sum 10.464 before the block and 5.9794 after it; three hits of 6.
+- From 675, his `Attacke` 1080 with the musket: each shot's sum 8.4154 before and 4.8088 after; eight hits of 5.
+- From 675, the pistol 1855 put on by the driver's `wear 1855`: the sums 32.91, 39.09, 39.56, 28.45 and 31.66 before, 9.40, 11.17, 11.30, 8.13 and 9.05 after; hits of 9, 11, 11, 8 and 9.
+- The second: the installation's Dwarf (`hero06.pax`, the level 29) by the driver's `new-game --import 6`; the bar's third weapon slot selected the set holding his musket 72 of the type 1853 in the slot 13 and nothing in the slot 12, and his `stats` gave the physical 69 to 91 and the fire 20 to 27.
+- A goblin warrior of the level 29, immortal and held; from 122: the physical 255.2 to 284.1 and the fire 67.2 to 86.7 against the resistances 28.73 and 27.87, the sums 290.5 to 315.8 at both probes, hits of 290 to 316.
+- From 805 (the hero at 3470,2764, the goblin at 3470,2779): the sums 275.9, 326.3, 335.9 and 309.4 before, 126.4, 149.5, 153.8 and 141.7 after; hits of 126, 149, 154 and 142.
+
+The claims it bears: docs/re/fight.md, "A strike's resolution", "A gun's shot"; docs/re/items.md, "Example: a base musket".

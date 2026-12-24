@@ -77,8 +77,8 @@ fn reference() -> String {
     out
 }
 
-/// A command's row, then its subcommands', each named after `parent`; its options that the command
-/// line has too (`given`) are named alone, as §1 tells them.
+/// A command's row, then its subcommands', each named after `parent`; `new-game`'s options that
+/// the command line has too (`given`) are named alone, as §1 tells them (#5809).
 fn rows(out: &mut String, command: &Command, parent: &str, given: &[&str]) {
     if command.is_hide_set() {
         return;
@@ -104,8 +104,9 @@ fn rows(out: &mut String, command: &Command, parent: &str, given: &[&str]) {
         usage.push_str(if required { " ACTION" } else { " [ACTION]" });
     }
     let mut what = text(command.get_long_about().or(command.get_about()));
-    let (shared, own): (Vec<&Arg>, Vec<&Arg>) =
-        shown(command).partition(|arg| arg.get_long().is_some_and(|long| given.contains(&long)));
+    let (shared, own): (Vec<&Arg>, Vec<&Arg>) = shown(command).partition(|arg| {
+        name == "new-game" && arg.get_long().is_some_and(|long| given.contains(&long))
+    });
     let mut arguments: Vec<String> = own
         .into_iter()
         .map(|arg| {
@@ -290,4 +291,22 @@ fn the_reference_is_current() -> anyhow::Result<()> {
          -E 'test(reference)' writes it again"
     );
     Ok(())
+}
+
+#[test]
+fn stage_frames_options_carry_their_own_help_and_not_the_command_lines() {
+    let generated = reference();
+    for prefix in ["| `stage sheet FILE` |", "| `stage poses` |"] {
+        let row = generated
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing row starting with {prefix}"));
+        assert!(row.contains("`--frames"), "{row}");
+        assert!(!row.contains("the command line's"), "{row}");
+    }
+    let new_game = generated
+        .lines()
+        .find(|line| line.starts_with("| `new-game` |"))
+        .expect("missing new-game row");
+    assert!(new_game.contains("the command line's"), "{new_game}");
 }

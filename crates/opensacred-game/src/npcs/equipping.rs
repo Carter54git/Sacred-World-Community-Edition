@@ -11,6 +11,7 @@
 //! horses, wolves and citizens wear their record's variant of their model's skin.
 
 use super::*;
+use crate::fixed_step::LoadTracked as _;
 
 /// `FX_OPAQUE.TGA`, the texture record 203: 16 × 16 texels of nothing, which the items that the
 /// original draws by their effects name (the Seraphim's 3809, its glow): such an item takes it
@@ -34,11 +35,30 @@ impl Retexture {
 }
 
 /// The glTF materials given an item's texture, by the material and the texture: shared by the
-/// models of one item.
+/// models of one item via non-owning [`AssetId`]s so unloaded models release their materials
+/// (#6114).
 #[derive(Resource, Default)]
 pub struct Retextured(
-    pub(super) HashMap<(AssetId<StandardMaterial>, AssetId<Image>), Handle<StandardMaterial>>,
+    pub(super) HashMap<(AssetId<StandardMaterial>, AssetId<Image>), AssetId<StandardMaterial>>,
 );
+
+/// Prunes entries from [`Retextured`] whose retextured `StandardMaterial` was dropped (#6114).
+pub(super) fn prune_retextured(
+    mut events: MessageReader<bevy::asset::AssetEvent<StandardMaterial>>,
+    materials: Res<Assets<StandardMaterial>>,
+    mut retextured: ResMut<Retextured>,
+) {
+    let removed = events.read().any(|event| {
+        matches!(
+            event,
+            bevy::asset::AssetEvent::Removed { .. } | bevy::asset::AssetEvent::Unused { .. }
+        )
+    });
+    if !removed {
+        return;
+    }
+    retextured.0.retain(|_, id| materials.contains(*id));
+}
 
 /// The model of an item that an NPC holds, attached to its hand (`equip`): the hand, its holder
 /// being the NPC of its `models::OrderedWith`.
@@ -46,6 +66,12 @@ pub struct Retextured(
 pub struct Wielded(pub(super) Hand);
 
 impl Wielded {
+    /// An item in the left hand.
+    #[cfg(test)]
+    pub(crate) fn left() -> Self {
+        Self(Hand::Left)
+    }
+
     /// An item in the right hand.
     #[cfg(test)]
     pub(crate) fn right() -> Self {
@@ -90,6 +116,11 @@ pub struct WornBy(pub Entity);
 #[derive(Component)]
 pub struct Bound;
 
+/// Marks a worn piece whose scene has spawned and whose skinned meshes are all bound to its
+/// wearer's skeleton, so [`bind_worn`] skips walking its descendants on later frames.
+#[derive(Component)]
+pub struct PieceBound;
+
 /// The model of an item that a creature carries on its back (`equip`, [`Mount::Back`]).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Shouldered;
@@ -104,18 +135,28 @@ pub type Carried = Or<(With<Wielded>, With<Shouldered>, With<WornBy>)>;
 /// its name where the wearer has one, not a bone of the items it holds or wears.
 pub fn bind_worn(
     mut commands: Commands,
-    worn: Query<(Entity, &WornBy)>,
+    worn: Query<(Entity, &WornBy, Has<models::Spawned>), Without<PieceBound>>,
     children: Query<&Children>,
     names: Query<&Name>,
     items: Query<(), Carried>,
     mut meshes: Query<&mut SkinnedMesh, Without<Bound>>,
 ) {
-    for (piece, by) in &worn {
+    let any_unbound = !meshes.is_empty();
+    for (piece, by, spawned) in &worn {
+        if !any_unbound {
+            if spawned {
+                commands.entity(piece).insert(PieceBound);
+            }
+            continue;
+        }
         let skinned: Vec<Entity> = children
             .iter_descendants(piece)
             .filter(|&entity| meshes.contains(entity))
             .collect();
         if skinned.is_empty() {
+            if spawned {
+                commands.entity(piece).insert(PieceBound);
+            }
             continue;
         }
         let mut bones: HashMap<&str, Entity> = HashMap::new();
@@ -144,6 +185,9 @@ pub fn bind_worn(
                 }
             }
             commands.entity(entity).insert((Bound, NoFrustumCulling));
+        }
+        if spawned {
+            commands.entity(piece).insert(PieceBound);
         }
     }
 }
@@ -255,7 +299,7 @@ pub fn equipment(assets: &AssetServer, held: &[Held]) -> Equipment {
         held.iter()
             .map(|held| Equip {
                 piece: held.piece(),
-                gltf: assets.load(held.model.clone()),
+                gltf: assets.load_tracked(held.model.clone()),
                 texture: held.texture.as_ref().map(|t| load_texture(assets, t)),
                 ready: false,
                 waits: SETTLES,
@@ -272,7 +316,7 @@ impl Equip {
     /// (#4329).
     pub(super) fn taken(piece: Piece, assets: &AssetServer, settled: bool) -> Self {
         Self {
-            gltf: assets.load(piece.model.clone()),
+            gltf: assets.load_tracked(piece.model.clone()),
             texture: piece.texture.as_ref().map(|t| load_texture(assets, t)),
             piece,
             ready: settled,
@@ -654,8 +698,13 @@ pub fn retexture(
             continue;
         };
         let key = (material.0.id(), texture.id());
-        let handle = match retextured.0.get(&key) {
-            Some(handle) => handle.clone(),
+        let handle = match retextured
+            .0
+            .get(&key)
+            .copied()
+            .and_then(|id| materials.get_strong_handle(id))
+        {
+            Some(handle) => handle,
             None => {
                 let Some(original) = materials.get(&material.0) else {
                     continue;
@@ -663,7 +712,7 @@ pub fn retexture(
                 let mut copy = original.clone();
                 copy.base_color_texture = Some(texture.clone());
                 let handle = materials.add(copy);
-                retextured.0.insert(key, handle.clone());
+                retextured.0.insert(key, handle.id());
                 handle
             }
         };

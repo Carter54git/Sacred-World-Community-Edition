@@ -171,6 +171,7 @@ fn strike(
                 word: crate::fight::Word::None,
                 ward: false,
                 object: false,
+                weapon: None,
             });
         }
     }

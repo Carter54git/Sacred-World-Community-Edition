@@ -4,25 +4,37 @@
 //! Each kind's system reads what the game already sends or holds, and runs only while its kind is
 //! on: the fight's messages and deaths, named as the original's driver's traces of its group
 //! `fight` name theirs (docs/03 §3.8); the quests' flags and the quest book; the animation
-//! players' clips; the sectors spawned.
+//! players' clips; the sectors spawned; the arts made ([`Made`]), the effects' lists and the
+//! hero's items (#5758); the interface's windows and the scripts' functions run (#5759); the sounds
+//! played, which each play notes in [`Played`] (#5820). The commands run are pushed where they run
+//! (`command::record`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Mutex;
 
 use bevy::animation::ActiveAnimation;
 use bevy::animation::graph::{
     AnimationGraphHandle, AnimationGraphNode, AnimationNodeIndex, AnimationNodeType,
 };
+use bevy::ecs::system::SystemParam;
 use bevy::gltf::Gltf;
 use bevy::prelude::*;
+use bevy_kira_audio::{AudioControl, PlayAudioCommand};
 use clap::ValueEnum;
 use opensacred_rules::quests;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::ai::Mind;
+use crate::arts::HeroArts;
+use crate::effects::Effects;
 use crate::fight::{Experience, Hit, Struck};
 use crate::game::AppState;
+use crate::hero::Body;
 use crate::npcs::Dies;
+use crate::pickup::{Pack, Spent, Taken};
 use crate::sectors::Streamer;
+use crate::ui_tree::UiName;
 
 /// The records the ring keeps.
 const CAPACITY: usize = 10_000;
@@ -42,13 +54,40 @@ pub enum Kind {
     Clip,
     /// A sector spawned or dropped.
     Streaming,
+    /// A command that a script or remote control ran, and what it gave or why it failed.
+    Command,
+    /// An art or a spell made.
+    Art,
+    /// An effect given to a creature.
+    Effect,
+    /// An item that the hero picked up, wore or used.
+    Item,
+    /// A window of the interface shown or hidden.
+    Window,
+    /// A function of the scripts run.
+    Script,
+    /// A sound played.
+    Sound,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 4] = [Kind::Fight, Kind::Quest, Kind::Clip, Kind::Streaming];
+    pub const ALL: [Kind; 11] = [
+        Kind::Fight,
+        Kind::Quest,
+        Kind::Clip,
+        Kind::Streaming,
+        Kind::Command,
+        Kind::Art,
+        Kind::Effect,
+        Kind::Item,
+        Kind::Window,
+        Kind::Script,
+        Kind::Sound,
+    ];
 
-    /// Those that remote control turns on as it starts: the clips' many records only on asking.
+    /// Those that remote control turns on as it starts: the clips' many records and the commands
+    /// only on asking.
     pub const REMOTE: [Kind; 3] = [Kind::Fight, Kind::Quest, Kind::Streaming];
 
     /// Its name, as the records and the command give it.
@@ -58,6 +97,13 @@ impl Kind {
             Kind::Quest => "quest",
             Kind::Clip => "clip",
             Kind::Streaming => "streaming",
+            Kind::Command => "command",
+            Kind::Art => "art",
+            Kind::Effect => "effect",
+            Kind::Item => "item",
+            Kind::Window => "window",
+            Kind::Script => "script",
+            Kind::Sound => "sound",
         }
     }
 }
@@ -289,6 +335,20 @@ fn experience(
     }
 }
 
+/// The quests' stages, as the kind `quest` names its records ([`QuestsSeen::changes`]).
+pub mod stage {
+    /// A quest set up (its flag 1).
+    pub const SET_UP: &str = "set-up";
+    /// A quest entered in the book (its flag 4).
+    pub const TRIGGERED: &str = "triggered";
+    /// A quest whose book entry ended won.
+    pub const WON: &str = "won";
+    /// A quest whose book entry ended lost.
+    pub const LOST: &str = "lost";
+    /// A quest finished (its flag 2) with no book entry that ended.
+    pub const FINISHED: &str = "finished";
+}
+
 /// What the channel last saw of the quests: each quest's flags, and how its book entry stands.
 #[derive(Default)]
 struct QuestsSeen {
@@ -317,17 +377,17 @@ impl QuestsSeen {
             let before = self.flags.get(&quest).copied().unwrap_or(0);
             let raised = flags & !before;
             if raised & quests::SET_UP != 0 {
-                changes.push(("set-up", quest));
+                changes.push((stage::SET_UP, quest));
             }
             if raised & quests::ENTERED != 0 {
-                changes.push(("triggered", quest));
+                changes.push((stage::TRIGGERED, quest));
             }
             if raised & quests::FINISHED != 0 {
                 let ended = now.standing.get(&quest) != self.standing.get(&quest);
                 changes.push(match now.standing.get(&quest) {
-                    Some(quests::Standing::Won) if ended => ("won", quest),
-                    Some(quests::Standing::Lost) if ended => ("lost", quest),
-                    _ => ("finished", quest),
+                    Some(quests::Standing::Won) if ended => (stage::WON, quest),
+                    Some(quests::Standing::Lost) if ended => (stage::LOST, quest),
+                    _ => (stage::FINISHED, quest),
                 });
             }
         }
@@ -335,8 +395,25 @@ impl QuestsSeen {
     }
 }
 
+/// What the quests' changes of a frame are told from: what was seen at the frame before, `seen`,
+/// where the kind's turning on `turn` is the same; none seen, a new game's start from no quest,
+/// where the kind saw it begin, `begun`, and it is no loaded save's, `resumed`; else none, the
+/// frame's quests being the start.
+fn quests_before(
+    seen: Seen<QuestsSeen>,
+    turn: u64,
+    (begun, resumed): (bool, bool),
+) -> Option<QuestsSeen> {
+    match seen {
+        Some((was, before)) => (was == turn).then_some(before),
+        None => (begun && !resumed).then(QuestsSeen::default),
+    }
+}
+
 /// The quests' transitions, by their flags and book entries as they change; from a game's start
-/// or load on.
+/// or load on. A new game that the kind saw begin tells from no quest on, so that the quests that
+/// its load set up are told as it starts; a loaded save's, or a game that the kind turned on in,
+/// starts from what it holds.
 fn quest_steps(
     mut events: ResMut<Events>,
     time: Res<Time<Virtual>>,
@@ -344,16 +421,17 @@ fn quest_steps(
         Option<Res<State<AppState>>>,
         Option<NonSend<crate::scripts::Live>>,
     ),
-    mut seen: Local<Seen<QuestsSeen>>,
+    (mut seen, mut begun): (Local<Seen<QuestsSeen>>, Local<bool>),
 ) {
     let Some(live) = live.filter(|_| in_game(state.as_deref())) else {
         *seen = None;
+        *begun = true;
         return;
     };
     let (turn, now_seen) = (events.turned_on(Kind::Quest), QuestsSeen::of(live.quests()));
-    if let Some((was, before)) = seen.as_ref()
-        && *was == turn
-    {
+    let before = quests_before(seen.take(), turn, (*begun, live.resumed()));
+    *begun = false;
+    if let Some(before) = before {
         let time = now(&time);
         for (name, quest) in before.changes(&now_seen) {
             events.push(Kind::Quest, name, time, json!({ "quest": quest }));
@@ -372,8 +450,9 @@ fn played(active: &ActiveAnimation) -> (bool, f32) {
 }
 
 /// The clips that the animation players begin (`begun`: the entity, the top of the player's
-/// hierarchy, the clip's name in its model, its length in seconds), a replay again, and end
-/// (`ended`: finished, at the time it had played, or taken off its player).
+/// hierarchy, the type of the creature above the player, its mind's or, dying, its corpse's, none
+/// for the hero and the objects, the clip's name in its model, its length in seconds), a replay
+/// again, and end (`ended`: finished, at the time it had played, or taken off its player).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its queries and resources one by one"
@@ -382,7 +461,7 @@ fn clips(
     mut events: ResMut<Events>,
     time: Res<Time<Virtual>>,
     players: Query<(Entity, &AnimationPlayer, &AnimationGraphHandle)>,
-    parents: Query<&ChildOf>,
+    (parents, minds, corpses): (Query<&ChildOf>, Query<&Mind>, Query<&crate::npcs::Corpse>),
     (graphs, animations, gltfs): (
         Res<Assets<AnimationGraph>>,
         Res<Assets<AnimationClip>>,
@@ -419,6 +498,14 @@ fn clips(
             }) => Some(clip.id()),
             _ => None,
         };
+        // The dying clip begins as the death takes the mind off and lays the corpse.
+        let creature = parents.iter_ancestors(player).find_map(|above| {
+            minds
+                .get(above)
+                .map(|mind| mind.creature)
+                .or_else(|_| corpses.get(above).map(|corpse| corpse.creature))
+                .ok()
+        });
         let mut playing = Playing::new();
         for (&node, active) in animations_of.playing_animations() {
             let (ended, elapsed) = played(active);
@@ -442,6 +529,7 @@ fn clips(
                     time,
                     json!({
                         "entity": top.to_string(),
+                        "type": creature,
                         "clip": name,
                         "length": animations.get(clip).map(AnimationClip::duration),
                     }),
@@ -519,12 +607,337 @@ fn sectors(
     *seen = Some((turn, now_seen));
 }
 
+/// An art or a spell made, as its clip begins: its maker, its id and the level it is made at
+/// (`making`, `creature_arts`, `creature_casts`), which the kind `art` tells (#5758).
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// The creature that makes it, the hero or another.
+    pub maker: Entity,
+    /// The art's or the spell's id.
+    pub art: u16,
+    /// The level that it is made at.
+    pub level: u32,
+}
+
+/// The creatures' types, which the arts' and the effects' records name.
+#[derive(SystemParam)]
+struct Types<'w, 's> {
+    /// The creatures' minds, whose types they hold.
+    minds: Query<'w, 's, &'static Mind>,
+    /// The hero.
+    heroes: Query<'w, 's, (), With<Body>>,
+    /// The hero's arts, whose kind is its class's type.
+    hero: Option<Res<'w, HeroArts>>,
+}
+
+impl Types<'_, '_> {
+    /// The type of the creature `entity`: its mind's ([`Mind`]), the hero's its class's
+    /// ([`HeroArts::kind`]); none for another.
+    fn of(&self, entity: Entity) -> Option<u32> {
+        self.minds
+            .get(entity)
+            .map(|mind| mind.creature)
+            .ok()
+            .or_else(|| {
+                self.heroes
+                    .contains(entity)
+                    .then(|| self.hero.as_ref().map(|hero| hero.kind))
+                    .flatten()
+            })
+    }
+}
+
+/// The arts and the spells made (`made`): the maker, its type, the art's id and its level.
+fn arts_made(
+    mut events: ResMut<Events>,
+    time: Res<Time<Virtual>>,
+    mut made: MessageReader<Made>,
+    types: Types,
+) {
+    let time = now(&time);
+    for made in made.read() {
+        events.push(
+            Kind::Art,
+            "made",
+            time,
+            json!({
+                "maker": made.maker.to_string(),
+                "type": types.of(made.maker),
+                "art": made.art,
+                "level": made.level,
+            }),
+        );
+    }
+}
+
+/// The entries of each effect's id that a creature's list `effects` holds.
+fn entries(effects: &Effects) -> BTreeMap<u32, usize> {
+    let mut held = BTreeMap::new();
+    for timed in effects.timed() {
+        *held.entry(timed.effect.id).or_insert(0) += 1;
+    }
+    held
+}
+
+/// The effects given (`given`): an effect's id of which a creature's list holds more entries
+/// than at the frame before, the creature, its type and the id; from a game's start or load on.
+fn effects_given(
+    mut events: ResMut<Events>,
+    (time, state): (Res<Time<Virtual>>, Option<Res<State<AppState>>>),
+    (lists, mut gone): (Query<(Entity, Ref<Effects>)>, RemovedComponents<Effects>),
+    types: Types,
+    mut seen: Local<Seen<HashMap<Entity, BTreeMap<u32, usize>>>>,
+) {
+    let turn = events.turned_on(Kind::Effect);
+    let fresh = !in_game(state.as_deref()) || !seen.as_ref().is_some_and(|(was, _)| *was == turn);
+    if fresh {
+        gone.clear();
+        *seen = in_game(state.as_deref()).then(|| {
+            let held = lists.iter().map(|(entity, list)| (entity, entries(&list)));
+            (turn, held.collect())
+        });
+        return;
+    }
+    let Some((_, before)) = seen.as_mut() else {
+        return;
+    };
+    for entity in gone.read() {
+        before.remove(&entity);
+    }
+    let time = now(&time);
+    for (entity, list) in &lists {
+        if !list.is_changed() {
+            continue;
+        }
+        let holds = entries(&list);
+        let had = before.get(&entity);
+        for (&effect, &count) in &holds {
+            if count > had.and_then(|had| had.get(&effect)).copied().unwrap_or(0) {
+                events.push(
+                    Kind::Effect,
+                    "given",
+                    time,
+                    json!({
+                        "creature": entity.to_string(),
+                        "type": types.of(entity),
+                        "effect": effect,
+                    }),
+                );
+            }
+        }
+        before.insert(entity, holds);
+    }
+}
+
+/// The hero's items picked up into its pack (`picked`), used (`used`) and worn (`worn`: an item
+/// in a slot of the equipment's that held another or none at the frame before): each its type,
+/// its kind (`category`: its category, `items.pak +0x2E`, none before the drops' tables are
+/// read) and, worn, its slot; the worn from a game's start or load on.
+fn items(
+    mut events: ResMut<Events>,
+    (time, state): (Res<Time<Virtual>>, Option<Res<State<AppState>>>),
+    (mut taken, mut spent): (MessageReader<Taken>, MessageReader<Spent>),
+    (pack, tables): (Option<Res<Pack>>, Option<Res<crate::drops::Tables>>),
+    mut seen: Local<Seen<Vec<Option<u32>>>>,
+) {
+    let time = now(&time);
+    let category = |item: u32| tables.as_deref().map(|tables| tables.category(item));
+    for &Taken(item) in taken.read() {
+        events.push(
+            Kind::Item,
+            "picked",
+            time,
+            json!({ "item": item, "category": category(item) }),
+        );
+    }
+    for &Spent(item) in spent.read() {
+        events.push(
+            Kind::Item,
+            "used",
+            time,
+            json!({ "item": item, "category": category(item) }),
+        );
+    }
+    let Some(pack) = pack.filter(|_| in_game(state.as_deref())) else {
+        *seen = None;
+        return;
+    };
+    let turn = events.turned_on(Kind::Item);
+    let worn: Vec<Option<u32>> = pack
+        .worn
+        .iter()
+        .map(|worn| worn.as_ref().map(|(_, dropped)| dropped.item))
+        .collect();
+    if let Some((was, before)) = seen.as_ref()
+        && *was == turn
+    {
+        for (slot, (&wears, &had)) in worn.iter().zip(before).enumerate() {
+            if let Some(item) = wears
+                && wears != had
+            {
+                events.push(
+                    Kind::Item,
+                    "worn",
+                    time,
+                    json!({ "item": item, "category": category(item), "slot": slot }),
+                );
+            }
+        }
+    }
+    *seen = Some((turn, worn));
+}
+
+/// The windows shown (`shown`) and hidden (`hidden`), each by its name ([`UiName`]): a named
+/// node shown, its size not empty, with no named node above it, as `ui` lists a window (`ui_tree`);
+/// from the kind's turning on. It looks at each frame's start (`First`), at the interface as the
+/// frame before laid it out, so that a kind turned on as the game starts takes the first frame's
+/// windows (the main menu) as shown.
+fn windows(
+    mut events: ResMut<Events>,
+    time: Res<Time<Virtual>>,
+    named: Query<(Entity, &UiName, &InheritedVisibility, &ComputedNode)>,
+    parents: Query<&ChildOf>,
+    names: Query<(), With<UiName>>,
+    mut seen: Local<Seen<BTreeSet<&'static str>>>,
+) {
+    let shown: BTreeSet<&'static str> = named
+        .iter()
+        .filter(|&(entity, _, visible, computed)| {
+            visible.get()
+                && computed.size.x > 0.0
+                && computed.size.y > 0.0
+                && !parents
+                    .iter_ancestors(entity)
+                    .any(|above| names.contains(above))
+        })
+        .map(|(_, name, ..)| name.name)
+        .collect();
+    let turn = events.turned_on(Kind::Window);
+    if let Some((was, before)) = seen.as_ref()
+        && *was == turn
+    {
+        let time = now(&time);
+        for &window in shown.difference(before) {
+            if !crate::ui_tree::WINDOWS.contains(&window) {
+                warn_once!("events: the window {window} is not among ui_tree::WINDOWS");
+            }
+            events.push(Kind::Window, "shown", time, json!({ "window": window }));
+        }
+        for &window in before.difference(&shown) {
+            events.push(Kind::Window, "hidden", time, json!({ "window": window }));
+        }
+    }
+    *seen = Some((turn, shown));
+}
+
+/// The scripts' functions run: those of the load in one record as the play starts (`loaded`,
+/// `functions` their names, [`crate::scripts::Live::take_loaded`]), as its sectors' thousands
+/// would push all else out of the ring, then each of the play's by its name as it begins (`ran`,
+/// `function`, [`crate::scripts::Live::take_ran`]); taken from the scripts at every frame, so that
+/// none waits, and told while the kind is on.
+fn scripts_ran(
+    mut events: ResMut<Events>,
+    time: Res<Time<Virtual>>,
+    live: Option<NonSendMut<crate::scripts::Live>>,
+) {
+    let Some(mut live) = live else {
+        return;
+    };
+    let (loaded, ran) = (live.take_loaded(), live.take_ran());
+    if !events.takes(Kind::Script) {
+        return;
+    }
+    let time = now(&time);
+    if !loaded.is_empty() {
+        events.push(Kind::Script, "loaded", time, json!({ "functions": loaded }));
+    }
+    for function in ran {
+        events.push(Kind::Script, "ran", time, json!({ "function": function }));
+    }
+}
+
+/// The sounds' samples that the channels played since the channel of events last took them, in
+/// their order. Every play of the game's notes its sample here ([`PlayNoted::play_noted`]), as
+/// `bevy_kira_audio` keeps a play's sample to itself; behind a lock, so that the systems that play
+/// share it.
+#[derive(Resource, Default, Debug)]
+pub struct Played(Mutex<Vec<AssetId<bevy_kira_audio::AudioSource>>>);
+
+impl Played {
+    /// Notes a play of `sample`.
+    fn note(&self, sample: &Handle<bevy_kira_audio::AudioSource>) {
+        if let Ok(mut played) = self.0.lock() {
+            played.push(sample.id());
+        }
+    }
+
+    /// How many samples have been noted since the last take, for the tests.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.0.lock().map_or(0, |played| played.len())
+    }
+
+    /// The samples noted since the last take, in their order.
+    fn take(&self) -> Vec<AssetId<bevy_kira_audio::AudioSource>> {
+        self.0
+            .lock()
+            .map(|mut played| std::mem::take(&mut *played))
+            .unwrap_or_default()
+    }
+}
+
+/// A channel's play that [`Played`] notes.
+pub trait PlayNoted: AudioControl {
+    /// Plays `sample` as the channel's `play` does, noting it in `played`.
+    fn play_noted(
+        &self,
+        sample: Handle<bevy_kira_audio::AudioSource>,
+        played: &Played,
+    ) -> PlayAudioCommand<'_> {
+        played.note(&sample);
+        self.play(sample)
+    }
+}
+
+impl<T: AudioControl> PlayNoted for T {}
+
+/// The sounds played (`played`): each sample that a channel played, by its file under the assets
+/// (`sound/samples/…`, `sound/music/…`). The plays noted are taken every frame, and told while the
+/// kind is on.
+fn sounds_played(
+    mut events: ResMut<Events>,
+    time: Res<Time<Virtual>>,
+    (played, assets): (Res<Played>, Option<Res<AssetServer>>),
+) {
+    let samples = played.take();
+    if !events.takes(Kind::Sound) {
+        return;
+    }
+    let time = now(&time);
+    for sample in samples {
+        let file = assets
+            .as_deref()
+            .and_then(|assets| assets.get_path(sample))
+            .map(|path| path.path().to_string_lossy().replace('\\', "/"));
+        events.push(Kind::Sound, "played", time, json!({ "file": file }));
+    }
+}
+
+/// The systems that record the channel's events in `Last`, after which a reader sees the
+/// frame's (`coverage`).
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Recorded;
+
 /// The channel and the systems of its kinds.
 pub struct EventsPlugin;
 
 impl Plugin for EventsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Events>()
+            .init_resource::<Played>()
+            .add_message::<Made>()
+            .add_message::<Taken>()
+            .add_message::<Spent>()
             .add_observer(death)
             .add_systems(
                 Last,
@@ -533,8 +946,15 @@ impl Plugin for EventsPlugin {
                     quest_steps.run_if(takes(Kind::Quest)),
                     clips.run_if(takes(Kind::Clip)),
                     sectors.run_if(takes(Kind::Streaming)),
-                ),
-            );
+                    arts_made.run_if(takes(Kind::Art)),
+                    effects_given.run_if(takes(Kind::Effect)),
+                    items.run_if(takes(Kind::Item)),
+                    scripts_ran,
+                    sounds_played,
+                )
+                    .in_set(Recorded),
+            )
+            .add_systems(First, windows.run_if(takes(Kind::Window)));
     }
 }
 

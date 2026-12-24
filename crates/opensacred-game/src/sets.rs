@@ -36,6 +36,7 @@ use crate::bar::{self, BarRoot};
 use crate::choice::Layer;
 use crate::drops::Tables;
 use crate::fight;
+use crate::fixed_step::LoadTracked as _;
 use crate::game::AppState;
 use crate::item_pictures::{self, WindowPixels};
 use crate::npcs::Retexture;
@@ -108,6 +109,24 @@ impl WeaponSets {
     }
 }
 
+/// Weapon-sets lock (`+0x1162` bit 0, `0x5D8FB0`/`0x5D8FD0`; docs/re/inventory.md, §5;
+/// docs/re/interface.md, "Input (`0x6E1BC0`, `0x6DFD60`)"): while set, refuses puts into weapon
+/// sets and skips unequipping/syncing hands when choosing or updating sets.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Locked(pub bool);
+
+/// Taskbar message 9 (`0x6E26D7`, `0x5D8FB0`): value `0` locks weapon sets ([`Locked`] set to
+/// `true`), any non-zero value unlocks them (`false`).
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetLock(pub u32);
+
+/// Applies taskbar message 9 ([`SetLock`]) to [`Locked`] (`0x5D8FB0`, `0x6E26D7`).
+fn apply_lock(mut messages: MessageReader<SetLock>, mut locked: ResMut<Locked>) {
+    for message in messages.read() {
+        locked.0 = message.0 == 0;
+    }
+}
+
 /// The hero's hand emptied by its hurled weapon (`0x556A30`, #4029), which takes no stop where
 /// the class of what it holds changes, as a set chosen does (`0x6E1690`): it plays its art's clip
 /// on.
@@ -158,6 +177,7 @@ fn start(mut commands: Commands, starting: Option<Res<Starting>>, tables: Option
         });
     }
     commands.insert_resource(sets);
+    commands.insert_resource(Locked(false));
 }
 
 /// Makes the sets' camera and their picture over the bar's left slots once the bar is made.
@@ -186,7 +206,7 @@ fn show(
             MaterialNode(layers.add(Layer {
                 figures: target.clone(),
             })),
-            ZIndex(bar::RING_Z + 1),
+            ZIndex(bar::MODELS_Z),
             Pickable::IGNORE,
         ))
         .id();
@@ -299,10 +319,10 @@ fn slot_at(at: Vec2, count: usize) -> Option<usize> {
 }
 
 /// Chooses a weapon set by a left click on its slot, or by its key while the console is closed
-/// (`0x6E1690`): one of the slots shown alone. While the inventory shows, the click first puts
-/// the cursor's item into the set or takes one out of it ([`edit`]), the sound `(9, 3)` where
-/// one moved. The bar holds the player's control of the world back under the pointer
-/// (`frame::Control`), so the click is taken here.
+/// (`0x6E1690`; docs/decisions/interface.md, "Keys 1 to 5 choose no art slot"): one of the slots
+/// shown alone. While the inventory shows, the click first puts the cursor's item into the set or
+/// takes one out of it ([`edit`]), the sound `(9, 3)` where one moved. The bar holds the player's
+/// control of the world back under the pointer (`frame::Control`), so the click is taken here.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments, grouped"
@@ -317,10 +337,11 @@ fn choose(
         Option<Res<crate::inventory::Shown>>,
     ),
     windows: Query<&Window>,
-    (shown, pack, sets, tables): (
+    (shown, pack, sets, locked, tables): (
         Option<Res<bar::Shown>>,
         Option<ResMut<crate::pickup::Pack>>,
         Option<ResMut<WeaponSets>>,
+        Option<Res<Locked>>,
         Option<Res<Tables>>,
     ),
     (wearing, rules): (crate::equipment::Wearing, Res<crate::fight::Rules>),
@@ -332,6 +353,7 @@ fn choose(
     let (Some(shown), Some(mut sets)) = (shown, sets) else {
         return;
     };
+    let locked = locked.is_some_and(|locked| locked.0);
     let clicked = buttons
         .just_pressed(MouseButton::Left)
         .then(|| crate::inventory::screen_point(&pointer, &ui_scale, &windows))
@@ -345,6 +367,7 @@ fn choose(
             at,
             shown.0,
             &mut sets,
+            locked,
             &mut pack,
             &tables,
             (&wearer, &rules),
@@ -379,7 +402,11 @@ const PUT: u32 = 2;
 /// hold; none for any other.
 fn piece(tables: &Tables, key: u32, item: u32) -> Option<rule::Piece> {
     match tables.category(item) {
-        WEAPON => Some(rule::Piece::weapon(key, tables.weapon_kind(item), item)),
+        WEAPON => Some(rule::Piece::weapon(
+            key,
+            tables.weapon_kind(item),
+            tables.grip_type(item),
+        )),
         SHIELD => Some(rule::Piece::shield(key)),
         _ => None,
     }
@@ -514,12 +541,13 @@ fn refused(
         .map(|why| why == opensacred_rules::equipment::Refusal::Level)
 }
 
-/// A left click on a set's slot while the inventory shows (its edit mode, `0x6E14C0`, seen): the
-/// cursor empty, the item of the half under the click, else of the other, onto the cursor, the
-/// left hand's weapon moving into the right hand where the right's goes (`0x6E0E30`); an item
-/// held, put into the half under the click, else the other, by the rule (`0x6E09C0`), the item it
-/// replaced onto the cursor, or refused by the hero's line. Either way the set is chosen with the
-/// sound `(9, 3)`. Whether anything moved.
+/// A left click on a set's slot while the inventory shows (its edit mode, `0x6E14C0`): the cursor
+/// empty, the item of the half under the click, else of the other, onto the cursor, the left
+/// hand's weapon moving into the right hand where the right's goes (`0x6E0E30`); an item held,
+/// put into the half under the click, else the other, by the rule (`0x6E09C0`), the item it
+/// replaced onto the cursor, or refused by the hero's line. Success plays `(9, 3)` and selects
+/// the set; refusal or an empty click plays no `(9, 3)` while `0x6E1BC0` (`0x6E1E94`) still
+/// selects the clicked set. Returns whether anything moved.
 #[expect(
     clippy::too_many_arguments,
     reason = "the click's set and place, the sets, the pack and what the rule and the use's test ask"
@@ -529,6 +557,7 @@ fn edit(
     at: Vec2,
     count: usize,
     sets: &mut WeaponSets,
+    locked: bool,
     pack: &mut crate::pickup::Pack,
     tables: &Tables,
     (wearer, rules): (&Wearer, &crate::fight::Rules),
@@ -548,6 +577,9 @@ fn edit(
         info!("sets: {} taken out of the set {}", taken.item, set + 1);
         return true;
     };
+    if locked {
+        return false;
+    }
     if let Some(level_only) = refused(tables, &held.dropped, wearer, rules) {
         refusals.write(crate::voices::NotMine { level: level_only });
         return false;
@@ -767,6 +799,7 @@ fn put_sound() -> crate::sfx::Play {
 )]
 fn arm(
     sets: Option<ResMut<WeaponSets>>,
+    locked: Option<Res<Locked>>,
     maker: Option<Res<crate::arsenal::Maker>>,
     npcs: Option<Res<crate::npcs::Npcs>>,
     tables: Option<Res<Tables>>,
@@ -782,6 +815,9 @@ fn arm(
     ),
 ) {
     let thrown = hurled.read().count() > 0;
+    if locked.is_some_and(|locked| locked.0) {
+        return;
+    }
     let (Some(mut sets), Some(maker), Some(npcs)) = (sets, maker, npcs) else {
         return;
     };
@@ -795,7 +831,7 @@ fn arm(
         && let Some(model) = npcs.model_of(left)
     {
         if loading.as_ref().is_none_or(|(item, _)| *item != left) {
-            *loading = Some((left, assets.load(model.to_owned())));
+            *loading = Some((left, assets.load_tracked(model.to_owned())));
         }
         let Some((_, handle)) = loading.as_ref() else {
             return;
@@ -865,8 +901,17 @@ pub struct SetsPlugin;
 
 impl Plugin for SetsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<Hurled>()
+        app.init_resource::<Locked>()
+            .add_message::<SetLock>()
+            .add_message::<Hurled>()
             .add_systems(OnEnter(AppState::InGame), start)
+            .add_systems(
+                Update,
+                apply_lock
+                    .before(choose)
+                    .before(arm)
+                    .run_if(in_state(AppState::InGame)),
+            )
             .add_systems(
                 Update,
                 (show, lay_out, glow)
@@ -1076,5 +1121,82 @@ mod tests {
         // Two weapons: the left hand's 8 to the right, the right hand's 8 to the left.
         assert_eq!(origin(corner, offset, 0, true).x, 354.0);
         assert_eq!(origin(corner, offset, 1, true).x, 338.0);
+    }
+
+    #[test]
+    fn taskbar_message_9_lock_toggles_and_refuses_puts_while_locked() {
+        let mut app = App::new();
+        app.init_resource::<Locked>()
+            .add_message::<SetLock>()
+            .add_systems(Update, apply_lock);
+
+        // Message 9 with value 0 sets lock; any non-zero value clears it (`0x5D8FB0`).
+        assert!(!app.world().resource::<Locked>().0);
+        app.world_mut().write_message(SetLock(0));
+        app.update();
+        assert!(app.world().resource::<Locked>().0);
+        app.world_mut().write_message(SetLock(1));
+        app.update();
+        assert!(!app.world().resource::<Locked>().0);
+
+        // `edit` refuses puts into weapon sets while locked without touching the set or cursor.
+        let mut world = World::new();
+        world.init_resource::<Messages<crate::voices::NotMine>>();
+        let sword = Dropped {
+            kind: opensacred_rules::drops::Kind::Weapon,
+            item: 7900,
+            level: 1,
+            key: 1,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let mut sets = WeaponSets::default();
+        let mut pack = crate::pickup::Pack::default();
+        pack.hold(sword.clone(), (1, 2));
+        let tables = Tables::of_items(&[(7900, WEAPON, 0)]);
+        let wearer = Wearer::of(1, 1);
+        let rules = crate::fight::Rules::default();
+        let at = bar::weapon_slot(0, 1) + Vec2::splat(16.0);
+        let (moved_locked, moved_unlocked) = {
+            use bevy::ecs::system::RunSystemOnce;
+            world
+                .run_system_once(move |mut refusals: MessageWriter<crate::voices::NotMine>| {
+                    let locked = edit(
+                        0,
+                        at,
+                        1,
+                        &mut sets,
+                        true,
+                        &mut pack,
+                        &tables,
+                        (&wearer, &rules),
+                        &mut refusals,
+                    );
+                    assert!(pack.held.is_some());
+                    assert!(sets.halves[0].iter().all(Option::is_none));
+                    let unlocked = edit(
+                        0,
+                        at,
+                        1,
+                        &mut sets,
+                        false,
+                        &mut pack,
+                        &tables,
+                        (&wearer, &rules),
+                        &mut refusals,
+                    );
+                    assert!(pack.held.is_none());
+                    assert!(sets.halves[0][1].is_some());
+                    (locked, unlocked)
+                })
+                .unwrap()
+        };
+        assert!(!moved_locked);
+        assert!(moved_unlocked);
     }
 }

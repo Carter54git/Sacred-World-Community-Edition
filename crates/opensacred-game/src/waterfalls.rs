@@ -1,11 +1,12 @@
-//! The waterfalls' loop (#1170; docs/re/sound.md, "The sources"): a static of the six types
-//! that the sound manager's list of drawn statics names (`0x69F883`, by `0x6A0B30`'s comparison
-//! of the type's name) loops `WATERFALL_LOOP` (208) while it stands within 1,150 of the listener
-//! in the original's screen pixels, and stops beyond (`0x697410`); the loop plays at the sample's
-//! own rate, at the volume 1, panned and fading by the static's place (`0x6934E0`, seen panned
-//! to the waterfall's side). The list holds at most 16 statics (`0x6843CC`), so at most 16 loops.
+//! The waterfalls' loop (#1170; docs/re/sound.md, "Ambience"): a static of the seven types
+//! (six `WAFA_*` names, two sharing the fifth) that the sound manager's list of drawn statics
+//! names (`0x69F883`, by `0x6A0B30`'s comparison of the type's name) loops `WATERFALL_LOOP` (208)
+//! while it stands within 1,150 of the listener in the original's screen pixels, and stops
+//! beyond (`0x697410`); the loop plays at the sample's own rate, at the volume 1, panned and
+//! fading by the static's place (`0x6934E0`, seen panned to the waterfall's side). The list holds
+//! at most 16 statics (`0x6843CC`), so at most 16 loops.
 //!
-//! The list takes the six looping types' statics alone, drawn or not (docs/decisions/sound.md,
+//! The list takes the seven looping types' statics alone, drawn or not (docs/decisions/sound.md,
 //! "Waterfalls' and effects' loops by distance alone").
 
 use std::collections::HashSet;
@@ -73,12 +74,20 @@ pub fn sources(sector: &Sector, types: &Types) -> Vec<Vec3> {
     out
 }
 
-/// The loops that play, each at its waterfall.
+/// One active waterfall loop: its source entity, audio handle, and last applied `(volume, pan)`.
+type RoarLoop = (
+    Entity,
+    Handle<bevy_kira_audio::AudioInstance>,
+    Option<(f32, f32)>,
+);
+
+/// The loops that play, each at its waterfall with its last applied `(volume, pan)`.
 #[derive(Resource, Default)]
-struct Roars(Vec<(Entity, Handle<bevy_kira_audio::AudioInstance>)>);
+struct Roars(Vec<RoarLoop>);
 
 /// Each waterfall within [`NEAR`] of the hero loops, up to [`PLACES`]; a loop stops when its
-/// waterfall goes or lies further; each plays at its waterfall's place.
+/// waterfall goes or lies further; each plays at its waterfall's place, updated every frame
+/// (docs/decisions/sound.md, "Placed sounds placed again at every frame").
 #[expect(
     clippy::too_many_arguments,
     reason = "a Bevy system takes its resources and queries as arguments"
@@ -90,16 +99,21 @@ fn roar(
     mut sfx: ResMut<crate::sfx::Sfx>,
     heard: Res<crate::sfx::Listener>,
     assets: Res<AssetServer>,
-    audio: Res<bevy_kira_audio::Audio>,
+    (audio, played): (Res<bevy_kira_audio::Audio>, Res<crate::events::Played>),
     mut instances: ResMut<Assets<bevy_kira_audio::AudioInstance>>,
 ) {
-    use bevy_kira_audio::prelude::{AudioControl, AudioTween, PlaybackState};
+    use crate::events::PlayNoted;
+    use bevy_kira_audio::prelude::{AudioTween, PlaybackState};
     let Some(hero) = heroes.iter().next().map(GlobalTransform::translation) else {
         return;
     };
     let near = |at: &GlobalTransform| crate::sfx::screen_distance(at.translation(), hero) < NEAR;
-    roars.0.retain(|(fall, handle)| {
+    roars.0.retain(|(fall, handle, _)| {
         // A loop whose instance is not made yet is starting.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a loop's own sound, which steers nothing of the play"
+        )]
         let playing = instances.get(handle).is_none_or(|instance| {
             matches!(
                 instance.state(),
@@ -116,7 +130,7 @@ fn roar(
         if roars.0.len() >= PLACES {
             break;
         }
-        if !near(at) || roars.0.iter().any(|(roaring, _)| *roaring == fall) {
+        if !near(at) || roars.0.iter().any(|(roaring, ..)| *roaring == fall) {
             continue;
         }
         let Some((id, file)) = sfx.with_id(LOOP) else {
@@ -124,26 +138,25 @@ fn roar(
         };
         let sample = sfx.sample(id, file, &assets);
         let handle = audio
-            .play(sample)
+            .play_noted(sample, &played)
             .looped()
             .with_volume(crate::sfx::decibels(0.0))
             .handle();
         debug!("waterfalls: the loop starts at {fall}");
-        roars.0.push((fall, handle));
+        roars.0.push((fall, handle, None));
     }
-    for (fall, handle) in &roars.0 {
-        let (Ok((_, at)), Some(mut instance)) = (falls.get(*fall), instances.get_mut(handle))
-        else {
+    for (fall, handle, applied) in &mut roars.0 {
+        let Ok((_, at)) = falls.get(*fall) else {
             continue;
         };
         let (volume, pan) = crate::sfx::placed_at(at.translation(), Some(hero), *heard);
-        crate::sfx::set_miles(&mut instance, volume, pan);
+        crate::sfx::update_miles(&mut instances, handle, applied, volume, pan);
     }
 }
 
 /// Stops the loops as the game ends.
 fn end(mut roars: ResMut<Roars>, mut instances: ResMut<Assets<bevy_kira_audio::AudioInstance>>) {
-    for (_, handle) in roars.0.drain(..) {
+    for (_, handle, _) in roars.0.drain(..) {
         if let Some(mut instance) = instances.get_mut(&handle) {
             instance.stop(bevy_kira_audio::prelude::AudioTween::default());
         }
@@ -155,6 +168,7 @@ pub struct WaterfallsPlugin;
 
 impl Plugin for WaterfallsPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         app.init_resource::<Roars>()
             .add_systems(OnExit(AppState::InGame), end)
             .add_systems(

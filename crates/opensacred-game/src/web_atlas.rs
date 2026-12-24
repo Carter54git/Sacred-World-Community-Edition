@@ -1,6 +1,8 @@
+//! A sector's sprite pages put together by the browser's worker (`web/atlas/`): a [`Job`] asks for
+//! them and takes them over once they are done.
 use super::*;
-use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use std::result::Result as BridgeResult;
+use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
 #[wasm_bindgen]
 extern "C" {
@@ -21,15 +23,34 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub(super) fn new(at: (u32,u32), ids: &[u32], sprites: &Sprites) -> Option<Self> {
-        if ids.is_empty() { return None; }
+    pub(super) fn new(at: (u32, u32), ids: &[u32], sprites: &Sprites) -> Option<Self> {
+        if ids.is_empty() {
+            return None;
+        }
         let mut assembled = BTreeMap::new();
         for &id in ids {
-            let rect = sprites.sprites.get(id as usize)?.as_ref()?.rect.map(i32::from);
-            let width = usize::try_from(rect[2]-rect[0]).ok()?;
-            let height = usize::try_from(rect[3]-rect[1]).ok()?;
-            let stride = (width.next_multiple_of(SPRITE_ALIGN), height.next_multiple_of(SPRITE_ALIGN));
-            assembled.insert(id, Assembled { rect, width, height, stride, levels: vec![] });
+            let rect = sprites
+                .sprites
+                .get(id as usize)?
+                .as_ref()?
+                .rect
+                .map(i32::from);
+            let width = usize::try_from(rect[2] - rect[0]).ok()?;
+            let height = usize::try_from(rect[3] - rect[1]).ok()?;
+            let stride = (
+                width.next_multiple_of(SPRITE_ALIGN),
+                height.next_multiple_of(SPRITE_ALIGN),
+            );
+            assembled.insert(
+                id,
+                Assembled {
+                    rect,
+                    width,
+                    height,
+                    stride,
+                    levels: vec![],
+                },
+            );
         }
         // Verify baked coordinates against the actual sector, including modded worlds.
         let (plans, placed) = layout_pages(&assembled);
@@ -39,33 +60,55 @@ impl Job {
             heights.push(height);
             plan.extend([height as u32, entries.len() as u32]);
             entries.sort_unstable();
-            for (id,x,y) in entries { plan.extend([id,x as u32,y as u32]); }
+            for (id, x, y) in entries {
+                plan.extend([id, x as u32, y as u32]);
+            }
         }
         let token = begin(at.0, at.1, &plan).ok()?;
-        if token == 0 { return None; }
-        Some(Self { token, heights, assembled, packed: (vec![], placed), pixels: vec![] })
+        if token == 0 {
+            return None;
+        }
+        Some(Self {
+            token,
+            heights,
+            assembled,
+            packed: (vec![], placed),
+            pixels: vec![],
+        })
     }
 
     pub(super) fn step(&mut self, urgent: bool) -> Option<bool> {
         let data = poll(self.token).ok()?;
         // A synchronous visible-sector build cannot wait for browser events.
-        if data.is_null() { return (!urgent).then_some(false); }
+        if data.is_null() {
+            return (!urgent).then_some(false);
+        }
         let part = data.dyn_into::<js_sys::Uint8Array>().ok()?;
         let height = *self.heights.get(self.packed.0.len())?;
         let size = PAGE * height * 4 * 85 / 64;
         let start = self.pixels.len();
         let end = start.checked_add(part.length() as usize)?;
-        if end <= start || end > size { return None; }
-        if start == 0 { self.pixels.try_reserve_exact(size).ok()?; }
+        if end <= start || end > size {
+            return None;
+        }
+        if start == 0 {
+            self.pixels.try_reserve_exact(size).ok()?;
+        }
         self.pixels.resize(end, 0);
         part.copy_to(&mut self.pixels[start..]);
         if end == size {
-            self.packed.0.push(Page { width: PAGE, height, pixels: std::mem::take(&mut self.pixels) });
+            self.packed.0.push(Page {
+                width: PAGE,
+                height,
+                pixels: std::mem::take(&mut self.pixels),
+            });
         }
         Some(self.packed.0.len() == self.heights.len())
     }
 }
 
 impl Drop for Job {
-    fn drop(&mut self) { let _ = cancel(self.token); }
+    fn drop(&mut self) {
+        let _ = cancel(self.token);
+    }
 }

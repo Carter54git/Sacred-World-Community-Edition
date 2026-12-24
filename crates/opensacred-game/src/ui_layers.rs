@@ -1,8 +1,9 @@
-//! The interface's layers (#2636): the pieces of the interface that the original draws at
-//! 1024 × 768 one to one are assembled at the original's pixels, one to one, by cameras of their
-//! own into pictures, and each picture is drawn in the window, scaled and filtered once. Drawn
-//! each on its own, scaled by a fraction and filtered, the pieces left lines at their joins
-//! (#2632, #2636), and the maintainer's rule is to filter only what is assembled (2026-11-12).
+//! The interface's layers (docs/decisions/interface.md, "Interface assembled at the original's
+//! pixels"): the pieces of the interface that the original draws at 1024 × 768 one to one are
+//! assembled at the original's pixels, one to one, by cameras of their own into pictures, and
+//! each picture is drawn in the window, scaled and filtered once. Drawn each on its own, scaled
+//! by a fraction and filtered, the pieces left lines at their joins, so only the assembled
+//! composite is filtered.
 //!
 //! A piece is an image or a background of the interface. The nodes stay where they are: their
 //! layout, their pointer's events, their texts and their colours are the window's, and the
@@ -71,6 +72,9 @@ const LAYER: usize = 31;
 /// The frames a band's camera draws after a change of its mirror: the change's own and two more,
 /// as the render world runs a frame behind and an image may come in a frame after its node.
 const FRAMES: u8 = 3;
+
+/// Maximum unmatched mirror nodes kept in a band's pool before evicting the oldest.
+const MAX_POOLED: usize = 64;
 
 /// A node of the interface that draws at the window's pixels where the interface stacks it,
 /// between the bands: a material's, made [`Native`] by [`NativeMaterialPlugin`].
@@ -150,7 +154,8 @@ struct Mirror;
 /// camera has still to draw after a change ([`drawing`]), the images its mirror shows, its
 /// mirror's nodes in its tree's order but the root's, the nodes a tree made anew takes first
 /// ([`retree`]), the hidden node that keeps the nodes no tree takes, with them, whether its tree
-/// was made anew this frame, and whether its camera was held back the last frame ([`drawing`]).
+/// was made anew this frame, whether its root mirror has synced its tree's style since [`make`]
+/// or [`retree`], and whether its camera was held back the last frame ([`drawing`]).
 struct Parts {
     camera: Entity,
     picture: Handle<Image>,
@@ -172,6 +177,7 @@ struct Parts {
     pool: Entity,
     pooled: Vec<Entity>,
     anew: bool,
+    root_synced: bool,
     held_back: bool,
 }
 
@@ -304,9 +310,9 @@ type Roots = (With<Node>, Without<ChildOf>, Without<UiTargetCamera>);
 
 /// What the bands read of a text: its glyphs and where its node lies ([`glyphs_area`]).
 type TextData = (
-    &'static TextLayoutInfo,
-    &'static ComputedNode,
-    &'static UiGlobalTransform,
+    Ref<'static, TextLayoutInfo>,
+    Ref<'static, ComputedNode>,
+    Ref<'static, UiGlobalTransform>,
 );
 
 /// What a band's picture's node reads of the node it lies in, and of the piece it lies before.
@@ -742,6 +748,7 @@ fn make(
         pool,
         pooled: Vec::new(),
         anew: false,
+        root_synced: false,
         held_back: false,
     }
 }
@@ -764,6 +771,7 @@ fn retree(commands: &mut Commands, parts: &mut Parts, tree: Entity) {
     parts.mirrors = HashMap::from([(tree, parts.root)]);
     parts.left = FRAMES;
     parts.anew = true;
+    parts.root_synced = false;
 }
 
 /// How many nodes a band's mirror holds, its root's, its tree's and its pool's.
@@ -781,7 +789,10 @@ fn end(commands: &mut Commands, parts: &Parts) {
 /// Cuts the shown interface's stacking contexts into their bands, makes the parts of the new and
 /// ends those of the gone, keeps the pictures at the window's size, and hands the window's
 /// drawing back the pieces that no band draws any longer.
-#[expect(clippy::too_many_arguments, reason = "a Bevy system's parameters")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system's parameters and local cache"
+)]
 fn bands(
     mut commands: Commands,
     (mut layers, mut hidden): (ResMut<Layers>, ResMut<Hidden>),
@@ -789,7 +800,7 @@ fn bands(
     roots: Query<Entity, Roots>,
     tree: Tree,
     looks: Query<LookData, Own>,
-    (texts, clips): (Query<TextData, Own>, Query<&CalculatedClip, Own>),
+    (texts, clips): (Query<TextData, Own>, Query<Ref<CalculatedClip>, Own>),
     mut cameras: Query<(&mut RenderTarget, Option<&mut Projection>), With<Camera>>,
     (mut pictures, mut materials): (ResMut<Assets<Image>>, ResMut<Assets<Picture>>),
     (settled, composites): (Res<Settled>, Query<(), With<Composite>>),
@@ -797,6 +808,7 @@ fn bands(
         ResMut<Withheld>,
         Query<&mut InheritedVisibility, With<Native>>,
     ),
+    mut glyph_cache: Local<HashMap<Entity, (bool, Option<Rect>)>>,
 ) {
     let Ok(window) = window.single() else {
         return;
@@ -823,17 +835,40 @@ fn bands(
                         look(data, showing, (&native, &pictures))
                     });
                     let clip = clips.get(entity).ok();
+                    let clip_ref = clip.as_deref();
                     let area = looked.map_or(Rect::EMPTY, |(_, computed, transform, ..)| {
                         clipped(
                             Rect::from_center_size(transform.translation, computed.size()),
-                            clip,
+                            clip_ref,
                         )
                     });
-                    let glyphs = texts.get(entity).ok().filter(|_| showing).and_then(
-                        |(layout, computed, transform)| {
-                            glyphs_area(layout, (computed, transform), clip)
-                        },
-                    );
+                    let has_clip = clip.is_some();
+                    let clip_changed = clip.as_ref().is_some_and(DetectChanges::is_changed);
+                    let glyphs = if showing {
+                        texts
+                            .get(entity)
+                            .ok()
+                            .and_then(|(layout, computed, transform)| {
+                                let stale = layout.is_changed()
+                                    || computed.is_changed()
+                                    || transform.is_changed()
+                                    || clip_changed
+                                    || glyph_cache
+                                        .get(&entity)
+                                        .is_none_or(|&(cached_clip, _)| cached_clip != has_clip);
+                                if stale {
+                                    let area =
+                                        glyphs_area(&layout, (&computed, &transform), clip_ref);
+                                    glyph_cache.insert(entity, (has_clip, area));
+                                    area
+                                } else {
+                                    glyph_cache.get(&entity).and_then(|&(_, area)| area)
+                                }
+                            })
+                    } else {
+                        glyph_cache.remove(&entity);
+                        None
+                    };
                     Stacked {
                         entity,
                         look,
@@ -851,6 +886,7 @@ fn bands(
             );
         }
     }
+    glyph_cache.retain(|&entity, _| texts.contains(entity));
     // The bands gone, their parts spare for the new ones of this frame.
     let wanted: HashSet<(Entity, usize)> = found.iter().map(|(key, ..)| *key).collect();
     let gone: Vec<(Entity, usize)> = layers
@@ -1030,8 +1066,8 @@ fn mirrored_style(node: &Node, text: bool, computed: &ComputedNode) -> Node {
 
 /// What a mirror copies of its original.
 type OriginalData = (
-    &'static Node,
-    &'static ComputedNode,
+    Ref<'static, Node>,
+    Ref<'static, ComputedNode>,
     Has<Text>,
     Option<Ref<'static, ImageNode>>,
     &'static BackgroundColor,
@@ -1112,21 +1148,31 @@ fn mirror_looks(mirrors: &Query<MirrorData, With<Mirror>>, node: Entity) -> Opti
 /// band's ([`retree`]) or else spawned for the new and despawned for the gone, the spare ones no
 /// node takes kept hidden in its pool, their styles, orders, visibility, turns, scrolls and images
 /// the originals', and the colours of the band's pieces alone.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system keeps reusable scratch buffers in a grouped Local"
+)]
 fn mirror(
     mut commands: Commands,
     mut layers: ResMut<Layers>,
     tree: Tree,
     originals: Query<OriginalData, Without<Mirror>>,
     mut mirrors: Query<MirrorData, With<Mirror>>,
+    (mut present, mut matched, mut wanted_children): (
+        Local<HashSet<Entity>>,
+        Local<HashMap<Entity, Entity>>,
+        Local<Vec<Entity>>,
+    ),
 ) {
     for band in layers.0.values_mut() {
         let mut grown = false;
         // Whether anything of the mirror changed: its camera then draws ([`drawing`], #2661).
         let mut changed = false;
-        let mut images = HashSet::new();
-        let mut order = Vec::new();
+        band.parts.images.clear();
+        band.parts.order.clear();
         let nodes = tree.all(band.tree);
-        let present: HashSet<Entity> = nodes.iter().copied().collect();
+        present.clear();
+        present.extend(nodes.iter().copied());
         let bearing = bearing(&nodes, &band.pieces, &tree);
         band.parts.mirrors.retain(|original, mirror| {
             let kept = present.contains(original);
@@ -1138,7 +1184,7 @@ fn mirror(
         });
         // The new nodes of an image first take the spare or pooled nodes that show it as it is: an
         // image put on a node or changed on it shows from its second frame on (#2705).
-        let mut matched: HashMap<Entity, Entity> = HashMap::new();
+        matched.clear();
         for &original in &nodes {
             if band.parts.mirrors.contains_key(&original) {
                 continue;
@@ -1170,16 +1216,24 @@ fn mirror(
                 continue;
             };
             let piece = band.pieces.contains(&original);
-            if let Some(image) = &image {
-                images.insert(image.image.id());
-            }
-            let colour = |colour: Color| if piece { colour } else { Color::NONE };
             let Parts {
                 mirrors: kept,
                 spare,
                 pooled,
+                images,
+                order,
+                root_synced,
                 ..
             } = &mut band.parts;
+            if let Some(image) = &image {
+                images.insert(image.image.id());
+            }
+            let colour = |colour: Color| if piece { colour } else { Color::NONE };
+            let existing = kept.contains_key(&original);
+            let synced = existing && (original != band.tree || *root_synced);
+            if original == band.tree {
+                *root_synced = true;
+            }
             // Else a node of an image takes a new node, and a node of none one that shows none,
             // the pool's first, so that the last tree's nodes that this one does not show as they
             // are wait there for a tree that does; else a new one. A node's image changed shows
@@ -1214,7 +1268,6 @@ fn mirror(
             if original != band.tree {
                 order.push(mirror);
             }
-            let style = mirrored_style(style, text, computed);
             let copy = |image: &ImageNode| ImageNode {
                 color: colour(image.color),
                 ..image.clone()
@@ -1222,6 +1275,7 @@ fn mirror(
             let Ok((node, mirror_image, mirror_background, _, shown, order, turned, mut scrolled)) =
                 mirrors.get_mut(mirror)
             else {
+                let style = mirrored_style(&style, text, &computed);
                 let mut entity = commands.entity(mirror);
                 entity.insert((
                     style,
@@ -1236,7 +1290,9 @@ fn mirror(
                 }
                 continue;
             };
-            changed |= keep(node, style);
+            if !synced || style.is_changed() || (text && computed.is_changed()) {
+                changed |= keep(node, mirrored_style(&style, text, &computed));
+            }
             changed |= keep(mirror_background, BackgroundColor(colour(background.0)));
             changed |= keep(shown, *visibility);
             changed |= keep(order, *z);
@@ -1247,7 +1303,7 @@ fn mirror(
             }
             match (image, mirror_image) {
                 (Some(image), Some(mut mirrored)) => {
-                    if image.is_changed() {
+                    if !synced || image.is_changed() {
                         let wanted = copy(&image);
                         if !same_image(&mirrored, &wanted) {
                             *mirrored = wanted;
@@ -1273,43 +1329,51 @@ fn mirror(
             }
         }
         // Each mirror's children in its original's order; the tree's root's mirror stays in
-        // its frame.
+        // its frame. Compare iterators first to avoid allocating `Vec<Entity>` on steady frames.
         for &original in &nodes {
             let Some(&mirror) = band.parts.mirrors.get(&original) else {
                 continue;
             };
-            let wanted: Vec<Entity> = tree
+            let wanted = tree
                 .children
                 .get(original)
-                .map(|children| {
+                .into_iter()
+                .flat_map(|children| {
                     children
                         .iter()
                         .filter(|child| present.contains(child))
                         .filter_map(|child| band.parts.mirrors.get(&child).copied())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let current: Vec<Entity> = mirrors
+                });
+            let current = mirrors
                 .get(mirror)
                 .ok()
                 .and_then(|(_, _, _, children, ..)| children)
-                .map(|children| children.iter().collect())
-                .unwrap_or_default();
-            if current != wanted {
-                commands.entity(mirror).replace_children(&wanted);
+                .into_iter()
+                .flat_map(|children| children.iter());
+            if !current.eq(wanted.clone()) {
+                wanted_children.clear();
+                wanted_children.extend(wanted);
+                commands.entity(mirror).replace_children(&wanted_children);
                 changed = true;
             }
         }
-        // The spare nodes no node of the tree took, hidden in the pool for a tree to come.
+        // The spare nodes no node of the tree took, hidden in the pool for a tree to come, capped
+        // so repeated rebuilds with changing images do not grow the pool without bound.
         let unused: Vec<Entity> = band.parts.spare.drain(..).collect();
         if !unused.is_empty() {
             commands.entity(band.parts.pool).add_children(&unused);
             band.parts.pooled.extend(unused);
             changed = true;
         }
-        band.parts.order = order;
+        if band.parts.pooled.len() > MAX_POOLED {
+            // `retree` prepends the previous tree's nodes before earlier pooled ones, so the
+            // tail holds the oldest (least-recently-used) entries.
+            for evicted in band.parts.pooled.drain(MAX_POOLED..) {
+                commands.entity(evicted).try_despawn();
+            }
+            changed = true;
+        }
         band.parts.grown = grown;
-        band.parts.images = images;
         if grown || changed {
             band.parts.left = FRAMES;
         }
@@ -1956,6 +2020,7 @@ mod tests {
             pool,
             pooled: Vec::new(),
             anew: false,
+            root_synced: false,
             held_back: false,
         }
     }
@@ -2108,6 +2173,69 @@ mod tests {
         assert_eq!(taken, [made[1]]);
     }
 
+    /// Pooled unmatched mirror nodes are bounded by [`MAX_POOLED`] across repeated retrees,
+    /// evicting and despawning the oldest entries.
+    #[test]
+    fn a_bands_pool_evicts_oldest_nodes_past_its_cap() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let part = |x: f32| ImageNode {
+            rect: Some(Rect::new(x, 0.0, x + 1.0, 1.0)),
+            ..ImageNode::default()
+        };
+        let tree = |world: &mut World, x: f32| {
+            let root = world.spawn(Node::default()).id();
+            world.spawn((Node::default(), part(x), ChildOf(root)));
+            root
+        };
+        let first = tree(&mut world, 0.0);
+        let root = world.spawn((Node::default(), Mirror)).id();
+        let pool = world.spawn((Node::default(), Mirror)).id();
+        let mut parts = parts_of(root, pool);
+        parts.mirrors.insert(first, root);
+        world.insert_resource(Layers(HashMap::from([(
+            (first, 0),
+            Band {
+                tree: first,
+                anchor: first,
+                pieces: HashSet::new(),
+                parts,
+            },
+        )])));
+        world.run_system_once(mirror).unwrap();
+        let oldest = world
+            .resource::<Layers>()
+            .0
+            .values()
+            .next()
+            .unwrap()
+            .parts
+            .order[0];
+        for step in 1..=(MAX_POOLED + 10) {
+            let next = tree(&mut world, step as f32);
+            world
+                .run_system_once(move |mut commands: Commands, mut layers: ResMut<Layers>| {
+                    if let Some(band) = layers.0.values_mut().next() {
+                        band.tree = next;
+                        retree(&mut commands, &mut band.parts, next);
+                    }
+                })
+                .unwrap();
+            world.run_system_once(mirror).unwrap();
+        }
+        let pooled = &world
+            .resource::<Layers>()
+            .0
+            .values()
+            .next()
+            .unwrap()
+            .parts
+            .pooled;
+        assert_eq!(pooled.len(), MAX_POOLED);
+        assert!(!pooled.contains(&oldest));
+        assert!(world.get_entity(oldest).is_err());
+    }
+
     /// A node's showing is told from the tree itself, a node spawned this frame's too (#2642).
     #[test]
     fn a_node_shows_by_its_own_visibility_and_its_parents() {
@@ -2163,5 +2291,126 @@ mod tests {
         assert!(world.get::<Camera>(parts.camera).is_some());
         let mut eyes = world.query_filtered::<Entity, crate::iso::Eye<With<Camera>>>();
         assert_eq!(eyes.iter(&world).collect::<Vec<_>>(), vec![world_camera]);
+    }
+
+    /// A band created or retreed after its root was spawned still copies the root's `Node` onto
+    /// `parts.root` even when the root's `Node` did not change on that frame (#6331: Esc menu
+    /// unveiled after `Unveils`, reused `tooltip::Root`, and split taskbar bands).
+    #[test]
+    fn a_bands_root_syncs_style_when_created_or_retreed_after_root_spawn() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Layers>()
+            .add_systems(Update, mirror);
+        let screen = Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            top: Val::Px(0.0),
+            margin: UiRect::left(Val::Px(-512.0)),
+            width: Val::Px(1024.0),
+            height: Val::Px(768.0),
+            ..default()
+        };
+        let bar = Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            bottom: Val::Px(0.0),
+            margin: UiRect::left(Val::Px(-512.0)),
+            width: Val::Px(1024.0),
+            height: Val::Px(92.0),
+            ..default()
+        };
+        let first_tree = app.world_mut().spawn(screen.clone()).id();
+        let second_tree = app.world_mut().spawn(bar.clone()).id();
+        // Run `mirror` once before the band exists so neither root's `Node` is marked changed.
+        app.update();
+        let mirror_root = app.world_mut().spawn((Node::default(), Mirror)).id();
+        let pool = app.world_mut().spawn((Node::default(), Mirror)).id();
+        let mut parts = parts_of(mirror_root, pool);
+        parts.mirrors.insert(first_tree, mirror_root);
+        app.world_mut().resource_mut::<Layers>().0.insert(
+            (first_tree, 0),
+            Band {
+                tree: first_tree,
+                anchor: first_tree,
+                pieces: HashSet::from([first_tree]),
+                parts,
+            },
+        );
+        app.update();
+        assert_eq!(app.world().get::<Node>(mirror_root), Some(&screen));
+        // Retree to `second_tree` while its `Node` is unchanged.
+        use bevy::ecs::system::RunSystemOnce;
+        app.world_mut()
+            .run_system_once(move |mut commands: Commands, mut layers: ResMut<Layers>| {
+                let band = layers.0.values_mut().next().expect("one band");
+                band.tree = second_tree;
+                retree(&mut commands, &mut band.parts, second_tree);
+            })
+            .expect("retree runs");
+        app.update();
+        assert_eq!(app.world().get::<Node>(mirror_root), Some(&bar));
+    }
+
+    /// A matched pooled mirror node copies `ImageNode` fields beyond `(image, rect)` (such as
+    /// `flip_x`/`flip_y`) even when the new original's `ImageNode` is unchanged (#6331).
+    #[test]
+    fn a_reused_mirror_node_syncs_unchanged_image_flags() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Layers>()
+            .add_systems(Update, mirror);
+        let rect = Some(Rect::new(0.0, 0.0, 38.0, 18.0));
+        let plain = ImageNode {
+            rect,
+            flip_x: false,
+            ..default()
+        };
+        let flipped = ImageNode {
+            rect,
+            flip_x: true,
+            ..default()
+        };
+        let first_tree = app.world_mut().spawn(Node::default()).id();
+        let first_child = app
+            .world_mut()
+            .spawn((Node::default(), plain, ChildOf(first_tree)))
+            .id();
+        let second_tree = app.world_mut().spawn(Node::default()).id();
+        let second_child = app
+            .world_mut()
+            .spawn((Node::default(), flipped, ChildOf(second_tree)))
+            .id();
+        let mirror_root = app.world_mut().spawn((Node::default(), Mirror)).id();
+        let pool = app.world_mut().spawn((Node::default(), Mirror)).id();
+        let mut parts = parts_of(mirror_root, pool);
+        parts.mirrors.insert(first_tree, mirror_root);
+        app.world_mut().resource_mut::<Layers>().0.insert(
+            (first_tree, 0),
+            Band {
+                tree: first_tree,
+                anchor: first_child,
+                pieces: HashSet::from([first_child]),
+                parts,
+            },
+        );
+        // First pass populates the mirror and clears change detection on `second_child`'s `ImageNode`.
+        app.update();
+        let reused = app.world().resource::<Layers>().0[&(first_tree, 0)]
+            .parts
+            .order[0];
+        use bevy::ecs::system::RunSystemOnce;
+        app.world_mut()
+            .run_system_once(move |mut commands: Commands, mut layers: ResMut<Layers>| {
+                let band = layers.0.values_mut().next().expect("one band");
+                band.tree = second_tree;
+                band.anchor = second_child;
+                band.pieces = HashSet::from([second_child]);
+                retree(&mut commands, &mut band.parts, second_tree);
+            })
+            .expect("retree runs");
+        app.update();
+        let mirrored = app.world().get::<ImageNode>(reused).expect("reused image");
+        assert!(mirrored.flip_x);
     }
 }

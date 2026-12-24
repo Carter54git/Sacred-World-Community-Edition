@@ -8,6 +8,7 @@
 //! (`terrain::Heights::occupy`, docs/re/movement.md, "The objects in the way").
 
 use super::*;
+use crate::fixed_step::LoadTracked as _;
 
 /// The point `height` units of the models' height over the point `spot` of the ground at height
 /// 0, as the original puts an object of a script's height (the record's tag `0x7E`): the record's
@@ -22,6 +23,13 @@ pub(super) fn raised(spot: Vec2, height: f32) -> Vec3 {
     )
 }
 
+/// `items.pak` FX type range (`TYPE_FX_*`) excluded from `0x5FCCB0`'s ground building-mass lift
+/// onto floor 1 (`0x5FCEE9`–`0x5FCF5E`; docs/re/movement.md, "Changing layers").
+pub(super) const FX_NO_LIFT: std::ops::RangeInclusive<u32> = 0x300..=0x39C;
+
+/// Horse class rows from `Balance.bin` tail table 4 (`HorseData:`), each `(class_id, [7 words])`.
+pub(super) type HorseRows = [(u32, [u32; 7])];
+
 /// Spawns the NPC or the object of `placement`: its model on its cell and level, an object's at
 /// its drawn position (`model_position`), turned to its heading, with its texture, its items, its
 /// shadow, its clips, its walk and its place in the others' way. An object that has no model (an
@@ -33,9 +41,9 @@ pub(super) fn spawn(
     heights: &Heights,
     states: &buildings::Buildings,
     assets: &AssetServer,
-    // The creature's level, the balance's values of its fight, and the templates of the items'
-    // values.
-    (grade, rules, templates): (u32, &fight::Rules, &fight::Templates),
+    // The creature's level, the balance's values of its fight, the templates of the items'
+    // values, and the horse data rows (`Balance.bin` tail table 4, #6143).
+    (grade, rules, templates, horses): (u32, &fight::Rules, &fight::Templates, &HorseRows),
 ) -> Entity {
     let (x, y) = placement.cell;
     let mut position = iso::ground(x as f32 + 0.5, y as f32 + 0.5);
@@ -46,13 +54,11 @@ pub(super) fn spawn(
         (Ok(cx), Ok(cy), Some(floor)) => heights.building_on_floor((cx, cy), floor),
         _ => None,
     };
-    // A creature put on the ground on a building's mass goes onto the building's floor 1 where
-    // its grid holds the cell walkable, as the object manager's move puts it (`0x5FCCB0`,
-    // docs/re/movement.md, "Changing layers"), and a walking one ([`walk`]): the garden's
-    // novice of quest 15001 in the monastery, whom the hero's way had sought on the ground
-    // within the walls (#1735).
-    let massed = match (i32::try_from(x), i32::try_from(y), floor) {
-        (Ok(cx), Ok(cy), None) if !placement.object && !heights.walkable((cx, cy)) => {
+    // Any object or creature outside [`FX_NO_LIFT`] put with floor 0 on a building's mass
+    // (nibble 1 or 2) goes onto the building's floor 1 where its grid holds the cell walkable
+    // (`0x5FCCB0`, `0x5FCEE9`–`0x5FCF5E`; docs/re/movement.md, "Changing layers").
+    let massed = match (i32::try_from(x), i32::try_from(y), placement.layer) {
+        (Ok(cx), Ok(cy), 0) if !FX_NO_LIFT.contains(&placement.creature.0) => {
             heights.lifted_onto((cx, cy))
         }
         _ => None,
@@ -241,7 +247,7 @@ pub(super) fn spawn(
         if placement.door {
             entity.insert(Door {
                 kind: placement.creature.0,
-                gltf: assets.load(placement.model.clone()),
+                gltf: assets.load_tracked(placement.model.clone()),
                 clips: None,
                 player: None,
                 open: false,
@@ -326,7 +332,7 @@ pub(super) fn spawn(
         mind.level = grade;
         mind.ranged = placement.ranged;
         mind.armed = placement.held != 0;
-        mind.big = record_flags & BIG != 0;
+        mind.big = record_flags & crowd::BIG != 0;
         mind.flies = record_flags & opensacred_rules::ways::FLIES != 0;
         let skills = fight::skills(&placement.base, grade, placement.plain);
         if let Some(name) = &placement.name {
@@ -357,6 +363,13 @@ pub(super) fn spawn(
         } else {
             grade
         };
+        let horse_pace = (placement.class == HORSES_CLASS)
+            .then(|| {
+                let class = opensacred_rules::horses::class(placement.horse_class);
+                opensacred_rules::horses::Row::of(horses, class)
+            })
+            .filter(|row| row.pace > 0)
+            .map(|row| row.pace_factor());
         let arms = Arms {
             base,
             plain: placement.plain,
@@ -389,6 +402,7 @@ pub(super) fn spawn(
                 })
                 .collect(),
             mounted: placement.rides,
+            horse_pace,
         };
         for (held, values) in &arms.holding {
             if let Some(values) = values {
@@ -417,8 +431,9 @@ pub(super) fn spawn(
             entity.insert(Dies::unkilled());
         }
         let (values, hits) = arms.fight(grade, rules);
-        // Its walk and run by its pace (`0x4F75F0`, #599).
-        let pace = values.0.pace_factor();
+        // Its walk and run by its pace (`0x4F75F0`, #599; horse-class pace from `Balance.bin`
+        // for horses, #6143).
+        let pace = arms.pace_of(&values);
         mind.speed = placement.speed[0] * pace;
         mind.run = placement.speed[1] * pace;
         mind.fly = minds::FLIES_AT * pace;
@@ -448,7 +463,7 @@ pub(super) fn spawn(
         }
         entity.insert((
             Npc {
-                gltf: assets.load(placement.model.clone()),
+                gltf: assets.load_tracked(placement.model.clone()),
                 model: placement.model.clone(),
                 names: placement.clips.clone().of_creature(creature),
                 graph: None,
@@ -457,6 +472,7 @@ pub(super) fn spawn(
                 instrument: None,
                 hits,
                 pace,
+                time: 1.0,
                 stilled: None,
             },
             crowd::InTheWay::of(record_flags, word, level),
@@ -491,18 +507,22 @@ pub(super) fn spawn(
             } else {
                 level
             };
-            entity.insert(
-                Walk::to(
-                    iso::ground(tx as f32 + 0.5, ty as f32 + 0.5),
-                    level,
-                    speed * pace,
-                )
-                .onto(onto)
-                .idle(),
-            );
+            let to = iso::ground(tx as f32 + 0.5, ty as f32 + 0.5);
+            let walk = if placement.walk_strolls {
+                Walk::to(to, level, speed * pace)
+            } else {
+                Walk::run(to, level, speed * pace)
+            };
+            entity.insert(walk.onto(onto).idle());
         }
     }
-    entity.id()
+    let id = entity.id();
+    if !placement.object
+        && let Some(seconds) = placement.butterflies
+    {
+        crate::knockouts::white(commands, id, seconds);
+    }
+    id
 }
 
 /// The most health of a creature of `placement` at the level `grade`, by its base, hardened where
@@ -545,7 +565,7 @@ pub(super) fn health_kept(
 /// coordinates run past the image (the lid of `chest.grn` from -0.99 to -0.36).
 pub(crate) fn load_texture(assets: &AssetServer, texture: &str) -> Handle<Image> {
     assets
-        .load_builder()
+        .load_tracked_builder()
         .with_settings(|settings: &mut ImageLoaderSettings| {
             let mut sampler = ImageSamplerDescriptor::linear();
             sampler.set_address_mode(ImageAddressMode::Repeat);
@@ -559,6 +579,6 @@ pub(crate) fn load_texture(assets: &AssetServer, texture: &str) -> Handle<Image>
 pub(super) const LIST_4: u32 = 0x80_0000;
 
 /// An item's category (`items.pak +0x2E`, the third byte of the word at `+0x2C`).
-pub(super) fn category(item: &Item) -> u8 {
+pub(crate) fn category(item: &Item) -> u8 {
     item.words_14[6].to_le_bytes()[2]
 }

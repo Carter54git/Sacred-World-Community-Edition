@@ -59,24 +59,71 @@ struct Standing {
     spares: Option<Entity>,
 }
 
+/// Sentinel index terminating an intrusive [`Crowd`] cell chain.
+const NONE: usize = usize::MAX;
+
 /// The creatures standing in each cell at each level, this frame.
+///
+/// Occupants are stored in a flat vector (`entries`) chained per `(Cell, Level)` through `heads`
+/// so clearing every frame reuses backing memory without per-cell `Vec` reallocations.
 #[derive(Resource, Default)]
 pub struct Crowd {
-    cells: HashMap<(Cell, Level), Vec<Standing>>,
+    /// Head index into [`Self::entries`] for each occupied `(Cell, Level)`.
+    heads: HashMap<(Cell, Level), usize>,
+    /// Flat backing storage of `(standing, next_index)` pairs reused across frames.
+    entries: Vec<(Standing, usize)>,
+    /// Each gathered creature's own cell, spared by `0x4F7E10` (`stops`/`stops_but`).
+    own: HashMap<Entity, Cell>,
 }
 
 impl Crowd {
-    /// Whether a creature stops `stepper`'s step into `cell` at `level`: for the hero (`hero`),
-    /// a hostile one; for another, any that stops the others; never the stepper itself, nor its
-    /// followers but those that stop it all the same.
-    pub fn stops(&self, cell: Cell, level: Level, stepper: Entity, hero: bool) -> bool {
-        self.cells.get(&(cell, level)).is_some_and(|here| {
-            here.iter().any(|standing| {
-                standing.entity != stepper
-                    && standing.spares != Some(stepper)
-                    && standing.way.stops_step(hero)
-            })
+    /// Iterates every [`Standing`] occupant at `(cell, level)`.
+    fn at(&self, cell: Cell, level: Level) -> impl Iterator<Item = &Standing> {
+        let mut cursor = self.heads.get(&(cell, level)).copied().unwrap_or(NONE);
+        std::iter::from_fn(move || {
+            if cursor == NONE {
+                return None;
+            }
+            let (standing, next) = &self.entries[cursor];
+            cursor = *next;
+            Some(standing)
         })
+    }
+
+    /// Core `0x4F7E10` cell-occupancy check: spares the stepper's own cell (`self.own`), the
+    /// stepper itself, an optional `goal`, and (when `spares_followers`) the stepper's
+    /// non-blocking followers (omitted for a mounted hero, whose horse's `+0x39C` has none).
+    /// When `hero` and `popup_stamped` (`+0x245 > 0`, `0x5498F0`), every live non-big non-critter
+    /// creature blocks the hero while category-4 objects still do not (`InTheWay::stops_hero_step`).
+    /// Checks every occupant on the stepper's own `(cell, level)` alone
+    /// (docs/decisions/movement.md, "Step collision isolated per level on building cells").
+    fn stops_inner(
+        &self,
+        cell: Cell,
+        level: Level,
+        (stepper, hero, spares_followers, popup_stamped): (Entity, bool, bool, bool),
+        goal: Option<Entity>,
+    ) -> bool {
+        if self.own.get(&stepper) == Some(&cell) {
+            return false;
+        }
+        self.at(cell, level).any(|standing| {
+            standing.entity != stepper
+                && Some(standing.entity) != goal
+                && (!spares_followers || standing.spares != Some(stepper))
+                && if hero {
+                    standing.way.stops_hero_step(popup_stamped)
+                } else {
+                    standing.way.stops_step(false)
+                }
+        })
+    }
+
+    /// Whether a creature stops `stepper`'s step into `cell` at `level`: for the hero (`hero`),
+    /// a hostile one; for another, any that stops the others; never the stepper itself, its own
+    /// cell (`0x4F7E10`), nor its followers but those that stop it all the same.
+    pub fn stops(&self, cell: Cell, level: Level, stepper: Entity, hero: bool) -> bool {
+        self.stops_inner(cell, level, (stepper, hero, true, false), None)
     }
 
     /// [`Self::stops`] but for the creature `goal` that the straight way's test names, its
@@ -89,24 +136,101 @@ impl Crowd {
         (stepper, hero): (Entity, bool),
         goal: Entity,
     ) -> bool {
-        self.cells.get(&(cell, level)).is_some_and(|here| {
-            here.iter().any(|standing| {
-                standing.entity != stepper
-                    && standing.entity != goal
-                    && standing.spares != Some(stepper)
-                    && standing.way.stops_step(hero)
-            })
-        })
+        self.stops_inner(cell, level, (stepper, hero, true, false), Some(goal))
     }
 
-    /// Whether another creature than `entity` stands in `cell` at `level`, the hero among them
-    /// (`0x54FCB0`): its own cell alone (docs/decisions/ai.md, "Parting and stepping aside by a
-    /// creature's own cell").
+    /// Whether an unpatched category-4 object in `cell` at `level` stops an NPC's own-id
+    /// straight-way test (`0x4F7E10`, `0x4F823D`–`0x4F824D`; docs/re/movement.md, "The straight
+    /// way (`0x4FCC80`)"): creatures are skipped, category-4 objects still stop.
+    pub fn stops_object(&self, cell: Cell, level: Level) -> bool {
+        self.at(cell, level)
+            .any(|standing| standing.way.stops_object())
+    }
+
+    /// Whether a creature stops the hero `hero` into `cell` at `level`, mounted when `riding`
+    /// (`0x4F7E10`; docs/decisions/movement.md, "Riding hero steers its horse"): on foot, only
+    /// hostile creatures (sparing own followers); mounted, every creature including the hero's
+    /// own followers (since the horse's `+0x39C` has none), while still sparing `hero`
+    /// itself and its own cell.
+    #[cfg(test)]
+    pub fn stops_hero(&self, cell: Cell, level: Level, hero: Entity, riding: bool) -> bool {
+        self.stops_hero_stamped(cell, level, hero, (riding, false))
+    }
+
+    /// Whether a creature stops the hero `hero` into `cell` at `level`, mounted when `riding`
+    /// (`0x4F7E10`; docs/decisions/movement.md, "Riding hero steers its horse"), also applying the
+    /// stamped `Popup` dialogue gate (`+0x245 > 0`, `0x5498F0`; docs/re/movement.md, "The objects
+    /// in the way"): on foot with `popup_stamped`, every live non-big non-critter creature stops
+    /// the hero while category-4 objects still do not.
+    pub fn stops_hero_stamped(
+        &self,
+        cell: Cell,
+        level: Level,
+        hero: Entity,
+        (riding, popup_stamped): (bool, bool),
+    ) -> bool {
+        self.stops_inner(cell, level, (hero, !riding, !riding, popup_stamped), None)
+    }
+
+    /// [`Self::stops_hero_but_stamped`] without a stamped `Popup` dialogue (`0x4FCC80` with target
+    /// id at `+0x259`).
+    #[cfg(test)]
+    pub fn stops_hero_but(
+        &self,
+        cell: Cell,
+        level: Level,
+        (hero, riding): (Entity, bool),
+        goal: Entity,
+    ) -> bool {
+        self.stops_hero_but_stamped(cell, level, (hero, riding, false), goal)
+    }
+
+    /// [`Self::stops_hero_stamped`] sparing `goal` (`0x4FCC80` with target id at `+0x259`).
+    pub fn stops_hero_but_stamped(
+        &self,
+        cell: Cell,
+        level: Level,
+        (hero, riding, popup_stamped): (Entity, bool, bool),
+        goal: Entity,
+    ) -> bool {
+        self.stops_inner(
+            cell,
+            level,
+            (hero, !riding, !riding, popup_stamped),
+            Some(goal),
+        )
+    }
+
+    /// Whether another creature than `entity` stands in `cell` at `level`, the hero among them: a
+    /// place free of the creatures, as the places about the hero and the fills' ask it.
     pub fn crowded(&self, cell: Cell, level: Level, entity: Entity) -> bool {
-        self.cells.get(&(cell, level)).is_some_and(|here| {
-            here.iter()
-                .any(|standing| standing.entity != entity && standing.way.creature)
-        })
+        self.crowds((cell, level, false), (entity, None), false)
+    }
+
+    /// Whether another creature crowds `entity`, standing in `cell` at `level` (`0x54FCB0`;
+    /// docs/re/ai.md, "The peaceful creatures' behaviours"): one other than it and its link `link`
+    /// (`+0x570`, the hero for its own horse) in its cell, and in the eight cells about it where it
+    /// is `wide` (`opensacred_rules::ways::crowded_about`); on a building's floor 1 (`floor_one`),
+    /// in the ground's same cell and the eight about it too, whatever its size (`0x634AF0`).
+    pub fn crowds(
+        &self,
+        (cell, level, floor_one): (Cell, Level, bool),
+        (entity, link): (Entity, Option<Entity>),
+        wide: bool,
+    ) -> bool {
+        let about = |level: Level, wide: bool| {
+            let steps: &[(i32, i32)] = if wide { &ways::STEPS } else { &[] };
+            std::iter::once((0, 0))
+                .chain(steps.iter().copied())
+                .any(|(dx, dy)| {
+                    self.at((cell.0 + dx, cell.1 + dy), level).any(|standing| {
+                        standing.entity != entity
+                            && Some(standing.entity) != link
+                            && standing.way.creature
+                    })
+                })
+        };
+        about(level, wide) || (floor_one && about(None, true))
     }
 
     #[cfg(test)]
@@ -115,15 +239,24 @@ impl Crowd {
     }
 
     /// Adds a creature standing in `cell`, which does not stop `master`'s steps.
-    fn spare(&mut self, cell: Cell, entity: Entity, way: InTheWay, master: Option<Entity>) {
-        self.cells
-            .entry((cell, way.level))
-            .or_default()
-            .push(Standing {
+    pub(crate) fn spare(
+        &mut self,
+        cell: Cell,
+        entity: Entity,
+        way: InTheWay,
+        master: Option<Entity>,
+    ) {
+        self.own.insert(entity, cell);
+        let index = self.entries.len();
+        let prev = self.heads.insert((cell, way.level), index).unwrap_or(NONE);
+        self.entries.push((
+            Standing {
                 entity,
                 way,
                 spares: master,
-            });
+            },
+            prev,
+        ));
     }
 }
 
@@ -148,10 +281,13 @@ pub fn gather(
         (
             Without<crate::carried::Carried>,
             Without<crate::backbreaker::TakenUp>,
+            Without<crate::sectors::Unlinked>,
         ),
     >,
 ) {
-    crowd.cells.clear();
+    crowd.heads.clear();
+    crowd.entries.clear();
+    crowd.own.clear();
     for (entity, transform, way, body, object, follower) in &creatures {
         let mut way = *way;
         if let Some(body) = body {
@@ -230,20 +366,24 @@ type Busy = Or<(
 /// types (`0x548F30`, `ai::Mind::hostile`), or whose sides are turned over (the effect 14,
 /// `0x5472FB`, #3976), in the 3 × 3 sectors about the hero and within [`minds::RANGE`]; not by
 /// their flags word, whose bits 0 and 1 a summoned follower has too (#1013); none while the hero
-/// is knocked back or lies knocked down ([`minds::Look::looks`]).
+/// is knocked back or lies knocked down ([`minds::Look::looks`]). Each look clears a shoo's stance
+/// bit (`ai::Shoos`, `0x547070`; docs/re/ai.md, "Children and jugglers").
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
 )]
 pub(crate) fn look(
+    mut commands: Commands,
     tick: Res<WorldTick>,
     mut nearest: ResMut<Nearest>,
     hero: Query<(
+        Entity,
         &Transform,
         &Body,
         Has<crate::knock_down::KnockHeld>,
         Has<crate::fight::Downed>,
         Option<&crate::riding::Seat>,
+        Has<crate::ai::Shoos>,
     )>,
     busy: Query<(), (With<Body>, Busy)>,
     creatures: Query<(Entity, &Transform, &crate::ai::Mind), Without<Dies>>,
@@ -251,13 +391,16 @@ pub(crate) fn look(
     let nearest = &mut *nearest;
     let hero = hero.iter().next();
     // Knocked back or lying knocked down, the hero is held (`+0x200` bit `0x40000`).
-    let held = hero.is_some_and(|(_, _, knocked, downed, _)| knocked || downed);
+    let held = hero.is_some_and(|(_, _, _, knocked, downed, _, _)| knocked || downed);
     let look = nearest.look.looks(tick.seconds.unwrap_or_default(), held);
     nearest.looked = look.is_some();
     nearest.looked_held = look == Some(true);
-    let (Some((hero, body, _, _, seat)), true) = (hero, nearest.looked) else {
+    let (Some((the_hero, hero, body, _, _, seat, shooed)), true) = (hero, nearest.looked) else {
         return;
     };
+    if shooed {
+        commands.entity(the_hero).remove::<crate::ai::Shoos>();
+    }
     nearest.hero_moves = body.moving().is_some();
     // The look comes before the hero's orders are taken in its tick: an order of this tick is
     // the AI's state 2 that a click or a held button writes, which stands until that update.
@@ -358,6 +501,37 @@ mod tests {
         assert!(crowd.stops_but((5, 5), None, (guard, false), captain));
         assert!(!crowd.stops_but((1, 1), None, (guard, false), captain));
         assert!(crowd.stops_but((1, 1), None, (captain, false), hero));
+    }
+
+    /// A creature is crowded by another in its cell, by one in the eight cells about it where it
+    /// is wide, never by its link, and on a building's floor 1 by one on the ground's cells about
+    /// it too, whatever its size (docs/re/ai.md, "The peaceful creatures' behaviours").
+    #[test]
+    fn a_wide_creature_is_crowded_about_its_cell_and_one_on_the_floor_one_by_the_grounds() {
+        let mut world = World::new();
+        let mut crowd = Crowd::default();
+        let [goblin, other, hero, horse] = [(); 4].map(|_| world.spawn_empty().id());
+        let floor = Some((0, 0, 1));
+        crowd.add((5, 5), goblin, InTheWay::of(0, 0, None));
+        crowd.add((6, 6), other, InTheWay::of(0, 0, None));
+        // Wide, it is crowded by the corner's creature; narrow, by none.
+        assert!(crowd.crowds(((5, 5), None, false), (goblin, None), true));
+        assert!(!crowd.crowds(((5, 5), None, false), (goblin, None), false));
+        // Two cells off, nobody crowds it, nor on another level.
+        assert!(!crowd.crowds(((3, 3), None, false), (other, None), true));
+        assert!(!crowd.crowds(((6, 6), floor, false), (horse, None), true));
+        // The hero's own horse beside the hero, its link, is not crowded by it.
+        crowd.add((1, 1), hero, InTheWay::of(0, 0, None));
+        crowd.add((1, 2), horse, InTheWay::of(0, 0, None));
+        assert!(!crowd.crowds(((1, 2), None, false), (horse, Some(hero)), true));
+        assert!(crowd.crowds(((1, 2), None, false), (horse, None), true));
+        // On the floor 1, a narrow creature counts the ground's cells about it; on another floor,
+        // its own layer's alone.
+        crowd.add((6, 5), horse, InTheWay::of(0, 0, floor));
+        assert!(crowd.crowds(((6, 5), floor, true), (horse, None), false));
+        assert!(!crowd.crowds(((6, 5), floor, false), (horse, None), false));
+        // A creature's own place on the ground does not crowd it from the floor.
+        assert!(!crowd.crowds(((7, 7), floor, true), (other, None), false));
     }
 
     #[test]
@@ -463,5 +637,171 @@ mod tests {
         let crowd = app.world().resource::<Crowd>();
         assert!(crowd.stops((6, 6), None, walker, false));
         assert!(!crowd.stops((9, 6), None, walker, false));
+    }
+
+    #[test]
+    fn a_shoo_clears_at_the_heros_next_look() {
+        // docs/re/ai.md, "Children and jugglers": a shoo's stance bit holds until the hero's next
+        // look, not a fixed timer (#5514).
+        let mut app = App::new();
+        app.init_resource::<Nearest>()
+            .init_resource::<WorldTick>()
+            .add_systems(Update, look);
+        let hero = app
+            .world_mut()
+            .spawn((Transform::default(), Body::standing()))
+            .id();
+        // Advance the look timer by 0.25 s (0.05 s shy of the 0.3 s look period).
+        app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.25);
+        app.update();
+        assert!(!app.world().resource::<Nearest>().looked);
+        // A child shoo inserts `Shoos`; a tick of 0.04 s before the look keeps it.
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(crate::ai::Shoos { toward: Vec3::X });
+        app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.04);
+        app.update();
+        assert!(!app.world().resource::<Nearest>().looked);
+        assert!(app.world().get::<crate::ai::Shoos>(hero).is_some());
+        // The next tick reaches the look (0.1 s after the shoo) with no hostile within 350 and
+        // clears `Shoos` at that look.
+        app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.06);
+        app.update();
+        let nearest = app.world().resource::<Nearest>();
+        assert!(nearest.looked && !nearest.found);
+        assert!(app.world().get::<crate::ai::Shoos>(hero).is_none());
+    }
+
+    #[test]
+    fn stops_and_stops_but_spare_steppers_own_cell_and_mounted_blocks_followers() {
+        let mut world = World::new();
+        let [hero, hostile, other, follower] = std::array::from_fn(|_| world.spawn_empty().id());
+        let mut crowd = Crowd::default();
+        crowd.add((5, 5), hero, InTheWay::of(0, 0, None));
+        // Another hostile sharing stepper's own cell `(5, 5)` does not stop tests of `(5, 5)`.
+        crowd.add((5, 5), hostile, InTheWay::of(0, flags_word([0x12]), None));
+        crowd.add((6, 5), other, InTheWay::of(0, flags_word([0x12]), None));
+        crowd.spare((7, 5), follower, InTheWay::of(0, 0x101, None), Some(hero));
+
+        assert!(!crowd.stops((5, 5), None, hero, true));
+        assert!(!crowd.stops_but((5, 5), None, (hero, true), other));
+        assert!(!crowd.stops_hero((5, 5), None, hero, true));
+        assert!(crowd.stops((6, 5), None, hero, true));
+
+        // On foot hero passes own follower; mounted hero is stopped by own follower.
+        assert!(!crowd.stops_hero((7, 5), None, hero, false));
+        assert!(crowd.stops_hero((7, 5), None, hero, true));
+        assert!(crowd.stops_hero_but((7, 5), None, (hero, true), other));
+        assert!(!crowd.stops_hero_but((7, 5), None, (hero, true), follower));
+    }
+
+    #[test]
+    fn gather_reuses_flat_entries_and_preserves_multi_occupant_cells() {
+        let mut app = App::new();
+        app.init_resource::<Crowd>().add_systems(Update, gather);
+        let hero = app.world_mut().spawn_empty().id();
+        let other = app.world_mut().spawn_empty().id();
+        let guard = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(crate::iso::ground(5.5, 5.5)),
+                InTheWay::of(0, flags_word([0x0E, 0x46]), None),
+            ))
+            .id();
+        let captain = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(crate::iso::ground(5.5, 5.5)),
+                InTheWay::of(0, flags_word([0x0E, 0x46, 0x13]), None),
+            ))
+            .id();
+        app.update();
+        let cap_before = {
+            let crowd = app.world().resource::<Crowd>();
+            // Both occupants of `(5, 5)` are linked: hostile captain stops hero while friendly
+            // guard still stops another NPC even when captain is spared.
+            assert!(crowd.stops((5, 5), None, hero, true));
+            assert!(!crowd.stops_but((5, 5), None, (guard, false), captain));
+            assert!(crowd.stops_but((5, 5), None, (other, false), captain));
+            assert!(crowd.stops_but((5, 5), None, (other, false), guard));
+            crowd.entries.capacity()
+        };
+        assert!(cap_before >= 2);
+
+        // Move captain to `(7, 5)` and verify flat storage is reused without reallocation.
+        app.world_mut()
+            .get_mut::<Transform>(captain)
+            .unwrap()
+            .translation = crate::iso::ground(7.5, 5.5);
+        app.update();
+        let crowd = app.world().resource::<Crowd>();
+        assert!(!crowd.stops((5, 5), None, hero, true));
+        assert!(crowd.stops((7, 5), None, hero, true));
+        assert_eq!(crowd.entries.capacity(), cap_before);
+    }
+
+    #[test]
+    fn unlinked_creatures_are_omitted_until_relinked() {
+        let mut app = App::new();
+        app.init_resource::<Crowd>().add_systems(Update, gather);
+        let hero = app.world_mut().spawn_empty().id();
+        let hostile = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(crate::iso::ground(5.5, 5.5)),
+                InTheWay::of(0, flags_word([0x08, 0x12]), None),
+                crate::sectors::Unlinked,
+            ))
+            .id();
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<Crowd>()
+                .stops((5, 5), None, hero, true)
+        );
+        app.world_mut()
+            .entity_mut(hostile)
+            .remove::<crate::sectors::Unlinked>();
+        app.update();
+        assert!(
+            app.world()
+                .resource::<Crowd>()
+                .stops((5, 5), None, hero, true)
+        );
+    }
+
+    #[test]
+    fn stops_object_checks_only_category_4_objects_and_popup_hero_blocks_only_creatures() {
+        let mut world = World::new();
+        let (hero, guard, troll, rabbit, barrel) = (
+            world.spawn_empty().id(),
+            world.spawn_empty().id(),
+            world.spawn_empty().id(),
+            world.spawn_empty().id(),
+            world.spawn_empty().id(),
+        );
+        let mut crowd = Crowd::default();
+        crowd.add(
+            (1, 1),
+            guard,
+            InTheWay::of(0, flags_word([0x0E, 0x46]), None),
+        );
+        crowd.add((2, 1), troll, InTheWay::of(BIG, 0, None));
+        crowd.add((3, 1), rabbit, InTheWay::of(0, ways::CRITTER, None));
+        crowd.add((4, 1), barrel, InTheWay::object(None));
+
+        // Own-id NPC straight-way check skips creatures and stops only at category-4 objects.
+        assert!(!crowd.stops_object((1, 1), None));
+        assert!(!crowd.stops_object((2, 1), None));
+        assert!(crowd.stops_object((4, 1), None));
+
+        // Without Popup stamp, peaceful guard does not block hero; with Popup stamp (+0x245 > 0),
+        // peaceful live non-big non-critter guard blocks hero while big, critter and category-4
+        // objects still do not.
+        assert!(!crowd.stops_hero_stamped((1, 1), None, hero, (false, false)));
+        assert!(crowd.stops_hero_stamped((1, 1), None, hero, (false, true)));
+        assert!(!crowd.stops_hero_stamped((2, 1), None, hero, (false, true)));
+        assert!(!crowd.stops_hero_stamped((3, 1), None, hero, (false, true)));
+        assert!(!crowd.stops_hero_stamped((4, 1), None, hero, (false, true)));
     }
 }

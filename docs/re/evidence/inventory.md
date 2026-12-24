@@ -81,3 +81,19 @@ The claims it bears: docs/re/inventory.md, "2. The inventory window (`cUI_Invent
 - `ui press UI_WND_INVENTORY UI_TABPAGE_ITEMS` clicked its tab at 64,358; `ui` listed `page0` alone again, and the second session read `+0x84` 0 as 16 bits, `+0x86` 640.
 
 The claims it bears: docs/re/inventory.md, "2. The inventory window (`cUI_Inventory3`)".
+
+## A Dwarf's gun beside a shield in a weapon set
+
+**Seen** 2026-12-20 for #5794 under the driver (docs/03 §3.8), in a Dwarf's new game of the Ancaria campaign on bronze.
+
+- The driver's `level 30` raised the hero, which gave the bar five weapon sets and met the items' least level of 22; its `item` made the musket 1853, the shields 1204 and 2804 and the pistol 1855 at his place, and clicks on them took them into the backpack.
+- Traced: the sets' write `0x5D8730`, the rule `0x6E09C0`, the put `0x6E0E30`, the drop `0x6E14C0` and `sdk_EQUIP` (`0x555E00`); `wear` read the hands.
+- The inventory open, each item was taken onto the cursor by a click on its cells and dropped by a click on a half of a set's slot in the bar, the right half trying the set's half 0 first and the left half its half 1.
+- The set 1, the shield first: the shield 1204 dropped on the right half went into the half 0; the musket dropped on the left half went into the half 1, the rule answering 1; the set's change equipped the shield into the slot 12 and the musket into the slot 13.
+- The set 2, the musket first: the musket, taken back from the set 1 by a click with the cursor empty and dropped on the right half, was refused by the half 0 and went into the half 1; the shield 1204, dropped on the left half, was refused by the half 1 (the put answering 0) and went into the half 0 (1); the hero held both.
+- The set 3, the shield 2804 first and the pistol after, and the set 4, the pistol first and the shield after, went the same way: the pistol in the half 1, the shield in the half 0, and the hero holding both, the shield in the slot 12 and the pistol in the slot 13.
+- The bar's slots of the sets 2 and 4 drew both of their items; the hero stood with the shield on his left forearm and the gun in his right hand, the musket's barrel down at his side, the pistol raised.
+- With the set 2 chosen by the key 3, he shot an immortal hostile creature of the type 76, held still, with the musket, raising it to his shoulder, the shield on his left forearm.
+- The descriptions of the musket and the pistol in the backpack had no line of two hands under their lore's line; that of the heavy hammer 1848 (the kind 3) had one.
+
+The claims it bears: docs/re/inventory.md, "5. The weapon sets (the taskbar's left slots)".

@@ -147,8 +147,8 @@ pub struct Building {
     /// [`Sector::layers`] of the inside layer that holds its grid.
     pub floors: Vec<u16>,
     /// Each floor's height above the ground, as [`floors`]: its object's `Static.PAK +0x33`
-    /// times 28, in the models' units (0 for floor 1; **hypothesis**: the height the client
-    /// raises the floor's creatures to, the height of the plane of its floor's sprites,
+    /// times 28, in the models' units (0 for floor 1; the height the client raises the floor's
+    /// creatures to, `0x636310`, `0x449950`, docs/re/movement.md, "The height";
     /// docs/re/drawing.md, "Depth").
     ///
     /// [`floors`]: Building::floors

@@ -102,6 +102,7 @@ impl Plugin for ExploredPlugin {
                 Update,
                 stamp
                     .after(crate::frame::Step::HeroMove)
+                    .before(crate::frame::Step::Follow)
                     .in_set(crate::frame::Playing),
             );
     }

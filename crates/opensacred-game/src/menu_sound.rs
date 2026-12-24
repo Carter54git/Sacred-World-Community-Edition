@@ -10,6 +10,8 @@ use bevy::prelude::*;
 use bevy_kira_audio::AudioApp;
 use bevy_kira_audio::prelude::{Audio, AudioChannel, AudioControl, AudioSource};
 
+use crate::events::{PlayNoted, Played};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::AppState;
 use crate::music;
 use crate::ripples::Fallen;
@@ -57,7 +59,7 @@ struct Idle {
 /// Plays the sample of the sound `id` at the effects' volume, at the pan of `pan` and the rate of
 /// `rate`, each a base and up to a span more of a roll, the pan from 0 left to 1 right.
 fn play(
-    (sfx, audio, assets): (&mut Sfx, &Audio, &AssetServer),
+    (sfx, (audio, played), assets): (&mut Sfx, (&Audio, &Played), &AssetServer),
     id: u32,
     pan: (f32, f32),
     rate: (f32, f32),
@@ -69,7 +71,7 @@ fn play(
     let rate = rate.0 + rate.1 * sfx.share() + 0.5;
     let sample = sfx.sample(id, file, assets);
     audio
-        .play(sample)
+        .play_noted(sample, played)
         .miles(1.0, pan * 2.0 - 1.0)
         .with_playback_rate(f64::from(rate));
     debug!("menu: sound {id}, panned {pan:.2}, at a rate of {rate:.2}");
@@ -80,14 +82,14 @@ fn drip(
     mut fallen: MessageReader<Fallen>,
     mut idle: ResMut<Idle>,
     mut sfx: ResMut<Sfx>,
-    audio: Res<Audio>,
+    (audio, played): (Res<Audio>, Res<Played>),
     assets: Res<AssetServer>,
 ) {
     for drop in fallen.read() {
         idle.cave = drop.cave;
         let drips = if drop.cave { CAVE_DRIPS } else { DRIPS };
         let id = drips[usize::try_from(sfx.dice.below(2)).unwrap_or(0)];
-        play((&mut sfx, &audio, &assets), id, DRIP_PAN, RATE);
+        play((&mut sfx, (&audio, &played), &assets), id, DRIP_PAN, RATE);
     }
 }
 
@@ -97,7 +99,7 @@ fn murmur(
     time: Res<Time<Real>>,
     mut idle: ResMut<Idle>,
     mut sfx: ResMut<Sfx>,
-    audio: Res<Audio>,
+    (audio, played): (Res<Audio>, Res<Played>),
     assets: Res<AssetServer>,
 ) {
     idle.since += time.delta_secs();
@@ -119,14 +121,14 @@ fn murmur(
         GLOBAL
     };
     let id = first + sfx.dice.below(count);
-    play((&mut sfx, &audio, &assets), id, IDLE_PAN, RATE);
+    play((&mut sfx, (&audio, &played), &assets), id, IDLE_PAN, RATE);
 }
 
 /// The menus' music from their start, looping; the menus' start closes whatever music played (the
 /// sound event (12, 2, 0), `0x67A7A0`).
 fn start(
     mut idle: ResMut<Idle>,
-    channel: Res<AudioChannel<music::Channel>>,
+    (channel, played): (Res<AudioChannel<music::Channel>>, Res<Played>),
     index: Option<Res<sound::Index>>,
     assets: Res<AssetServer>,
 ) {
@@ -142,9 +144,12 @@ fn start(
         return;
     };
     debug!("menu: music {file}");
-    let track = assets.load(file);
+    let track = assets.load_tracked(file);
     // At the music's volume, its factor 1 (`MENU_ADDON`, `volumes`).
-    channel.play(track.clone()).looped().miles(1.0, 0.0);
+    channel
+        .play_noted(track.clone(), &played)
+        .looped()
+        .miles(1.0, 0.0);
     idle.music = Some(track);
 }
 
@@ -159,6 +164,7 @@ pub struct MenuSoundPlugin;
 
 impl Plugin for MenuSoundPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         app.init_resource::<Idle>()
             .add_audio_channel::<Introductions>()
             .add_systems(OnEnter(AppState::Menu), start)

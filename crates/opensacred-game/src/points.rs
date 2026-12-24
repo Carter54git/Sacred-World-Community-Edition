@@ -134,31 +134,46 @@ fn draw(
         visibility.set_if_neq(shown);
         picture = Some(image);
     }
+    let on = plus.shown && plus.glowing;
     let alpha = glow_alpha(time.elapsed_secs());
     for (material, mut visibility) in &mut glowing {
-        let on = plus.shown && plus.glowing && alpha > 0.0;
+        // Stay visible across `alpha == 0.0` sine troughs while pulsing so `ui_layers` does not
+        // repeatedly split and merge the column's bands.
         visibility.set_if_neq(if on {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         });
-        let (Some(picture), Some(mut glow)) = (picture, glows.get_mut(&material.0)) else {
+        if !on {
+            continue;
+        }
+        let Some(picture) = picture else {
             continue;
         };
-        if let Some(part) = picture.rect {
+        let Some(part) = picture.rect else {
+            continue;
+        };
+        if glows
+            .get(&material.0)
+            .is_some_and(|glow| glow.matches(&picture.image, part, alpha))
+        {
+            continue;
+        }
+        if let Some(mut glow) = glows.get_mut(&material.0) {
             glow.of(&picture.image, part, alpha);
         }
     }
 }
 
-/// A left click on the shown "+" opens the inventory's windows, whose show plays their sounds
-/// (`inventory`; whether the "+" plays a click of its own is not read).
+/// A left click on the shown "+" plays `UI_CLICK01` (`7000`; `0x6E1ECE`, `0x72B560`) and opens
+/// the inventory's windows (`inventory`).
 fn click(
     buttons: Res<ButtonInput<MouseButton>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     images: Res<UiImages>,
     plus: Res<Plus>,
     mut shown: ResMut<Shown>,
+    mut sounds: MessageWriter<crate::sfx::Play>,
 ) {
     if !plus.shown || !buttons.just_pressed(MouseButton::Left) || shown.0 {
         return;
@@ -169,6 +184,11 @@ fn click(
     if !plus_rect(&images).contains(at) {
         return;
     }
+    sounds.write(crate::sfx::Play {
+        sound: crate::sfx::Of::Id(crate::inventory::CLICK),
+        at: None,
+        rate: (0.5, crate::sfx::Roll::None),
+    });
     shown.0 = true;
 }
 
@@ -241,5 +261,64 @@ mod tests {
         experience.skill_points = 0;
         app.update();
         assert_eq!(*app.world().resource::<Plus>(), Plus::default());
+    }
+
+    #[test]
+    fn clicking_the_shown_plus_plays_ui_click_and_opens_inventory() {
+        let mut world = World::new();
+        world.insert_resource(UiScale(1.0));
+        world.insert_resource(UiImages::for_test_entry(
+            usize::try_from(PLUS.0).unwrap(),
+            [34, 34],
+        ));
+        world.insert_resource(Plus {
+            shown: true,
+            glowing: true,
+        });
+        world.insert_resource(Shown(false));
+        world.init_resource::<Messages<crate::sfx::Play>>();
+        world.spawn(Window {
+            resolution: (1024, 768).into(),
+            ..Window::default()
+        });
+        let inside = PLUS.1 + Vec2::splat(4.0);
+        let outside = Vec2::new(100.0, 100.0);
+
+        let press_at = |world: &mut World, at: Vec2| {
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Left);
+            world.insert_resource(buttons);
+            world.insert_resource(Pointer(Some(at)));
+            world.run_system_cached(click).unwrap();
+            world
+                .resource_mut::<Messages<crate::sfx::Play>>()
+                .drain()
+                .map(|p| (p.sound, p.at, p.rate))
+                .collect::<Vec<_>>()
+        };
+
+        // Clicking outside does nothing.
+        assert!(press_at(&mut world, outside).is_empty());
+        assert!(!world.resource::<Shown>().0);
+
+        // Clicking inside when hidden does nothing.
+        world.resource_mut::<Plus>().shown = false;
+        assert!(press_at(&mut world, inside).is_empty());
+        assert!(!world.resource::<Shown>().0);
+
+        // Clicking inside when shown plays UI_CLICK01 (7000) and opens the inventory.
+        world.resource_mut::<Plus>().shown = true;
+        assert_eq!(
+            press_at(&mut world, inside),
+            [(
+                crate::sfx::Of::Id(crate::inventory::CLICK),
+                None,
+                (0.5, crate::sfx::Roll::None)
+            )]
+        );
+        assert!(world.resource::<Shown>().0);
+
+        // Clicking again while inventory is already open plays nothing.
+        assert!(press_at(&mut world, inside).is_empty());
     }
 }

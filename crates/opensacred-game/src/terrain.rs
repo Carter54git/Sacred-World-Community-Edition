@@ -56,10 +56,21 @@ pub struct Heights {
     /// The cells closed to every creature, at their levels: the closed triggers'
     /// ([`Self::occupy`]).
     occupied: HashSet<((i32, i32), Level)>,
+    /// The cells explicitly opened by a trigger, at their levels ([`Self::free`]): overrides
+    /// static unwalkability (nibble 1/2 or bit 3) while the cell is loaded (`0x636C10`).
+    opened: HashSet<((i32, i32), Level)>,
     /// The liquid materials of the loaded sectors' two slots ([`Self::liquids`]).
     liquids: HashMap<(u32, u32), [u8; 2]>,
     /// Whether the liquid material [`liquids::DRAINED`] is drained ([`Self::drain`]).
     drained: bool,
+    /// Inside layers covering each global cell, sorted by [`LayerKey`], for O(1) lookups in
+    /// [`Self::level_of`].
+    layer_cells: HashMap<(i32, i32), Vec<LayerKey>>,
+    /// Loaded buildings whose floor (1-based) covers each global cell, sorted by anchor, for O(1)
+    /// lookups in [`Self::building_on_floor`].
+    floor_cells: HashMap<((i32, i32), usize), Vec<buildings::Anchor>>,
+    /// Monotonic counter bumped whenever loaded cells, layers, or occupied triggers change.
+    generation: u64,
 }
 
 /// An inside layer: of its sector, by its index from 1 (docs/re/movement.md).
@@ -150,14 +161,15 @@ struct LoadedLayer {
 
 /// A cell of an inside layer: whether the hero may walk on it, whether an arrow flies over it
 /// (the low nibble 2), whether it is an exit, which takes the hero out onto the ground, whether it
-/// is a stair, the heights a creature stands at on its corners ([`second_height`]), and the low
-/// nibble of its ground byte.
+/// is a stair, whether it carries static door bit 2 (`DOOR`, `0x4`), the heights a creature stands
+/// at on its corners ([`second_height`]), and the low nibble of its ground byte.
 #[derive(Clone, Copy)]
 struct Spot {
     walkable: bool,
     flown_over: bool,
     exit: bool,
     stair: Option<Stair>,
+    door: bool,
     standing: [f32; 4],
     kind: u8,
 }
@@ -209,12 +221,31 @@ impl LoadedLayer {
 
 /// A cell's flag of a door.
 const DOOR: u8 = 0x4;
+/// The low nibble of a teleport cell (`0x5FD99F`, docs/re/movement.md, "Changing layers").
+const TELEPORT: u8 = 3;
 /// The low nibbles of the ground byte that move an object between the ground and a building's
 /// inside as it steps onto the cell (`0x5FCCB0`, docs/re/movement.md): an entrance, on a
 /// building's cell of the ground, takes it onto the building's inside layer; an exit, on an
 /// inside layer, takes it out onto the ground.
 const ENTRANCE: u8 = 9;
 const EXIT: u8 = 10;
+
+/// Outcome of placing a creature on foot at a cell through `0x5FCCB0` (docs/re/movement.md,
+/// "Changing layers", "The first step after a placement"): its resolved cell (shifted to a stair
+/// landing when climbed), its resolved level, whether it climbed a stair, and whether `0x5FCCB0`
+/// set `+0x14` bit `0x40000000` (nibble 3, stairs 5 to 8, entrance 9 into a building, or exit 10
+/// out of one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Put {
+    /// The global cell the creature lands on, shifted by stair offsets if it climbed.
+    pub cell: (i32, i32),
+    /// The resolved level (`None` on ground, `Some` on an inside layer).
+    pub level: Level,
+    /// Whether the creature is marked as having climbed a stair (`+0x14` bit `0x100`).
+    pub climbed: bool,
+    /// Whether `0x5FCCB0` set the placement guard (`+0x14` bit `0x40000000`).
+    pub just_placed: bool,
+}
 /// The low nibbles of the ground byte of the cells onto which a walker's first step after a
 /// placement is refused (`0x593DC9`, docs/re/movement.md, "The first step after a placement"): a
 /// building's mass or a wall, a teleport, and the stairs.
@@ -308,13 +339,12 @@ struct LoadedCell {
     entrance: bool,
 }
 
-/// Whether a cell of the ground or of an inside layer may be walked on, by its flags and ground
-/// byte, by the client's test (`0x636C10`, docs/re/movement.md): not when the low nibble of its
-/// ground byte is 1 or 2, or its flags have bit 3, but a door (flag bit 2), which its trigger's
-/// state opens (the cells of the closed triggers are [`Heights::occupy`]'s). A building is
-/// its mass on the ground, 1 in the low nibble, and its inside a layer of its own.
+/// Whether a cell of the ground or of an inside layer is statically walkable, by its flags and
+/// ground byte (`0x636C10` fallback when no trigger matches, docs/re/movement.md): not when the
+/// low nibble of its ground byte is 1 or 2, or its flags have bit 3. Static door bit 2 (`DOOR`)
+/// alone never opens a nibble-1/2 or bit-3 cell without an open trigger ([`Heights::free`]).
 fn walkable(flags: u8, ground: u8) -> bool {
-    flags & DOOR != 0 || !(matches!(ground & 0xF, 1 | 2) || flags & 0x8 != 0)
+    !(matches!(ground & 0xF, 1 | 2) || flags & 0x8 != 0)
 }
 
 impl Heights {
@@ -443,6 +473,7 @@ impl Heights {
 
     /// Adds the cells of `sector` and its inside layers.
     pub fn add(&mut self, sector: &Sector) {
+        self.generation = self.generation.wrapping_add(1);
         self.liquids.insert((sector.x, sector.y), sector.liquids);
         for (index, layer) in sector.layers.iter().enumerate() {
             let (Ok(key), Ok(x), Ok(y), Ok(width), Ok(height)) = (
@@ -462,12 +493,22 @@ impl Heights {
                     flown_over: cell.ground & 0xF == FLOWN_OVER,
                     exit: cell.ground & 0xF == EXIT,
                     stair: Stair::of(cell),
+                    door: cell.flags & DOOR != 0,
                     standing: cell.heights2.map(second_height),
                     kind: cell.ground & 0xF,
                 })
                 .collect();
+            let layer_key = (sector.x, sector.y, key);
+            for ly in y..y + height {
+                for lx in x..x + width {
+                    let entry = self.layer_cells.entry((lx, ly)).or_default();
+                    if let Err(pos) = entry.binary_search(&layer_key) {
+                        entry.insert(pos, layer_key);
+                    }
+                }
+            }
             self.layers.insert(
-                (sector.x, sector.y, key),
+                layer_key,
                 LoadedLayer {
                     x,
                     y,
@@ -487,14 +528,25 @@ impl Heights {
                 .map(|&layer| (sector.x, sector.y, layer))
                 .collect();
             for (n, &key) in floors.iter().enumerate() {
-                if let Ok(floor) = u8::try_from(n + 1) {
-                    self.floor_of.insert(key, (anchor, floor));
+                let floor = n + 1;
+                if let Ok(floor_u8) = u8::try_from(floor) {
+                    self.floor_of.insert(key, (anchor, floor_u8));
                 }
                 if let Some(&height) = building.heights.get(n) {
                     self.lifts.insert(
                         key,
                         iso::height(f32::from(height) * iso::PIXELS_PER_MODEL_HEIGHT),
                     );
+                }
+                if let Some(layer) = self.layers.get(&key) {
+                    for ly in layer.y..layer.y + layer.height {
+                        for lx in layer.x..layer.x + layer.width {
+                            let entry = self.floor_cells.entry(((lx, ly), floor)).or_default();
+                            if let Err(pos) = entry.binary_search(&anchor) {
+                                entry.insert(pos, anchor);
+                            }
+                        }
+                    }
                 }
             }
             self.floors.insert(anchor, floors);
@@ -549,6 +601,7 @@ impl Heights {
         if self.liquids.remove(&(x, y)).is_none() {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
         for row in 0..side {
             for column in 0..side {
                 self.cells.remove(&(x * side + column, y * side + row));
@@ -557,11 +610,51 @@ impl Heights {
         let its_layer = |&(lx, ly, _): &LayerKey| (lx, ly) == (x, y);
         // A building's anchor is a cell of the sector whose record holds its floors.
         let its_building = |&(ax, ay): &buildings::Anchor| (ax / side, ay / side) == (x, y);
+        for (&anchor, floors) in &self.floors {
+            if !its_building(&anchor) {
+                continue;
+            }
+            for (n, key) in floors.iter().enumerate() {
+                let floor = n + 1;
+                if let Some(layer) = self.layers.get(key) {
+                    for ly in layer.y..layer.y + layer.height {
+                        for lx in layer.x..layer.x + layer.width {
+                            if let Some(entry) = self.floor_cells.get_mut(&((lx, ly), floor)) {
+                                entry.retain(|&a| a != anchor);
+                                if entry.is_empty() {
+                                    self.floor_cells.remove(&((lx, ly), floor));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (&key, layer) in &self.layers {
+            if !its_layer(&key) {
+                continue;
+            }
+            for ly in layer.y..layer.y + layer.height {
+                for lx in layer.x..layer.x + layer.width {
+                    if let Some(entry) = self.layer_cells.get_mut(&(lx, ly)) {
+                        entry.retain(|&k| k != key);
+                        if entry.is_empty() {
+                            self.layer_cells.remove(&(lx, ly));
+                        }
+                    }
+                }
+            }
+        }
         self.layers.retain(|key, _| !its_layer(key));
         self.floor_of.retain(|key, _| !its_layer(key));
         self.lifts.retain(|key, _| !its_layer(key));
         self.floors.retain(|anchor, _| !its_building(anchor));
         self.open.retain(|anchor| !its_building(anchor));
+    }
+
+    /// Monotonic counter bumped whenever loaded cells, layers, or occupied triggers change.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The cell of world `(x, z)`; `None` outside the loaded sectors.
@@ -601,6 +694,50 @@ impl Heights {
         }
     }
 
+    /// Whether global cell `cell` at `level` is loaded (in a loaded sector on ground, or within
+    /// the loaded inside layer's grid).
+    fn holds_at(&self, cell: (i32, i32), level: Level) -> bool {
+        match level {
+            None => self.holds(cell),
+            Some(key) => self
+                .layers
+                .get(&key)
+                .and_then(|layer| layer.spot(cell))
+                .is_some(),
+        }
+    }
+
+    /// Whether `cell` on `level` carries static door flag bit 2 (`DOOR`, `0x4`; `0x636C55`–
+    /// `0x636C7B`, docs/re/movement.md, "Which cells may be walked on").
+    pub fn has_door_flag(&self, (cx, cy): (i32, i32), level: Level) -> bool {
+        match level {
+            None => match (u32::try_from(cx), u32::try_from(cy)) {
+                (Ok(x), Ok(y)) => self
+                    .cells
+                    .get(&(x, y))
+                    .is_some_and(|cell| cell.flags & DOOR != 0),
+                _ => false,
+            },
+            Some(key) => self
+                .layers
+                .get(&key)
+                .and_then(|layer| layer.spot((cx, cy)))
+                .is_some_and(|spot| spot.door),
+        }
+    }
+
+    /// Whether global cell `(cx, cy)` of the ground is a building cell (`+0x1E` bit 0,
+    /// `buildings::BUILDING_CELL`; `0x472AF0`).
+    pub fn is_building_cell(&self, (cx, cy): (i32, i32)) -> bool {
+        match (u32::try_from(cx), u32::try_from(cy)) {
+            (Ok(cx), Ok(cy)) => self
+                .cells
+                .get(&(cx, cy))
+                .is_some_and(|cell| cell.flags & buildings::BUILDING_CELL != 0),
+            _ => false,
+        }
+    }
+
     /// Whether global cell `(cx, cy)` of the ground may be walked on; not outside the loaded
     /// sectors.
     pub fn walkable(&self, (cx, cy): (i32, i32)) -> bool {
@@ -611,11 +748,21 @@ impl Heights {
     }
 
     /// Whether a creature may step into a cell at a level, as the client's test of a step does
-    /// (`0x4F7E10`, docs/re/movement.md, "The objects in the way"): the cell may be walked on, on
-    /// the ground or in an inside layer's grid, and no closed trigger holds it (the creatures and
-    /// the chests that stop only some are `crowd`'s).
+    /// (`0x636C10`, `0x4F7E10`, docs/re/movement.md, "Which cells may be walked on"): an unloaded
+    /// cell is never walkable; when a trigger patch holds `(cell, level)`, its open/closed state
+    /// decides directly (bypassing static nibble 1/2 and bit 3); otherwise the static cell test
+    /// decides (the creatures and the chests that stop only some are `crowd`'s).
     pub fn walkable_on(&self, cell: (i32, i32), level: Level) -> bool {
-        self.walkable_at(cell, level) && !self.occupied.contains(&(cell, level))
+        if !self.holds_at(cell, level) {
+            return false;
+        }
+        if self.occupied.contains(&(cell, level)) {
+            return false;
+        }
+        if self.opened.contains(&(cell, level)) {
+            return true;
+        }
+        self.walkable_at(cell, level)
     }
 
     /// Whether the Daemon in her form of 1094 may step into a cell at a level that may not be
@@ -641,18 +788,30 @@ impl Heights {
             return self.walkable_on((cx, cy), level) || self.wadable_on((cx, cy), level);
         }
         self.walkable((cx, cy))
+            || (self.holds((cx, cy)) && self.opened.contains(&((cx, cy), None)))
             || match (u32::try_from(cx), u32::try_from(cy)) {
                 (Ok(x), Ok(y)) => self.cells.get(&(x, y)).is_some_and(|cell| cell.wadable),
                 _ => false,
             }
     }
 
-    /// Whether a ridden horse may not step into a cell at a level (#2299): one of the low nibbles
-    /// 3, a teleport, and 5 to 8, the stairs (`0x4F7E10`), and 9 and 10, an entrance and an exit,
-    /// through which `0x5FCCB0` moves no horse; and any of an inside layer, which no horse
-    /// enters.
-    pub fn barred_to_riders(&self, cell: (i32, i32), level: Level) -> bool {
-        level.is_some() || self.stops_flight(cell)
+    /// Whether a ridden horse may not step into `cell` at `level` (`0x4F7E10`; docs/re/horses.md,
+    /// "The cells and the buildings"): low nibble 3 (a teleport) or 5 to 8 (the stairs), on the
+    /// ground or in an inside layer's grid; nibbles 9 and 10 (entrance/exit) and ordinary inside
+    /// floor cells are not barred by `0x4F7E10`.
+    pub fn barred_to_riders(&self, (cx, cy): (i32, i32), level: Level) -> bool {
+        let kind = match level {
+            None => match (u32::try_from(cx), u32::try_from(cy)) {
+                (Ok(x), Ok(y)) => self.cells.get(&(x, y)).map(|cell| cell.ground & 0xF),
+                _ => None,
+            },
+            Some(key) => self
+                .layers
+                .get(&key)
+                .and_then(|layer| layer.spot((cx, cy)))
+                .map(|spot| spot.kind),
+        };
+        kind.is_some_and(|nibble| matches!(nibble, 3 | 5..=8))
     }
 
     /// Whether a cell of the ground is of a low nibble that stops a wandering system (`0x636D70`,
@@ -668,8 +827,9 @@ impl Heights {
         }
     }
 
-    /// Whether a cell may be walked on at a level, on the ground or in an inside layer's grid,
-    /// whatever objects take it (`0x636C10`).
+    /// Whether a cell's static ground or inside-layer grid is walkable at `level`, ignoring
+    /// dynamic closed triggers (`self.occupied`); use [`Self::walkable_on`] for `0x636C10` with
+    /// closed triggers included.
     pub fn walkable_at(&self, cell: (i32, i32), level: Level) -> bool {
         match level {
             None => self.walkable(cell),
@@ -725,16 +885,26 @@ impl Heights {
 
     /// Marks a cell at a level as closed to every creature: a cell that a start script's
     /// `TriggerPatch` puts under a closed trigger, the chests' and the barrels' among them
-    /// (`0x4EBCA0`, docs/re/movement.md, "The objects in the way"), which the ways go round and
-    /// the steps stop at. It stays closed until its trigger opens ([`Self::free`]), and a sector
-    /// that comes in again closes the cells of the triggers still closed again.
+    /// (`0x4EBCA0`, `0x636C10`, docs/re/movement.md, "The objects in the way"), which the ways go
+    /// round and the steps stop at. It stays closed until its trigger opens ([`Self::free`]), and
+    /// a sector that comes in again applies its triggers' states again.
     pub fn occupy(&mut self, cell: (i32, i32), level: Level) {
-        self.occupied.insert((cell, level));
+        let removed = self.opened.remove(&(cell, level));
+        let inserted = self.occupied.insert((cell, level));
+        if removed || inserted {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
-    /// Frees a cell that [`Self::occupy`] closed: a door's, as its trigger opens (#372).
+    /// Marks a trigger-patched cell at a level as open (`0x636C10`, #372): clears any closed
+    /// trigger on it and records an open override so statically unwalkable nibble-1/2 or bit-3
+    /// cells (doors and quest gates) become walkable while loaded.
     pub fn free(&mut self, cell: (i32, i32), level: Level) {
-        self.occupied.remove(&(cell, level));
+        let removed = self.occupied.remove(&(cell, level));
+        let inserted = self.opened.insert((cell, level));
+        if removed || inserted {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// The places a hero at a place goes to next, as the client moves an object between levels
@@ -793,9 +963,31 @@ impl Heights {
     /// change, or closed, as [`ways::change`] says.
     pub fn floored_neighbours(
         &self,
+        place: ((i32, i32), Floored),
+        floors: (usize, usize),
+        walkable: impl Fn((i32, i32), Level) -> bool,
+    ) -> Vec<((i32, i32), Floored)> {
+        self.floored_neighbours_with(place, floors, walkable, false)
+    }
+
+    /// As [`Self::floored_neighbours`], for wide walkers (`0x4F9410`; docs/re/movement.md, "The
+    /// wide walkers (`+0x399`, `0x4F9410`)"), keeping away-from-target floor changes open via
+    /// [`ways::change_wide`].
+    pub fn floored_neighbours_wide(
+        &self,
+        place: ((i32, i32), Floored),
+        floors: (usize, usize),
+        walkable: impl Fn((i32, i32), Level) -> bool,
+    ) -> Vec<((i32, i32), Floored)> {
+        self.floored_neighbours_with(place, floors, walkable, true)
+    }
+
+    fn floored_neighbours_with(
+        &self,
         (cell, (_, floor, change)): ((i32, i32), Floored),
         (start, target): (usize, usize),
         walkable: impl Fn((i32, i32), Level) -> bool,
+        wide: bool,
     ) -> Vec<((i32, i32), Floored)> {
         if change {
             return self
@@ -809,7 +1001,12 @@ impl Heights {
                 let Some((_, to)) = self.floor_change(next, floor) else {
                     return Some((next, (at, floor, false)));
                 };
-                match ways::change(start, target, floor, self.floor_number(to)) {
+                let step = if wide {
+                    ways::change_wide(start, target, floor, self.floor_number(to))
+                } else {
+                    ways::change(start, target, floor, self.floor_number(to))
+                };
+                match step {
                     ways::Change::Ordinary => Some((next, (at, floor, false))),
                     ways::Change::Taken => Some((next, (at, floor, true))),
                     ways::Change::Closed => None,
@@ -831,37 +1028,44 @@ impl Heights {
         self.stair(cell, level).is_some()
     }
 
-    /// Whether a walker's first step after a placement is refused onto a cell of a level by the
-    /// cell's kind ([`REFUSED_AFTER_PLACEMENT`], `0x593DC9`): none where the cell is not loaded.
-    pub fn refuses_placed(&self, (cx, cy): (i32, i32), level: Level) -> bool {
-        let kind = match level {
+    /// Whether the ground cell at global `(cx, cy)` belongs to a loaded sector.
+    pub fn loaded(&self, (cx, cy): (i32, i32)) -> bool {
+        u32::try_from(cx)
+            .ok()
+            .zip(u32::try_from(cy).ok())
+            .is_some_and(|key| self.cells.contains_key(&key))
+    }
+
+    /// Low nibble of the ground byte (`+0x1F`) of global `(cx, cy)` on `level`; `None` where
+    /// the cell or layer spot is not loaded.
+    pub fn nibble(&self, (cx, cy): (i32, i32), level: Level) -> Option<u8> {
+        match level {
             Some(key) => self
                 .layers
                 .get(&key)
                 .and_then(|layer| layer.spot((cx, cy)))
                 .map(|spot| spot.kind),
-            None => match (u32::try_from(cx), u32::try_from(cy)) {
-                (Ok(x), Ok(y)) => self.cells.get(&(x, y)).map(|cell| cell.ground & 0xF),
-                _ => None,
-            },
-        };
-        kind.is_some_and(|kind| REFUSED_AFTER_PLACEMENT.contains(&kind))
+            None => u32::try_from(cx)
+                .ok()
+                .zip(u32::try_from(cy).ok())
+                .and_then(|key| self.cells.get(&key))
+                .map(|cell| cell.ground & 0xF),
+        }
+    }
+
+    /// Whether a walker's first step after a placement is refused onto a cell of a level by the
+    /// cell's kind ([`REFUSED_AFTER_PLACEMENT`], `0x593DC9`): none where the cell is not loaded.
+    pub fn refuses_placed(&self, cell: (i32, i32), level: Level) -> bool {
+        self.nibble(cell, level)
+            .is_some_and(|kind| REFUSED_AFTER_PLACEMENT.contains(&kind))
     }
 
     /// Whether the cursor shows the hand over a cell of a level (`0x616AD0`'s cell, docs/re/cursor.md,
-    /// #2508): on the ground a cell of the low nibble 3, a teleport, or 5 to 8, the stairs; on a
-    /// building's floor its stairs.
-    pub fn beckons(&self, (cx, cy): (i32, i32), level: Level) -> bool {
-        if level.is_some() {
-            return self.on_stairs((cx, cy), level);
-        }
-        match (u32::try_from(cx), u32::try_from(cy)) {
-            (Ok(x), Ok(y)) => self
-                .cells
-                .get(&(x, y))
-                .is_some_and(|cell| matches!(cell.ground & 0xF, 3 | 5..=8)),
-            _ => false,
-        }
+    /// #2508): a cell of the low nibble 3, a teleport, or 5 to 8, the stairs, on the ground or on
+    /// a building's floor.
+    pub fn beckons(&self, cell: (i32, i32), level: Level) -> bool {
+        self.nibble(cell, level)
+            .is_some_and(|kind| matches!(kind, 3 | 5..=8))
     }
 
     /// Where a stair at a cell of a building's floor takes a creature (`0x5FCCB0`): its floors up
@@ -924,9 +1128,11 @@ impl Heights {
                 .and_then(|key| self.layers.get(key))
                 .is_some_and(|layer| layer.spot(cell).is_some())
         };
-        self.building_at(cell)
-            .filter(holds)
-            .or_else(|| self.floors.keys().copied().filter(holds).min())
+        self.building_at(cell).filter(holds).or_else(|| {
+            self.floor_cells
+                .get(&(cell, floor))
+                .and_then(|anchors| anchors.first().copied())
+        })
     }
 
     /// The level of the floor `floor` (from 1, 0 the ground) at global `cell`, as the way's
@@ -935,7 +1141,7 @@ impl Heights {
         match floor {
             0 => None,
             floor => self
-                .building_on_floor(cell, floor)
+                .building_at(cell)
                 .and_then(|building| self.floor_level(building, floor)),
         }
     }
@@ -952,6 +1158,17 @@ impl Heights {
         match self.building_at(cell) {
             None => Some(None),
             Some(building) => self.floor_level(building, floor).map(Some),
+        }
+    }
+
+    /// Resolves `cell` for a straight-line test (`0x4FCC80` through `0x4F7DD0` and `0x6354D0`)
+    /// starting at `level`: uses [`Self::line_level`] when `level` belongs to a loaded building
+    /// floor, and preserves `level` directly otherwise (on the ground or on synthetic test layers
+    /// without building floor metadata).
+    pub fn straight_level(&self, cell: (i32, i32), level: Level) -> Option<Level> {
+        match self.floor(level) {
+            Some((_, floor)) => self.line_level(cell, usize::from(floor)),
+            None => Some(level),
         }
     }
 
@@ -983,45 +1200,91 @@ impl Heights {
         }
     }
 
-    /// The level that an arrow at `level` takes as it reaches `cell` (the objects' move `0x5FCCB0`
-    /// from the arrow's `0x5BB76E`; docs/re/fight.md, "Across a building's levels"): a
-    /// building's layer it keeps over that building's cells (`0x634EC0`) and leaves for the
-    /// ground off them; from the ground it goes onto the building's inside layer
-    /// ([`Self::level_of`]) at a cell of its mass, the low nibble 1 or 2 of the ground byte,
-    /// where that layer may be walked on, and else stays on the ground.
+    /// The level that an object or creature at `level` takes upon moving onto `cell` before
+    /// entrance, exit and stair transitions (`0x5FCCB0`, `0x5FCEAE`–`0x5FCFE6`; docs/re/movement.md,
+    /// "Changing layers"; docs/re/fight.md, "Across a building's levels"):
+    /// - on a building's floor, keeps its layer within the same building (`0x5FCFC7`), drops to
+    ///   ground off any building (`0x5FCF5E`), and switches to another building's matching floor
+    ///   (or ground if that building has fewer floors, `0x5FCF81`–`0x5FCFE6`);
+    /// - on the ground, lifts onto floor 1 of the building there on a ground mass cell (low nibble
+    ///   1 or 2) where floor 1 is walkable ([`Self::lifted_onto`]), and stays on ground otherwise.
     pub fn flown_level(&self, cell: (i32, i32), level: Level) -> Level {
-        let here = self.building_at(cell);
         match level {
             Some(_) => {
-                let own = self.floor(level).map(|(building, _)| building);
-                here.filter(|&here| own.is_none_or(|own| own == here))
-                    .and(level)
-            }
-            None => {
-                let mass = match (u32::try_from(cell.0), u32::try_from(cell.1)) {
-                    (Ok(cx), Ok(cy)) => self
-                        .cells
-                        .get(&(cx, cy))
-                        .is_some_and(|c| matches!(c.ground & 0xF, 1 | FLOWN_OVER)),
-                    _ => false,
-                };
-                if here.is_some() && mass {
-                    self.level_of(cell)
-                } else {
-                    None
+                let here = self.building_at(cell)?;
+                match self.floor(level) {
+                    Some((own, _)) if own == here => level,
+                    Some((_, floor)) => self.floor_level(here, usize::from(floor)),
+                    None => level,
                 }
             }
+            None => self.lifted_onto(cell),
         }
     }
 
-    /// The inside layer that a creature or the hero on the ground at a cell it may not walk on
-    /// goes onto ([`Self::level_of`]), only where the ground's cell belongs to a building: the
-    /// object manager's move keeps an object on a layer above the ground only over a building's
-    /// cells and drops it to the ground anywhere else (`0x5FCCB0`, `0x634EC0`; docs/re/drawing.md,
-    /// "Buildings: masks and layers", #3847), so that a creature in a garden that a floor's grid
-    /// covers stands on the ground there.
+    /// Resolves a creature's placement on foot at `cell` from `level` through `0x5FCCB0`:
+    /// floor/building resolution ([`Self::flown_level`]), teleport nibble 3 (`0x5FD99F`),
+    /// entrance/exit transitions ([`Self::transition`]), and stair climbs ([`Self::climb`]).
+    /// Leaves `level` and `climbed` unchanged when `cell` is not loaded.
+    pub fn put_at(&self, cell: (i32, i32), level: Level, climbed: bool) -> Put {
+        if !self.loaded(cell) {
+            return Put {
+                cell,
+                level,
+                climbed,
+                just_placed: false,
+            };
+        }
+        let resolved = self.flown_level(cell, level);
+        let mut just_placed = self.nibble(cell, resolved) == Some(TELEPORT);
+        let transitioned = self.transition(cell, resolved);
+        if transitioned != resolved {
+            just_placed = true;
+        }
+        let mut out_cell = cell;
+        let mut out_level = transitioned;
+        let mut out_climbed = climbed && self.on_stairs(cell, out_level);
+        if !out_climbed && let Some((to, next)) = self.climb(cell, out_level) {
+            out_cell = to;
+            out_level = next;
+            out_climbed = true;
+            just_placed = true;
+        }
+        Put {
+            cell: out_cell,
+            level: out_level,
+            climbed: out_climbed,
+            just_placed,
+        }
+    }
+
+    /// The level that an impact placed at `cell` with `level` resolves to (`0x5FCCB0`,
+    /// `0x5FCEAE`–`0x5FCFE6`, `0x5FDE26`–`0x5FDE32`; docs/re/fight.md, "Across a building's levels",
+    /// #5915): a floor above ground drops to ground off any building or where the building lacks
+    /// that floor, and a ground impact on a building's mass cell whose floor 1 is walkable snaps
+    /// onto floor 1.
+    pub fn impact_level(&self, cell: (i32, i32), level: Level) -> Level {
+        match level {
+            Some(_) => self.line_level(cell, self.floor_number(level)).flatten(),
+            None => self.flown_level(cell, None),
+        }
+    }
+
+    /// The inside layer that a ground object or creature on a building's mass cell (ground low
+    /// nibble 1 or 2, `0x5FCCB0`; docs/re/movement.md, "Changing layers") goes onto
+    /// ([`Self::level_of`]), only where the ground cell belongs to a building (`0x634EC0`;
+    /// docs/re/drawing.md, "Buildings: masks and layers"): a bit-3 non-mass cell stays on the
+    /// ground, and a door-flagged mass cell still lifts.
     pub fn lifted_onto(&self, cell: (i32, i32)) -> Level {
         self.building_at(cell)?;
+        let mass = u32::try_from(cell.0)
+            .ok()
+            .zip(u32::try_from(cell.1).ok())
+            .and_then(|key| self.cells.get(&key))
+            .is_some_and(|c| matches!(c.ground & 0xF, 1 | FLOWN_OVER));
+        if !mass {
+            return None;
+        }
         self.level_of(cell)
     }
 
@@ -1043,11 +1306,11 @@ impl Heights {
         if let Some(floors) = building.and_then(|b| self.floors.get(&b)) {
             return floors.first().copied().filter(walkable_in);
         }
-        self.layers
-            .keys()
-            .filter(|key| walkable_in(key))
+        self.layer_cells
+            .get(&cell)?
+            .iter()
             .copied()
-            .min()
+            .find(walkable_in)
     }
 
     /// Where a hero put on global `cell` by a command (`cell`, `sector`) stands, so that it can
@@ -1204,7 +1467,10 @@ impl Heights {
     /// to the beds ([`Self::liquid_bed`], [`Self::liquid_material`]), and their steps sounding
     /// as on a bridge ([`Self::step_nature`]; `0x62B4A1`, `0x63968C`–`0x6397C3`, #3021).
     pub fn drain(&mut self, drained: bool) {
-        self.drained = drained;
+        if self.drained != drained {
+            self.drained = drained;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// Whether the global cell `key` is a liquid cell of the material drained now.
@@ -1242,8 +1508,9 @@ impl Heights {
     }
 
     /// The nature a creature's step on the cell at world `(x, z)` sounds by, as the client's
-    /// `0x639080` gives it to the footstep: `BRIDGE` on a bridge over a liquid ([`bridged`]),
-    /// else the cell's own.
+    /// `0x639080` gives it to the footstep: `BRIDGE` on a bridge over a liquid ([`bridged`],
+    /// laying no water ripples there: docs/decisions/sound.md, "No water ripples on bridges over
+    /// water") or on a drained material-13 liquid cell (`dry`), else the cell's own.
     pub fn step_nature(&self, x: f32, z: f32) -> Option<u8> {
         let (cx, cy) = crate::paths::cell_of(x, z);
         let dry = u32::try_from(cx)
@@ -1326,9 +1593,12 @@ type Once = OnceLock<Option<Arc<Rgba>>>;
 impl Decoded {
     pub fn pending(&self, sector: &Sector) -> Vec<u32> {
         let (layers, _) = stacks(sector);
-        let mut sheets: Vec<_> = layers.into_iter().flatten()
+        let mut sheets: Vec<_> = layers
+            .into_iter()
+            .flatten()
             .flat_map(|(art, mask)| std::iter::once(art).chain(mask))
-            .map(|tile| tile / DIAMONDS).collect();
+            .map(|tile| tile / DIAMONDS)
+            .collect();
         sheets.sort_unstable();
         sheets.dedup();
         if let Ok(mut cache) = self.0.lock() {
@@ -1341,11 +1611,24 @@ impl Decoded {
         sheets
     }
 
+    /// Whether every sheet of `todo` can be read without waiting for the network, all of them
+    /// asked for.
+    #[cfg(target_arch = "wasm32")]
+    pub fn ready(&self, dir: &Path, world: &World, todo: &[u32]) -> bool {
+        todo.iter().fold(true, |ready, &id| {
+            let name = usize::try_from(id).ok().and_then(|id| world.sheets.get(id));
+            name.is_none_or(|name| files::ready(dir.join(name))) && ready
+        })
+    }
+
     pub fn warm(&self, dir: &Path, world: &World, todo: &mut Vec<u32>) -> Result<bool> {
         let start = web_time::Instant::now();
         while let Some(id) = todo.pop() {
             self.get(id, || {
-                let name = world.sheets.get(usize::try_from(id)?).context("missing tile sheet")?;
+                let name = world
+                    .sheets
+                    .get(usize::try_from(id)?)
+                    .context("missing tile sheet")?;
                 read_texture(&dir.join(name))
             })?;
             if start.elapsed().as_millis() >= 2 {
@@ -1360,13 +1643,16 @@ impl Decoded {
     /// Sheet `sheet`, which `decode` decodes unless another build has or is decoding it; that
     /// one's build then waits for it.
     fn get(&self, sheet: u32, decode: impl FnOnce() -> Result<Rgba>) -> Result<Arc<Rgba>> {
-        let mut cache = self.0.lock()
+        let mut cache = self
+            .0
+            .lock()
             .map_err(|_| anyhow::anyhow!("the tile sheets' lock poisoned"))?;
         // Bound repeated teleports even when no background job gets a turn.
         #[cfg(target_arch = "wasm32")]
         if cache.len() >= 512 && !cache.contains_key(&sheet) {
             cache.retain(|_, cell| {
-                cell.get().and_then(Option::as_ref)
+                cell.get()
+                    .and_then(Option::as_ref)
                     .is_some_and(|pixels| Arc::strong_count(pixels) > 1)
             });
             if cache.len() >= 512 {
@@ -1544,6 +1830,13 @@ pub fn read_world(assets: &Path) -> Result<World> {
     ron::from_str(&text).with_context(|| format!("parsing {}", index.display()))
 }
 
+/// Whether [`read_sector`] answers sector `(x, y)` without waiting for the network.
+#[cfg(target_arch = "wasm32")]
+pub fn sector_ready(assets: &Path, world: &World, (x, y): (u32, u32)) -> bool {
+    let entry = world.sectors.iter().find(|s| (s.x, s.y) == (x, y));
+    entry.is_none_or(|entry| files::ready(assets.join("world").join(&entry.file)))
+}
+
 /// Reads sector `(x, y)`; `None` where the grid has no sector.
 pub fn read_sector(assets: &Path, world: &World, (x, y): (u32, u32)) -> Result<Option<Sector>> {
     let Some(entry) = world.sectors.iter().find(|s| (s.x, s.y) == (x, y)) else {
@@ -1590,6 +1883,21 @@ impl Ground {
     /// The sheets it has taken of the pool, to give back where it never spawns.
     pub fn taken(&self) -> &[u32] {
         &self.taken
+    }
+
+    /// A minimal ground carrying `sheets` for tests of staging and release.
+    #[cfg(test)]
+    pub(crate) fn with_sheets(sheets: Vec<(u32, Arc<Rgba>)>) -> Self {
+        Self {
+            sheets,
+            taken: Vec::new(),
+            stacks: Vec::new(),
+            slots: Vec::new(),
+            mesh: Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            ),
+        }
     }
 }
 

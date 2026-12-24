@@ -23,6 +23,9 @@ const STEP: i32 = 2;
 
 @fragment
 fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
+    if (glow.alpha <= 0.0) {
+        return vec4(0.0);
+    }
     let size = vec2<f32>(textureDimensions(picture));
     let reach = f32(REACH);
     // The point in the part's texels.

@@ -10,14 +10,31 @@ use opensacred_rules::minds::{Call, GroupSight, Member, Spot};
 
 use crate::ai::{Mind, Thinks};
 use crate::creature_casts::Casting;
+use crate::crowd::InTheWay;
 use crate::fight::Health;
 use crate::frame::Step;
 use crate::npcs::{Dies, Walk};
+use crate::terrain::Level;
 
 /// Each group's members by its number, in the order they joined it (`0xAB4490`, `0x4A9EF0`); a
 /// member leaves as its entity goes, the list's last taking its index (`0x4AA1D0`).
 #[derive(Resource, Default, Debug)]
 pub struct Lists(HashMap<u32, Vec<Entity>>);
+
+impl Lists {
+    /// Whether `group`'s list holds `entity` (`0xAB4490`, `0x4A9EF0`): a creature moved to another
+    /// group by `SetNPCState` stays in its old list (`0x4629EF`).
+    pub fn holds(&self, group: u32, entity: Entity) -> bool {
+        self.0
+            .get(&group)
+            .is_some_and(|members| members.contains(&entity))
+    }
+
+    /// The members of `group`, in the order they joined it.
+    pub fn members(&self, group: u32) -> &[Entity] {
+        self.0.get(&group).map_or(&[], Vec::as_slice)
+    }
+}
 
 /// The groups whose lists hold a creature, its body too while it lies: one moved to another
 /// group stays in its old list (`SetNPCState`, `0x4629EF`).
@@ -28,14 +45,24 @@ pub struct Listed(Vec<u32>);
 #[derive(Event, Clone, Copy, Debug)]
 pub(crate) struct Joins(pub(crate) Entity);
 
-/// What each member of a group sees of its group's list at this tick ([`see`]).
+/// What each member of a group sees of its group's list at this tick ([`see`]), alongside the
+/// first member's floor when another leads the list.
 #[derive(Resource, Default, Debug)]
-pub struct Sights(HashMap<Entity, GroupSight>);
+pub struct Sights(HashMap<Entity, (GroupSight, Option<Level>)>);
 
 impl Sights {
     /// What `entity` sees of its group's list: nothing where it is in none.
     pub fn of(&self, entity: Entity) -> GroupSight {
-        self.0.get(&entity).copied().unwrap_or_default()
+        self.0
+            .get(&entity)
+            .map(|&(sight, _)| sight)
+            .unwrap_or_default()
+    }
+
+    /// The floor of `entity`'s group's first member when another leads the list and stands on a
+    /// known floor (`0x4DA8AB`).
+    pub fn first_level(&self, entity: Entity) -> Option<Level> {
+        self.0.get(&entity).and_then(|&(_, level)| level)
     }
 }
 
@@ -113,6 +140,7 @@ fn see(
             Option<&Mind>,
             Option<&Walk>,
             Option<&Health>,
+            Option<&InTheWay>,
             Has<Dies>,
         ),
         With<Listed>,
@@ -122,7 +150,7 @@ fn see(
     let lives = |mind: Option<&Mind>, health: Option<&Health>, dies: bool| {
         !dies && mind.is_some() && health.is_none_or(|health| health.current > 0)
     };
-    for (entity, transform, mind, _, health, dies) in &members {
+    for (entity, transform, mind, _, health, _, dies) in &members {
         let Some(mind) = mind.filter(|_| lives(mind, health, dies)) else {
             continue;
         };
@@ -130,19 +158,20 @@ fn see(
             continue;
         };
         let here = transform.translation;
-        let first = list
+        let first_entry = list
             .first()
             .filter(|&&first| first != entity)
-            .and_then(|&first| members.get(first).ok())
-            .map(|(_, first, _, walk, ..)| Member {
-                at: spot(first.translation),
-                facing: spot(first.rotation * Vec3::X),
-                runs: walk.is_some_and(Walk::runs),
-            });
+            .and_then(|&first| members.get(first).ok());
+        let first = first_entry.map(|(_, first, _, walk, ..)| Member {
+            at: spot(first.translation),
+            facing: spot(first.rotation * Vec3::X),
+            runs: walk.is_some_and(Walk::runs),
+        });
+        let first_level = first_entry.and_then(|(_, _, _, _, _, way, _)| way.map(|way| way.level));
         let near = list
             .iter()
             .filter_map(|&member| members.get(member).ok())
-            .filter(|&(_, at, mind, _, health, dies)| {
+            .filter(|&(_, at, mind, _, health, _, dies)| {
                 lives(mind, health, dies)
                     && mind.is_some_and(|mind| mind.hostile())
                     && (at.translation - here).xz().length() <= PRINCE_CALLS
@@ -150,12 +179,15 @@ fn see(
             .count();
         sights.0.insert(
             entity,
-            GroupSight {
-                index: list.iter().position(|&member| member == entity),
-                members: list.len(),
-                first,
-                near: u32::try_from(near).unwrap_or(u32::MAX),
-            },
+            (
+                GroupSight {
+                    index: list.iter().position(|&member| member == entity),
+                    members: list.len(),
+                    first,
+                    near: u32::try_from(near).unwrap_or(u32::MAX),
+                },
+                first_level,
+            ),
         );
     }
 }
@@ -207,6 +239,62 @@ fn answer(
     }
 }
 
+/// Removes dead or raised members ahead of the first living one from each group's list that
+/// `GroupIsDead` asked of (`0x48C860`, `0x48CAE8`, `0x48CB10`), by swap-removal (`0x4AA1D0`), and
+/// clears their group (`+0x249`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system's queries carry their filters"
+)]
+fn prune(
+    mut asked: MessageReader<crate::compass::GroupAsked>,
+    mut lists: ResMut<Lists>,
+    mut members: Query<(
+        Option<&mut Mind>,
+        Option<&mut crate::npcs::Stashed>,
+        Option<&mut Listed>,
+        Option<&Health>,
+        Has<Dies>,
+    )>,
+) {
+    let mut groups = Vec::new();
+    for ask in asked.read() {
+        if !groups.contains(&ask.group) {
+            groups.push(ask.group);
+        }
+    }
+    for group in groups {
+        let Some(list) = lists.0.get_mut(&group) else {
+            continue;
+        };
+        while let Some(&entity) = list.first() {
+            let alive = members.get(entity).is_ok_and(|(mind, _, _, health, dies)| {
+                !dies
+                    && mind.is_some_and(|mind| mind.flags & crate::followers::RAISED == 0)
+                    && health.is_none_or(|health| health.current > 0)
+            });
+            if alive {
+                break;
+            }
+            list.swap_remove(0);
+            if let Ok((mind, stashed, listed, _, _)) = members.get_mut(entity) {
+                if let Some(mut mind) = mind {
+                    mind.group = None;
+                }
+                if let Some(mut stashed) = stashed {
+                    stashed.mind.group = None;
+                }
+                if let Some(mut listed) = listed {
+                    listed.0.retain(|&g| g != group);
+                }
+            }
+        }
+        if list.is_empty() {
+            lists.0.remove(&group);
+        }
+    }
+}
+
 /// The groups' lists and what their members see of them and ask of them.
 pub struct GroupsPlugin;
 
@@ -214,9 +302,11 @@ impl Plugin for GroupsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Lists>()
             .init_resource::<Sights>()
+            .add_message::<crate::compass::GroupAsked>()
             .add_observer(made)
             .add_observer(joins)
             .add_observer(leaves)
+            .add_systems(Update, prune.in_set(Step::Crowd).before(see))
             .add_systems(
                 Update,
                 (see.before(Thinks), answer.after(Thinks))

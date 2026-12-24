@@ -1,0 +1,4 @@
+#!/bin/sh
+# Git's pre-push hook (docs/03-toolchain.md, §3.4): a push of the commit checked out waits for clippy and the tests
+# of the crates that the branch changed, and is refused when they fail. The refs pushed come on stdin.
+exec uv run --no-project python -I tools/guards/rust_checks.py push

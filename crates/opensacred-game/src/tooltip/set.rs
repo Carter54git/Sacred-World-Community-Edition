@@ -36,13 +36,13 @@ pub(crate) struct Wearer<'a> {
     pub night: bool,
 }
 
-/// `x` as a share in per cent, signed, to a tenth where it is not whole.
 /// A share in whole per cent, cut as the original's `%d` cuts a float (`0x571710`), a hair
 /// over it kept from the float's error below a whole (40 % of the share 0.4).
 fn whole_pc(x: f32) -> f64 {
     (f64::from(x) * 100.0 + 1e-4).trunc()
 }
 
+/// `x` as a share in per cent, signed, to a tenth where it is not whole.
 pub(super) fn share(x: f32) -> String {
     let p = (f64::from(x) * 1000.0).round() / 10.0;
     if p.fract() == 0.0 {
@@ -189,18 +189,22 @@ fn told_lines(line: Told, wearer: &Wearer, words: &Words) -> Vec<Line> {
         // the blows that make the Daemon's bolts at the struck one (#4898).
         Told::Bolts(per_cent) => white(format!("{per_cent}% {}", n(861))),
         // Set 22's potions at 5, which no text of the game tells: the project's own words that
-        // the converter adds (the maintainer's decision of 2026-11-02, #1727; #1823).
+        // the converter adds (docs/decisions/interface.md, "Set list of what the code applies").
         Told::Potions(per_cent) => white(format!(
             "{}: {per_cent}%",
             words.of(opensacred_data::text::SET_POTIONS)
         )),
+        // Set 23's fiery steps at 6, which no text of the game tells: the project's own words that
+        // the converter adds (docs/decisions/interface.md, "Set list of what the code applies").
+        Told::FierySteps => white(words.of(opensacred_data::text::SET_FIERY_STEPS)),
         // The original's own line of set 26 at 7 (`0x571710`), the Dark Elf's stealth.
         Told::Unseen => white(n(783)),
         // Set 3's line at 4 (`0x571710`'s `{K:UI_KNOW_ENEMY}`), the foes' values on their labels.
         Told::KnowEnemy => white(words.of("UI_KNOW_ENEMY")),
         // Set 58's line at 6 (`0x571710`'s `{K:UI_SET_FLUCHT}`), a wounded foe that would flee
         // struck down: the key names no string of the installation's texts, and the converter
-        // adds the project's own words under it (the maintainer's choice of 2026-11-11, #2559).
+        // adds the project's own words under it (docs/decisions/interface.md, "Set list of what
+        // the code applies").
         Told::StrikesFleeing => white(words.of("UI_SET_FLUCHT")),
         // Set 55's line at 10 (`0x571710`'s `{T8299}`), the Daemon kept in her form 1097.
         Told::KeptForm => white(n(8299)),
@@ -505,6 +509,7 @@ mod tests {
         assert_eq!(told(Told::Flight(0.536)), ["+53% <UI_SET_FLIEGEN>"]);
         assert_eq!(told(Told::Binds(30)), ["30% <UI_SET_ROOTEN>"]);
         assert_eq!(told(Told::Potions(10.0)), ["<OPENSACRED_SET_POTIONS>: 10%"]);
+        assert_eq!(told(Told::FierySteps), ["<OPENSACRED_SET_FIERY_STEPS>"]);
         assert_eq!(
             told(Told::Bonus(Bonus::Multiplier(
                 Array::Spells,

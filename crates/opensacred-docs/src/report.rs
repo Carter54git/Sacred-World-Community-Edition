@@ -125,7 +125,7 @@ pub fn report(root: &Path) -> io::Result<String> {
 
     let findings = checks::findings(root)?;
     let counts = findings.counts();
-    report.push_str("# The documents' debt, by kind (CLAUDE.md, \"Documentation\")\n");
+    report.push_str("# The documents' debt, by kind (AGENTS.md, \"Documentation\")\n");
     for check in Check::ALL {
         let of_kind: BTreeMap<String, usize> = counts
             .iter()

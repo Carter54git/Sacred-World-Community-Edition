@@ -59,6 +59,7 @@ pub(super) fn charge(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         animations,
         creatures,
         hits,
+        blows,
         leaps,
         nearest,
         sparks,
@@ -146,6 +147,10 @@ pub(super) fn charge(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         })
         .filter(|(_, _, mind, _)| mind.hostile());
     if let Some((entity, ..)) = struck {
+        blows.write(crate::sfx::Blow::Swing {
+            striker: hero,
+            air: None,
+        });
         hits.write(hit(entity, playing));
         sparks.write(Spark {
             art: making.art,
@@ -164,21 +169,26 @@ pub(super) fn charge(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             here,
         ));
     }
-    // Landed, she plays her stance, out of her form, over the charge's clip at the
-    // blend 0.5 (`0x519E6E`; docs/re/arts.md, "The art's later clips"), queues her
-    // standing clip again and marks her act (`0x519EB6`, `0x519ECF`): the art plays
-    // on through that loop, its clip now, and ends at the second tick after the stance
-    // after it (`arts::ends_after_stance`; docs/re/arts.md, "Which arts end at their act").
-    let stance = clips.standing(nearest, holding, (riding, None));
+    // Landed, she plays her fight stance (slot 14, [`hero::Clips::fight_stance`]) once over the
+    // charge's clip at the blend 0.5 (`0x519E94`; docs/re/arts.md, "The art's later clips"), and
+    // marks her act (`0x519ECF`): the art plays on through that loop, its clip now, queues her
+    // standing clip once its end nears (`styles`), and ends at the second tick after that stance
+    // starts (`arts::ends_after_stance`; docs/re/arts.md, "Which arts end at their act").
+    let (stance, clip) = match clips.fight_stance() {
+        Some(stance) => stance,
+        None => {
+            let stance = clips.standing(nearest, holding, (riding, None));
+            let Some(clip) = clips.clip_at(stance).cloned() else {
+                end(commands);
+                return;
+            };
+            (stance, clip)
+        }
+    };
     let blend = arts::clip_blend(arts::CLIP_BLEND, 1.0);
     transitions
         .play(player, stance, Duration::from_secs_f32(blend))
-        .repeat()
         .set_speed(speed.0);
-    let Some(clip) = clips.clip_at(stance).cloned() else {
-        end(commands);
-        return;
-    };
     let length = animations
         .get(&clip)
         .map_or(1.0, AnimationClip::duration)
@@ -203,6 +213,7 @@ pub(super) fn jump(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         dice,
         creatures,
         hits,
+        blows,
         ranks,
         nearest,
         sparks,
@@ -249,9 +260,17 @@ pub(super) fn jump(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             peak,
             stops: arts::flight_stops(arts.kind),
         });
-        arts.start(making.art);
+        // The Seraphim's 1017 and Vampiress's 1032 start regeneration at takeoff; the Gladiator's
+        // 1003 starts its regeneration as it lands below 0.6 left (`0x4FF0B0`; docs/re/arts.md,
+        // "The Gladiator's").
+        if arts.kind != 2 {
+            arts.start(making.art);
+        }
     } else if playing.struck == 1 && due(1.0 - lands, done) {
         playing.struck = 2;
+        if arts.kind == 2 {
+            arts.start(making.art);
+        }
         let record = arts.tables.weapon_arts.iter().find(|a| a.id == making.art);
         match (arts.kind, record) {
             (2, Some(record)) => {
@@ -274,6 +293,10 @@ pub(super) fn jump(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                     if !mind.hostile() || health.current == 0 || distance >= radius {
                         continue;
                     }
+                    blows.write(crate::sfx::Blow::Swing {
+                        striker: hero,
+                        air: None,
+                    });
                     hits.write(fight::Hit {
                         fixed: None,
                         word: fight::Word::None,
@@ -287,11 +310,8 @@ pub(super) fn jump(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                         // docs/decisions/arts.md, "Gladiator's jump's light at each
                         // creature it stuns").
                         crate::holding_sights::burn(commands, entity, seconds);
-                        commands
-                            .entity(entity)
-                            .remove::<(crate::npcs::Walk, crate::npcs::Strikes)>()
-                            .entry::<Mind>()
-                            .and_modify(move |mut mind| mind.stunned(seconds));
+                        // Stopped first (`0x500978`).
+                        crate::making::stun(commands, entity, seconds);
                     }
                 }
             }
@@ -311,12 +331,9 @@ pub(super) fn jump(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                     {
                         continue;
                     }
+                    // Stopped first (`0x54E6D0` at `0x512F6F`).
                     if knocks_back(&mut dice.0, playing.level, mind, is_boss(ranks, entity)) {
-                        commands
-                            .entity(entity)
-                            .remove::<(crate::npcs::Walk, crate::npcs::Strikes)>()
-                            .entry::<Mind>()
-                            .and_modify(|mut mind| mind.stunned(arts::CLAW_HOLD));
+                        crate::making::stun(commands, entity, arts::CLAW_HOLD);
                     }
                     // Its landing's record of the kind 0 (`0x51308A`), of fixed
                     // damages, which takes no hit chance (`0x56B939`, #4106).
@@ -333,6 +350,10 @@ pub(super) fn jump(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                     && mind.hostile()
                     && health.current > 0
                 {
+                    blows.write(crate::sfx::Blow::Swing {
+                        striker: hero,
+                        air: None,
+                    });
                     hits.write(hit(playing.target, playing));
                     sparks.write(Spark {
                         art: making.art,

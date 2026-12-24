@@ -43,19 +43,35 @@ pub struct Walk {
     /// The leg it heads for and its course there, found as it set out on the leg and again as it
     /// moves (`paths::Planned`, `0x4F7710`, `0x4F4770`, #2175).
     pub(super) course: Option<paths::Planned<Floored>>,
+    /// Whether [`Self::steer`] cleared a searched course (`>= 3` cells) so the next leg search
+    /// forces window search (`0x4FABE0` last argument 1) instead of retrying a straight line. A
+    /// save keeps it not.
+    pub(super) steered_searched: bool,
     /// The level it walks onto, where it is given (`0x4F7710`'s position's floor): a follower's
     /// step off's (#1013); else any its way reaches the target's cell on.
     pub(super) onto: Option<Level>,
     /// Whether it walks backwards, facing away from its way, its clip played backwards: a step
     /// back from the hero or an archer's back-off (`+0x200` bit `0x800`; docs/re/movement.md, "The
-    /// walk backwards", #3948). A save keeps it not: a walk loaded walks on facing its way.
+    /// walk backwards"). A save drops it (docs/decisions/movement.md, "Loads drop backwards gait
+    /// and NPC placement marks").
     pub(super) backwards: bool,
+    /// Whether it steps off from its partner, the walk's mode 3 (`+0x164`), which its moving
+    /// action does not re-aim at the partner (`ai::reaim`; docs/re/ai.md, "Partners").
+    pub(super) steps_off: bool,
+    /// Whether the moving action ran a new search for its way since the partner system last read
+    /// it (`0x4F6073`–`0x4F61D9`; docs/re/ai.md, "Partners", "The gait"). A save keeps it not.
+    pub(super) searched: bool,
+    /// The live target entity whose distance ends the walk (`+0x17E`, mode 15 in `0x5987E8`–
+    /// `0x598915` for melee come-on and mirrored step-back, and a follower's master `+0x251`):
+    /// forward stops nearer than `within` (requiring `onto == level` when `onto` is set),
+    /// backwards stops farther than `within`. A save keeps it not.
+    pub(super) tracks: Option<Entity>,
 }
 
-/// A walk as a save keeps it (#3758; the original's creature's moving action, `+0x150` to
-/// `+0x1A3`, docs/re/saves.md, "A creature's record"): where it goes, on what level, how, and how
-/// near it stops; its course is found anew from where it stands, as its search runs again as it
-/// moves (`paths::Planned`).
+/// A walk as a save keeps it (the original's creature's moving action, `+0x150` to `+0x1A3`,
+/// docs/re/saves.md, "A creature's record"): where it goes, on what level, how, and how near it
+/// stops; its course is found anew from where it stands (docs/decisions/movement.md, "Way found
+/// anew at a load", "Loads drop backwards gait and NPC placement marks").
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SavedWalk {
     pub(super) target: Vec3,
@@ -70,6 +86,8 @@ pub struct SavedWalk {
     pub(super) comes_on: bool,
     pub(super) idle: bool,
     pub(super) onto: Option<Level>,
+    #[serde(default)]
+    pub(super) steps_off: bool,
 }
 
 impl MapEntities for SavedWalk {
@@ -93,6 +111,7 @@ impl crate::doings::Saves for Walk {
             comes_on: self.comes_on,
             idle: self.idle,
             onto: self.onto,
+            steps_off: self.steps_off,
         })
     }
 
@@ -110,8 +129,12 @@ impl crate::doings::Saves for Walk {
             comes_on: saved.comes_on,
             idle: saved.idle,
             course: None,
+            steered_searched: false,
             onto: saved.onto,
             backwards: false,
+            steps_off: saved.steps_off,
+            searched: false,
+            tracks: None,
         })
     }
 }
@@ -126,7 +149,8 @@ pub(super) const AT_LEG: f32 = 1.0;
 /// A creature put where it stands rather than stepping there: by a teleport (`sdk_ENGINE_TP`, the
 /// scripts' `Teleport`), by `CreateNPC`, or by a move into another building, layer or floor. Its
 /// next step is then tested and the mark goes ([`walk`]; the walker's flag `+0x14` `0x40000000`,
-/// docs/re/movement.md, "The first step after a placement"). A save keeps it not.
+/// docs/re/movement.md, "The first step after a placement"). A save drops it
+/// (docs/decisions/movement.md, "Loads drop backwards gait and NPC placement marks").
 #[derive(Component)]
 pub struct JustPlaced;
 
@@ -140,12 +164,13 @@ impl Walk {
     /// short of its target: a queue's walk sets its target again at each tick of the world while
     /// it moves, which its moving action takes for a new one and searches again (`0x59A885`,
     /// `0x4F5EFF`; docs/re/movement.md, "Searching again"), so that the leg moves on with it.
+    /// Preserves [`paths::Planned::searched`] so a 3+-cell course keeps forcing window search
+    /// (`0x4FABE0` last argument 1).
     pub fn steer(&mut self) {
-        if self
-            .course
-            .as_ref()
-            .is_some_and(|planned| planned.leg != self.target)
+        if let Some(planned) = self.course.as_ref()
+            && planned.leg != self.target
         {
+            self.steered_searched |= planned.searched();
             self.course = None;
         }
     }
@@ -166,8 +191,12 @@ impl Walk {
             comes_on: false,
             idle: false,
             course: None,
+            steered_searched: false,
             onto: None,
             backwards: false,
+            steps_off: false,
+            searched: false,
+            tracks: None,
         }
     }
 
@@ -194,9 +223,60 @@ impl Walk {
         Self { within, ..self }
     }
 
+    /// Its stop distance in world units (`+0x176`).
+    pub fn within_distance(&self) -> f32 {
+        self.within
+    }
+
+    /// The walk, measuring its stop distance against the live position of `target` (`+0x17E`,
+    /// mode 15, `0x5987E8`–`0x598915`; or a follower's master `+0x251`).
+    pub fn tracking(self, target: Entity) -> Self {
+        Self {
+            tracks: Some(target),
+            ..self
+        }
+    }
+
+    /// The live target entity whose distance ends this walk, if any.
+    pub fn tracks(&self) -> Option<Entity> {
+        self.tracks
+    }
+
     /// Its target.
     pub fn target(&self) -> Vec3 {
         self.target
+    }
+
+    /// Its way's next point, point 1 after the place it searched from (`0x4DAB44`), or its target
+    /// where its course is straight or not yet planned.
+    pub fn next_point(&self) -> Vec3 {
+        self.course
+            .as_ref()
+            .map_or(self.target, paths::Planned::next_point)
+    }
+
+    /// Sets a planned course on this walk (test helper).
+    #[cfg(test)]
+    pub(crate) fn with_course(self, course: paths::Planned<Floored>) -> Self {
+        Self {
+            course: Some(course),
+            ..self
+        }
+    }
+
+    /// Its level.
+    pub(crate) fn level(&self) -> Level {
+        self.level
+    }
+
+    /// The level it walks onto.
+    pub(crate) fn onto_level(&self) -> Option<Level> {
+        self.onto
+    }
+
+    /// Its target stop distance (`+0x176`).
+    pub(crate) fn stop_within(&self) -> f32 {
+        self.within
     }
 
     /// Whether it runs.
@@ -215,6 +295,53 @@ impl Walk {
     /// Whether it walks backwards.
     pub fn is_backwards(&self) -> bool {
         self.backwards
+    }
+
+    /// The walk, a step-off from its partner ([`Walk::steps_off`]'s field).
+    pub fn stepping_off(self) -> Self {
+        Self {
+            steps_off: true,
+            ..self
+        }
+    }
+
+    /// Whether it steps off from its partner.
+    pub fn steps_off(&self) -> bool {
+        self.steps_off
+    }
+
+    /// The walk re-aimed at `target` on `onto`, to stop within `within` of it, its course found
+    /// again (`0x4F4F09`, [`Walk::steer`]).
+    pub fn aim(&mut self, target: Vec3, onto: Level, within: f32) {
+        let onto_changed = self.onto != Some(onto);
+        let target_changed = (self.target - target).xz().length_squared() > f32::EPSILON;
+        self.target = target;
+        self.onto = Some(onto);
+        self.within = within;
+        if onto_changed {
+            self.course = None;
+            self.steered_searched = false;
+        } else if target_changed {
+            self.steer();
+        }
+    }
+
+    /// Sets the walk's gait and speed (`0x4F6073`–`0x4F61D9`; docs/re/ai.md, "Partners", "The
+    /// gait").
+    pub fn set_gait(&mut self, runs: bool, speed: f32) {
+        self.runs = runs;
+        self.speed = speed;
+    }
+
+    /// Takes and clears whether the walk ran a new search (`0x4F6073`–`0x4F61D9`).
+    pub fn take_searched(&mut self) -> bool {
+        std::mem::take(&mut self.searched)
+    }
+
+    /// Marks the walk as having just run a new search (test helper).
+    #[cfg(test)]
+    pub(crate) fn mark_searched(&mut self) {
+        self.searched = true;
     }
 
     /// The walk, one that comes on at the hero in a fight (#387, `ai::pursue`).
@@ -263,10 +390,10 @@ impl Walk {
 /// Walks each walking NPC toward its target as the hero walks (`hero::run`): round what blocks
 /// the way and through the doors, at its walk speed times the game's, facing its way; at the
 /// target it stands, its idle clip playing. A target beyond 25 cells along an axis it heads for
-/// a leg at a time, its way searched to the cell brought nearer along the line (`paths::leg`,
-/// `0x4FABE0`, #425). A target it cannot reach it walks straight toward, up to what blocks it,
-/// and stands there; one whose first step is blocked stands a second in its idle before its walk
-/// ends (#258). The first step after a placement ([`JustPlaced`]) onto a cell of a building's mass
+/// a leg at a time, chaining legs to the target (`paths::leg`; docs/decisions/movement.md, "Walks
+/// beyond 25 cells chain their legs"). A target it cannot reach it walks straight toward, up to
+/// what blocks it, and stands there; one whose first step is blocked stands a second in its idle
+/// before its walk ends (docs/decisions/movement.md, "Walk ends at any step into a closed cell"). The first step after a placement ([`JustPlaced`]) onto a cell of a building's mass
 /// or a wall, a teleport or the stairs ([`Heights::refuses_placed`]) is refused, and its walk ends.
 /// A walker in a sector outside the 3 × 3 about the hero (`sectors::active`) stands, its walk
 /// ended at once (docs/re/movement.md, "No step in an idle sector"), and one in the 3 × 3 walks
@@ -278,7 +405,11 @@ impl Walk {
 pub fn walk(
     mut commands: Commands,
     (time, tick): (Res<Time>, Res<WorldTick>),
-    (heights, dungeons): (Res<Heights>, Option<Res<crate::daynight::Dungeons>>),
+    (heights, dungeons, owned_horse): (
+        Res<Heights>,
+        Option<Res<crate::daynight::Dungeons>>,
+        Option<Res<crate::riding::Owned>>,
+    ),
     // Who stands in the way, and who stays where it is made; the riders' seats and the horses
     // that charge (#2338).
     (crowd, still, seats, tramplers): (
@@ -287,30 +418,75 @@ pub fn walk(
         Query<&crate::riding::Seat>,
         Query<(), With<crate::trample::Trampling>>,
     ),
-    // The game's speed, and where the hero stands, whose 3 × 3 sectors its walkers step in.
-    (speed, bodies, hero): (
+    // The game's speed, where the hero stands (whose 3 × 3 sectors its walkers step in), the
+    // PRNG for the ±50 order-search retry jitter (`0x4F562E`), and clip motion factors.
+    (speed, hero, mut retry_rng, graphs, factors): (
         Res<hero::GameSpeed>,
-        Query<&Transform, With<hero::Body>>,
         Option<Res<hero::Hero>>,
+        bevy::prelude::Local<Option<opensacred_rules::spawning::Rng>>,
+        Option<Res<Assets<AnimationGraph>>>,
+        Option<Res<crate::motions::Factors>>,
     ),
-    mut walkers: Query<
-        (
-            Entity,
-            &mut Transform,
-            &mut Walk,
-            &mut buildings::Layered,
-            &mut crowd::InTheWay,
-            (&Npc, Option<&crate::ai::Mind>, Has<JustPlaced>),
-            Has<crate::followers::Follower>,
-        ),
-        (Without<crate::sectors::OffTimer>, Without<hero::Body>),
-    >,
+    mut transforms: bevy::ecs::system::ParamSet<(
+        Query<
+            (
+                Entity,
+                &mut Transform,
+                &mut Walk,
+                &mut buildings::Layered,
+                &mut crowd::InTheWay,
+                (
+                    &Npc,
+                    Option<&mut crate::ai::Mind>,
+                    Has<JustPlaced>,
+                    Has<crate::riding::Horse>,
+                ),
+                Option<&crate::followers::Follower>,
+            ),
+            (Without<crate::sectors::OffTimer>, Without<hero::Body>),
+        >,
+        Query<(Entity, &Transform), With<hero::Body>>,
+        Query<&Transform>,
+    )>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
 ) {
-    let point = crate::sectors::hero_point(bodies.iter().map(|at| at.translation), hero.as_deref());
-    for (entity, mut transform, mut walk, mut layered, mut way, (npc, mind, marked), follows) in
-        &mut walkers
+    let retry_rng = retry_rng.get_or_insert_with(|| crate::seed::dice(0x6161));
+    let point = {
+        let heroes = transforms.p1();
+        crate::sectors::hero_point(heroes.iter().map(|(_, at)| at.translation), hero.as_deref())
+    };
+    let hero_ids: HashSet<Entity> = transforms.p1().iter().map(|(entity, _)| entity).collect();
+    let tracked_ids: Vec<Entity> = transforms
+        .p0()
+        .iter()
+        .filter_map(|(_, _, walk, ..)| walk.tracks)
+        .collect();
+    let tracked: HashMap<Entity, Vec3> = if tracked_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let all = transforms.p2();
+        tracked_ids
+            .into_iter()
+            .filter_map(|e| all.get(e).ok().map(|at| (e, at.translation)))
+            .collect()
+    };
+    for (
+        entity,
+        mut transform,
+        mut walk,
+        mut layered,
+        mut way,
+        (npc, mut mind, marked, horse),
+        follower,
+    ) in &mut transforms.p0()
     {
+        let hero_follower = follower.is_some_and(|f| hero_ids.contains(&f.master));
+        let owned = owned_horse.as_deref().and_then(|owned| owned.0) == Some(entity);
+        let is_horse = horse || mind.as_deref().is_some_and(|mind| mind.class == 4);
+        let ridden = seats.get(entity).ok().and_then(crate::riding::Seat::ridden);
+        let mounted = ridden.is_some();
+        let flags = mind.as_deref().map_or(0, |mind| mind.flags);
+        let barred_from_stairs = ways::barred_from_stairs(is_horse, mounted, flags);
         if still.contains(entity) {
             commands.entity(entity).remove::<Walk>();
             continue;
@@ -325,45 +501,57 @@ pub fn walk(
         // Held, its moving action takes no step until its timer fires, its walk ordered standing
         // (`0x4F479E`; docs/re/ai.md, "A held creature", #3622); a flyer's flight, a swoop's
         // among them, goes on (**hypothesis**: the swoop flies not by the moving action).
-        if mind.is_some_and(|mind| mind.thinks.held()) && !walk.flies() {
+        if mind.as_deref().is_some_and(|mind| mind.thinks.held()) && !walk.flies() {
             continue;
         }
         // In an idle sector the objects' update takes its model away, and its moving action stops
-        // a creature without one at once (`0x44BA12`, `0x4F47BB`, `0x4F731F`; docs/re/movement.md,
-        // "No step in an idle sector"); a flyer's flight goes on, as under a hold.
-        if !walk.flies()
-            && point.is_some_and(|point| !crate::sectors::active(point, transform.translation))
-        {
+        // a creature without one at once, resetting its AI state to 0 (`0x44BA12`, `0x4F47BB`,
+        // `0x4F731F`, `0x54E6D0(1, 0)`; docs/re/movement.md, "No step in an idle sector").
+        if point.is_some_and(|point| !crate::sectors::active(point, transform.translation)) {
             commands.entity(entity).remove::<Walk>();
-            stand(npc, &mut players, speed.0);
+            if let Some(mind) = mind.as_deref_mut() {
+                mind.stop();
+            }
+            stand(
+                npc,
+                &mut players,
+                speed.0,
+                graphs.as_deref(),
+                factors.as_deref(),
+            );
             continue;
         }
         let mut here = transform.translation;
         let cell = paths::cell_of(here.x, here.z);
-        if walk.level.is_none() && !heights.walkable(cell) {
-            walk.level = heights.lifted_onto(cell);
+        if heights.loaded(cell) {
+            walk.level = heights.flown_level(cell, walk.level);
         }
         // Taken in or out by an entrance or an exit, or up or down a stair, it was put there
-        // (`0x5FCCB0`), its next step tested, in this frame or a later one.
-        let lifted = walk.level;
-        walk.level = heights.transition(cell, walk.level);
-        let mut placed = marked || walk.level != lifted;
-        // Up or down a stair it stepped onto from off the stairs (`0x5FCCB0`).
-        if !heights.on_stairs(cell, walk.level) {
-            walk.climbed = false;
-        }
-        if !walk.climbed
-            && let Some((to, level)) = heights.climb(cell, walk.level)
-        {
-            here += iso::ground((to.0 - cell.0) as f32, (to.1 - cell.1) as f32).with_y(0.0);
-            if let Some(y) = heights.standing(here.x, here.z, level) {
-                here.y = y;
+        // (`0x5FCCB0`), its next step tested, in this frame or a later one; horses and mounted
+        // creatures never transition between floors (`0x5FCCB0`; docs/re/horses.md, "The cells
+        // and the buildings").
+        let mut placed = marked;
+        if !(is_horse || mounted) {
+            let lifted = walk.level;
+            walk.level = heights.transition(cell, walk.level);
+            placed |= walk.level != lifted;
+            // Up or down a stair it stepped onto from off the stairs (`0x5FCCB0`).
+            if !heights.on_stairs(cell, walk.level) {
+                walk.climbed = false;
             }
-            transform.translation = here;
-            walk.level = level;
-            walk.climbed = true;
-            walk.moved = true;
-            placed = true;
+            if !walk.climbed
+                && let Some((to, level)) = heights.climb(cell, walk.level)
+            {
+                here += iso::ground((to.0 - cell.0) as f32, (to.1 - cell.1) as f32).with_y(0.0);
+                if let Some(y) = heights.standing(here.x, here.z, level) {
+                    here.y = y;
+                }
+                transform.translation = here;
+                walk.level = level;
+                walk.climbed = true;
+                walk.moved = true;
+                placed = true;
+            }
         }
         if placed && !marked {
             commands.entity(entity).insert(JustPlaced);
@@ -372,15 +560,24 @@ pub fn walk(
         layered.set_if_neq(buildings::Layered::at(&heights, here.x, here.z, walk.level));
         way.level = walk.level;
         let level = walk.level;
-        let target = walk.target;
+        let mut target = walk.target;
         // The level it walks onto, as it will stand on it: on the ground of an entrance, the
         // building's inside, and on an exit, the ground, which the cell takes it onto as it
-        // steps there (`0x5FCCB0`). Sent onto the ground of the chapel's door, the novice had
-        // stepped onto it, inside, and gone back out through the exit before it, round at every
-        // frame (#1438).
-        let onto = walk
-            .onto
-            .map(|onto| heights.transition(paths::cell_of(target.x, target.z), onto));
+        // steps there (`0x5FCCB0`); horses and mounted creatures never transition floors. Sent
+        // onto the ground of the chapel's door, the novice had stepped onto it, inside, and gone
+        // back out through the exit before it, round at every frame (#1438).
+        let target_cell = paths::cell_of(target.x, target.z);
+        let mut onto = walk.onto.map(|onto| {
+            if is_horse || mounted {
+                return onto;
+            }
+            let at = heights.transition(target_cell, onto);
+            if heights.floor(at).is_some() {
+                heights.on_floor(target_cell, heights.floor_number(at))
+            } else {
+                at
+            }
+        });
         // A cell it may step into: walkable, no object and no other creature in it (`0x4F7E10`:
         // an NPC, of an id above 16, is stopped by any); aloft, any it flies onto, whoever stands
         // in it (`0x4EBCA0`, `0x4F7E10` for `+0x1F4` bit `0x200000`, #2250).
@@ -388,26 +585,65 @@ pub fn walk(
         let dungeon = dungeons.as_deref().is_some_and(|dungeons| {
             dungeons.holds(transform.translation.x, transform.translation.z)
         });
-        let open = |cell: (i32, i32), at: Level| {
+        let cell_passable = |cell: (i32, i32), at: Level| {
             if flies {
                 heights.flown_onto(cell, at, dungeon)
             } else {
                 heights.walkable_on(cell, at)
             }
         };
+        // `0x4F7E10` refuses teleport (3) and stair (5–8) cells to NPC horses, mounted NPCs, and
+        // creatures with `+0x1F4 & 0xF0` (docs/re/movement.md, "The objects in the way").
+        let open = |cell: (i32, i32), at: Level| {
+            cell_passable(cell, at)
+                && !(!flies && barred_from_stairs && heights.barred_to_riders(cell, at))
+        };
+        // `0x4F7710`: stops a non-follower townsperson (`+0x1F4 & 0x408`) ordered beyond 1,300
+        // (`0x54E6D0(1, 0)`), and refuses orders for non-follower unowned NPCs whose own cell
+        // fails `0x4EBCA0` (docs/re/movement.md, "Searching again (`0x4F4770`)").
+        if walk.course.is_none() {
+            if ways::townsperson_order_too_far(flags, hero_follower, (target - here).xz().length())
+            {
+                commands.entity(entity).remove::<Walk>();
+                if let Some(mind) = mind.as_deref_mut() {
+                    mind.stop();
+                }
+                if !flies {
+                    stand(
+                        npc,
+                        &mut players,
+                        speed.0,
+                        graphs.as_deref(),
+                        factors.as_deref(),
+                    );
+                }
+                continue;
+            }
+            if !hero_follower && !owned && !cell_passable(cell, level) {
+                commands.entity(entity).remove::<Walk>();
+                if !flies {
+                    stand(
+                        npc,
+                        &mut players,
+                        speed.0,
+                        graphs.as_deref(),
+                        factors.as_deref(),
+                    );
+                }
+                continue;
+            }
+        }
         // A rider whose horse charges, the effect 24 on it, is stopped by no living creature, as
         // the hero's trampling horse is (`0x4F803E`, `0x4F82AE`, #2338).
-        let charging = seats
-            .get(entity)
-            .ok()
-            .and_then(crate::riding::Seat::ridden)
-            .is_some_and(|horse| tramplers.contains(horse));
+        let charging = ridden.is_some_and(|horse| tramplers.contains(horse));
         let passes = flies || charging;
         let free = |cell, at| open(cell, at) && (passes || !crowd.stops(cell, at, entity, false));
         // A wide walker's radius by its type: its line along a lane of its square, its search
         // through cells whose corners within the radius pass too, but those it marked before
         // (`0x4FAA60`, `0x4F9410`, `0x4FB20A`–`0x4FB2CC`; #3359).
-        let radius = mind.map_or(0, |mind| ways::radius(mind.creature));
+        let radius = mind
+            .as_deref()
+            .map_or(0, |mind| ways::radius(mind.creature));
         // Its leg and its course there, found as it sets out on the leg, anew off it (a stair's
         // landing) and at the leg's end short of its target, and again as it moves (#2175). The
         // leg is tested on the target's floor of the building there, else on the ground
@@ -416,9 +652,25 @@ pub fn walk(
         let floor = heights.floor_number(onto.unwrap_or(level));
         // Its place on its way, at its level and its floor number.
         let start = (level, heights.floor_number(level), false);
+        let tracks = walk.tracks;
         // Searched again, for the point that `old` was searched for, `old` kept where the search
         // finds one alike (`paths::Planned::again`).
-        let plan = |here: Vec3, old: Option<paths::Planned<Floored>>| {
+        let plan = |here: Vec3,
+                    target: Vec3,
+                    old: Option<paths::Planned<Floored>>,
+                    force_window: bool| {
+            let from_cell = paths::cell_of(here.x, here.z);
+            let target_cell = paths::cell_of(target.x, target.z);
+            if !ways::in_world(from_cell) || !ways::in_world(target_cell) {
+                return None;
+            }
+            if !hero_follower && !owned && !cell_passable(from_cell, level) {
+                return None;
+            }
+            if ways::townsperson_order_too_far(flags, hero_follower, (target - here).xz().length())
+            {
+                return None;
+            }
             let leg = old.as_ref().map_or_else(
                 || {
                     paths::leg(here, target, |cell| {
@@ -427,58 +679,99 @@ pub fn walk(
                 },
                 |old| old.sought,
             );
-            let line = old.as_ref().is_none_or(|old| !old.searched());
+            let line = !force_window && old.as_ref().is_none_or(|old| !old.searched());
             let end = paths::cell_of(leg.x, leg.z);
             // The goal's floor of the search over floor numbers, that of the level the leg's end
-            // is at, as the hero's (`hero::run`, #2013).
-            let goal = heights.floor_number(if leg == target {
-                onto.unwrap_or(level)
-            } else {
-                heights.on_floor(end, floor)
+            // is at, as the hero's (`hero::run`; docs/decisions/movement.md, "The search's goal on
+            // the ground").
+            let end_level = heights.on_floor(end, floor);
+            let goal = heights.floor_number(end_level);
+            let start_floor = start.1;
+            let marks = (radius > 0).then(|| {
+                ways::wide_marks(
+                    cell,
+                    end,
+                    radius,
+                    line && start_floor == goal,
+                    |at| free(at, heights.on_floor(at, start_floor)),
+                    |at| heights.floor_change(at, start_floor).is_some(),
+                )
             });
-            let marks =
-                (radius > 0).then(|| ways::wide_marks(cell, end, radius, |at| free(at, level)));
             let wide = |place: &((i32, i32), Floored)| {
-                let (cell, (at, ..)) = *place;
+                let (cell, (_, place_floor, _)) = *place;
                 marks.as_ref().is_none_or(|marks| {
                     marks.contains(&cell)
-                        || ways::wide_passes(cell, radius, |other| open(other, at))
+                        || ways::wide_passes(cell, radius, |other| {
+                            free(other, heights.on_floor(other, place_floor))
+                        })
                 })
             };
             let neighbours = |place| {
-                let mut next = heights.floored_neighbours(place, (start.1, goal), open);
+                // `0x4F9410` keeps away-from-target floor changes open for wide walkers; fire-spiral
+                // cost 200, Ring of Frost scaling and `0xAD2510`/`0xAD2530` zone avoidance are
+                // omitted (docs/decisions/movement.md, "Way searched by the fewest steps").
+                let mut next = if radius > 0 {
+                    heights.floored_neighbours_wide(place, (start.1, goal), open)
+                } else {
+                    heights.floored_neighbours(place, (start.1, goal), open)
+                };
                 next.retain(|place| wide(place));
                 paths::passable(next, end, |cell, (at, ..)| {
                     !passes && crowd.stops(cell, at, entity, false)
                 })
             };
-            let lane = |cell, at| {
+            let lane = |cell, (at, place_floor, _): Floored| {
                 if radius == 0 {
                     free(cell, at)
                 } else {
-                    ways::square_passes(cell, radius, |other| free(other, at))
+                    ways::square_passes(cell, radius, |other| {
+                        free(other, heights.on_floor(other, place_floor))
+                    })
                 }
             };
-            let found = paths::course(
-                here,
-                start,
-                leg,
-                Some(goal),
-                line,
-                |cell, (at, ..)| lane(cell, at),
-                neighbours,
-                |(_, floor, _)| floor,
-            )
-            .map(|course| paths::Planned::new(leg, leg, course, here));
-            match old {
-                Some(old) => old.again(
-                    found,
+            // `0x4F8560`: an NPC ordered to a closed cell paths beside it (`Goal::Around`), or
+            // stops in place when already adjacent on the same floor (`Goal::Beside`), sparing its
+            // tracked target entity when chasing (`walk.tracks`).
+            let goal_open = |c| {
+                open(c, end_level)
+                    && (passes
+                        || match tracks {
+                            Some(tracked) => {
+                                !crowd.stops_but(c, end_level, (entity, false), tracked)
+                            }
+                            None => !crowd.stops(c, end_level, entity, false),
+                        })
+            };
+            let found = match paths::goal(cell, end, start_floor == goal, goal_open) {
+                paths::Goal::Cell(_) => paths::course(
                     here,
                     start,
-                    |cell, (at, ..)| lane(cell, at),
+                    leg,
+                    Some(goal),
+                    line,
+                    lane,
                     neighbours,
                     |(_, floor, _)| floor,
-                ),
+                )
+                .map(|course| paths::Planned::new(leg, leg, course, here)),
+                paths::Goal::Around(_) => paths::course_beside(
+                    here,
+                    start,
+                    leg,
+                    Some(goal),
+                    neighbours,
+                    |(_, floor, _)| floor,
+                )
+                .map(|(beside, course)| paths::Planned::new(leg, beside, course, here)),
+                paths::Goal::Beside => Some(paths::Planned::new(
+                    leg,
+                    here,
+                    paths::Course::Way(vec![(cell, start)], None),
+                    here,
+                )),
+            };
+            match old {
+                Some(old) => old.again(found, here, start, lane, neighbours, |(_, floor, _)| floor),
                 None => found,
             }
         };
@@ -494,45 +787,125 @@ pub fn walk(
                 )
             })
         };
-        let at_leg = |planned: &Option<paths::Planned<Floored>>| {
+        let at_leg = |planned: &Option<paths::Planned<Floored>>, target: Vec3| {
             planned.as_ref().is_some_and(|planned| {
-                (planned.leg - here).with_y(0.0).length() <= AT_LEG
-                    && (planned.leg - target).length() > 0.0
+                !planned.fallback
+                    && (planned.leg - here).with_y(0.0).length() <= AT_LEG
+                    && (planned.sought - target).length() > 0.0
             })
         };
+        // No way to its target: a non-flying walker heads for the last cell of the narrow
+        // (`radius = 0`) line toward `target` on its floor byte (`start.1`), up to 14 cells, and
+        // searches narrowly (`0x4F8AF0` at `0x4FB698`, `0x4FB44A`). Non-fighting walks (`!fighting`)
+        // write that cell back as their target and onto level (`0x4FB710`–`0x4FB741`); melee/AI-4
+        // fights keep `walk.target` intact. When even that yields no way, `Course::Unreachable`
+        // prevents repeating 64×64 BFS on every frame.
+        let fighting = walk.comes_on || mind.as_deref().is_some_and(|mind| mind.fighting());
+        let no_way_fallback = |here: Vec3,
+                               walk: &mut Walk,
+                               target: &mut Vec3,
+                               onto: &mut Option<Level>|
+         -> paths::Planned<Floored> {
+            if flies {
+                return paths::Planned::unreachable(*target, here);
+            }
+            let to = paths::cell_of(target.x, target.z);
+            let end = ways::no_way_end(cell, to, |c| free(c, heights.on_floor(c, start.1)));
+            // `0x4F8AF0` / `0x4F9F20` returns a fallback way only for more than one step
+            // (`end != cell`): stopping on the walker's own cell leaves `walk.target` intact and
+            // caches `Course::Unreachable` instead of ending the walk immediately (#6194).
+            if end == cell {
+                return paths::Planned::unreachable(*target, here);
+            }
+            let end_level = heights.on_floor(end, start.1);
+            let fallback_goal = heights.floor_number(end_level);
+            let point = paths::centre(end);
+            let point = Vec3::new(point.x, here.y, point.y);
+            let narrow_neighbours = |place| {
+                let next = heights.floored_neighbours(place, (start.1, fallback_goal), open);
+                paths::passable(next, end, |c, (at, ..)| {
+                    !passes && crowd.stops(c, at, entity, false)
+                })
+            };
+            let narrow = paths::course(
+                here,
+                start,
+                point,
+                Some(fallback_goal),
+                true,
+                |c, (at, ..)| free(c, at),
+                narrow_neighbours,
+                |(_, floor, _)| floor,
+            );
+            let Some(course) = narrow else {
+                return paths::Planned::unreachable(*target, here);
+            };
+            bevy::log::debug!("npcs: {entity} finds no way to {to:?}, heads narrowly for {end:?}");
+            if !fighting {
+                walk.target = point;
+                walk.onto = Some(end_level);
+                *target = point;
+                *onto = Some(end_level);
+            }
+            paths::Planned::fallback(point, point, course, here)
+        };
         // Searched again at the world's ticks as it moves, every half second at the longest for
-        // the hero's follower, every two and a half for the others (`0x4F4770`, #2175).
-        let every = if follows {
+        // the hero's follower, every two and a half for the others (`0x4F4770`;
+        // docs/decisions/movement.md, "Walking the way by straight lines", "Walks beyond 25 cells
+        // chain their legs").
+        let every = if hero_follower {
             paths::PLAYERS_AGAIN
         } else {
             paths::OTHERS_AGAIN
         };
-        if walk.course.is_none() || at_leg(&walk.course) {
-            walk.course = plan(here, None);
-            // No way to its target: one walking where it was sent heads for the last cell of the
-            // line toward it that it may step into on its level, up to 14, which becomes its
-            // target on that level (`0x4FB44A`, `+0x158`, `+0x15C`), and stands there. So the
-            // start's novice, sent to the chapel's benches on the ground, stops inside its door,
-            // where the chapel's mass ends her line (#2481).
-            if walk.course.is_none() && walk.idle && !flies {
-                let to = paths::cell_of(target.x, target.z);
-                let end = ways::no_way_end(cell, to, |c| free(c, level));
-                if end != to {
-                    let point = paths::centre(end);
-                    walk.target = Vec3::new(point.x, here.y, point.y);
-                    walk.onto = Some(level);
-                    bevy::log::debug!("npcs: {entity} finds no way to {to:?}, heads for {end:?}");
-                    continue;
+        let research = at_leg(&walk.course, target);
+        if walk.course.is_none() || research {
+            let force_window = std::mem::take(&mut walk.steered_searched);
+            if research || walk.moved {
+                walk.searched = true;
+            }
+            let mut found = plan(here, target, None, force_window);
+            // `0x4F562E`: on initial order search failure in AI states 2 and 4, retry once with
+            // the target moved by `rand() % 101 - 50` along each axis.
+            let retry_eligible = !research
+                && mind
+                    .as_deref()
+                    .is_none_or(|m| !m.is_opening_door() && (!m.fighting() || !m.thinks.ranged));
+            if found.is_none() && retry_eligible {
+                let (dx, dz) = ways::order_retry_offset(retry_rng.below(101), retry_rng.below(101));
+                let jittered = Vec3::new(target.x + dx, target.y, target.z + dz);
+                if let Some(retried) = plan(here, jittered, None, force_window) {
+                    walk.target = jittered;
+                    target = jittered;
+                    found = Some(retried);
                 }
             }
+            walk.course = Some(
+                found.unwrap_or_else(|| no_way_fallback(here, &mut walk, &mut target, &mut onto)),
+            );
         } else if let (Some(seconds), Some(planned)) = (tick.seconds, walk.course.as_mut())
             && planned.due(paths::cell_of(here.x, here.z), seconds, every)
         {
-            walk.course = plan(here, walk.course.take());
+            let fallback = planned.fallback;
+            walk.searched = true;
+            let old = (!fallback).then(|| walk.course.take()).flatten();
+            let found = plan(here, target, old, false);
+            walk.course = Some(
+                found.unwrap_or_else(|| no_way_fallback(here, &mut walk, &mut target, &mut onto)),
+            );
         }
         let mut step = follow(&mut walk.course);
-        if step.is_none() && walk.course.is_some() {
-            walk.course = plan(here, None);
+        if step.is_none()
+            && walk
+                .course
+                .as_ref()
+                .is_some_and(|planned| !planned.is_unreachable())
+        {
+            walk.searched = true;
+            let found = plan(here, target, None, false);
+            walk.course = Some(
+                found.unwrap_or_else(|| no_way_fallback(here, &mut walk, &mut target, &mut onto)),
+            );
             step = follow(&mut walk.course);
         }
         let (from, toward) = match step {
@@ -550,16 +923,69 @@ pub fn walk(
         };
         let to = (toward - here).with_y(0.0);
         let distance = to.length();
-        let left = (target - here).with_y(0.0).length();
+        let stop_at = walk
+            .course
+            .as_ref()
+            .filter(|planned| !planned.fallback && planned.sought == target)
+            .map_or(target, |planned| planned.leg);
+        let left = (stop_at - here).with_y(0.0).length();
+        // Frame delta is capped globally at 0.25 s and speeds stay floating-point
+        // (docs/decisions/movement.md, "Frame delta capped globally at 0.25 s", "Walk and run
+        // speeds kept as floats").
         let mut position =
             paths::advance(from, toward, here, walk.speed * speed.0 * time.delta_secs());
-        let into = paths::cell_of(position.x, position.z);
-        // A step it may not take ends its walk, as quest 1's novice stopped at the hero put in
-        // her way and stood there (seen in the original, #227's check 1).
-        let blocked = into != cell && !free(into, walk.level) && open(cell, walk.level);
+        let mut into = paths::cell_of(position.x, position.z);
+        // Any step into a closed cell ends the walk regardless of direction
+        // (docs/decisions/movement.md, "Walk ends at any step into a closed cell"); diagonal and
+        // >1-cell steps walk every intermediate cell (`0x5961F5`, `0x4F7DD0`) and stop at the
+        // centre of any teleport or floor-change cell (`0x596340`).
+        let step_level = |c| {
+            heights
+                .floor(walk.level)
+                .map_or(Some(walk.level), |(_, f)| {
+                    heights.line_level(c, usize::from(f))
+                })
+        };
+        let step_check = ways::step_cells(
+            cell,
+            into,
+            |c| step_level(c).is_some_and(|at| free(c, at)),
+            |c| {
+                step_level(c)
+                    .and_then(|at| heights.nibble(c, at))
+                    .is_some_and(|n| matches!(n, 3 | 5..=10))
+            },
+        );
+        if let ways::StepCheck::StopAt(stop) = step_check {
+            let p = paths::centre(stop);
+            position = Vec3::new(p.x, here.y, p.y);
+            into = stop;
+        }
+        let blocked = matches!(step_check, ways::StepCheck::Blocked(_));
         // Within its target's reach, on the level it walks onto unless its way found none.
-        let there = left <= walk.within
-            && (onto.is_none_or(|onto| onto == walk.level) || walk.course.is_none());
+        // Mode 15 (`walk.tracks`, `0x5987E8`–`0x598915`) and a follower's walk to its master
+        // measure the live distance to the tracked entity: forward stops nearer than `within`
+        // (requiring `onto == walk.level` when `onto` is set), backwards stops farther than
+        // `within` (or at the mirrored point).
+        let unreachable = walk
+            .course
+            .as_ref()
+            .is_none_or(paths::Planned::is_unreachable);
+        let there = match walk.tracks.and_then(|e| tracked.get(&e).copied()) {
+            Some(live_target) if walk.backwards => {
+                let d = (live_target - here).xz().length();
+                (walk.within > 0.0 && d > walk.within) || left <= hero::ARRIVED
+            }
+            Some(live_target) => {
+                let d = (live_target - here).xz().length();
+                let on_floor = onto.is_none_or(|onto| onto == walk.level);
+                (walk.within > 0.0 && d < walk.within && on_floor)
+                    || (left <= hero::ARRIVED && (on_floor || unreachable))
+            }
+            None => {
+                left <= walk.within && (onto.is_none_or(|onto| onto == walk.level) || unreachable)
+            }
+        };
         let stands = there || blocked || distance <= f32::EPSILON;
         // Its first step after a placement takes the mark, and onto such a cell is refused and
         // ends its walk (`0x593DA9`, `0x593DC9`, `0x54E6D0(1, 0)`); a step the closed cell
@@ -570,15 +996,31 @@ pub fn walk(
         }
         let refused = first && heights.refuses_placed(into, walk.level);
         if stands || refused {
+            // A hero's follower keeps its place and its walk on closed-cell refusal (`0x596394`,
+            // docs/re/movement.md, "The walk's step into a closed cell").
+            if blocked && !there && !refused && hero_follower {
+                continue;
+            }
             // There, or as near as it gets: it stands; held from its first step, a while.
             if walk.moved || there || refused {
                 commands.entity(entity).remove::<Walk>();
+                if ((blocked && !there) || refused)
+                    && let Some(mind) = mind.as_deref_mut()
+                {
+                    mind.stop();
+                }
             } else {
-                walk.balked = BALKS;
+                walk.balked = if unreachable { every } else { BALKS };
             }
             // A flyer comes down in its flight's clip (`flight`, `stance`).
             if !flies {
-                stand(npc, &mut players, speed.0);
+                stand(
+                    npc,
+                    &mut players,
+                    speed.0,
+                    graphs.as_deref(),
+                    factors.as_deref(),
+                );
             }
             continue;
         }
@@ -589,30 +1031,36 @@ pub fn walk(
         transform.translation = position;
         // Backwards, it faces away from its way (`0x5958DE`–`0x5958F4`).
         transform.rotation = hero::facing(if walk.backwards { -to } else { to });
-        walk.moved = true;
+        walk.moved |= position.xz() != here.xz();
     }
 }
 
-/// Puts `npc` in its idle clip at the game's speed `speed`, blending over [`BLEND`], as its walk
-/// ends.
+/// Puts `npc` in its idle clip at the game's speed `speed` times the clip's own motion factor in
+/// `[0.8, 5)` (`0x413610`), blending over [`BLEND`], as its walk ends.
 fn stand(
     npc: &Npc,
     players: &mut Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     speed: f32,
+    graphs: Option<&Assets<AnimationGraph>>,
+    factors: Option<&crate::motions::Factors>,
 ) {
     if let Some(clips) = &npc.graph
         && let Some((mut player, mut transitions)) =
             npc.player.and_then(|p| players.get_mut(p).ok())
     {
+        let factor = factors.map_or(1.0, |factors| {
+            factors.of_node(graphs, &clips.graph, clips.idle)
+        });
         transitions
             .play(&mut player, clips.idle, BLEND)
             .repeat()
-            .set_speed(speed);
+            .set_speed(speed * factor);
     }
 }
 
-/// A creature carried where another goes, a horse under its rider (`riding`, #2299): its walk
-/// or its run playing (`Some(true)` the run), or standing.
+/// A creature carried where another goes, a horse under its rider (`riding`;
+/// docs/decisions/movement.md, "Riding hero steers its horse"): its walk or its run playing
+/// (`Some(true)` the run), or standing.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Steered(pub Option<bool>);
 
@@ -621,12 +1069,19 @@ pub struct Steered(pub Option<bool>);
 #[derive(Component)]
 pub(crate) struct Halted;
 
+/// Marks an NPC whose non-defending standing-action [`ScriptClip`] just ended, so that its next
+/// [`stance`] blends back into standing over [`CLIP_BACK`] (`0x544F06`, 0.05 s).
+#[derive(Component)]
+pub struct ClipEnded;
+
 /// How long a standing creature's clip blends into the next (`0x593320`), its gaits' too
 /// (docs/decisions/motions.md, "Gaits' and stances' clips blended over 0.15 s").
 pub(super) const BLEND: Duration = Duration::from_millis(150);
 /// How long the standing clip blends in where a far shot stops a walk, the blend that the stop
 /// asks of `0x593320` (`0x5358E0`–`0x53594E`).
 pub(super) const HALT_BLEND: Duration = Duration::from_millis(200);
+/// How long a non-defending standing-action script clip blends back into standing (`0x544F06`).
+pub(super) const CLIP_BACK: Duration = Duration::from_millis(50);
 
 /// The speed of a put back body's dying clip, which it runs through in a frame (#2457): a frame of
 /// 1/60 s runs 16 s of it, more than any dying clip lasts.
@@ -636,10 +1091,10 @@ pub(super) const FALLEN_SPEED: f32 = 1000.0;
 pub(super) const STANCE_WITHIN: f32 = 550.0;
 
 /// Puts each walking NPC in its walk or run clip, and each standing NPC whose model has a fight
-/// stance into it while the hero's nearest hostile is within 550 units, wherever the NPC stands,
-/// and back into its idle otherwise, blending over 0.15 s (`0x5467A0`, which a standing creature
-/// asks at every update, `0x544890`; docs/re/motions.md, "The fight stance"), over 0.2 s where a
-/// far shot stopped its walk ([`Halted`]). One knocked back keeps a standing clip in play, its
+/// stance into it while the hero's nearest hostile is within [`STANCE_WITHIN`] units, wherever
+/// the NPC stands, and back into its idle otherwise, blending over [`BLEND`] (`0x5467A0`, which a
+/// standing creature asks at every update, `0x544890`; docs/re/motions.md, "The fight stance"),
+/// over [`HALT_BLEND`] where a far shot stopped its walk ([`Halted`]). One knocked back keeps a standing clip in play, its
 /// standing action refused while it is held (`0x5448CA`), and takes it at once, with no blend,
 /// where its stop ended another (`crate::making::stop`, `0x54E778`). A standing one that talks ([`Talks`]) or plays its
 /// instrument ([`Plays`]) plays that clip first, a flyer aloft its flight's, and a horse under its
@@ -662,18 +1117,26 @@ pub fn stance(
                 Has<crate::flight::Aloft>,
                 Option<&Steered>,
                 Has<Halted>,
+                Has<ClipEnded>,
                 Has<crate::making::Knocked>,
             ),
         ),
         (Without<Strikes>, Without<Dies>, Without<ScriptClip>),
     >,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
-    speed: Res<hero::GameSpeed>,
+    (speed, graphs, factors): (
+        Res<hero::GameSpeed>,
+        Option<Res<Assets<AnimationGraph>>>,
+        Option<Res<crate::motions::Factors>>,
+    ),
 ) {
     let fight = nearest.distance < STANCE_WITHIN;
-    for (entity, npc, walk, talks, plays, (aloft, steered, halted, knocked)) in &npcs {
+    for (entity, npc, walk, talks, plays, (aloft, steered, halted, clip_ended, knocked)) in &npcs {
         if halted {
             commands.entity(entity).remove::<Halted>();
+        }
+        if clip_ended {
+            commands.entity(entity).remove::<ClipEnded>();
         }
         let (Some(clips), Some(player)) = (&npc.graph, npc.player) else {
             continue;
@@ -681,13 +1144,18 @@ pub fn stance(
         let Ok((mut player, mut transitions)) = players.get_mut(player) else {
             continue;
         };
+        let clip_factor = |node| {
+            factors.as_deref().map_or(1.0, |factors| {
+                factors.of_node(graphs.as_deref(), &clips.graph, node)
+            })
+        };
         // A standing NPC that talks plays its talk once, then stands as before.
         if talks {
             match (walk, clips.talk) {
                 (None, Some(talk)) if transitions.get_main_animation() != Some(talk) => {
                     transitions
                         .play(&mut player, talk, BLEND)
-                        .set_speed(speed.0);
+                        .set_speed(speed.0 * clip_factor(talk));
                     continue;
                 }
                 (None, Some(talk)) if !player.animation(talk).is_some_and(|a| a.is_finished()) => {
@@ -708,7 +1176,7 @@ pub fn stance(
                     if plays.on {
                         active.repeat();
                     }
-                    active.set_speed(speed.0);
+                    active.set_speed(speed.0 * clip_factor(fun));
                     continue;
                 }
                 (None, Some(fun))
@@ -757,6 +1225,8 @@ pub fn stance(
             let rate = if reversed { -rate } else { rate };
             let blend = if knocked {
                 Duration::ZERO
+            } else if clip_ended {
+                CLIP_BACK
             } else if halted {
                 HALT_BLEND
             } else {
@@ -765,11 +1235,17 @@ pub fn stance(
             transitions
                 .play(&mut player, wanted, blend)
                 .repeat()
-                .set_speed(speed.0 * rate);
+                .set_speed(speed.0 * rate * clip_factor(wanted));
         }
     }
 }
 
-/// How a scripts' clip blends in and back to standing (`0x544B6A`, `0x544F06`, `0x545204`).
+/// How a scripts' clip blends in and back to standing (`0x544B6A`, `0x544F06`, `0x545204`), its
+/// maximum remaining seconds before ending at once (`0x544C58`), and the pick-up slot 172's 1.8×
+/// rate multiplier (`0x544B6A`, docs/re/netscript.md, "`PlayAnim`").
 pub(super) const CLIP_IN: Duration = Duration::from_millis(250);
 pub(super) const DEFENDING_BACK: f32 = 0.2;
+pub(super) const CLIP_MAX_LEFT: f32 = 150.0;
+pub(super) const DEFENDING_MAX_LEFT: f32 = 50.0;
+pub(super) const PICKUP_SLOT: u16 = 172;
+pub(super) const PICKUP_RATE: f32 = 1.8;

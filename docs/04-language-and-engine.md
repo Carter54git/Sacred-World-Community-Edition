@@ -13,7 +13,7 @@
   VC6 is not needed.
 * **The engine is Bevy 0.20 on wgpu 30.**
   In the matrix it scores 410 out of 500, against 375 for Godot with godot-rust, 345 for Godot with C++ and 220 for Unreal Engine 5.8.
-* **Insurance:** the game rules live in the `opensacred-rules` crate with no engine dependencies, created 2026-10-21 with the spawning's rolls; the fight's formulas, the ways and the creatures' decisions joined it from `opensacred-game` (#364), and the other rules followed so far since (CLAUDE.md, "Workspace").
+* **Insurance:** the game rules live in the `opensacred-rules` crate with no engine dependencies, created 2026-10-21 with the spawning's rolls; the fight's formulas, the ways and the creatures' decisions joined it from `opensacred-game` (#364), and the other rules followed so far since (AGENTS.md, "Workspace").
   With it, a switch to Godot with godot-rust keeps the rules and the converter.
   The Bevy systems of `opensacred-game` call it: the fight's (`fight.rs`) the crate's formulas, the walks (`paths.rs`, `crowd.rs`) its ways, and the creatures' life and the hero's attack (`ai.rs`, `attack.rs`) its decisions, for which they read the world and which they carry out.
 * **Unsafe code is forbidden** in all product crates by the workspace lint `unsafe_code = "deny"` (`Cargo.toml`), which every crate takes through `[lints] workspace = true`, the development tool `opensacred-oracle` included: it calls the Unicorn emulator through its safe wrapper, and is a separate crate, never linked into the converter or the game.
@@ -27,7 +27,7 @@
 | One language for everything | The converter and the game share data types (`opensacred-data`); no second toolchain is needed |
 | Memory safety without a garbage collector | No class of bugs that code from 2006 is full of (dangling pointers, buffer overflows) |
 | Cargo and crates.io | Builds and dependencies with one command; daily updates (`cargo update` in a pull request of its own, docs/03 §3.3) |
-| wgpu | One graphics codebase for Vulkan, DX12, Metal and GLES, i.e. for Windows, Linux, macOS and Android |
+| wgpu | One graphics codebase for Vulkan, DX12, Metal, GLES and WebGPU, i.e. for Windows, Linux, macOS, Android and the browser |
 | Strong types and tests | Claude Code gets fast feedback from the compiler and tests; misunderstandings surface early |
 
 ### 1.2 What it costs
@@ -250,7 +250,7 @@ The direct dependencies of `[workspace.dependencies]` in `Cargo.toml` and what B
 The game reads `global.ftl` with a reader of its own (`opensacred_data::text`), finds the user's directories from the environment (`settings.rs`), takes input from Bevy's `ButtonInput`, draws its debug panels and console in Bevy UI, and rolls with a generator of its own (§3).
 
 Luau took Rhai's place on 2026-10-23 (PLAN.md ADR-13, #720): its types let a definition file of the scripts' API check scripts in luau-lsp, its sandbox and interrupts come built in, the converter compiles its bytecode ahead, and it is faster.
-It costs a C++ build of Luau's vendored sources, in the scripts' crate and the crates that use mlua (the converter compiles the scripts into bytecode, the game runs them), and its WebAssembly needs Emscripten, which no longer matters since the browser version was dropped.
+It costs a C++ build of Luau's vendored sources, in the scripts' crate and the crates that use mlua (the converter compiles the scripts into bytecode, the game runs them), and with the browser version returning to M8 on 2026-12-21 (#5893), how Luau's C++ build targets WebAssembly cleanly without brittle toolchain hacks is researched in #5894.
 
 ### 6.2 Planned, not yet a dependency
 

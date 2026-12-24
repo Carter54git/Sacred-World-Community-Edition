@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
+use bevy::asset::AssetEvent;
 use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use bevy::ui_render::prelude::MaterialNode;
@@ -126,9 +127,21 @@ struct Tint((u8, u8));
 struct Model(u32);
 
 /// The container of a grid's sockets' icons, over its items' picture, by the render layer of its
-/// items' models.
+/// items' models; remembers the icons last laid out so unrelated `Pack` mutations skip rebuilding.
 #[derive(Component)]
-pub(crate) struct Icons(pub usize);
+pub(crate) struct Icons {
+    /// Render layer of the grid's item picture.
+    pub layer: usize,
+    /// Last spawned `(sprite_index, position)` list, `None` before the first layout.
+    shown: Option<Vec<(u32, Vec2)>>,
+}
+
+impl Icons {
+    /// A fresh socket-icon container for `layer`.
+    pub(crate) fn of(layer: usize) -> Self {
+        Self { layer, shown: None }
+    }
+}
 
 /// What a grid's items' models and their sockets' icons are made of: the items' tables, the
 /// interface's images and the assets.
@@ -244,7 +257,7 @@ pub(crate) fn spawn_grid<T: Component, S: Component + Clone>(
     );
     let icons = commands
         .spawn((
-            Icons(layer),
+            Icons::of(layer),
             bar::placed(Vec2::ZERO, size),
             Pickable::IGNORE,
         ))
@@ -281,7 +294,7 @@ fn socket_icons(
 /// (`cInventoryEntry_render`): the first four sockets of a kind, empty or filled, from the
 /// rectangle's left along its bottom, [`ICONS_UP`] over it, each as wide as its image and as high
 /// (`size` of the image).
-fn item_icons(
+pub(crate) fn item_icons(
     dropped: &Dropped,
     kinds: [u8; opensacred_rules::fight::SOCKETS],
     rect: Rect,
@@ -338,14 +351,21 @@ pub(crate) fn lay_icons(
     commands: &mut Commands,
     (tables, images, assets): (&Tables, &UiImages, &AssetServer),
     (items, grid): (&[(u32, Dropped)], &Grid),
-    (containers, layer): (&Query<(Entity, &Icons)>, usize),
+    (containers, layer): (&mut Query<(Entity, &mut Icons)>, usize),
 ) {
-    let Some((container, _)) = containers.iter().find(|(_, icons)| icons.0 == layer) else {
+    let Some((container, mut state)) = containers
+        .iter_mut()
+        .find(|(_, icons)| icons.layer == layer)
+    else {
         return;
     };
-    commands.entity(container).despawn_children();
     let kinds = |dropped: &Dropped| tables.own_values(dropped).sockets;
-    for (index, at) in socket_icons((items, grid), kinds, |index| images.size(index)) {
+    let next = socket_icons((items, grid), kinds, |index| images.size(index));
+    if state.shown.as_deref() == Some(next.as_slice()) {
+        return;
+    }
+    commands.entity(container).despawn_children();
+    for &(index, at) in &next {
         let icon = commands
             .spawn((
                 bar::piece(images, assets, index, at, Vec2::ZERO),
@@ -354,6 +374,7 @@ pub(crate) fn lay_icons(
             .id();
         commands.entity(container).add_child(icon);
     }
+    state.shown = Some(next);
 }
 
 /// Makes a picture of `size` at the corner of the container `parent`, of the window's pixels
@@ -429,6 +450,11 @@ pub(crate) fn posed(centre: Vec3, pose: Pose) -> Transform {
 /// Tints the cells while the inventory shows: under an item held over the grid by where it
 /// would go, green, purple or red (`0x5DC430`); else under an item blue, or red where the hero
 /// may not use it (`0x54ABE0`, #1417).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources, queries and locals as arguments"
+)]
 fn tint(
     (shown, page): (Res<Shown>, Res<crate::inventory::Page>),
     pack: Res<Pack>,
@@ -439,9 +465,15 @@ fn tint(
         Res<crate::fight::Rules>,
         Option<Res<Tables>>,
     ),
+    added: Query<(), Added<Tint>>,
     mut tints: Query<(&Tint, &mut BackgroundColor)>,
+    (mut last_held, mut refused_cache): (
+        Local<Option<Option<HeldOver>>>,
+        Local<HashMap<u32, bool>>,
+    ),
 ) {
     if !shown.0 {
+        *last_held = None;
         return;
     }
     let held = pack.held.as_ref().and_then(|held| {
@@ -450,15 +482,27 @@ fn tint(
         let cell = held_at((at.x, at.y), held.size);
         Some((cell, held.size, pack.grid.highlight(cell, held.size)))
     });
+    let dirty = last_held.is_none()
+        || *last_held != Some(held)
+        || shown.is_changed()
+        || page.is_changed()
+        || pack.is_changed()
+        || rules.is_changed()
+        || wearing.is_changed()
+        || !added.is_empty();
+    if !dirty {
+        return;
+    }
+    *last_held = Some(held);
     let wearer = wearing.wearer();
-    let refused = |key: u32| {
-        pack.items
-            .iter()
-            .find(|(k, _)| *k == key)
-            .is_some_and(|(_, dropped)| {
-                refuses(wearer.as_ref(), (&rules, tables.as_deref()), dropped)
-            })
-    };
+    refused_cache.clear();
+    for (key, dropped) in &pack.items {
+        refused_cache.insert(
+            *key,
+            refuses(wearer.as_ref(), (&rules, tables.as_deref()), dropped),
+        );
+    }
+    let refused = |key: u32| refused_cache.get(&key).copied().unwrap_or(false);
     let marked = |key: u32| pack.marked(key);
     for (tint, mut colour) in &mut tints {
         let wanted = marked_tint(&pack.grid, held, tint.0, marked)
@@ -530,7 +574,7 @@ fn lay_out(
     (tables, images, assets): Looks,
     mut models: Query<(Entity, &Model, &mut Transform)>,
     added: Query<(), Added<Tint>>,
-    icons: Query<(Entity, &Icons)>,
+    mut icons: Query<(Entity, &mut Icons)>,
 ) {
     if !shown.0
         || page.0 != ITEMS_PAGE
@@ -556,7 +600,7 @@ fn lay_out(
         &mut commands,
         (&tables, &images, &assets),
         (&pack.items, &pack.grid),
-        (&icons, ITEMS),
+        (&mut icons, ITEMS),
     );
 }
 
@@ -607,8 +651,10 @@ pub(crate) fn lay_models<B: Bundle>(
     }
 }
 
-/// The copies of the items' parts' materials that [`layer`] made, by the material copied.
-type Copies = HashMap<AssetId<StandardMaterial>, Handle<ApartMaterial>>;
+/// The copies of the items' parts' materials that [`layer`] made, by the material copied: non-owning
+/// [`AssetId`]s upgraded while any live UI item still holds them so closed inventory/tooltip scenes
+/// drop their [`ApartMaterial`]s and let `model_effects::Apart` prune them (#6114).
+type Copies = HashMap<AssetId<StandardMaterial>, AssetId<ApartMaterial>>;
 
 /// A part of an item's model over its type's effect, and its two materials: its laid copy,
 /// drawn at the options' detail 0, and its copy over the effect, drawn above it
@@ -657,8 +703,21 @@ pub(crate) fn layer(
         crate::model_effects::Making,
         Option<Res<crate::settings::Settings>>,
     ),
-    (mut laid, mut over): (Local<Copies>, Local<Copies>),
+    (mut apart_events, mut laid, mut over): (
+        MessageReader<AssetEvent<ApartMaterial>>,
+        Local<Copies>,
+        Local<Copies>,
+    ),
 ) {
+    if apart_events.read().any(|event| {
+        matches!(
+            event,
+            AssetEvent::Removed { .. } | AssetEvent::Unused { .. }
+        )
+    }) {
+        laid.retain(|src, dst| materials.contains(*src) && making.contains(*dst));
+        over.retain(|src, dst| materials.contains(*src) && making.contains(*dst));
+    }
     let shown = crate::model_effects::shown(settings.as_deref());
     for (model, layers) in &models {
         for part in children.iter_descendants(model) {
@@ -696,15 +755,23 @@ pub(crate) fn layer(
                 ..base.clone()
             };
             let alone = laid
-                .entry(id)
-                .or_insert_with(|| making.laid(base.clone()))
-                .clone();
+                .get(&id)
+                .copied()
+                .and_then(|dst| making.get_strong(dst))
+                .unwrap_or_else(|| {
+                    let made = making.laid(base.clone());
+                    laid.insert(id, made.id());
+                    made
+                });
             let dressed = effect.and_then(|effect| {
-                over.get(&id).cloned().or_else(|| {
-                    let made = making.over(base, effect, false)?;
-                    over.insert(id, made.clone());
-                    Some(made)
-                })
+                over.get(&id)
+                    .copied()
+                    .and_then(|dst| making.get_strong(dst))
+                    .or_else(|| {
+                        let made = making.over(base, effect, false)?;
+                        over.insert(id, made.id());
+                        Some(made)
+                    })
             });
             let mut part = commands.entity(part);
             if came.is_some() {
@@ -900,5 +967,52 @@ mod tests {
             name_key: 0,
             script: None,
         }
+    }
+
+    #[test]
+    fn layer_cache_releases_apart_materials_when_items_despawn() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<ApartMaterial>()
+            .init_resource::<crate::model_effects::Apart>()
+            .add_systems(Update, layer);
+
+        let src = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let root = app
+            .world_mut()
+            .spawn((Matte, RenderLayers::layer(ITEMS)))
+            .id();
+        let part = app
+            .world_mut()
+            .spawn((MeshMaterial3d(src.clone()), ChildOf(root)))
+            .id();
+
+        app.update();
+        let apart_id = app
+            .world()
+            .get::<MeshMaterial3d<ApartMaterial>>(part)
+            .expect("part converted to ApartMaterial")
+            .0
+            .id();
+        assert!(
+            app.world()
+                .resource::<Assets<ApartMaterial>>()
+                .contains(apart_id)
+        );
+
+        app.world_mut().entity_mut(root).despawn();
+        app.update();
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<Assets<ApartMaterial>>()
+                .contains(apart_id),
+            "Local<Copies> must not keep ApartMaterial alive after UI item despawns"
+        );
     }
 }

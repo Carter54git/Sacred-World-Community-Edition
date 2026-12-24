@@ -26,14 +26,19 @@ TABLE = """[
     ),
 ]"""
 
-GAME_HERO = [
-    'the hero type 3 level 1 health 79/79',
-    'attributes (base) 16, 15, 20, 14, 30, 10',
-    'A 18.0, D 21.2',
-    'damage (physical, fire, magic, poison) least 4.9, 0.0, 19.7, 0.0, most 6.1, 0.0, 22.5, 0.0',
-    'resistances 12.0, 14.1, 2.0, 1.2',
-    'attack speed 140',
-]
+# The game's `stats` of the hero as its JSON gives it (docs/12 §2).
+GAME_HERO = {
+    'id': None, 'type': 3, 'level': 1, 'health': [79, 79], 'rank': 'common',
+    'attributes': [16, 15, 20, 14, 30, 10],
+    'combat': {
+        'attack': 18.0, 'defence': 21.2,
+        'damage': [[4.87, 6.09], [0.0, 0.0], [19.70, 22.52], [0.0, 0.0]],
+        'resistances': [12.0, 14.1, 2.0, 1.2],
+        'multipliers': {'damage': [1.0] * 4, 'resistances': [1.0] * 4, 'spells': [1.0] * 4},
+        'speed': 140.0,
+    },
+    'effects': [],
+}
 ORIGINAL_HERO = [
     '1 type 3 level 1 health 79/79',
     'attributes 16, 15, 20, 14, 30, 10 (base 16, 15, 20, 14, 30, 10)',
@@ -112,8 +117,8 @@ class Differences(unittest.TestCase):
         self.assertEqual(notes, ['goblin after: gone / 52/52', 'creatures after (type: count): {594: 1} / {}'])
 
     def test_a_buff_is_what_the_art_changed_in_each_game(self):
-        buffed = list(GAME_HERO)
-        buffed[2] = 'A 18.0, D 31.0'
+        buffed = copy.deepcopy(GAME_HERO)
+        buffed['combat']['defence'] = 31.0
         game = capture(hero_after=buffed)
         theirs = original(capture())
         theirs['hero_stats_after'] = list(ORIGINAL_HERO)
@@ -187,6 +192,9 @@ class Levels(unittest.TestCase):
                     self.since = now
                 time.sleep(0.02)
                 return []
+
+            def try_stats(self):
+                return self.try_exec('stats')
 
             def screenshot(self, path):
                 self.shots.append(self.ran)

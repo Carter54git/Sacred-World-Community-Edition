@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The daily dependency update (#1550; CLAUDE.md, "Work order"; docs/03 §3.3), which the Dependencies workflow
+"""The daily dependency update (#1550; AGENTS.md, "Work order"; docs/03 §3.3), which the Dependencies workflow
 (.github/workflows/deps.yml) runs with its GitHub App's token: `cargo update` and `uv lock --upgrade`, the holds of
 tools/deps/holds.toml put back, in a pull request `Dependencies: cargo update` that merges itself once its checks are
 green, and an issue of the type Deps for each newer incompatible release of a direct dependency, a Python package,

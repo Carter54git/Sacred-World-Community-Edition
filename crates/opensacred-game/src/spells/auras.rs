@@ -275,8 +275,8 @@ pub(super) fn strike(
         let hero = heroes.iter().next().map(|at| at.translation().xz());
         if aura.strikes == Strikes::OneAtRandom {
             // The hellfire: one creature at random among those near the hero and it, weighed
-            // by a ranged weapon and a caster's mark (#3432), else among those within its reach
-            // (`0x5AFF86`).
+            // by a ranged weapon and a caster's mark (`0x5AFF86`, `0x5A870F`, #3432); with none
+            // near the hero, the update hands it an empty list and it strikes none.
             let alive = |(_, at, way, mind, health, ..): &(
                 Entity,
                 &GlobalTransform,
@@ -292,7 +292,7 @@ pub(super) fn strike(
                     && health.current > 0
                     && at.translation().y.is_finite()
             };
-            let mut weighed: Vec<(Entity, u32)> = creatures
+            let weighed: Vec<(Entity, u32)> = creatures
                 .iter()
                 .filter(|c| alive(c))
                 .filter(|(_, at, ..)| {
@@ -309,17 +309,6 @@ pub(super) fn strike(
                     )
                 })
                 .collect();
-            if weighed.is_empty() {
-                weighed = creatures
-                    .iter()
-                    .filter(|c| alive(c))
-                    .filter(|(_, at, .., size, _)| {
-                        (at.translation().xz() - centre).length()
-                            < aura.reach + size.map_or(arrows::size(0), |size| size.0)
-                    })
-                    .map(|(target, ..)| (target, 1))
-                    .collect();
-            }
             let total: u32 = weighed.iter().map(|&(_, w)| w).sum();
             if total == 0 {
                 continue;
@@ -372,15 +361,17 @@ pub(super) fn strike(
                     word: fight::Word::None,
                     ward: opensacred_rules::spells::warded(aura.key),
                     object: true,
+                    weapon: None,
                 });
             }
             aura.cooldown = BEAT;
             continue;
         }
-        // A creature's (#1854) strikes its foes, the hero and its followers among them.
-        if !bodies.contains(aura.caster) {
+        let hero_caster = bodies.contains(aura.caster);
+        let struck: Vec<Entity> = if !hero_caster {
+            // A creature's (#1854) strikes its foes, the hero and its followers among them.
             let caster = (aura.caster, false, minds.get(aura.caster).ok());
-            let struck: Vec<Entity> = fight::object_foes(
+            fight::object_foes(
                 caster,
                 bodies
                     .iter()
@@ -395,78 +386,64 @@ pub(super) fn strike(
             .into_iter()
             .filter(|&(_, at, size)| (at - centre).length() < aura.reach + size)
             .map(|(target, ..)| target)
-            .collect();
-            for target in struck {
-                // The fire skin sets each target's head burning (`0x5AD4F0`).
-                if aura.key == FIRE_SKIN {
-                    crate::burning_bones::burn(&mut commands, target);
-                }
-                if let Some(damages) = aura.damages {
-                    debug!(
-                        "spells: {entity} of {} strikes {target} at {share}",
-                        aura.caster
-                    );
-                    hits.write(fight::Hit {
-                        attacker: aura.caster,
-                        target,
-                        share,
-                        ranged: false,
-                        art: None,
-                        fixed: Some(damages),
-                        kind: fight::Kind::Plain,
-                        word: fight::Word::None,
-                        ward: opensacred_rules::spells::warded(aura.key),
-                        object: true,
-                    });
-                }
-                aura.cooldown = BEAT;
-            }
-            continue;
-        }
-        let only = (aura.strikes == Strikes::Bearer)
-            .then_some(aura.follows)
-            .flatten();
-        let struck: Vec<Entity> = creatures
-            .iter()
-            .filter(|(target, at, way, mind, health, size, _)| {
-                only.is_none_or(|only| only == *target)
-                    && way.creature
-                    && way.level == aura.level
-                    && mind.hostile()
-                    && health.current > 0
-                    && (aura.classes.is_empty() || aura.classes.contains(&mind.class))
-                    && (only.is_some()
-                        || (at.translation().xz() - centre).length()
-                            < aura.reach + size.map_or(arrows::size(0), |size| size.0))
-            })
-            .map(|(target, .., effects)| {
-                (target, effects.is_some_and(|e| e.holds_any(&[aura.key])))
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .filter_map(|(target, keyed)| {
-                let keyed = keyed || given.contains(&(target, aura.key));
-                (aura.damages.is_some() || !keyed).then_some(target)
-            })
-            .collect();
+            .collect()
+        } else {
+            let only = (aura.strikes == Strikes::Bearer)
+                .then_some(aura.follows)
+                .flatten();
+            creatures
+                .iter()
+                .filter(|(target, at, way, mind, health, size, _)| {
+                    only.is_none_or(|only| only == *target)
+                        && way.creature
+                        && way.level == aura.level
+                        && mind.hostile()
+                        && health.current > 0
+                        && (aura.classes.is_empty() || aura.classes.contains(&mind.class))
+                        && (only.is_some()
+                            || (at.translation().xz() - centre).length()
+                                < aura.reach + size.map_or(arrows::size(0), |size| size.0))
+                })
+                .map(|(target, .., effects)| {
+                    (target, effects.is_some_and(|e| e.holds_any(&[aura.key])))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter_map(|(target, keyed)| {
+                    let keyed = keyed || given.contains(&(target, aura.key));
+                    (aura.damages.is_some() || !keyed).then_some(target)
+                })
+                .collect()
+        };
         if struck.is_empty() {
             continue;
         }
         for target in struck {
+            // The fire skin sets each target's head burning (`0x5AD4F0`).
             if aura.key == FIRE_SKIN {
                 crate::burning_bones::burn(&mut commands, target);
             }
             // The gust's roll to disarm each (`0x5ACFEF`, #2298).
-            if let Some(&Disarms(spell)) = disarms
+            if hero_caster
+                && let Some(&Disarms(spell)) = disarms
                 && let Ok((.., health, _, _)) = creatures.get(target)
                 && spells::gust_disarms(spell, health.level, &mut dice.0)
             {
                 commands.queue(move |world: &mut World| crate::npcs::disarm(world, target));
             }
             if let Some(damages) = aura.damages {
-                debug!("spells: {entity} strikes {target} for {damages:?} at {share}");
+                // The gust (826) sends its strike from its bearer (`0x5ACFEF`; docs/re/arts.md,
+                // "The objects' hits", 826).
+                let attacker = if aura.key == spells::GUST {
+                    aura.follows.unwrap_or(aura.caster)
+                } else {
+                    aura.caster
+                };
+                debug!(
+                    "spells: {entity} of {attacker} strikes {target} for {damages:?} at {share}"
+                );
                 hits.write(fight::Hit {
-                    attacker: aura.caster,
+                    attacker,
                     target,
                     share,
                     ranged: false,
@@ -476,9 +453,10 @@ pub(super) fn strike(
                     word: fight::Word::None,
                     ward: opensacred_rules::spells::warded(aura.key),
                     object: true,
+                    weapon: None,
                 });
             }
-            if !aura.gives.is_empty() && !given.contains(&(target, aura.key)) {
+            if hero_caster && !aura.gives.is_empty() && !given.contains(&(target, aura.key)) {
                 // An object whose strike asks the magic defence asks it for what it gives in
                 // place of a strike too, the fear's (`0x561860`, #3078).
                 if opensacred_rules::spells::warded(aura.key) {

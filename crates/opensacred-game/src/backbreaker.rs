@@ -94,6 +94,19 @@ impl crate::doings::Saves for Flung {
     }
 }
 
+/// Whether the backbreaker may hold `target` in the hands of `by` (`0x502DF5`–`0x50317E`;
+/// docs/re/arts.md, "The Gladiator's"): `target` holds its neck bone ([`HANGS_BY`], `0x502E3F`)
+/// and `by` holds his right hand bone ([`CARRIED_AT`], `0x502ED0`).
+pub(crate) fn can_hold(
+    target: Entity,
+    by: Entity,
+    children: &Query<&Children>,
+    (bones, worn): (&Query<(&Name, &GlobalTransform)>, &Worn),
+) -> bool {
+    crate::making::bone_entity(target, &HANGS_BY, children, (bones, worn)).is_some()
+        && crate::making::bone_entity(by, &CARRIED_AT, children, (bones, worn)).is_some()
+}
+
 /// Takes the creature `target` up into the hands of `by`, its heading `rotation`: it hangs by
 /// its own neck from his right hand, its hit clip playing.
 pub(crate) fn take_up(commands: &mut Commands, target: Entity, by: Entity, rotation: Quat) {
@@ -158,6 +171,10 @@ pub(crate) fn model_height(at: f32, ground: f32) -> f32 {
 /// `carried::root_for`). One whose model lacks the neck, or whose taker's lacks the hand, is held
 /// not (`0x502F78`); one whose taker makes the art on it no more is dropped onto the ground where
 /// it hangs, its heading back.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their optional components"
+)]
 fn carry(
     mut commands: Commands,
     mut taken: Query<(
@@ -165,21 +182,26 @@ fn carry(
         &mut Transform,
         &GlobalTransform,
         &TakenUp,
-        &InTheWay,
+        Option<&InTheWay>,
+        Option<&crate::npcs::Stashed>,
     )>,
     makers: Query<&Playing>,
     children: Query<&Children>,
     (bones, worn): (Query<(&Name, &GlobalTransform)>, Worn),
     heights: Res<Heights>,
 ) {
-    for (entity, mut transform, global, up, way) in &mut taken {
+    for (entity, mut transform, global, up, way, stashed) in &mut taken {
         let holds = makers
             .get(up.by)
             .is_ok_and(|playing| playing.target() == entity);
         if !holds {
             let at = transform.translation;
+            let level = way
+                .map(|way| way.level)
+                .or_else(|| stashed.map(|stashed| stashed.way.level))
+                .flatten();
             transform.rotation = up.rotation;
-            transform.translation.y = heights.standing(at.x, at.z, way.level).unwrap_or(at.y);
+            transform.translation.y = heights.standing(at.x, at.z, level).unwrap_or(at.y);
             commands.entity(entity).remove::<TakenUp>();
             debug!("backbreaker: {entity} dropped where it hung");
             continue;
@@ -227,6 +249,10 @@ fn put_away(
 
 /// Flies each creature let go along its flight until it lands, put on the ground then, a flyer
 /// aloft kept at its height over it.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their optional components"
+)]
 fn fling(
     mut commands: Commands,
     time: Res<Time>,
@@ -235,16 +261,21 @@ fn fling(
         Entity,
         &mut Transform,
         &mut Flung,
-        &InTheWay,
+        Option<&InTheWay>,
+        Option<&crate::npcs::Stashed>,
         Option<&crate::flight::Aloft>,
     )>,
 ) {
-    for (entity, mut transform, mut flung, way, aloft) in &mut flung {
+    for (entity, mut transform, mut flung, way, stashed, aloft) in &mut flung {
+        let level = way
+            .map(|way| way.level)
+            .or_else(|| stashed.map(|stashed| stashed.way.level))
+            .flatten();
         let ground = fly(
             &mut transform,
             &mut flung.0,
             &heights,
-            way.level,
+            level,
             time.delta_secs(),
         );
         let aloft = aloft.map_or(0.0, crate::flight::Aloft::raised);

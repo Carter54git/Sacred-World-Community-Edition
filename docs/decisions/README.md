@@ -34,7 +34,7 @@ Each file holds one table, a row per decision, sorted by its first column:
 - **Kind**: the ground of the departure, one of four:
   - `simpler`: the game does it a simpler way, which does no harm to the play;
   - `better`: the game does it another way, for which the play is better;
-  - `repair`: a defect of the original is mended: of its data by the converter, of its behavior by the game, or a text of the original that disagrees with what its code does (CLAUDE.md, "Code conventions");
+  - `repair`: a defect of the original is mended: of its data by the converter, of its behavior by the game, or a text of the original that disagrees with what its code does (AGENTS.md, "Code conventions");
   - `limitation`: an engine's or a format's limit, or a way of the original that costs too much to follow yet; such a departure is never written as `simpler`.
 - **Issues**: the issues and pull requests behind the decision.
 
@@ -45,6 +45,6 @@ A changed decision is its row edited, and a dropped one its row removed; the his
 A row says what the game does now, without dates or the steps that led there.
 A row tells the departure in a few sentences: the original's detail stays in its note, ours in the code.
 The code that departs cites its row by name, so that a session changing that code sees the decision.
-What the game does not do yet is not a decision: it belongs in its issue and in a `Not followed (#N):` comment at the code site (CLAUDE.md, "Documentation").
-A text of the original repaired to tell what its code does is a `repair` row of the subsystem whose window shows it: what the original's text says, what the code does and what the game's text now tells; the code's behaviour stays, and the text's numbers come from the code that applies them (CLAUDE.md, "Code conventions").
-Claude Code takes a decision itself where it is plainly harmless to the play, and merges it without waiting for the maintainer, who reads the rows after and opens an issue for what to change; a decision whose harm to the play cannot be ruled out at a glance, or that carries legal consequences, waits (CLAUDE.md, "Issues and pull requests"; docs/03 §3.6).
+What the game does not do yet is not a decision: it belongs in its issue and in a `Not followed (#N):` comment at the code site (AGENTS.md, "Documentation").
+A text of the original repaired to tell what its code does is a `repair` row of the subsystem whose window shows it: what the original's text says, what the code does and what the game's text now tells; the code's behaviour stays, and the text's numbers come from the code that applies them (AGENTS.md, "Code conventions").
+Claude Code takes a decision itself where it is plainly harmless to the play, and merges it without waiting for the maintainer, who reads the rows after and opens an issue for what to change; a decision whose harm to the play cannot be ruled out at a glance, or that carries legal consequences, waits (AGENTS.md, "Issues and pull requests"; docs/03 §3.6).

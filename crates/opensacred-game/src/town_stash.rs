@@ -194,7 +194,7 @@ fn lay_out(
     (tables, images, assets): backpack::Looks,
     mut models: Query<(Entity, &Model, &mut Transform)>,
     added: Query<(), Added<Tint>>,
-    icons: Query<(Entity, &backpack::Icons)>,
+    mut icons: Query<(Entity, &mut backpack::Icons)>,
 ) {
     if !showing(&shown, &opened) || !(chest.is_changed() || !added.is_empty()) {
         return;
@@ -217,7 +217,7 @@ fn lay_out(
         &mut commands,
         (&tables, &images, &assets),
         (&chest.items, &chest.grid),
-        (&icons, ITEMS),
+        (&mut icons, ITEMS),
     );
 }
 
@@ -248,6 +248,11 @@ pub(crate) fn hovered(
 }
 
 /// Tints the cells while the window shows, as the backpack's (`backpack::cell_tint`).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources, queries and locals as arguments"
+)]
 fn tint(
     (shown, opened): (Res<Shown>, Res<Opened>),
     (chest, pack): (Res<Chest>, Res<Pack>),
@@ -258,9 +263,15 @@ fn tint(
         Res<crate::fight::Rules>,
         Option<Res<Tables>>,
     ),
+    added: Query<(), Added<Tint>>,
     mut tints: Query<(&Tint, &mut BackgroundColor)>,
+    (mut last_held, mut refused_cache): (
+        Local<Option<Option<backpack::HeldOver>>>,
+        Local<std::collections::HashMap<u32, bool>>,
+    ),
 ) {
     if !showing(&shown, &opened) {
+        *last_held = None;
         return;
     }
     let held = pack.held.as_ref().and_then(|held| {
@@ -269,16 +280,27 @@ fn tint(
         let cell = held_at((at.x, at.y), held.size);
         Some((cell, held.size, chest.grid.highlight(cell, held.size)))
     });
+    let dirty = last_held.is_none()
+        || *last_held != Some(held)
+        || shown.is_changed()
+        || opened.is_changed()
+        || chest.is_changed()
+        || rules.is_changed()
+        || wearing.is_changed()
+        || !added.is_empty();
+    if !dirty {
+        return;
+    }
+    *last_held = Some(held);
     let wearer = wearing.wearer();
-    let refused = |key: u32| {
-        chest
-            .items
-            .iter()
-            .find(|(k, _)| *k == key)
-            .is_some_and(|(_, dropped)| {
-                backpack::refuses(wearer.as_ref(), (&rules, tables.as_deref()), dropped)
-            })
-    };
+    refused_cache.clear();
+    for (key, dropped) in &chest.items {
+        refused_cache.insert(
+            *key,
+            backpack::refuses(wearer.as_ref(), (&rules, tables.as_deref()), dropped),
+        );
+    }
+    let refused = |key: u32| refused_cache.get(&key).copied().unwrap_or(false);
     for (tint, mut colour) in &mut tints {
         let wanted = backpack::cell_tint(&chest.grid, held, tint.0, refused);
         colour.set_if_neq(BackgroundColor(wanted));

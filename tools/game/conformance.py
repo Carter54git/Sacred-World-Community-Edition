@@ -2,11 +2,11 @@
 """A conformance run of opensacred-game against the original (#600, docs/03 §3.7, §3.8).
 
 Purpose: the checks of the game's rules against the original's, repeated with one command after a change. Both games
-must run with their remote control, the game with `--remote` (this Claude Code session's port as remote.py finds it,
-#1397, else 127.0.0.1:15702) and the original under `tools/original/host.py` (127.0.0.1:15703). The run starts them
-afresh (`new-game --class seraphim` in the game, `load
-SAVE` in the original, a save of the Seraphim's new game) and goes through its suites, each check printing PASS or
-FAIL:
+must run with their remote control, the game with `--remote` (this worktree's port as remote.py finds it,
+#1397, else 127.0.0.1:15702) and the original under `tools/original/host.py` (127.0.0.1:15703); `strikes` alone starts
+a game of its own (`--game`, `--game-assets`) and needs only the original. The run starts them afresh
+(`new-game --class seraphim` in the game, `load SAVE` in the original, a save of the Seraphim's new game) and goes
+through its suites, each check printing PASS or FAIL:
 
 - `experience`: a hostile goblin warrior of each of several levels made beside the hero and killed by `kill`, for a
   hero of level 1 and of level 30; the experience gained must be the same;
@@ -20,10 +20,12 @@ FAIL:
   (`heal --to 1`, the world paused while it is set and read): of a peaceful goblin warrior of level 50, which regenerates at `RegInFight`; of the hero of level 1
   and of level 30 alone (`RegNoEnemy`), and of level 30 beside a hostile goblin warrior (`RegInFight`); the rates
   must agree within two points of health over the time or 3 %, whichever is wider;
-- `strikes`: a hostile goblin warrior beside the hero, both of level 1, then 10, then 21 (the bands of #615's factor),
-  each from a fresh start, its strikes over 40 s (the game's events `strike`, docs/10 §8, the original's trace
-  `strike`): the mean time between them must agree within 5 %, the share that lands within four standard deviations
-  and the mean damage within four or a point, whichever is wider;
+- `strikes`: the scenario `tools/game/scenarios/strikes.toml`, a hostile goblin warrior beside the hero, both of level
+  1, then 10, then 21 (the bands of #615's factor), its strikes over 40 s: each case run in the game by scenario.py
+  into `<out>/<case>` and replayed live on the original afresh into `<out>/<case>/original` (`scenario.replay`, the
+  driver's trace `strike` made the game's events `strike`, docs/10 §8), then checked against it (#5775): the mean time
+  between the strikes must agree within 5 %, the share that lands within four standard deviations and the mean damage
+  within four or a point, whichever is wider, and at least three strikes come in each game;
 - `arts`: the Seraphim's art 1071 and the spell 18 (after `arts learn 18`) used (`arts use`), the world paused
   while they are read: each art's time still to run just after the use must agree within 0.05 s, and the rate at
   which it then goes down over 8 s of world time within 3 %;
@@ -35,24 +37,32 @@ FAIL:
   shares of the items' categories (`items.pak +0x2E`, a derived type 2000–2999 or 6500–7999 by its root), each within
   two points or four standard deviations, whichever is wider, and the share of the derived types.
 
-Nothing is written; the report names types, levels and categories alone, so it may go into an issue (docs/08 §3).
+Nothing is written but the runs of `strikes` (`--out`); the report names types, levels and categories alone, so it may
+go into an issue (docs/08 §3).
 
 Example
   uv run python -I tools/game/conformance.py
   uv run python -I tools/game/conformance.py --suites experience,hero --save start-seraphim
   uv run python -I tools/game/conformance.py --suites regeneration
+  uv run python -I tools/game/conformance.py --suites strikes --out <scratch>/strikes
 
 Expected output: a line per check, `PASS experience: type 76 level 10, hero 1/1: +109 / +109` or
-`FAIL stats: type 32 level 10: A 37.5 / 47`, then `N checks, M failed`; the exit code is 1 when one failed.
+`FAIL stats: type 32 level 10: A 37.5 / 47` (`NONE` for a check of `strikes` that cannot be told, not counted), then
+`N checks, M failed`; the exit code is 1 when one failed.
 Dependencies: the standard library.
 """
-import argparse, collections, importlib.util, json, math, os, re, sys, time, urllib.request
+import argparse, collections, importlib.util, json, math, os, re, sys, tempfile, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 spec = importlib.util.spec_from_file_location('compare', os.path.join(HERE, 'compare.py'))
 compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
+sys.path.insert(0, HERE)
+import scenario  # noqa: E402
+
+SUITES = ('experience', 'hero', 'stats', 'drops', 'places', 'regeneration', 'strikes', 'arts', 'movement')
+STRIKES = os.path.join(HERE, 'scenarios', 'strikes.toml')
 
 # Common creatures of the Seraphim's start and of the scripts' types, with the skills 2, 8, 9, 11 and 24 among them.
 TYPES = [32, 35, 38, 52, 57, 73, 76, 112, 127, 128, 131, 259, 260, 264, 272, 279, 288, 295, 297, 304, 307, 313, 319,
@@ -117,13 +127,17 @@ def wait_fresh(endpoint, timeout=180):
     raise RuntimeError(f'{endpoint.name}: no fresh game in {timeout} s')
 
 
-def fresh(game, original, save):
-    game.exec('new-game --class seraphim')
+def load_original(original, save):
     # The original's menu opens its saves only away from hostiles, which the suites leave about the start (#634).
     if state(original).get('state') == 'game':
         original.exec(f'cell {STABLE[0]},{STABLE[1]}')
         time.sleep(3)
     original.exec(f'load {save}')
+
+
+def fresh(game, original, save):
+    game.exec('new-game --class seraphim')
+    load_original(original, save)
     for endpoint in (game, original):
         wait_fresh(endpoint)
         endpoint.exec('god on')
@@ -151,8 +165,7 @@ def hero_suite(game, original, report):
     for level in (1, 10, 30):
         for endpoint in (game, original):
             endpoint.exec(f'level {level}')
-        found = compare.differences(compare.game_stats(game.exec('stats')),
-                                    compare.original_stats(original.exec('stats')))
+        found = compare.differences(game.stats(), original.stats())
         report.check('hero', not found, f'level {level}' + (': ' + '; '.join(found) if found else ''))
 
 
@@ -167,9 +180,8 @@ def stats_suite(game, original, report, types, levels):
                 if int(theirs[2]) != creature:
                     print(f'skip stats: type {creature} level {level}: the original made {theirs[2]}', flush=True)
                     continue
-                found = compare.differences(compare.game_stats(game.exec(f'stats {ours}')),
-                                            compare.original_stats(original.exec(f'stats {theirs[1]}')))
-            except (RuntimeError, OSError, TypeError, ValueError, IndexError) as e:
+                found = compare.differences(game.stats(ours), original.stats(theirs[1]))
+            except (RuntimeError, OSError, TypeError, ValueError, IndexError, KeyError) as e:
                 report.check('stats', False, f'type {creature} level {level}: {e}')
                 continue
             report.check('stats', not found, f'type {creature} level {level}' + (': ' + '; '.join(found) if found
@@ -252,58 +264,101 @@ def last_log(endpoint):
     return entries[-1]['sequence'] if entries else 0
 
 
-def strikes_suite(game, original, report, save, seconds=40):
-    # The pairs of levels, the hero's and the goblin's: the bands of the factor of the attacker's level (#615) at
-    # 1 (0.65), 10 (0.667) and 21 (0.95); each pair from a fresh start, which no earlier goblin crowds.
-    for n, level in enumerate((1, 10, 21)):
-        if n:
-            fresh(game, original, save)
-        strikes_at(game, original, report, level, seconds)
+# The original's trace of a strike's resolution (`trace strike`, tools/original/agent.js) as its driver logs it: the
+# attacker's id, the defender's, the defender's health before and after, the hit or none, and the time of the system's
+# performance counter in ms; a strike that the god mode spared does not match.
+STRIKE = re.compile(r'strike: attacker (\d+)\b.*? -> defender (\S+).*?: health (-?\d+) -> (-?\d+), '
+                    r'(?:hit (\d+)|no damage) \| t ([\d.]+) ms')
+# A creature that the original's driver's `spawn` made: its id, type and level.
+MADE = re.compile(r'made (\d+) type (\d+) cell -?\d+,-?\d+ health -?\d+/-?\d+ level (\d+)')
 
 
-def strikes_at(game, original, report, level, seconds):
-    what = f'type 76 level {level}, hero {level}'
-    for endpoint in (game, original):
-        if level > 1:
-            endpoint.exec(f'level {level}')
-        endpoint.exec('god off')
-        endpoint.exec('heal')
-    line = f'spawn 76 --at +1,+0 --level {level} --hostile'
-    ours = game.exec(line)[-1].rsplit(': ', 1)[-1].split(',')[0].strip()
-    theirs = re.match(r'made (\d+)', original.exec(line)[-1])[1]
-    game.exec('events on fight')
-    since = game.call('opensacred/events', {'limit': 0})['last'] + 1, last_log(original)
-    original.exec('trace strike')
-    for _ in range(seconds // 10):
-        time.sleep(10)
-        for endpoint in (game, original):
-            endpoint.exec('heal')
-    original.exec('untrace strike')
-    found = [[(e['time'], None if e['missed'] else e['damage'])
-              for e in game.call('opensacred/events', {'after': since[0], 'kinds': ['fight']})['events']
-              if e['name'] == 'strike' and e['attacker'] == ours]]
-    pattern = re.compile(rf'strike: attacker {theirs} type .*?(?:hit (\d+)|no damage) \| t ([\d.]+) ms')
-    found.append([(float(m[2]) / 1000, int(m[1]) if m[1] else None)
-                  for e in original.call('opensacred/logs', {'after': since[1]})
-                  if (m := pattern.match(e['message']))])
-    for endpoint in (game, original):
-        endpoint.exec('god on')
-    if any(len(strikes) < 3 for strikes in found):
-        report.check('strikes', False, f'{what}: {len(found[0])} / {len(found[1])} strikes')
-        return
-    # From the first strike on, as the goblin first walks to the hero.
-    gaps = [(strikes[-1][0] - strikes[0][0]) / (len(strikes) - 1) for strikes in found]
-    report.check('strikes', abs(gaps[0] - gaps[1]) <= 0.05 * gaps[1],
-                 f'{what}: {gaps[0]:.2f} / {gaps[1]:.2f} s between strikes ({len(found[0])} / {len(found[1])} strikes)')
-    landed = [[damage for _, damage in strikes if damage is not None] for strikes in found]
-    p, q = (len(hits) / len(strikes) for hits, strikes in zip(landed, found))
-    sigma = math.sqrt(max(p * (1 - p) / len(found[0]) + q * (1 - q) / len(found[1]), 1e-9))
-    report.check('strikes', abs(p - q) <= 4 * sigma, f'{what}: {100 * p:.0f} % / {100 * q:.0f} % landed')
-    if all(len(hits) >= 2 for hits in landed):
-        means = [sum(hits) / len(hits) for hits in landed]
-        spread = [sum((d - mean) ** 2 for d in hits) / (len(hits) - 1) / len(hits) for hits, mean in zip(landed, means)]
-        report.check('strikes', abs(means[0] - means[1]) <= max(1, 4 * math.sqrt(sum(spread))),
-                     f'{what}: {means[0]:.1f} / {means[1]:.1f} damage a hit')
+class OriginalEvents:
+    """The original's side of a scenario replayed live on its driver (`scenario.replay`): the driver's trace `strike`
+    as the game's events `fight strike` (docs/10 §8), its fields the game's that the trace gives, and `spawn`'s lines
+    as the game's JSON of `spawn`, the ids being the original's."""
+
+    # The trace that gives each kind of the game's events.
+    TRACES = {'fight': 'strike'}
+
+    def __init__(self):
+        self.after, self.traces = None, []
+
+    def now(self):
+        # The traces' clock: the agent's `t` is the system's performance counter, which Python's reads on Windows.
+        return time.perf_counter()
+
+    def start(self, endpoint, kinds):
+        unknown = [kind for kind in kinds if kind != 'command' and kind not in self.TRACES]
+        if unknown:
+            raise ValueError(f"the original's driver gives no events of {', '.join(unknown)}")
+        self.after = last_log(endpoint) + 1
+        output = []
+        for kind in kinds:
+            if kind in self.TRACES:
+                output += endpoint.exec(f'trace {self.TRACES[kind]}')
+                self.traces.append(self.TRACES[kind])
+        return output
+
+    def output(self, line, lines):
+        if line.split()[0] != 'spawn':
+            return lines
+        made = [m for m in map(MADE.match, lines) if m]
+        return {'made': [int(m[1]) for m in made], 'type': int(made[0][2]) if made else None,
+                'levels': [int(m[3]) for m in made]}
+
+    def events(self, endpoint):
+        if self.after is None:
+            return []
+        entries = endpoint.call('opensacred/logs', {'after': self.after})
+        if entries:
+            self.after = entries[-1]['sequence'] + 1
+        found = []
+        for m in (STRIKE.match(entry['message']) for entry in entries):
+            if m:
+                found.append({'kind': 'fight', 'name': 'strike', 'time': float(m[6]) / 1000,
+                              'attacker': int(m[1]), 'defender': int(m[2]) if m[2].isdigit() else None,
+                              'health': int(m[4]), 'missed': m[5] is None, 'damage': int(m[5] or 0)})
+        return found
+
+    def stop(self, endpoint):
+        for name in self.traces:
+            endpoint.exec(f'untrace {name}')
+        self.traces = []
+
+
+def original_findings(case, side, compiled):
+    """The findings of the original's side alone, each named so: its commands' runs, and the expectations that
+    compare with no other run (the three strikes at least of `strikes`)."""
+    found = scenario.commands_findings(case, side, compiled['lines'])
+    found += [scenario.evaluate(expect, case, side, {}, ()) for expect in case['expect'] if 'against' not in expect]
+    return [dict(item, name=f'{item["name"]} in the original') for item in found]
+
+
+def strikes_suite(original, report, args):
+    """The scenario `strikes`: each case run in the game into `<out>/<case>`, replayed on the original afresh into
+    `<out>/<case>/original`, and checked against it."""
+    given = scenario.given_of(STRIKES, args.game, args.game_assets)
+    again = ' '.join(['uv run python -I tools/game/conformance.py --suites strikes', '--out',
+                      scenario.script_word(args.out)])
+    for case in scenario.cases(scenario.load(STRIKES)):
+        what = ', '.join(f'{key} {value}' for key, value in case['values'].items())
+        run_dir = os.path.join(args.out, case['case'])
+        short = scenario.run_case(case, run_dir, args.game, given['assets'], given)
+        load_original(original, args.save)
+        wait_fresh(original)
+        original.exec('god on')
+        theirs = os.path.join(run_dir, 'original')
+        compiled = scenario.replay(original, case, theirs, OriginalEvents())
+        extra = [scenario.finding('run', 'FAIL', detail=short)] if short else []
+        extra += original_findings(case, scenario.Side(theirs, compiled), compiled)
+        findings = scenario.check(run_dir, case, {'original': theirs}, ['original'], again, extra)
+        for item in findings['checks']:
+            if item['status'] == 'NONE':
+                print(f'NONE strikes: {what}: {scenario.told(item)}', flush=True)
+            else:
+                report.check('strikes', item['status'] == 'PASS', f'{what}: {scenario.told(item)}')
+        print(f'strikes: {what}: the runs in {run_dir}', flush=True)
 
 
 ART_LINE = re.compile(r'(?:spell|art) (\d+) level .* time ([\d.]+) s, factor [\d.]+, to run ([\d.]+) s')
@@ -427,20 +482,37 @@ def drops_suite(game, original, report, assets, times=1000):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--suites', default='experience,hero,stats,drops,places,regeneration,strikes,arts,movement')
+    parser.add_argument('--suites', default=','.join(SUITES))
     parser.add_argument('--save', default='start-seraphim', help="the original's save of the Seraphim's new game")
     parser.add_argument('--types', help='the stats suite\'s creature types, comma-separated')
     parser.add_argument('--levels', default='1,10,25,40', help="the stats suite's levels")
     parser.add_argument('--assets', default=os.path.join(ROOT, 'assets-src'),
                         help="the masters, whose tables/ the drops suite reads (assets/ holds the game's archives)")
-    parser.add_argument('--game-port', type=int, help="the game's port (this session's game's by default)")
+    parser.add_argument('--game-port', type=int, help="the game's port (this worktree's game's by default)")
+    parser.add_argument('--worktree', default=os.environ.get('OPENSACRED_WORKTREE'),
+                        help="worktree directory whose game to drive (else OPENSACRED_WORKTREE or cwd's worktree)")
     parser.add_argument('--original-port', type=int, default=15703)
+    parser.add_argument('--game', default=scenario.DEFAULTS['game'],
+                        help="the game's build that strikes runs: the checkout's release build by default")
+    parser.add_argument('--game-assets', default=scenario.DEFAULTS['assets'],
+                        help="the converted assets of strikes' game: the checkout's, or the main checkout's from a "
+                             "worktree")
+    parser.add_argument('--out', default=os.path.join(tempfile.gettempdir(), 'opensacred-conformance'),
+                        help="the directory of strikes' runs, a case's in <out>/<case>")
     args = parser.parse_args()
-    game = compare.Endpoint('the game', compare.game_port(args.game_port))
-    original = compare.Endpoint('the original', args.original_port)
-    report = Report()
     suites = args.suites.split(',')
+    unknown = [suite for suite in suites if suite not in SUITES]
+    if unknown:
+        parser.error(f'no suite {", ".join(unknown)}')
+    original = compare.Endpoint('the original', args.original_port)
+    game = None
+    report = Report()
     for suite in suites:
+        if suite == 'strikes':
+            strikes_suite(original, report, args)
+            continue
+        if game is None:
+            game = compare.Game('the game', compare.game_port(args.game_port, args.worktree))
         fresh(game, original, args.save)
         if suite == 'experience':
             experience_suite(game, original, report)
@@ -455,14 +527,10 @@ def main():
             places_suite(game, original, report)
         elif suite == 'regeneration':
             regeneration_suite(game, original, report)
-        elif suite == 'strikes':
-            strikes_suite(game, original, report, args.save)
         elif suite == 'arts':
             arts_suite(game, original, report)
         elif suite == 'movement':
             movement_suite(game, original, report)
-        else:
-            parser.error(f'no suite {suite}')
     print(f'{report.checks} checks, {report.failed} failed')
     sys.exit(1 if report.failed else 0)
 

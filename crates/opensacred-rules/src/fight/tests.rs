@@ -3,8 +3,16 @@ use opensacred_data::tables::{BalanceValue, BalanceVariable};
 use super::*;
 use crate::spawning::Rng;
 
+mod guns;
 mod hero_kills;
 mod multipliers;
+
+/// The skill slots `first`, the rest empty.
+fn slots<const N: usize>(first: [u8; N]) -> [u8; SLOTS] {
+    let mut slots = [0; SLOTS];
+    slots[..N].copy_from_slice(&first);
+    slots
+}
 
 #[test]
 fn a_traps_factor_takes_the_skills_2_and_26_and_the_third_attribute_with_its_points() {
@@ -240,9 +248,9 @@ fn a_type_of_the_heroes_class_takes_its_two_skills_alone() {
     let mut creature = recordless(1);
     creature.skills = [3, 4];
     creature.skills_extra[..6].copy_from_slice(&[5; 6]);
-    assert_eq!(Base::of(&creature).skills, [3, 4, 5, 5, 5, 5, 5, 5]);
+    assert_eq!(Base::of(&creature).skills, slots([3, 4, 5, 5, 5, 5, 5, 5]));
     creature.class = crate::minds::HEROES;
-    assert_eq!(Base::of(&creature).skills, [3, 4, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(Base::of(&creature).skills, slots([3, 4, 0, 0, 0, 0, 0, 0]));
 }
 
 #[test]
@@ -251,7 +259,7 @@ fn a_type_without_a_record_is_made_as_the_originals_crab() {
     assert_eq!((crab.class, crab.flags, crab.speed), (0, 0, [100, 200]));
     let base = Base::of(&crab);
     assert_eq!(base.attributes, [25, 15, 20, 20, 10, 5]);
-    assert_eq!(base.skills, [0; 8]);
+    assert_eq!(base.skills, [0; SLOTS]);
     // Seen in the original (#603): at level 1, without a skill, `A` 22.5 and `D` 21 times 1,
     // its attack speed 140, its physical damage 8.375 to 11 and its resistances 1.59, 1.18,
     // 0.59 and 0.8 before their multipliers, 1.3395, 1.1600, 1.1600, 1.1400 and 1.1723.
@@ -684,7 +692,7 @@ fn the_effects_raise_the_regeneration_and_the_arts_speeds() {
 fn the_night_form_takes_fifteen_off_the_speeds() {
     let rules = Rules::of(None);
     let day = Base {
-        skills: [0; 8],
+        skills: [0; SLOTS],
         ..a_wolf()
     };
     let night = Base { night: true, ..day };
@@ -714,7 +722,7 @@ fn a_wolf() -> Base {
         attributes: [8, 10, 18, 13, 0, 1],
         bonus: [[1, 1], [2, 5], [0, 0], [0, 0], [0, 0], [0, 0]],
         bonus_value: [50, 30, 0, 0, 0, 0],
-        skills: [2, 11, 0, 0, 0, 0, 0, 0],
+        skills: slots([2, 11, 0, 0, 0, 0, 0, 0]),
         ..Base::default()
     }
 }
@@ -1510,7 +1518,7 @@ fn the_mages_spells_take_his_magic_part_his_lore_and_his_staffs_fire() {
     let mage = Base {
         id: 3,
         attributes: [16, 15, 20, 14, 30, 10],
-        skills: [14, 12, 0, 0, 0, 0, 0, 0],
+        skills: slots([14, 12, 0, 0, 0, 0, 0, 0]),
         ..Base::default()
     };
     let mut staff = ItemValues {
@@ -1579,7 +1587,7 @@ fn the_fist_fight_raises_an_unarmed_creatures_attack_and_attack_speed() {
     let skeleton = Base {
         id: 32,
         attributes: [25, 35, 15, 15, 0, 50],
-        skills: [2, 24, 11, 4, 0, 0, 0, 0],
+        skills: slots([2, 24, 11, 4, 0, 0, 0, 0]),
         ..Base::default()
     };
     for (level, attack, speed) in [(10, 47.0, 153.0), (40, 180.0, 182.0)] {
@@ -1843,7 +1851,7 @@ fn the_spent_points_add_to_the_attribute_that_a_bonus_grows_by() {
     // at level 2, and 30 spent, 52; a tenth of it, 5, to the skills, the arts and the weapon
     // arts' concentration alike.
     let mut base = Base::of(&recordless(1));
-    base.skills = [14, 2, 0, 0, 0, 0, 0, 0];
+    base.skills = slots([14, 2, 0, 0, 0, 0, 0, 0]);
     base.attributes = [20, 20, 20, 20, 20, 20];
     base.extras = [30, 0, 0, 0, 0, 0];
     let by_a0 = |effect: u32| {
@@ -2028,9 +2036,11 @@ fn the_difficulty_takes_its_column_of_the_rows_and_scales_the_levels() {
     assert_eq!(gold.raised(&none), none);
     // A script's item at the hero's level within the sector's levels: on gold, the lowest
     // `37 + ⌊37·50/100⌋` 55 and the highest `126 + ⌊126·50/100⌋` 189.
+    assert_eq!(gold.script_level(0, Some(&values)), 55);
     assert_eq!(gold.script_level(10, Some(&values)), 55);
     assert_eq!(gold.script_level(100, Some(&values)), 100);
     assert_eq!(gold.script_level(200, Some(&values)), 189);
+    assert_eq!(bronze.script_level(0, Some(&values)), 2);
     assert_eq!(bronze.script_level(1, Some(&values)), 2);
     assert_eq!(bronze.script_level(4, Some(&values)), 4);
     assert_eq!(bronze.script_level(30, Some(&values)), 6);
@@ -2514,7 +2524,12 @@ fn the_levels_end_at_the_originals_experience() {
 #[test]
 fn a_level_gives_an_attribute_point_and_skill_points_by_the_slots() {
     let rules = Rules::default();
-    let mut experience = Experience::default();
+    // A hero of the original's start: its record's two skills held.
+    let mut experience = Experience::starting(&hero::Skills {
+        held: hero::HELD,
+        to_learn: 0,
+        ..hero::Skills::default()
+    });
     assert!(!experience.add(299, &rules));
     // Level 2: one attribute point, one skill point.
     assert!(experience.add(1, &rules));
@@ -2643,7 +2658,7 @@ fn a_skill_point_raises_a_held_skill_below_the_heros_level() {
         ..Experience::default()
     };
     let mut base = Base::of(&recordless(163));
-    base.skills = [12, 25, 0, 0, 0, 0, 0, 0];
+    base.skills = slots([12, 25, 0, 0, 0, 0, 0, 0]);
     assert_eq!(skills(&base, 1, true), [(12, 1), (25, 1)]);
     // At level 1 the base is at the hero's level; an empty slot has no skill.
     assert!(!base.raise_skill(0, 1, &mut experience));
@@ -2709,12 +2724,15 @@ fn a_skills_effects_list_its_curves_at_its_level() {
 #[test]
 fn a_skill_learnt_takes_the_first_empty_slot_and_keeps_the_points_count() {
     let rules = Rules::default();
-    let mut experience = Experience::default();
     let mut base = Base::of(&recordless(163));
-    base.skills = [12, 25, 0, 0, 0, 0, 0, 0];
+    base.skills = slots([12, 25, 0, 0, 0, 0, 0, 0]);
+    let mut experience = Experience::default().holding(&base);
     base.learnable = [12, 25, 1, 3, 4, 10, 9, 22, 7, 8, 0, 0, 0, 0, 0, 0];
     // The list less the skills held, the first eight.
-    assert_eq!(base.learnable_now(), [1, 3, 4, 10, 9, 22, 7, 8]);
+    assert_eq!(
+        base.learnable_now(rules.offered()),
+        [1, 3, 4, 10, 9, 22, 7, 8]
+    );
     assert!(!base.learn(1, &mut experience));
     // Level 3 opens a slot.
     assert!(experience.add(1200, &rules));
@@ -2729,9 +2747,9 @@ fn a_skill_learnt_takes_the_first_empty_slot_and_keeps_the_points_count() {
     let mut unlearnt = experience;
     assert!(base.learn(4, &mut experience));
     assert!(!base.learn(3, &mut experience));
-    assert_eq!(base.skills, [12, 25, 4, 0, 0, 0, 0, 0]);
+    assert_eq!(base.skills, slots([12, 25, 4, 0, 0, 0, 0, 0]));
     assert_eq!(skills(&base, 3, true), [(12, 1), (25, 1), (4, 1)]);
-    assert_eq!(base.learnable_now(), [1, 3, 10, 9, 22, 7, 8]);
+    assert_eq!(base.learnable_now(rules.offered()), [1, 3, 10, 9, 22, 7, 8]);
     // Level 4 counts the learnt slot as it did the open one: ⌈3/2⌉ more either way.
     assert!(experience.add(level_end(3) - experience.points, &rules));
     assert!(unlearnt.add(level_end(3) - unlearnt.points, &rules));
@@ -2739,16 +2757,61 @@ fn a_skill_learnt_takes_the_first_empty_slot_and_keeps_the_points_count() {
 }
 
 #[test]
+fn the_slots_are_saved_to_the_last_held_and_read_at_any_count_up_to_their_most() {
+    let mut base = Base::of(&recordless(1));
+    base.skills = slots([12, 25, 0, 4]);
+    base.levels = slots([3]);
+    let saved = serde_json::to_value(base).unwrap();
+    assert_eq!(saved["skills"], serde_json::json!([12, 25, 0, 4]));
+    assert_eq!(saved["levels"], serde_json::json!([3]));
+    assert_eq!(serde_json::from_value::<Base>(saved.clone()).unwrap(), base);
+    // A save of the original's eight slots reads into the first eight.
+    let mut eight = saved.clone();
+    eight["skills"] = serde_json::json!([12, 25, 0, 4, 0, 0, 0, 7]);
+    assert_eq!(
+        serde_json::from_value::<Base>(eight).unwrap().skills,
+        slots([12, 25, 0, 4, 0, 0, 0, 7])
+    );
+    // Every slot, and none.
+    let mut all = saved.clone();
+    all["skills"] = serde_json::json!(vec![1; SLOTS]);
+    assert_eq!(
+        serde_json::from_value::<Base>(all).unwrap().skills,
+        [1; SLOTS]
+    );
+    let mut none = saved.clone();
+    none["levels"] = serde_json::json!([]);
+    assert_eq!(
+        serde_json::from_value::<Base>(none).unwrap().levels,
+        [0; SLOTS]
+    );
+    assert_eq!(
+        serde_json::to_value(Base::default()).unwrap()["skills"],
+        serde_json::json!([])
+    );
+    // One past them is refused.
+    let mut more = saved;
+    more["skills"] = serde_json::json!(vec![1; SLOTS + 1]);
+    let error = serde_json::from_value::<Base>(more)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("invalid length 19, expected at most 18 skill slots"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_skill_given_takes_no_points_and_counts_as_learnt() {
     let rules = Rules::default();
-    let mut experience = Experience::default();
     let mut base = Base::of(&recordless(163));
-    base.skills = [2, 10, 0, 0, 0, 0, 0, 0];
+    base.skills = slots([2, 10, 0, 0, 0, 0, 0, 0]);
+    let mut experience = Experience::default().holding(&base);
     // The Dwarf's smithing at 5, Constitution raised to 3, at level 1 with no points.
     assert!(base.give_skill(33, 5, &mut experience));
     assert!(base.give_skill(10, 3, &mut experience));
     assert!(!base.give_skill(0, 1, &mut experience));
-    assert_eq!(base.skills, [2, 10, 33, 0, 0, 0, 0, 0]);
+    assert_eq!(base.skills, slots([2, 10, 33, 0, 0, 0, 0, 0]));
     assert_eq!(skills(&base, 1, true), [(2, 1), (10, 3), (33, 5)]);
     assert_eq!((experience.skill_points, experience.to_learn()), (0, 0));
     // A base asked below the slot's keeps it.
@@ -2757,15 +2820,16 @@ fn a_skill_given_takes_no_points_and_counts_as_learnt() {
     // The given slot counts in the points as a learnt one: ⌈3/2⌉ at level 2.
     assert!(experience.add(level_end(1), &rules));
     assert_eq!(experience.skill_points, 2);
-    base.skills = [2, 10, 33, 1, 3, 4, 5, 6];
-    assert!(!base.give_skill(7, 1, &mut experience));
+    // Every slot held, none is given.
+    base.skills = std::array::from_fn(|slot| u8::try_from(slot + 1).unwrap());
+    assert!(!base.give_skill(30, 1, &mut experience));
 }
 
 #[test]
 fn the_items_bonuses_raise_the_skills_they_name_and_849_every_one() {
     // The Seraphim's Magic Lore (14) and Weapon Lore (2).
     let mut base = Base::of(&recordless(1));
-    base.skills = [14, 2, 0, 0, 0, 0, 0, 0];
+    base.skills = slots([14, 2, 0, 0, 0, 0, 0, 0]);
     base.attributes = [20, 20, 20, 20, 20, 20];
     let item = |bonuses: &[(u16, u32, i16)]| {
         let mut values = ItemValues::default();
@@ -2790,10 +2854,9 @@ fn the_items_bonuses_raise_the_skills_they_name_and_849_every_one() {
         items: items.to_vec(),
         ..Holds::default()
     };
-    assert_eq!(
-        skill_bonuses(&base, 2, &holding(&items)),
-        [3, 3, 1, 1, 1, 1, 1, 1]
-    );
+    let mut bonuses = [1; SLOTS];
+    bonuses[..2].copy_from_slice(&[3, 3]);
+    assert_eq!(skill_bonuses(&base, 2, &holding(&items)), bonuses);
     assert_eq!(hero_skills(&base, 2, &holding(&items)), [(14, 4), (2, 4)]);
     // A loss is held at 0.
     let cursed = [item(&[(0, 613, -5)])];
@@ -3224,7 +3287,7 @@ fn a_creatures_pace_is_130_raised_by_its_items_and_its_skill_11() {
     // second (the original's about 102, #599).
     let townsperson = Base {
         id: 655,
-        skills: [0; 8],
+        skills: [0; SLOTS],
         ..a_wolf()
     };
     let walker = combat(&townsperson, 1, nothing(), &[], &rules);
@@ -4743,6 +4806,7 @@ fn a_carried_hero_counts_its_learnt_skills_in_its_next_levels_points() {
         (29, 9, 1)
     );
     // Level 30 counts his five slots, the one to learn and the one it opens: four points.
+    let mut kept = dwarf;
     assert!(dwarf.add(level_end(29) - 1_800_000, &Rules::default()));
     assert_eq!(
         (
@@ -4753,6 +4817,19 @@ fn a_carried_hero_counts_its_learnt_skills_in_its_next_levels_points() {
         ),
         (30, 1, 13, 2)
     );
+    // Under the original's table, whose new hero holds two, his five count all the same.
+    let original = hero::Hero {
+        skills: hero::Skills {
+            held: hero::HELD,
+            to_learn: 0,
+            ..hero::Skills::default()
+        },
+    };
+    assert!(kept.add(
+        level_end(29) - 1_800_000,
+        &Rules::default().with_hero(&original)
+    ));
+    assert_eq!(kept.skill_points, dwarf.skill_points);
 }
 
 #[test]
@@ -4979,4 +5056,55 @@ fn a_scald_reaches_within_fifty_and_the_creatures_size_and_cools_by_the_frames()
     assert!((scald_cooled(SCALD_PERIOD, 0.25) - 0.75).abs() < 1e-6);
     assert_eq!(scald_cooled(0.1, 0.25), 0.0);
     assert_eq!(scald_cooled(0.0, 0.25), 0.0);
+}
+
+#[test]
+fn the_adder_holds_some_ids_alone_renewed_or_refused() {
+    // docs/re/arts.md, "The effects": the adder's one-alone cases.
+    for id in [TIME, 32, effects::KEPT, 50] {
+        assert_eq!(alone(id), Some(Alone::Renewed), "{id}");
+    }
+    for id in [effects::SPEEDS, 37, 61] {
+        assert_eq!(alone(id), Some(Alone::Refused), "{id}");
+    }
+    assert_eq!(alone(effects::DEFENCE), None);
+    // A first 40 of less than a second refused, one of a second taken; any other id taken.
+    assert!(refused_first(effects::KEPT, 0.99));
+    assert!(!refused_first(effects::KEPT, 1.0));
+    assert!(!refused_first(TIME, 0.5));
+}
+
+#[test]
+fn daemon_battle_form_brakes_movement_pace_after_bounded_and_truncates() {
+    // `0x585070` (`0x585181`-`0x5851CD`, #6176): Kampfdaemonbremse scales and truncates the
+    // Daemon's bounded pace under Battle Form 1097 (`0x449`) without clamping back up to 100.
+    let mut rules = Rules {
+        daemon_brake: 0.75,
+        ..Rules::default()
+    };
+    let form = Effect {
+        art: u32::from(crate::arts::BATTLE_FORM),
+        ..Effect::new(50, 0.0)
+    };
+    let other_art = Effect {
+        art: 1094,
+        ..Effect::new(50, 0.0)
+    };
+    let daemon = Combat {
+        pace: 130.0,
+        ..combat(&a_wolf(), 1, Holds::default(), &[], &rules)
+    };
+    // 130 * 0.75 = 97.5 -> trunc 97.0 -> 0.97 (below 100, not clamped back up).
+    assert!((daemon.pace_factor_for(9, &[form], &rules) - 0.97).abs() < 1e-6);
+    // Non-integer truncation check with brake = 0.5 on odd pace 131: 131 * 0.5 = 65.5 -> 0.65.
+    rules.daemon_brake = 0.5;
+    let odd = Combat {
+        pace: 131.0,
+        ..daemon
+    };
+    assert!((odd.pace_factor_for(9, &[form], &rules) - 0.65).abs() < 1e-6);
+    // Without Battle Form 1097, or for another hero class, pace stays unbraked.
+    assert!((daemon.pace_factor_for(9, &[], &rules) - 1.30).abs() < 1e-6);
+    assert!((daemon.pace_factor_for(9, &[other_art], &rules) - 1.30).abs() < 1e-6);
+    assert!((daemon.pace_factor_for(1, &[form], &rules) - 1.30).abs() < 1e-6);
 }

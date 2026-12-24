@@ -214,7 +214,8 @@ fn choose(
 
 /// The slot that the keys pressed choose: the art slots' keys alone, the weapon sets' choosing
 /// none, as the original's after the first press that writes `COMBINE_SLOTS` 0 where its
-/// `Settings.cfg` lacks it (`0x81CF80`, #1597).
+/// `Settings.cfg` lacks it (`0x81CF80`; docs/decisions/interface.md, "Keys 1 to 5 choose no art
+/// slot").
 fn keyed(pressed: impl Fn(crate::controls::Action) -> bool) -> Option<usize> {
     crate::controls::ART_SLOTS
         .iter()
@@ -246,7 +247,8 @@ fn web_aim(
     (pointer, scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     held: Res<crate::frame::HeldBack>,
 ) {
-    if inventory.is_some_and(|s| s.0) || keys.get_just_pressed().next().is_some()
+    if inventory.is_some_and(|s| s.0)
+        || keys.get_just_pressed().next().is_some()
         || buttons.just_pressed(MouseButton::Right)
         || windows.single().is_ok_and(|w| !w.focused)
     {
@@ -260,8 +262,8 @@ fn web_aim(
         return;
     }
     let count = bar.map_or(0, |s| s.0);
-    let slot = crate::inventory::screen_point(&pointer, &scale, &windows)
-        .and_then(|p| slot_at(p, count));
+    let slot =
+        crate::inventory::screen_point(&pointer, &scale, &windows).and_then(|p| slot_at(p, count));
     if let Some(i) = slot {
         let art = slots.arts[i];
         aim.0 = if aim.0 == art { None } else { art };
@@ -302,7 +304,13 @@ fn draw(
         .0
         .map(|at| at / scale - Vec2::splat(ON_CURSOR / 2.0));
     #[cfg(target_arch = "wasm32")]
-    let at = at.map(|p| if aim.0.is_some() {p + Vec2::splat(ON_CURSOR * 0.65)} else {p});
+    let at = at.map(|p| {
+        if aim.0.is_some() {
+            p + Vec2::splat(ON_CURSOR * 0.65)
+        } else {
+            p
+        }
+    });
     if let Some((_, _, mut node)) = pictures.iter_mut().find(|(_, on, _)| on.0 == art) {
         if let Some(at) = at {
             node.left = Val::Px(at.x);
@@ -348,8 +356,15 @@ impl Plugin for ArtSlotsPlugin {
     fn build(&self, app: &mut App) {
         #[cfg(target_arch = "wasm32")]
         app.init_resource::<WebAim>()
-            .add_systems(OnEnter(AppState::InGame), |mut aim: ResMut<WebAim>| aim.0 = None)
-            .add_systems(PreUpdate, web_aim.after(crate::frame::Hold).run_if(in_state(AppState::InGame)));
+            .add_systems(OnEnter(AppState::InGame), |mut aim: ResMut<WebAim>| {
+                aim.0 = None
+            })
+            .add_systems(
+                PreUpdate,
+                web_aim
+                    .after(crate::frame::Hold)
+                    .run_if(in_state(AppState::InGame)),
+            );
         app.init_resource::<ArtSlots>()
             .init_resource::<HeldArt>()
             .add_systems(OnEnter(AppState::InGame), reset)

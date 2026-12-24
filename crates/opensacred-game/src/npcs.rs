@@ -8,10 +8,9 @@
 //! object (a barrel, a chest, a book stand, a signpost) stands, and a chest, a barrel or a book
 //! stand takes its cell, which the creatures go round (`terrain::Heights::occupy`,
 //! docs/re/movement.md, "The objects in the way"). An NPC
-//! that a quest sends somewhere at the start (`NPC_Goto`) walks there from where it was made,
-//! along the hero's way, with its walk clip at its creature's walk speed, or its run's where its
-//! model has no walk, then stands (docs/decisions/netscript.md, "NPCs sent by scripts walk the
-//! hero's way").
+//! that a quest sends somewhere at the start (`NPC_Goto`) runs there from where it was made,
+//! along the hero's way, at its creature's run speed, or walks at its walk speed with tag `0x66`,
+//! then stands (docs/decisions/netscript.md, "NPCs sent by scripts walk the hero's way").
 //!
 //! What the operands mean is read off the data (**hypothesis**, docs/02 §7.3): the first `0x02`
 //! is the creature, which is also the `items.pak` slot of its model (`SOLDIER.GRN`, `HORSE.GRN`),
@@ -91,7 +90,6 @@ use opensacred_rules::quests::DeathFunctions;
 use opensacred_rules::shaddar::SHADDAR;
 use opensacred_rules::{equipment, minds, quests, script_traps, ways};
 
-use crate::files;
 use crate::frame::{Step, WorldTick};
 use crate::names::{Id, Named};
 use crate::sectors::Streamer;
@@ -143,6 +141,7 @@ pub(crate) use morphing::*;
 pub use objects::*;
 pub use placing::*;
 pub use queue::*;
+pub(crate) use records::world_to_cell;
 pub use records::*;
 pub(crate) use riders::*;
 pub use running::*;
@@ -298,6 +297,10 @@ struct Placement {
     /// Whether its `CreateNPC` or a `SetNPCState` that names it marks it a vision ([`VISION`]),
     /// which it stays: its type is drawn and ends as the visions' types are ([`Vision`]).
     vision: bool,
+    /// Seconds of white butterflies from a `SetNPCState` `0x7F` applied before spawn
+    /// (`0x462180`, #6018); none for none. Not saved: one-shot visual.
+    #[serde(skip)]
+    butterflies: Option<u32>,
     /// The text a fill's creature is called by, its rule's name ([`called_of`], [`Called`]).
     called: Option<u32>,
     /// An NPC's walk and run speeds in world units a second, before the game's speed, and its
@@ -327,8 +330,8 @@ struct Placement {
     /// placed.
     #[serde(skip)]
     ended: bool,
-    /// Whether it has a dialogue, a `CreateNPC` with one (the operand `0x09`; **hypothesis**: the
-    /// one `0x483AFA` stamps; `ai::Mind`).
+    /// Whether it has a dialogue, a `CreateNPC` with one (the operand `0x09`; `0x483AFA`;
+    /// `ai::Mind`).
     dialogue: bool,
     /// Its trades, by its tags ([`TRADES`]; `opensacred_rules::minds::Mind::trader`), and whether
     /// its tags keep it out of its first update's flags ([`KEEPS`]).
@@ -341,6 +344,10 @@ struct Placement {
     /// The cell whose centre an NPC goes home to, where a `SetNPCState` gives one, else where it
     /// was made (`0x4D`, `+0x2B9`; [`set_states`]).
     home: Option<(u32, u32)>,
+    /// The floor byte of [`Self::home`] (`0x4D`'s third number, `+0x2B9`). Not saved: fills have
+    /// no home of their own and script placements are made again of their records.
+    #[serde(skip)]
+    home_layer: u8,
     /// Where an NPC walks from the start (`NPC_Goto`), the global cell, and its speed in world
     /// units a second, before the game's speed: its walk speed, or its run speed where its walk
     /// is a run.
@@ -350,6 +357,10 @@ struct Placement {
     /// fills' creatures', which walk nowhere, and the scripts' are made again of their records.
     #[serde(skip)]
     walk_floor: usize,
+    /// Whether its start `NPC_Goto` carries tag `0x66` (`0x49E210`), walking instead of running.
+    /// Not saved: fills walk nowhere and the scripts' placements are made again of their records.
+    #[serde(skip)]
+    walk_strolls: bool,
     /// Whether the object maker alone made it (`0x5FBA40`), a crab or a fish of the waters, which
     /// no level's setter raises: its skills its two slots' at level 1, as its stats are made
     /// (`0x586C00`), and its most health the stats' 100 (seen in the original, #575).
@@ -408,7 +419,8 @@ struct Placement {
 impl Placement {
     /// Whether it is a merchant (`+0x200` bit `0x2000`, `CreateNPC`'s and `SetNPCState`'s tag
     /// `0x24`), whose `EquipNPC`s make no item (`0x481D80`): they go into the traders' list,
-    /// which no page shows in the release (docs/re/trade.md, "The stock").
+    /// which no page shows in the release (docs/re/trade.md, "The stock";
+    /// docs/decisions/netscript.md, "EquipNPC omits merchant stock and tags 0x7B and 0x9E").
     fn merchant(&self) -> bool {
         self.trades & quests::MERCHANT != 0
     }
@@ -420,11 +432,10 @@ impl Placement {
         self.made.1 && !self.object && self.trades == 0 && self.listed
     }
 
-    /// Whether a `RegionChange` may change the creature, a fill's or a `CreateNPC`'s: no trader
-    /// (`+0x200` bits `0x4007000`) and none whose `0x6B` above 0 set `+0x2B7` bit `0x08`
-    /// (`0x4ABFE0`, #1064).
+    /// Whether a `RegionChange` may change the object or creature: no trader (`+0x200` bits
+    /// `0x4007000`) and none whose `0x6B` above 0 set `+0x2B7` bit `0x08` (`0x4ABFE0`, #1064).
     fn changes(&self) -> bool {
-        !self.object && self.trades == 0 && !self.rises
+        self.trades == 0 && !self.rises
     }
 
     /// Whether its levelling waits for its first strike, hit or decision at range
@@ -464,13 +475,26 @@ pub struct Npcs {
     /// a hero has turned, whose doors no townsperson closes.
     closed: HashMap<(u32, u32), Vec<(String, Spot)>>,
     triggers: HashMap<String, Vec<Spot>>,
+    /// The `TriggerPatch` cells preloaded from all `StartCode` + `FunkCode` records (`0x46F9B0`,
+    /// `0xAB7820`; `Index::trigger_patches`), by trigger name lower-cased, attached whenever a
+    /// trigger is created (`0x496520`).
+    loaded_patches: HashMap<String, Vec<Spot>>,
     opened: HashSet<String>,
     marked: HashSet<String>,
     /// The triggers locked (`0x8000` of their state, #1006), whose doors open to nobody.
     locked: HashSet<String>,
+    /// All trigger names registered in the script interpreter's trigger list (`+0x765C`,
+    /// `0x464760`), lower-cased: populated by `CreateTrigger` (`0x496520`), `CreateObj` (`0x29`,
+    /// `0x487FA5`) and sector `Enter` (`0x495155`), gating `SetTriggerState` (`0x4968A0`).
+    registered: HashSet<String>,
     /// The trigger of each object that the scripts name (`CreateObj`'s `0x01` and `0x29`), by
     /// the object's name lower-cased, which `SetObjState` sets (#952).
     named: HashMap<String, String>,
+    /// Pending `SetObjState` states (`(barred, open)`) for object names not yet in
+    /// [`Self::named`], first kept per lower-cased object name (`0x48AE90`, `this+0x7520`;
+    /// docs/re/netscript.md, "Order traps"), applied and removed when a play-time `CreateObj`
+    /// registers the object's trigger (`0x486BAD`–`0x486CB2`).
+    pending_obj_states: HashMap<String, (Option<bool>, Option<bool>)>,
     /// What the scripts' records are placed with.
     makers: Makers,
     /// The horse data's rows, each its class and its seven words (`Balance.bin`'s tail table 4,
@@ -514,15 +538,23 @@ pub struct Npcs {
     /// region 0 (`0x465280`, #1028).
     region_talks: HashMap<u32, String>,
     /// The sectors' values, which their creatures' levels take, and their fills ([`sectors()`]),
-    /// and what each type they make is placed as.
+    /// the clipped `FillRegion` records (`0x47C610`) by sector, which sectors have run their
+    /// one-shot `FillRegion`s, and runtime `FillRegion`s waiting for already-loaded sectors, and
+    /// what each type they make is placed as.
     values: HashMap<(u32, u32), spawning::SpawnValues>,
     fills: HashMap<(u32, u32), Vec<spawning::Fill>>,
+    region_fills: HashMap<(u32, u32), Vec<RegionFill>>,
+    region_filled: HashSet<(u32, u32)>,
+    pending_fills: Vec<((u32, u32), RegionFill)>,
     templates: HashMap<u32, Placement>,
     /// What each creature type with a model is made of, from which a template of a type that no
     /// fill makes is made when a command spawns one ([`Npcs::template`]).
     types: HashMap<u32, Kind>,
     /// Each creature type's `Creature.pak` class, which picks a fill's factor.
     classes: HashMap<u32, u8>,
+    /// The types' names from `tables/type_names.ron`, by type id (`0x8EC328`, `0x43CED0`), used
+    /// for door profile fallback (`sfx::door_profile`).
+    type_names: HashMap<u32, String>,
     factors: spawning::Factors,
     respawns: Respawns,
     /// The balance's values of the creatures' fight, and the templates of the items' values.
@@ -596,6 +628,14 @@ impl Placed {
         match self.source {
             Source::Kept(index) => Some(index),
             Source::Filled(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_kept() -> Self {
+        Self {
+            at: (0, 0),
+            source: Source::Kept(0),
         }
     }
 }
@@ -679,10 +719,16 @@ pub struct Npc {
     /// How its strike's hits fall by what it holds ([`Hits`]).
     hits: Hits,
     /// The factor of its walk and run speeds and of their clips' rate, its pace's
-    /// (`opensacred_rules::fight::Combat::pace_factor`, #599).
+    /// (`opensacred_rules::fight::Combat::pace_factor`, #599), excluding effect 15's time factor
+    /// so `npc_time::slow` does not double-scale clips (#6120).
     pace: f32,
-    /// Its pace and its walk, run and flight speeds before a pace of 0 stilled them (the effect
-    /// 58's), from which [`repace`] makes them anew as the pace comes back (#4113).
+    /// Effect 15's time factor (`opensacred_rules::fight::time_factor`, `0x537160`, 1.0 without
+    /// effect 15), combined with [`Self::pace`] in [`repace`] for world travel speed while
+    /// `npc_time::slow` applies it once to playing clips (#6120).
+    time: f32,
+    /// Its effective movement scale (`pace * time`) and its walk, run and flight speeds before a
+    /// zero scale stilled them (effect 58 or 15), from which [`repace`] makes them anew as the
+    /// scale comes back (#4113).
     stilled: Option<(f32, [f32; 3])>,
 }
 
@@ -695,6 +741,18 @@ pub(crate) struct Hits {
     share: f32,
 }
 
+/// What an NPC gives up to a tool that plays its clips alone ([`Npc::give_up_player`]).
+pub(crate) struct GivenUp {
+    /// Its model's animation player.
+    pub player: Entity,
+    /// The player's graph.
+    pub graph: Handle<AnimationGraph>,
+    /// Its model.
+    pub gltf: Handle<Gltf>,
+    /// The name of the clip that it stands in, none for its model's first.
+    pub stands_in: Option<String>,
+}
+
 impl Npc {
     /// Its hits' share of a strike: a half with two weapons ([`Hits`]).
     pub(crate) fn share(&self) -> f32 {
@@ -704,6 +762,21 @@ impl Npc {
     /// The entity of its model's animation player, once it has its clips.
     pub(crate) fn player(&self) -> Option<Entity> {
         self.player
+    }
+
+    /// Gives its animation player up to a tool that plays it alone, the stand (`stage`): the
+    /// player, its graph, its model and the name of the clip that it stands in, once it has its
+    /// clips. The clips' systems ([`stance`], [`script_clips`], [`instrument`], [`hit_layer`])
+    /// find no player of its from then on.
+    pub(crate) fn give_up_player(&mut self) -> Option<GivenUp> {
+        let graph = self.graph.as_ref()?.graph.clone();
+        let player = self.player.take()?;
+        Some(GivenUp {
+            player,
+            graph,
+            gltf: self.gltf.clone(),
+            stands_in: self.names.stand.clone(),
+        })
     }
 
     /// An NPC of no model whose clips `player` plays, for the tests of other modules.
@@ -722,6 +795,7 @@ impl Npc {
                 share: 1.0,
             },
             pace: 1.0,
+            time: 1.0,
             stilled: None,
         }
     }
@@ -744,6 +818,41 @@ impl Npc {
                 fun: [None; 4],
                 attacks: Vec::new(),
                 dying: vec![(opensacred_rules::undead::DYING_A, node)],
+                scripted: HashMap::new(),
+                layered: None,
+            }),
+            ..Self::with_player(player)
+        }
+    }
+
+    /// An NPC of no model whose moving clips `walk` and `run` `player` plays, for the tests of
+    /// other modules.
+    #[cfg(test)]
+    pub(crate) fn moving_by(
+        player: Entity,
+        graph: Handle<AnimationGraph>,
+        (walk, walk_name): (AnimationNodeIndex, &str),
+        (run, run_name): (AnimationNodeIndex, &str),
+    ) -> Self {
+        Self {
+            names: ClipNames {
+                walk: Some(walk_name.to_owned()),
+                run: Some(run_name.to_owned()),
+                ..ClipNames::default()
+            },
+            graph: Some(Clips {
+                graph,
+                idle: walk,
+                walk: Some(walk),
+                run: Some(run),
+                fly: None,
+                stance: None,
+                idle_again: walk,
+                stance_again: None,
+                talk: None,
+                fun: [None; 4],
+                attacks: Vec::new(),
+                dying: Vec::new(),
                 scripted: HashMap::new(),
                 layered: None,
             }),
@@ -776,14 +885,25 @@ impl Npc {
         !self.names.unfallen
     }
 
-    /// The factor of its walk and run speeds and of their clips' rate ([`repace`]).
+    /// The factor of its walk and run speeds and of their clips' rate ([`repace`]), without effect
+    /// 15's time factor (#6120).
     pub fn pace(&self) -> f32 {
         self.pace
+    }
+
+    /// Its effect 15 time factor (`0x537160`, 1.0 without effect 15; [`repace`], #6120).
+    pub(crate) fn time(&self) -> f32 {
+        self.time
     }
 
     /// The slot of its parry, where its model has its defending clip (#2487).
     pub(crate) fn defend_slot(&self) -> Option<u16> {
         self.names.defend
+    }
+
+    /// Whether its model has the flyer's slot 179 (`*_FLY_LOOP`, `0x426250`, `0x4117B0`).
+    pub(crate) fn has_fly_slot(&self) -> bool {
+        self.names.fly.is_some()
     }
 
     /// The slot of its dying clip `choice`, as [`die`] plays it, where its model has dying
@@ -861,7 +981,9 @@ fn taken_items(
     mut npcs: ResMut<Npcs>,
 ) {
     for taken in taken.read() {
-        npcs.taken.insert(taken.index);
+        if let Some(index) = taken.index {
+            npcs.taken.insert(index);
+        }
     }
     for taken in items.read() {
         npcs.taken.insert(taken.0);
@@ -888,7 +1010,10 @@ impl Plugin for NpcsPlugin {
             .add_observer(named)
             .add_systems(
                 Update,
-                tick.run_if(bevy::prelude::in_state(crate::game::AppState::InGame)),
+                (
+                    equipping::prune_retextured,
+                    tick.run_if(bevy::prelude::in_state(crate::game::AppState::InGame)),
+                ),
             )
             .add_observer(hear_again)
             .add_systems(
@@ -899,27 +1024,72 @@ impl Plugin for NpcsPlugin {
                     (region_changes, morph).chain(),
                     script_states,
                     script_healths,
-                    (hero_riding, place, take_up).chain(),
+                    // The building's: the sectors' NPCs placed, their items given their models.
+                    (
+                        hero_riding,
+                        place.in_set(crate::fixed_step::Builds),
+                        take_up,
+                    )
+                        .chain(),
                     rearm,
-                    (posed, animate).chain(),
+                    // The building's: an NPC's model given its clips, then its pose.
+                    (posed, animate).chain().in_set(crate::fixed_step::Builds),
                     door_clips,
                     (take_steps, take_hero_steps, cinema_holds).chain(),
+                    (stand_open, swing).chain(),
                     (walk, carry_riders).chain(),
                     put,
-                    (stand_open, swing).chain(),
                     instrument,
                     (hold_shots, strike).chain(),
                     die,
-                    (script_clips, turn_emerged, big_demons_stand).chain(),
+                    (
+                        script_clips,
+                        hero_script_clips,
+                        turn_emerged,
+                        big_demons_stand,
+                    )
+                        .chain(),
                     (stance, paced).chain(),
-                    equip,
-                    bind_worn,
+                    equip.in_set(crate::fixed_step::Builds),
+                    bind_worn.in_set(crate::fixed_step::Builds),
                 )
                     .chain()
                     .in_set(Step::Npcs),
             )
             .add_systems(Update, first_fight.before(fight::resolve))
             .add_systems(Update, earn.after(fight::resolve));
+    }
+}
+
+impl Npcs {
+    /// The clip name of motion slot `slot` on `model`, none where the model lacks the slot.
+    pub(crate) fn slot_name(&self, model: &str, slot: u16) -> Option<&str> {
+        self.slots.get(model)?.slot(slot)
+    }
+}
+
+#[cfg(test)]
+impl Npcs {
+    /// The creatures' tables of no placement, no record and no item, but the arrows of the types
+    /// `arrows` of a model each, for the other modules' tests.
+    pub(crate) fn bare(arrows: &[u32]) -> Self {
+        let mut npcs = tests::bare_npcs();
+        for &kind in arrows {
+            npcs.arrows
+                .insert(kind, (String::from("arrow.glb"), None, 10.0));
+        }
+        npcs
+    }
+
+    /// Bare tables holding only the given dialogue `(name, icon)` entries, for the other modules'
+    /// tests.
+    pub(crate) fn with_icons(entries: &[(&str, i32)]) -> Self {
+        let mut npcs = tests::bare_npcs();
+        for &(name, icon) in entries {
+            npcs.dialogues.push(name.to_owned());
+            npcs.icons.push(icon);
+        }
+        npcs
     }
 }
 
@@ -930,8 +1100,8 @@ mod tests;
 mod web_pose {
     use super::Npc;
     use bevy::animation::{AnimatedBy, advance_animations, animate_targets};
-    use bevy::prelude::*;
     use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
+    use bevy::prelude::*;
 
     #[derive(Resource, Default)]
     struct DeferredPoses {
@@ -950,11 +1120,15 @@ mod web_pose {
         // Diagnostic control for the frame benchmark. Rebind every distant
         // target every frame, as on builds without persistent pose links.
         if js_sys::Reflect::get(&js_sys::global(), &"sacredRefreshPoses".into())
-            .ok().and_then(|v| v.as_bool()) == Some(true)
+            .ok()
+            .and_then(|v| v.as_bool())
+            == Some(true)
         {
             app.add_systems(
                 PostUpdate,
-                refresh.after(animate_targets).before(bevy::transform::TransformSystems::Propagate),
+                refresh
+                    .after(animate_targets)
+                    .before(bevy::transform::TransformSystems::Propagate),
             );
         }
         app.init_resource::<DeferredPoses>();

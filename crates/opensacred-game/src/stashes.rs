@@ -27,11 +27,12 @@
 //! event's cell", #3089), so that one on a building's floor is found far below its drawn floor,
 //! from that floor; an event on a floor neither blinks, nor sparks, nor lays its box.
 //!
-//! A click sends the hero by a way to the event's point, on the event's floor, unless its cell
-//! lies less than 2 from the event's (`0x53B7A6`–`0x53B945`, [`event_point`], [`walks_to`], #3839;
-//! docs/re/containers.md, "The walk"), in place of the cell that the click picks; as it arrives,
+//! A click sends the hero by a searched way to the event's point, on the event's floor, unless
+//! its cell lies less than 2 from the event's (`0x53B7A6`–`0x53B945`, [`event_point`],
+//! [`walks_to`]; docs/re/containers.md, "The walk"; docs/decisions/movement.md, "Mouse events
+//! reached by a searched way"), in place of the cell that the click picks; as it arrives,
 //! wherever its walk ended, it searches the event only where it reaches the event's point by a
-//! straight way, or cramped from near it (`0x53BB60`, [`reaches`], #3086).
+//! straight way, or cramped from near it (`0x53BB60`, [`reaches`]).
 
 use std::collections::HashSet;
 
@@ -322,7 +323,8 @@ fn pick(
         debug!("stashes: the hero goes to search {stash} from {point}");
         if walks_to(crate::paths::cell_of(here.x, here.z), event.cell) {
             // On the event's floor: the ground's, or the hero's own, from which alone one on a
-            // building's floor is found.
+            // building's floor is found (docs/decisions/movement.md, "Mouse events reached by a
+            // searched way").
             let level = if event.floor == 0 { None } else { body.level() };
             body.send_onto(Vec3::new(point.x, here.y, point.y), level);
         } else {
@@ -365,7 +367,11 @@ fn search(
         let reached = reaches(
             transform.translation.xz(),
             event_point(cell, stash.boxed),
-            |cell| heights.walkable_on(cell, level),
+            |cell| {
+                heights
+                    .straight_level(cell, level)
+                    .is_some_and(|at| heights.walkable_on(cell, at))
+            },
         );
         commands.queue(move |world: &mut World| {
             let anywhere = world.get_non_send::<Live>().is_some_and(|live| {
@@ -415,7 +421,11 @@ fn give(
         Option<Res<crate::npcs::Npcs>>,
     ),
     difficulty: Option<Res<crate::game::Difficulty>>,
-    (pack, arts): (Res<crate::pickup::Pack>, Option<Res<crate::arts::HeroArts>>),
+    (pack, chest, arts): (
+        Res<crate::pickup::Pack>,
+        Option<Res<crate::town_stash::Chest>>,
+        Option<Res<crate::arts::HeroArts>>,
+    ),
     heroes: Query<(&Transform, &crate::fight::Base, &Body)>,
 ) {
     let count = made.read().count();
@@ -427,7 +437,12 @@ fn give(
     let level = experience.0.level;
     let difficulty = difficulty.map(|d| d.0).unwrap_or_default();
     let mut hero = crate::drops::hero(base, level);
-    crate::drops::carrying(&mut hero, &pack, arts.as_deref(), tables);
+    crate::drops::carrying(
+        &mut hero,
+        (&pack, chest.as_deref()),
+        arts.as_deref(),
+        tables,
+    );
     for _ in 0..count {
         let (item, made_at) =
             match opensacred_rules::drops::script_item(level, base.id, difficulty, &mut dice.0) {
@@ -481,10 +496,73 @@ fn give(
     }
 }
 
+/// The hidden stashes and the mouse events near the hero, as the command `stashes` lists them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Near {
+    /// The radius in cells, along each axis.
+    pub radius: i32,
+    /// The stashes and the events in all.
+    pub total: usize,
+    /// Those within the radius, the nearest first.
+    pub near: Vec<opensacred_rules::quests::Stash>,
+}
+
+impl Near {
+    /// Its lines: a head that counts them, then a line each of its cell, its function, its text's
+    /// name, its uses left and how it shows.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{} hidden stashes and mouse events within {} cells of the hero, {} in all",
+            self.near.len(),
+            self.radius,
+            self.total
+        )];
+        lines.extend(self.near.iter().map(|stash| {
+            let uses = if endless(stash) {
+                "endless".to_owned()
+            } else {
+                format!("{} uses", stash.uses)
+            };
+            format!(
+                "cell {},{} runs {} shows {}, {uses}, {:?}",
+                stash.cell.0, stash.cell.1, stash.function, stash.text, stash.look
+            )
+        }));
+        lines
+    }
+
+    /// Its JSON, of the values of its lines ([`Self::lines`]).
+    pub fn json(&self) -> serde_json::Value {
+        let near: Vec<serde_json::Value> = self
+            .near
+            .iter()
+            .map(|stash| {
+                serde_json::json!({
+                    "cell": [stash.cell.0, stash.cell.1],
+                    "function": stash.function,
+                    "text": stash.text,
+                    "uses": stash.uses,
+                    "endless": endless(stash),
+                    "look": match stash.look {
+                        Look::Blink => "blink",
+                        Look::Sparks => "sparks",
+                        Look::Hidden => "hidden",
+                    },
+                })
+            })
+            .collect();
+        serde_json::json!({ "radius": self.radius, "total": self.total, "stashes": near })
+    }
+}
+
+/// Whether a stash's uses never run out ([`opensacred_rules::quests::ENDLESS`]).
+fn endless(stash: &opensacred_rules::quests::Stash) -> bool {
+    stash.uses >= opensacred_rules::quests::ENDLESS
+}
+
 /// The hidden stashes and the mouse events within `radius` cells of the hero along each axis, the
-/// nearest first: each its cell, its function, its text's name, its uses left and how it shows
-/// (the command `stashes`).
-pub(crate) fn near(world: &mut World, radius: u32) -> Result<Vec<String>, String> {
+/// nearest first (the command `stashes`).
+pub(crate) fn near(world: &mut World, radius: u32) -> Result<Near, String> {
     let mut heroes = world.query_filtered::<&Transform, With<Body>>();
     let hero = heroes
         .iter(world)
@@ -507,23 +585,11 @@ pub(crate) fn near(world: &mut World, radius: u32) -> Result<Vec<String>, String
         })
         .collect();
     found.sort_by_key(|&(distance, _)| distance);
-    let mut lines = vec![format!(
-        "{} hidden stashes and mouse events within {radius} cells of the hero, {} in all",
-        found.len(),
-        live.stashes().len()
-    )];
-    lines.extend(found.into_iter().map(|(_, stash)| {
-        let uses = if stash.uses >= opensacred_rules::quests::ENDLESS {
-            "endless".to_owned()
-        } else {
-            format!("{} uses", stash.uses)
-        };
-        format!(
-            "cell {},{} runs {} shows {}, {uses}, {:?}",
-            stash.cell.0, stash.cell.1, stash.function, stash.text, stash.look
-        )
-    }));
-    Ok(lines)
+    Ok(Near {
+        radius,
+        total: live.stashes().len(),
+        near: found.into_iter().map(|(_, stash)| stash.clone()).collect(),
+    })
 }
 
 /// The blink's mesh, all the stashes' squares.
@@ -695,6 +761,56 @@ mod tests {
             ..stash
         };
         assert!(!boxed.found(cell, 2));
+    }
+
+    #[test]
+    fn the_stashes_near_print_and_give_the_same_values_as_json() {
+        let stash = |cell, uses, look| opensacred_rules::quests::Stash {
+            cell,
+            function: "find_gold".into(),
+            text: "stash".into(),
+            uses,
+            look,
+            ..Default::default()
+        };
+        let near = Near {
+            radius: 20,
+            total: 7,
+            near: vec![
+                stash((3300, 2500), 2, Look::Blink),
+                stash(
+                    (3305, 2510),
+                    opensacred_rules::quests::ENDLESS,
+                    Look::Hidden,
+                ),
+            ],
+        };
+        assert_eq!(
+            near.lines(),
+            [
+                "2 hidden stashes and mouse events within 20 cells of the hero, 7 in all",
+                "cell 3300,2500 runs find_gold shows stash, 2 uses, Blink",
+                "cell 3305,2510 runs find_gold shows stash, endless, Hidden",
+            ]
+        );
+        assert_eq!(
+            near.json(),
+            serde_json::json!({
+                "radius": 20,
+                "total": 7,
+                "stashes": [
+                    {
+                        "cell": [3300, 2500], "function": "find_gold", "text": "stash",
+                        "uses": 2, "endless": false, "look": "blink",
+                    },
+                    {
+                        "cell": [3305, 2510], "function": "find_gold", "text": "stash",
+                        "uses": opensacred_rules::quests::ENDLESS, "endless": true,
+                        "look": "hidden",
+                    },
+                ],
+            })
+        );
     }
 
     #[test]

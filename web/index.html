@@ -10,7 +10,7 @@
 <div class="language" role="group" aria-label="Язык / Language"><button lang="ru">RU</button> | <button lang="en">EN</button></div>
 <nav>
 <button id="play" data-en="Play">Играть</button>
-<button id="online" data-en="Co-op · test">Кооператив · тест</button>
+<button id="files" data-en="Game Files">Файлы игры</button>
 <button id="saves" data-en="Saved Games">Сохранения<span></span></button>
 <button id="heroes" data-en="Characters">Персонажи<span></span></button>
 <button id="settings" data-en="Settings">Настройки</button>
@@ -28,6 +28,10 @@
 <label><span data-en="Frame limit">Предел FPS</span><select id="fps"><option value="60">60</option><option value="30">30</option><option value="0" data-en="Display refresh rate">Частота экрана</option></select></label>
 <label><span data-en="Fullscreen">Полноэкранный режим</span><input type="checkbox" id="fullscreen"></label>
 <div class="actions"><button id="reset" data-en="Defaults">По умолчанию</button><button id="apply" data-en="Save">Сохранить</button></div></template>
+<template id="storage"><p data-en="Keep the game's archives in this browser: the game loads faster and starts without the server.">Сохраните архивы игры в этом браузере: загрузка ускорится, сервер для них станет не нужен.</p>
+<p class="state"></p><progress hidden></progress>
+<div class="actions"><button class="pick" data-en="Choose the folder">Выбрать папку</button><button class="server" data-en="Copy from the server">Скопировать с сервера</button><button class="drop" data-en="Delete">Удалить</button></div>
+<input type="file" webkitdirectory multiple hidden></template>
 <template id="history">
 <section class="release">
 <h3>0.1.5 · Alpha</h3>

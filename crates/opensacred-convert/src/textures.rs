@@ -31,7 +31,8 @@ const STREAKED: [&str; 3] = ["a_lava", "d_lava", "e_lava"];
 
 /// `GUI_UW_OPTION12.TGA`, a tile of the Underworld main menu, whose alpha over its body runs from
 /// 195 to 255 where the other tiles' is 255, so that the menu's water shows through its rocks
-/// (#352, docs/02 §3.1), and that lowest alpha of its body: its alpha is scaled to make it 255.
+/// (docs/02 §3.1; docs/decisions/interface.md, "Underworld menu tile made opaque"), and that
+/// lowest alpha of its body: its alpha is scaled to make it 255.
 const FAINT: (&str, u8) = ("gui_uw_option12", 195);
 
 /// `BLACKSMITH_BELT.TGA` (record 8202), the blacksmith's apron, whose alpha is 0 over two strokes
@@ -132,7 +133,8 @@ fn streaked(name: &[u8]) -> bool {
 }
 
 /// Scales the alpha of every texel of `texture` by 255 / `lowest`, held at 255, so that alphas
-/// from `lowest` up become opaque and the ones below keep their ramp; the number changed.
+/// from `lowest` up become opaque and the ones below keep their ramp (docs/decisions/interface.md,
+/// "Underworld menu tile made opaque"); the number changed.
 fn strengthen(texture: &mut Texture, lowest: u8) -> usize {
     let mut changed = 0;
     for alpha in texture.rgba.iter_mut().skip(3).step_by(4) {

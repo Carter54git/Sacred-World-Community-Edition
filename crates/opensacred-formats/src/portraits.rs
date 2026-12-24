@@ -21,12 +21,16 @@ const HIGH_TYPES: (u32, u32) = (0x21, 0x2CA);
 const SINGLE_CASES: [(u32, u32); 2] = [(0x20, 0x0043_460C), (0x17E2, 0x0043_4BE2)];
 /// The default case, which the types without one of their own take.
 pub const DEFAULT_CASE: u32 = 0x0043_525A;
-/// The interface's images' table and the size of an entry.
+/// The interface's images' table, its entry count (`0x761580` walks `0x9ECEB0..0xA139DC` by fixed
+/// end addresses without checking `+0x00`), and the size of an entry.
 pub const IMAGES_ADDRESS: u32 = 0x009E_CEB0;
+pub const IMAGE_COUNT: u32 = 1_887;
 const IMAGE_SIZE: u32 = 0x54;
-/// Where an entry keeps its kind, its file's name, its rectangle and its anchors.
+/// Where an entry keeps its kind, its `char[32]` file name, its runtime texture handle (`+0x28`),
+/// its rectangle and its anchors.
 const KIND_AT: usize = 4;
 const NAME_AT: usize = 8;
+const HANDLE_AT: usize = 0x28;
 const RECT_AT: usize = 0x2C;
 const ANCHORS_AT: usize = 0x3C;
 
@@ -113,7 +117,7 @@ pub fn column_images(exe: &[u8]) -> Result<Vec<(u32, u32)>> {
     Ok(images)
 }
 
-/// The interface's images of the indices `indices`, from the table at `0x9ECEB0`.
+/// The interface's images of the indices `indices`, from the table at `0x9ECEB0` (`0..1_887`).
 pub fn interface_images(
     exe: &[u8],
     indices: impl IntoIterator<Item = u32>,
@@ -121,49 +125,36 @@ pub fn interface_images(
     let image = Image::parse(exe)?;
     indices
         .into_iter()
-        .map(|index| match entry(&image, index)? {
-            Some(found) => Ok(found),
-            None => {
-                let mut r =
-                    image.at(IMAGES_ADDRESS + index * IMAGE_SIZE, 4, "interface's image")?;
-                let start = r.offset();
-                let stored = r.u32()?;
-                Err(r.error_at(
-                    start,
-                    field("interface's image index", stored.into(), index.to_string()),
-                ))
-            }
-        })
+        .map(|index| entry(&image, index))
         .collect()
 }
 
-/// The whole of the interface's images' table at `0x9ECEB0`, from its entry 0 (`INVALID`) to the
-/// last whose stored index is its own (1,824 in GOG 2.28; #1087).
+/// The whole of the interface's images' table at `0x9ECEB0`: all [`IMAGE_COUNT`] (1,887) entries
+/// from `0` (`INVALID`) through `1,886` (`INVALID_MAX`), walking by fixed bounds as `0x761580`
+/// does without rejecting slots whose stored `+0x00` differs from their index.
 pub fn all_interface_images(exe: &[u8]) -> Result<Vec<InterfaceImage>> {
     let image = Image::parse(exe)?;
-    let mut images = Vec::new();
-    for index in 0..MOST_IMAGES {
-        match entry(&image, index)? {
-            Some(found) => images.push(found),
-            None => break,
-        }
-    }
-    Ok(images)
+    (0..IMAGE_COUNT).map(|index| entry(&image, index)).collect()
 }
 
-/// The most entries the table is read for, far past its end.
-const MOST_IMAGES: u32 = 8_192;
-
-/// The entry `index` of the images' table, none where its stored index is not its own.
-fn entry(image: &Image<'_>, index: u32) -> Result<Option<InterfaceImage>> {
+/// The entry `index` of the images' table (`0..IMAGE_COUNT`, `0x761580`), reading strictly the
+/// 32-byte name at `+0x08..+0x28` before the runtime texture handle at `+0x28`.
+fn entry(image: &Image<'_>, index: u32) -> Result<InterfaceImage> {
+    if index >= IMAGE_COUNT {
+        let r = image.at(IMAGES_ADDRESS, 4, "interface's image")?;
+        return Err(r.error_at(
+            r.offset(),
+            field(
+                "interface's image index",
+                index.into(),
+                format!("< {IMAGE_COUNT}"),
+            ),
+        ));
+    }
     let at = IMAGES_ADDRESS + index * IMAGE_SIZE;
     let mut r = image.at(at, 0x54, "interface's image")?;
     let entry = r.bytes(0x54, "interface's image")?;
-    let stored = u32::from_le_bytes(entry[..4].try_into().unwrap_or_default());
-    if stored != index {
-        return Ok(None);
-    }
-    let name = &entry[NAME_AT..RECT_AT];
+    let name = &entry[NAME_AT..HANDLE_AT];
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     let file = name[..end].iter().map(|&b| char::from(b)).collect();
     let mut rect = [0.0; 4];
@@ -174,13 +165,13 @@ fn entry(image: &Image<'_>, index: u32) -> Result<Option<InterfaceImage>> {
     let word = |at: usize| entry[at..at + 4].try_into().unwrap_or_default();
     let kind = u32::from_le_bytes(word(KIND_AT));
     let anchors = std::array::from_fn(|k| i32::from_le_bytes(word(ANCHORS_AT + 4 * k)));
-    Ok(Some(InterfaceImage {
+    Ok(InterfaceImage {
         index,
         file,
         rect,
         kind,
         anchors,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -254,18 +245,57 @@ mod tests {
         for (k, v) in [102_i32, 65, 0, 0].into_iter().enumerate() {
             entry[ANCHORS_AT + 4 * k..ANCHORS_AT + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
         }
+        // A 32-byte non-NUL name stops before the 4-byte runtime handle at `+0x28`.
+        let full = &mut table[0x54..0x54 * 2];
+        full[..4].copy_from_slice(&999_u32.to_le_bytes());
+        full[NAME_AT..HANDLE_AT].copy_from_slice(b"0123456789ABCDEF0123456789ABCDEF");
+        full[HANDLE_AT..RECT_AT].copy_from_slice(b"HNDE");
         let exe = image(IMAGES_ADDRESS, &table);
-        let images = interface_images(&exe, [2]).unwrap();
+        let images = interface_images(&exe, [2, 1]).unwrap();
         assert_eq!(
-            images,
-            [InterfaceImage {
+            images[0],
+            InterfaceImage {
                 index: 2,
                 file: "GUI_portraitX34.TGA".into(),
                 rect: [96.0, 0.0, 191.0, 127.0],
                 kind: 9,
                 anchors: [102, 65, 0, 0],
-            }]
+            }
         );
-        assert!(interface_images(&exe, [1]).is_err());
+        assert_eq!(images[1].index, 1);
+        assert_eq!(images[1].file, "0123456789ABCDEF0123456789ABCDEF");
+        assert!(interface_images(&exe, [IMAGE_COUNT]).is_err());
+    }
+
+    #[test]
+    fn all_interface_images_reads_all_1887_entries_past_mismatched_indices() {
+        let count = usize::try_from(IMAGE_COUNT).unwrap();
+        let stride = usize::try_from(IMAGE_SIZE).unwrap();
+        let mut table = vec![0_u8; count * stride];
+        for i in 0..count {
+            let slot = &mut table[i * stride..(i + 1) * stride];
+            let stored = match i {
+                1824 => 1771_u32,
+                1864 => 1866,
+                1865 => 1867,
+                1866 => 1864,
+                1867 => 1865,
+                _ => u32::try_from(i).unwrap(),
+            };
+            slot[..4].copy_from_slice(&stored.to_le_bytes());
+        }
+        table[1825 * stride + NAME_AT..1825 * stride + NAME_AT + 19]
+            .copy_from_slice(b"GUI_UW_portrait07.T");
+        table[1886 * stride + NAME_AT..1886 * stride + NAME_AT + 11]
+            .copy_from_slice(b"INVALID_MAX");
+        let exe = image(IMAGES_ADDRESS, &table);
+        let images = all_interface_images(&exe).unwrap();
+        assert_eq!(images.len(), count);
+        assert_eq!(images[1824].index, 1824);
+        assert_eq!(images[1825].file, "GUI_UW_portrait07.T");
+        assert_eq!(images[1864].index, 1864);
+        assert_eq!(images[1867].index, 1867);
+        assert_eq!(images[1886].index, 1886);
+        assert_eq!(images[1886].file, "INVALID_MAX");
     }
 }

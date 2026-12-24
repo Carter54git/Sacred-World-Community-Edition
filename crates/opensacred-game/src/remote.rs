@@ -1,16 +1,17 @@
 //! Remote control (docs/10 §8): with `--remote [PORT]`, Bevy's Remote Protocol, JSON-RPC 2.0 over
-//! HTTP on the loopback alone (`127.0.0.1`, port 15702 by default), so that Claude Code and
+//! HTTP on the loopback alone (`127.0.0.1`, port 15702 by default), so that agent sessions and
 //! scripts drive a running game. Off unless the command line asks, and never from the settings.
 //!
-//! Under a Claude Code session (`CLAUDE_CODE_SESSION_ID` in the environment), `--remote` without a
-//! port listens on a port that the system gives and records it in
-//! `%LOCALAPPDATA%\OpenSacred\remote\<session>-<directory>.port` for that session's clients
-//! (`tools/game/remote.py`), so that two sessions, or two worktrees of one, never drive each other's
-//! games (#1397); the record goes as the game ends.
+//! Inside a Git checkout or worktree, `--remote` without a port listens on a port that the system
+//! gives and records it in `%LOCALAPPDATA%\OpenSacred\remote\wt-<hash>.port` keyed by the
+//! canonical worktree root for `tools/game/remote.py`, so that parallel worktrees never drive each
+//! other's games (#1397, #5873); the record goes as the game ends.
 //!
 //! The game's own methods, beside Bevy's (`rpc.discover`, `world.query`, …):
 //!
-//! - `opensacred/exec {"line": …}`: runs a command (`command`) and gives its output lines;
+//! - `opensacred/exec {"line": …, "format": "text"}`: runs a command (`command`) and gives its
+//!   output lines, or with `"format": "json"` its output as one JSON value where the command makes
+//!   one (`command::Outcome::json`), else its lines as an array;
 //! - `opensacred/state`: the overlay's values (`overlay::Snapshot`);
 //! - `opensacred/input {…}`: the player's input as if from the system, one of `{"key": "F11"}`
 //!   (or keys held together, `{"key": "Control+V"}`, held `hold` frames, 1 by default),
@@ -73,13 +74,28 @@ fn parameters<T: DeserializeOwned>(params: Option<Value>) -> Result<T, BrpError>
 #[derive(Deserialize)]
 struct Line {
     line: String,
+    #[serde(default)]
+    format: Format,
+}
+
+/// What `opensacred/exec` gives of a command's output.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    /// Its lines.
+    #[default]
+    Text,
+    /// Its JSON value, else its lines.
+    Json,
 }
 
 /// `opensacred/exec`: a command, logged under `remote`.
 fn exec(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
-    let Line { line } = parameters(params)?;
+    let Line { line, format } = parameters(params)?;
     info!(target: "remote", "> {line}");
-    match command::run(world, &line) {
+    let result = command::run(world, &line);
+    command::record(world, &line, &result);
+    match result {
         Ok(outcome) if outcome.wait.is_some() => Err(failure(
             "wait is for scripts: poll opensacred/state instead",
         )),
@@ -87,7 +103,11 @@ fn exec(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
             for line in &outcome.lines {
                 info!(target: "remote", "{line}");
             }
-            Ok(json!({ "output": outcome.lines }))
+            let output = match (format, outcome.json) {
+                (Format::Json, Some(value)) => value,
+                _ => json!(outcome.lines),
+            };
+            Ok(json!({ "output": output }))
         }
         Err(e) => Err(failure(e)),
     }
@@ -439,11 +459,11 @@ fn input(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
     Ok(json!({ "messages": count }))
 }
 
-/// The port of the remote control when `--remote` names none outside a Claude Code session.
+/// The port of the remote control when `--remote` names none outside a Git checkout.
 pub const PORT: u16 = 15702;
 
-/// A session's record of its game's port (#1397), removed as the game ends unless a game started
-/// later in the same session and directory has taken its place.
+/// A worktree's record of its game's port (#1397, #5873), removed as the game ends unless a game
+/// started later in the same worktree has taken its place.
 #[derive(Resource)]
 struct PortRecord {
     path: PathBuf,
@@ -462,23 +482,35 @@ impl Drop for PortRecord {
     }
 }
 
-/// FNV-1a of 64 bits, as `tools/game/remote.py` hashes a working directory.
+/// FNV-1a of 64 bits, as `tools/game/remote.py` hashes a worktree root.
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
-/// The name of a session's record for a game started in `directory`: the session, then the hash
-/// of the directory, in lower case with backslashes on Windows, as `tools/game/remote.py` makes it.
-fn record_key(session: &str, directory: &std::path::Path) -> String {
-    let text = directory.to_string_lossy();
-    let text = if cfg!(windows) {
-        text.replace('/', "\\").to_lowercase()
+/// The name of a worktree's record for a game started in `worktree`: `wt-` followed by the hash of
+/// the normalized worktree path, in lower case with backslashes and no trailing separator on
+/// Windows, as `tools/game/remote.py` makes it.
+fn record_key(worktree: &std::path::Path) -> String {
+    let text = worktree.to_string_lossy();
+    let normalized = if cfg!(windows) {
+        let s = text.replace('/', "\\").to_lowercase();
+        let trimmed = s.trim_end_matches('\\');
+        if trimmed.ends_with(':') {
+            format!("{trimmed}\\")
+        } else {
+            trimmed.to_owned()
+        }
     } else {
-        text.into_owned()
+        let trimmed = text.trim_end_matches('/');
+        if trimmed.is_empty() && text.starts_with('/') {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
     };
-    format!("{session}-{:016x}", fnv1a(text.as_bytes()))
+    format!("wt-{:016x}", fnv1a(normalized.as_bytes()))
 }
 
 /// A port of the loopback that the system gives, free when asked.
@@ -489,20 +521,19 @@ fn free_port() -> anyhow::Result<u16> {
         .map_err(|e| anyhow!("a free port of 127.0.0.1: {e}"))
 }
 
-/// A port of the session `session` of its own for a game started in `directory`, recorded in a
-/// file of `records` with the game's pid: the port and the file.
-fn session_port(
-    session: &str,
-    directory: &std::path::Path,
+/// A port of `worktree`'s own for a game started there, recorded in a file of `records` with the
+/// game's pid: the port and the file.
+fn worktree_port(
+    worktree: &std::path::Path,
     records: &std::path::Path,
 ) -> anyhow::Result<(u16, PathBuf)> {
     let port = free_port()?;
     std::fs::create_dir_all(records).map_err(|e| anyhow!("creating {}: {e}", records.display()))?;
-    let path = records.join(format!("{}.port", record_key(session, directory)));
+    let path = records.join(format!("{}.port", record_key(worktree)));
     let record = json!({
         "port": port,
         "pid": std::process::id(),
-        "dir": directory.to_string_lossy(),
+        "dir": worktree.to_string_lossy(),
     });
     std::fs::write(&path, format!("{record}\n"))
         .map_err(|e| anyhow!("writing {}: {e}", path.display()))?;
@@ -512,24 +543,24 @@ fn session_port(
 /// Bevy's Remote Protocol on `port` of the loopback, with the game's methods.
 pub struct RemoteControlPlugin {
     pub port: u16,
-    /// The session's record of the port, which the game removes as it ends.
+    /// The worktree's record of the port, which the game removes as it ends.
     record: Option<PathBuf>,
 }
 
 impl RemoteControlPlugin {
-    /// The remote control on the port `--remote` names, else under a Claude Code session on a
-    /// port of the session's own, recorded for its clients, else on [`PORT`].
+    /// The remote control on the port `--remote` names, else inside a Git checkout on a port of
+    /// this worktree's own recorded for its clients, else on [`PORT`].
     pub fn new(port: Option<u16>) -> anyhow::Result<Self> {
-        let session = std::env::var("CLAUDE_CODE_SESSION_ID")
+        if let Some(port) = port {
+            return Ok(Self::on(port));
+        }
+        let worktree = std::env::current_dir()
             .ok()
-            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-        match (port, session) {
-            (Some(port), _) => Ok(Self::on(port)),
-            (None, None) => Ok(Self::on(PORT)),
-            (None, Some(session)) => {
-                let directory =
-                    std::env::current_dir().map_err(|e| anyhow!("the working directory: {e}"))?;
-                let (port, path) = session_port(&session, &directory, &records_dir())?;
+            .and_then(|dir| opensacred_locate::worktree_root(&dir));
+        match worktree {
+            None => Ok(Self::on(PORT)),
+            Some(worktree) => {
+                let (port, path) = worktree_port(&worktree, &records_dir())?;
                 Ok(Self {
                     port,
                     record: Some(path),
@@ -544,7 +575,7 @@ impl RemoteControlPlugin {
     }
 }
 
-/// Where the sessions' games record their ports.
+/// Where worktree games record their ports.
 fn records_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
@@ -582,7 +613,7 @@ impl Plugin for RemoteControlPlugin {
                     pid: std::process::id(),
                 });
                 info!(
-                    "remote control on 127.0.0.1:{}, this Claude Code session's port, recorded in {}",
+                    "remote control on 127.0.0.1:{}, this worktree's port, recorded in {}",
                     self.port,
                     path.display()
                 );
@@ -708,37 +739,36 @@ mod tests {
     }
 
     #[test]
-    fn a_session_keys_its_record_as_its_client_does() {
+    fn a_worktree_keys_its_record_as_its_client_does() {
         // tools/game/test_remote.py expects the same key.
-        let session = "57b5a8bd-0dfa-4826-be0a-8d52cf51dcd0";
-        let key = record_key(session, std::path::Path::new(r"c:\users\dev\opensacred"));
-        assert_eq!(key, format!("{session}-6bacac6e8af29895"));
+        let key = record_key(std::path::Path::new(r"c:\users\dev\opensacred"));
+        assert_eq!(key, "wt-6bacac6e8af29895");
         if cfg!(windows) {
             assert_eq!(
-                record_key(session, std::path::Path::new("C:/Users/Dev/OpenSacred")),
+                record_key(std::path::Path::new("C:/Users/Dev/OpenSacred/")),
                 key
             );
         }
     }
 
     #[test]
-    fn a_session_gets_a_port_of_its_own_recorded_until_the_game_ends() {
+    fn a_worktree_gets_a_port_of_its_own_recorded_until_the_game_ends() {
         let records = std::env::temp_dir().join(format!(
             "opensacred-game-remote-records-{}",
             std::process::id()
         ));
         let directory = std::path::Path::new("worktree-of-the-test");
-        let (port, path) = session_port("test-session", directory, &records).unwrap();
+        let (port, path) = worktree_port(directory, &records).unwrap();
         assert_ne!(port, PORT);
         assert_eq!(
             path,
-            records.join(format!("{}.port", record_key("test-session", directory)))
+            records.join(format!("{}.port", record_key(directory)))
         );
         let record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(record["port"], port);
         assert_eq!(record["pid"], std::process::id());
         assert_eq!(record["dir"], "worktree-of-the-test");
-        // A record that a later game of the session took stays as that game wrote it.
+        // A record that a later game of the worktree took stays as that game wrote it.
         drop(PortRecord {
             path: path.clone(),
             pid: std::process::id() + 1,
@@ -808,7 +838,24 @@ mod tests {
         };
         let client = std::thread::spawn(move || {
             (
-                call(port, "opensacred/exec", json!({ "line": "zoom 1.5" })),
+                (
+                    call(port, "opensacred/exec", json!({ "line": "zoom 1.5" })),
+                    call(
+                        port,
+                        "opensacred/exec",
+                        json!({ "line": "zoom 1.25", "format": "json" }),
+                    ),
+                    call(
+                        port,
+                        "opensacred/exec",
+                        json!({ "line": "creatures", "format": "json" }),
+                    ),
+                    call(
+                        port,
+                        "opensacred/exec",
+                        json!({ "line": "zoom 1", "format": "xml" }),
+                    ),
+                ),
                 call(port, "opensacred/state", Value::Null),
                 call(port, "opensacred/exec", json!({ "line": "wait ready" })),
                 call(port, "opensacred/logs", json!({ "after": 0 })),
@@ -827,8 +874,24 @@ mod tests {
             app.update();
             std::thread::sleep(Duration::from_millis(2));
         }
-        let (zoom, state, wait, logs, (fight, clip, last), moved, missed) = client.join().unwrap();
+        let (
+            (zoom, as_json, creatures, xml),
+            state,
+            wait,
+            logs,
+            (fight, clip, last),
+            moved,
+            missed,
+        ) = client.join().unwrap();
         assert_eq!(zoom["result"]["output"], json!(["zoom 1.50"]));
+        // A command of no JSON of its own gives its lines as JSON too; one that makes JSON fails
+        // as its text does outside a game; a format of neither kind is refused.
+        assert_eq!(as_json["result"]["output"], json!(["zoom 1.25"]));
+        assert!(creatures["error"]["message"].is_string(), "{creatures}");
+        assert!(
+            xml["error"]["message"].as_str().unwrap().contains("xml"),
+            "{xml}"
+        );
         assert_eq!(state["result"]["state"], "menu");
         assert!(state["result"]["version"].is_string());
         assert!(

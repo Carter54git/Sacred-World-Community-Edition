@@ -3,7 +3,7 @@
 Recovered from the GOG `Sacred.exe` 2.28 with Ghidra 12.1.4 on 2026-10-20 (#215).
 The record formats are in [docs/02 §7.3](../02-data-formats.md#73-the-opcode-space-141-and-113); the record walker in [docs/re/netscript.md](netscript.md).
 Status: **confirmed** on the code and on the trees' listings unless marked otherwise.
-Implemented in `opensacred-convert` (`text_repairs`), `opensacred-game` (`banishing_runes`, `npcs`, `npcs/fills`, `npcs/kept`, `npcs/levels`, `npcs/placing`, `npcs/reading`, `npcs/records`, `npcs/tests/arming`, `scripts`, `sectors`, `spells`, `spells/chains`) and `opensacred-rules` (`explored`, `fight`, `quests`, `spawning`) (generated from the code's citations of this note).
+Implemented in `opensacred-convert` (`text_repairs`), `opensacred-game` (`banishing_runes`, `npcs`, `npcs/fills`, `npcs/kept`, `npcs/levels`, `npcs/placing`, `npcs/reading`, `npcs/records`, `npcs/tests/arming`, `scripts`, `sectors`, `spells`, `spells/chains`) and `opensacred-rules` (`explored`, `fight/base`, `fight/levels`, `fight/rules`, `fight/templates`, `quests`, `spawning`) (generated from the code's citations of this note).
 
 ## The sectors' functions
 
@@ -277,7 +277,7 @@ So a stable's horse takes its level last from its `SetNPCState`, and one whose `
 
 `34:(x, y)` names the record's sector, always its own function's; `33:(lowest, highest)` a level range, which the sector's `SpawnValues` overrides (always, in the files); `36:n`, 100 for the animals' records and 310 for the monsters', goes to the creature's `+0x255`, whose one reader, a branch of the group's alarm (`0x46AE70`), none of its callers takes: it serves nothing in 2.28.
 
-A group's alarm (`0x46AE70`, called at `0x54EB19`, `0x5337CE`, `0x535DD3` and `0x5442DC`: as a member fights, or decides to attack in one case of two, docs/re/ai.md, "Groups") sends the group's other idle members to the alerter's target (the creature event `0x100`) or wakes them.
+A group's alarm (`0x46AE70`, called at `0x54EB19`, `0x5337CE`, `0x535DD3` and `0x5442DC`: as a member stands while another fights, dies of a strike, lives through one in one case of three, or takes a target up in one case of two, docs/re/ai.md, "Groups") sends the group's other idle members to the alerter's target (the creature event `0x100`) or wakes them.
 A run's creatures share one level, which `FillSector` takes before its loop over them (from `0x47D187`, read 2026-10-23, #582): the hero's, raised to the sector's lowest when below it (to the highest where the lowest is not below it), but not held at the highest; moved once by a roll of its band, `rand() % 2` below 6, then two rolls averaged, `(r % 4 + r % 4)/2 − 1` below 30 (0 in 7 cases of 16), `(r % 6 + r % 6)/2 − 2` below 90 and `(r % 10 + r % 10)/2 − 3` below 250, none from 250; then raised by the survival counter's minutes through the difficulty's scaling `0x552230`, as `CreateNPC`'s rule, and at most 300, the level of the run's items too (docs/re/items.md).
 Each creature that its rank's roll leaves common takes that level through the level's setter (`0x47E7FE`, `(L, 1, 0)`), which holds it at the sector's highest ("`CreateNPC`'s level"); on a dungeon's sector (`0x63D260`, the sector of the creature's position, as `0x63D1C0`'s) it takes one or two more by a roll of its own after its rank's (`0x47E7C0`…`0x47E7F7`; #570), held so too.
 **Confirmed** in the original (2026-10-23, the setter's calls from `FillSector` probed, #582): one level a run, 14 bandits 279 at 24, the thieves 307 of two runs at 24 and 25, each run of rabbits at one of 24 to 27 in sectors of 25 to 38, the ranks' creatures at the marker level 1.
@@ -385,7 +385,7 @@ About the start, the thieves of 48,37, 48,38, 49,37 and 50,37 take a bow, half o
 ## The waters' crabs and fish
 
 Status: **confirmed** by code (`0x4939F0`, read 2026-10-23, #575) unless marked otherwise.
-After the sector's `Enter` function, the runner looks at the sector's list of kept creatures: with none, or more than 4,999, or a flag at `0x182EBEC` set (not read), it puts crabs and fish in the sector's waters; else it puts the kept ones back.
+After the sector's `Enter` function, the runner looks at the sector's list of kept creatures: with none, or more than 4,999, or the network-game flag `0x182EBEC` set (docs/re/netscript.md, "In the Seraphim's tree"; docs/re/saves.md, "The file"), it puts crabs and fish in the sector's waters; else it puts the kept ones back.
 A sector with no `Enter` function does the same.
 
 - None in a sector one of whose two liquid materials (keyx `+0x2E0`, `+0x2E1`, docs/02 §5.1) is 4, 5 or 6, `A_LAVA`, `B_LAVA` or `C_LAVA`.

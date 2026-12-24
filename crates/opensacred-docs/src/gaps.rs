@@ -1,6 +1,6 @@
 //! The gaps of the issues that a pull request closes: the issues that a text's closing keywords
 //! name, as GitHub reads them ([`closed`]), and the tree's markers of them, `Not followed (#N):`
-//! ([`markers`]), of which a pull request that closes its issue leaves none (CLAUDE.md,
+//! ([`markers`]), of which a pull request that closes its issue leaves none (AGENTS.md,
 //! "Documentation").
 
 use std::collections::BTreeSet;

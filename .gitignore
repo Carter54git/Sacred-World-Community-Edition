@@ -45,6 +45,8 @@
 *.exp
 
 # --- Tooling ---
+# Parallel task worktrees created by tools/stack/claim.py (docs/03 §3.5)
+/worktrees/
 # cargo-mutants' output of a run without --output (docs/03 §3.4)
 /mutants.out*/
 __pycache__/

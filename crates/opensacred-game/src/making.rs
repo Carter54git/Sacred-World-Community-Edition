@@ -50,6 +50,8 @@ pub use blade_strikes::*;
 pub(crate) use bones::*;
 pub use choosing::*;
 pub use flights::*;
+pub(crate) use kicks::kicked;
+pub(crate) use strikes::attacke_next;
 pub(crate) use styles::*;
 
 /// The blend that the Daemon's 1094 gives her form's stance over its clip (its second run's
@@ -145,9 +147,41 @@ pub struct Playing {
     /// as a walk or an attack would ([`Cut`]), so that the combo ends.
     lost: bool,
     /// How long its first clip blends in, in seconds, until which it does not act
-    /// ([`Playing::blended`]); none once that has run, for a cast, which does not wait, and for
-    /// a loaded save's art, whose clip plays again with no blend.
+    /// ([`Playing::blended`]); none once that has run and for a loaded save's art, whose clip
+    /// plays again with no blend.
     blend: f32,
+}
+
+#[cfg(test)]
+impl Playing {
+    /// Minimal playing marker for tests checking whether `Playing` is present.
+    pub(crate) fn for_test() -> Self {
+        Self {
+            style: Style::Kick,
+            node: AnimationNodeIndex::new(0),
+            length: 1.0,
+            seconds: 1.0,
+            point: Vec3::ZERO,
+            points: Vec::new(),
+            struck: 0,
+            fired: 0,
+            gathered: Vec::new(),
+            regenerated: false,
+            target: Entity::PLACEHOLDER,
+            last: None,
+            level: 1,
+            factor: 1.0,
+            resume: false,
+            clip: None,
+            graph: AssetId::default(),
+            played: 0.0,
+            figures: Vec::new(),
+            acted: None,
+            stance: None,
+            lost: false,
+            blend: 0.0,
+        }
+    }
 }
 
 /// The hero walks to the distance of the art it was ordered to make, or steps back to it from a
@@ -322,6 +356,17 @@ impl Playing {
         self.target
     }
 
+    /// Whether this action is a spell's cast (action 4) rather than a weapon art.
+    pub(crate) fn is_cast(&self) -> bool {
+        matches!(self.style, Style::Cast(_))
+    }
+
+    /// Sets the art's style, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn set_style(&mut self, style: Style) {
+        self.style = style;
+    }
+
     /// Whether an attack ordered while it plays is taken at this tick: at the second tick after
     /// its last act (`arts::click_taken`; docs/re/arts.md, "The click after the act", #4203).
     pub(crate) fn lets_go(&self) -> bool {
@@ -470,6 +515,22 @@ pub(crate) fn refuse_art(commands: &mut Commands, hero: Entity) {
         .insert(Refused);
 }
 
+/// The hero's order that ended with the combos' runner's call, at which a running combo gives
+/// its next step (`combos`; docs/re/arts.md, "A step's ends"): at once for the multi-shot and a
+/// special arrow with no bow or crossbow in hand (`0x50C773`, `0x50C7AF`), at the end of the shot
+/// it handed over for a shot (`attack`, `0x4FDAC8`); a combo's next step takes it away.
+#[derive(Component)]
+pub(crate) struct Called;
+
+/// Ends the order that `hero` was given as [`end_art`] does, with the combos' runner's call
+/// ([`Called`]).
+pub(crate) fn call_runner(commands: &mut Commands, hero: Entity) {
+    commands
+        .entity(hero)
+        .remove::<(Making, Playing, OnTheWay)>()
+        .insert(Called);
+}
+
 /// Ends the art that `hero` makes as [`end_art`] does, taken by a walk or an attack ([`Cut`]).
 pub(crate) fn cut_art(commands: &mut Commands, hero: Entity) {
     commands
@@ -493,6 +554,7 @@ pub struct MakingPlugin;
 impl Plugin for MakingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Selected>()
+            .add_message::<crate::events::Made>()
             .insert_resource(Dice(crate::seed::dice(2)))
             .add_systems(
                 Update,

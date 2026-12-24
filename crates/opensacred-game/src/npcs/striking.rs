@@ -327,17 +327,20 @@ pub(super) fn loop_share(
 pub struct SearchesWay;
 
 /// Sets each searching creature's standing clip in play to its pace's rate, the game's speed
-/// times its pace, keeping its place in its loop, where the blend that started it is over
-/// (`0x4F75F0` through `0x413610`; `opensacred_rules::minds::search_paces`; docs/re/motions.md,
-/// "The rate of the clip in play", #3562): until its next clip starts, as the ice druid's stance
-/// loops in 0.5046 s after some of its shots. Before the blend's end the clip blending out takes
-/// the rate, which shows nothing, and the standing clip plays on at 1.0; a clip that is no
-/// standing one, which a decision started, keeps its own.
+/// times its pace times the clip's own motion factor in `[0.8, 5)`, keeping its place in its loop,
+/// where the blend that started it is over (`0x4F75F0` through `0x413610`;
+/// `opensacred_rules::minds::search_paces`; docs/re/motions.md, "The rate of the clip in play",
+/// #3562): until its next clip starts, as the ice druid's stance loops in 0.5046 s after some of
+/// its shots, or any non-standing factored clip already in play past its blend. Before the
+/// blend's end the clip blending out takes the rate, which shows nothing, and the clip coming in
+/// plays on at its own rate.
 pub(super) fn paced(
     mut commands: Commands,
     searching: Query<(Entity, &Npc), With<SearchesWay>>,
     mut players: Query<(&mut AnimationPlayer, &AnimationTransitions)>,
     speed: Res<hero::GameSpeed>,
+    graphs: Option<Res<Assets<AnimationGraph>>>,
+    factors: Option<Res<crate::motions::Factors>>,
 ) {
     for (entity, npc) in &searching {
         commands.entity(entity).remove::<SearchesWay>();
@@ -347,17 +350,17 @@ pub(super) fn paced(
         let Ok((mut player, transitions)) = players.get_mut(player) else {
             continue;
         };
-        let Some(main) = transitions
-            .get_main_animation()
-            .filter(|&main| graph.again(main).is_some())
-        else {
+        let Some(main) = transitions.get_main_animation() else {
             continue;
         };
         if let Some(active) = player.animation_mut(main)
             && minds::search_paces(active.elapsed())
         {
-            bevy::log::debug!("npcs: {entity}'s search sets its standing clip to its pace's rate");
-            active.set_speed(speed.0 * npc.pace);
+            let factor = factors.as_deref().map_or(1.0, |factors| {
+                factors.of_node(graphs.as_deref(), &graph.graph, main)
+            });
+            bevy::log::debug!("npcs: {entity}'s search sets its clip in play to its pace's rate");
+            active.set_speed(speed.0 * npc.pace * factor);
         }
     }
 }
@@ -371,7 +374,7 @@ pub struct StrikeEnded;
 /// through its gate wakes it (`opensacred_rules::minds::Mind::woken_after_shot`), or a rider's
 /// horse, or its group's alarm, and its decisions take it up again (`ai::pursue`); its group's
 /// alarm that carries a target and a blow send it to its decision at once (`ai::think`,
-/// `ai::alarm`, `ai::struck::turn_on_attackers`, #4370).
+/// `ai::raise_alarms`, `ai::struck::turn_on_attackers`, #4370).
 #[derive(Component, Default)]
 pub struct ShotEnded {
     /// The world's ticks since its wake, none before it.
@@ -427,7 +430,11 @@ pub(super) fn strike(
             Has<Walk>,
             &GlobalTransform,
             Option<&fight::Combat>,
-            (Option<&crate::ai::Mind>, Option<&Arms>),
+            (
+                Option<&crate::ai::Mind>,
+                Option<&Arms>,
+                Option<&crate::crowd::InTheWay>,
+            ),
         ),
         (
             Without<Dies>,
@@ -440,6 +447,12 @@ pub(super) fn strike(
         &GlobalTransform,
         Option<&hero::Size>,
         Option<&crate::ai::Mind>,
+        (
+            Option<&fight::Health>,
+            Has<Dies>,
+            Option<&crate::crowd::InTheWay>,
+            Option<&hero::Body>,
+        ),
     )>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     (clips, gltfs, mut graphs, data): (
@@ -458,12 +471,13 @@ pub(super) fn strike(
         MessageWriter<arrows::Loose>,
         MessageWriter<crate::bolts::Fire>,
     ),
-    (mut blows, mut fires): (
+    (mut blows, mut fires, mut lines): (
         MessageWriter<crate::sfx::Blow>,
         MessageWriter<crate::sfx::Gunfire>,
+        MessageWriter<crate::voices::Speak>,
     ),
 ) {
-    for (entity, mut npc, mut strikes, walking, at, combat, (mind, arms)) in &mut strikers {
+    for (entity, mut npc, mut strikes, walking, at, combat, (mind, arms, way)) in &mut strikers {
         // A shot of bolts takes its bolt's clip, its stand-in or none ([`BoltClip`]).
         let bolt_clip = match (strikes.playing, strikes.bolt) {
             (None, Some(bolt)) => Some(bolt_clip(&mut npc, bolt, &data, (&gltfs, &mut graphs))),
@@ -564,8 +578,8 @@ pub(super) fn strike(
             // Blended in over its blend over its rate, its motion's own factor not in it, at most
             // 0.2 s (`0x593320`): a shot's, a gun's none as no creature takes the stance's bit;
             // a strike's, the first of its attack's or a chained one's.
+            let gun = arms.is_some_and(|arms| arms.armed(Some(&*data)).gun);
             let wanted = if strikes.shot.is_some() {
-                let gun = arms.is_some_and(|arms| arms.armed(Some(&*data)).gun);
                 opensacred_rules::minds::shot_blend(strikes.bolt, gun, false)
             } else {
                 opensacred_rules::minds::strike_blend(strikes.opens)
@@ -577,11 +591,30 @@ pub(super) fn strike(
             strikes.playing = Some((node, length.max(0.01), fractions));
             strikes.release = releases
                 .of(&clip)
-                .filter(|_| strikes.shot.is_some() && strikes.bolt.is_none());
-            // A shot's clip that starts fires a gun held (`0x4DD1FE`, `0x4DF442`; #1963); one of
-            // bolts fires none.
+                .filter(|_| strikes.shot.is_some() && !gun && strikes.bolt.is_none());
+            // A shot's clip that starts fires a gun held (`0x4DD1FE`, `0x4DF442`; #1963), which
+            // strikes at once (`0x4DD331`, `0x4EA6FD`); one of bolts fires none.
             if strikes.shot.is_some() && strikes.bolt.is_none() && !strikes.resumed {
                 fires.write(crate::sfx::Gunfire { shooter: entity });
+                if gun {
+                    blows.write(crate::sfx::Blow::Swing {
+                        striker: entity,
+                        air: None,
+                    });
+                    hits.write(fight::Hit {
+                        fixed: None,
+                        kind: fight::Kind::Plain,
+                        word: fight::Word::None,
+                        ward: false,
+                        object: false,
+                        weapon: None,
+                        attacker: entity,
+                        target: strikes.target,
+                        share: npc.hits.share,
+                        ranged: true,
+                        art: None,
+                    });
+                }
             }
             strikes.resumed = false;
             continue;
@@ -625,13 +658,21 @@ pub(super) fn strike(
         let release = strikes
             .release
             .unwrap_or_else(|| opensacred_rules::minds::loose_at(fractions[0]));
+        let gun = arms.is_some_and(|arms| arms.armed(Some(&*data)).gun);
         let looses = strikes.shot.is_some()
+            && !gun
             && strikes.bolt.is_none()
             && !strikes.loosed
             && (due || done >= release);
         if looses {
             strikes.loosed = true;
             blows.write(crate::sfx::Blow::Shot { shooter: entity });
+            // Every bow or crossbow arrow release speaks `ATTACK` (`0x4DF06C` in `0x4DCB80`);
+            // guns and bolts speak none.
+            lines.write(crate::voices::Speak {
+                speaker: entity,
+                group: crate::voices::ATTACK,
+            });
             shots.write(arrows::Loose {
                 shooter: entity,
                 target: strikes.target,
@@ -660,9 +701,20 @@ pub(super) fn strike(
         } else if due {
             strikes.struck += 1;
             let size = mind.map_or(minds::SIZE, |mind| mind.size());
-            let reaches = places
-                .get(strikes.target)
-                .is_ok_and(|(target, hero, other)| {
+            let attacker_level = way.and_then(|way| way.level);
+            // Skip both swing sound and hit if the target is dead or on another floor
+            // (`0x4EA3F0`, `0x4EA48A`, `0x4EA6FD`).
+            let reaches = places.get(strikes.target).is_ok_and(
+                |(target, hero, other, (health, dead, target_way, body))| {
+                    if dead || health.is_some_and(|health| health.current == 0) {
+                        return false;
+                    }
+                    let target_level = body
+                        .map(hero::Body::level)
+                        .unwrap_or_else(|| target_way.and_then(|way| way.level));
+                    if target_level != attacker_level {
+                        return false;
+                    }
                     let other = hero
                         .map(|hero| hero.0)
                         .or_else(|| other.map(|mind| mind.size()))
@@ -676,7 +728,8 @@ pub(super) fn strike(
                         false,
                         mind.is_some_and(|mind| mind.big),
                     )
-                });
+                },
+            );
             if reaches {
                 // The swing within reach (`0x4EA6FD`, #712).
                 blows.write(crate::sfx::Blow::Swing {
@@ -689,6 +742,7 @@ pub(super) fn strike(
                     word: fight::Word::None,
                     ward: false,
                     object: false,
+                    weapon: None,
                     attacker: entity,
                     target: strikes.target,
                     share: npc.hits.share,

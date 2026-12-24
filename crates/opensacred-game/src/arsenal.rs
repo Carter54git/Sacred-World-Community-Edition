@@ -225,8 +225,11 @@ fn wear(
     ));
     regenerates.value = regeneration_with(base, level, &skills, &list, rules);
     commands.entity(body).insert(Holding(holds));
-    hero.pace = combat.pace_factor();
-    hero.speeds = arms.form.speeds.map(|s| f32::from(s) * hero.pace * speed.0);
+    hero.set_speeds(
+        arms.form.speeds,
+        speed.0,
+        combat.pace_factor_for(base.id, &list, rules),
+    );
 }
 
 /// How many effects [`arts::BFG`] and [`arts::RAILGUN`] `effects` holds, a second of one added as

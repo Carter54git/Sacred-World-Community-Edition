@@ -248,6 +248,11 @@ pub struct DarkFlat {
     pub whole: bool,
 }
 
+/// How fast the 864's symbols and the fear fade, a second (`0x7946A0`), and how fast the fear
+/// turns, in radians a second (`0x794820`).
+const SIGHTS_FADE: f32 = 0.75;
+const FEAR_TURNS: f32 = 4.0;
+
 /// A sight of the Dark Elf's hit sparks' class that is no hit (864, its start `0x794CE0`, run
 /// `0x7946A0` and draw `0x794820`; #2923): its kind, its particles, its clock, its time and its
 /// fade.
@@ -300,8 +305,8 @@ impl DarkSight {
     }
 
     /// Its run of `dt` seconds (`0x7946A0`): the circle stands past its time; the symbols fade by
-    /// 0.75 a second; the crackle's bolts age and come while its time runs, and it ends with the
-    /// last. Whether it lives.
+    /// [`SIGHTS_FADE`] a second; the crackle's bolts age and come while its time runs, and it ends
+    /// with the last. Whether it lives.
     pub fn update(&mut self, dt: f32, dice: &mut impl Dice) -> bool {
         match self.kind {
             DarkSightKind::Circle => {
@@ -310,7 +315,7 @@ impl DarkSight {
             }
             DarkSightKind::Symbol(_) | DarkSightKind::Fear => {
                 self.clock += dt;
-                self.fade -= 0.75 * dt;
+                self.fade -= SIGHTS_FADE * dt;
                 self.fade >= 0.0
             }
             DarkSightKind::Crackle { .. } => {
@@ -349,7 +354,7 @@ impl DarkSight {
             }),
             DarkSightKind::Fear => Some(DarkFlat {
                 texture: DARK_FEAR,
-                turn: 4.0 * self.clock,
+                turn: FEAR_TURNS * self.clock,
                 colour: faded,
                 whole: false,
             }),

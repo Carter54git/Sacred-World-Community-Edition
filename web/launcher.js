@@ -3,7 +3,7 @@ const tr=(ru,en)=>english?en:ru
 const $=s=>document.querySelector(s)
 document.documentElement.lang=english?'en':'ru'
 if(english){
- for(const root of [document,$('#options').content,$('#history').content]){
+ for(const root of [document,$('#options').content,$('#storage').content,$('#history').content]){
   for(const el of root.querySelectorAll('[data-en]'))el.firstChild.data=el.dataset.en
  }
  $('#close').setAttribute('aria-label','Close')
@@ -136,9 +136,34 @@ $('#settings').onclick=()=>{
   modal.close()
  }
 }
-document.querySelector('#online').onclick=()=>{
- const cache=prefs().cache
- location.href='game.html?online'+(cache?'&'+cache:'')
+$('#files').onclick=async()=>{
+ open(tr('Файлы игры','Game Files'))
+ body.append($('#storage').content.cloneNode(true))
+ const {stored,forget,fromFolder,fromServer}=await import('./import.js')
+ const state=body.querySelector('.state'),bar=body.querySelector('progress'),input=body.querySelector('input')
+ const buttons=[...body.querySelectorAll('.actions button')]
+ const show=async()=>{
+  const own=await stored()
+  const size=own?[...own.files.values()].reduce((sum,file)=>sum+file.size,0):0
+  state.textContent=own?tr('В браузере: ','In the browser: ')+(size/1e9).toFixed(1)+tr(' ГБ',' GB'):tr('В браузере архивов нет','No archives in the browser')
+  body.querySelector('.drop').hidden=!own
+ }
+ const run=async work=>{
+  buttons.forEach(button=>button.disabled=true)
+  bar.hidden=false;bar.value=0
+  try{
+   await work((done,total)=>{bar.max=total;bar.value=done;state.textContent=Math.floor(done/total*100)+'%'})
+   await show()
+  }catch(error){state.textContent=error.message}
+  bar.hidden=true
+  buttons.forEach(button=>button.disabled=false)
+  ready()
+ }
+ body.querySelector('.pick').onclick=()=>input.click()
+ input.onchange=()=>input.files.length&&run(progress=>fromFolder(input.files,progress))
+ body.querySelector('.server').onclick=()=>run(fromServer)
+ body.querySelector('.drop').onclick=()=>confirm(tr('Удалить архивы игры из браузера? Сохранения останутся.','Delete the game archives from the browser? Saves stay.'))&&run(forget)
+ await show()
 }
 $('#changelog').onclick=()=>{
  open(tr('История изменений','Change Log'))
@@ -151,12 +176,16 @@ $('#play').onclick=()=>{
  location.href='game.html'+(cache?'?'+cache:'')
 }
 addEventListener('pageshow',()=>refresh().catch(report))
-try{
- const files=await (await fetch('assets/archives.json')).json()
- const ready=['data','world','models','ui','textures','sound','music'].every(n=>files['assets/'+n+'.zip'])
- $('#status').textContent=!ready?tr('Подготовьте файлы игры по инструкции README',"Prepare your game files as described in the README"):navigator.gpu?'':tr('Нужен браузер с WebGPU',"A browser with WebGPU is required")
- $('#online').disabled=$('#play').disabled=!ready||!navigator.gpu
-}catch{$('#status').textContent=tr('Запустите локальный сервер OpenSacred',"Start the local OpenSacred server")}
+// Whether the game can start: its archives in the browser or on the server, and WebGPU.
+async function ready(){
+ const {stored,NEEDED}=await import('./import.js')
+ let names=[...(await stored().catch(()=>undefined))?.files.keys()??[]]
+ if(!names.length)names=await fetch('assets/archives.json').then(r=>r.json()).then(all=>Object.keys(all).map(path=>path.slice(7)),()=>[])
+ const all=NEEDED.every(name=>names.includes(name+'.zip'))
+ $('#status').textContent=!all?tr('Добавьте файлы игры в разделе «Файлы игры»','Add your game files under Game Files'):navigator.gpu?'':tr('Нужен браузер с WebGPU','A browser with WebGPU is required')
+ $('#play').disabled=!all||!navigator.gpu
+}
+ready().catch(report)
 
 // Button strip from the three original pieces used by the character screen.
 const sheet=new Image()

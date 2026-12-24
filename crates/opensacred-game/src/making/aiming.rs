@@ -2,6 +2,8 @@
 //! whether an art reaches its enemy or its point from where the hero stands ([`enemy_reached`],
 //! [`point_reached`], [`mortar_reaches`]).
 
+use opensacred_rules::arts::Aim;
+
 use super::*;
 
 /// Whether the mortar 1086 may be made at `point` on the level `on`, made from `here` on the level
@@ -31,7 +33,9 @@ pub(crate) fn enemy_reached(
     dungeon: bool,
 ) -> bool {
     crate::paths::straight(here.xz(), target.xz(), |cell| {
-        heights.flown_onto(cell, level, dungeon)
+        heights
+            .straight_level(cell, level)
+            .is_some_and(|at| heights.flown_onto(cell, at, dungeon))
     }) || crate::ai::way_to(
         here,
         level,
@@ -65,8 +69,11 @@ pub(crate) fn point_reached(
 /// original's handler of the order takes it (about `0x52FE40`, docs/re/arts.md, "The right
 /// button", #654), and with Ctrl held does nothing, the walk to himself that the original's then
 /// posts doing nothing (`0x52FE9D`, seen, #3434); a ready art that the launch test refuses stops
-/// him ([`stand_refused`]). A press of the left button ends an order not yet under way. A held
-/// hero takes no press (`hero_held`).
+/// him ([`stand_refused`]). With Ctrl held a leap, a special arrow or a class's bow art with a
+/// bow in hand is made on bare ground too, at its point, its launch test skipped
+/// ([`opensacred_rules::arts::launch_skipped`]). A press of the left button ends an order not yet
+/// under way. While a combo runs or its mark holds, a press of the right button is dropped
+/// (`0x530178`, `0x530186`). A held hero takes no press (`hero_held`).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments, its queries with their filters"
@@ -74,18 +81,20 @@ pub(crate) fn point_reached(
 pub(crate) fn aim(
     mut commands: Commands,
     (buttons, keys): (Res<ButtonInput<MouseButton>>, crate::controls::Keys),
-    (pointer, under, heights, buildings, dungeons): (
+    (pointer, under, heights, buildings, dungeons, data): (
         Res<crate::hud::Pointer>,
         Res<crate::under_cursor::UnderCursor>,
         Option<Res<crate::terrain::Heights>>,
         Option<Res<crate::buildings::Buildings>>,
         Option<Res<crate::daynight::Dungeons>>,
+        Option<Res<crate::game::Data>>,
     ),
     camera: Single<(&Camera, &GlobalTransform), crate::iso::Eye<With<Camera>>>,
-    (selected, arts, pack, mut tramples): (
+    (selected, arts, pack, combo, mut tramples): (
         Res<Selected>,
         Option<Res<HeroArts>>,
         Option<Res<crate::pickup::Pack>>,
+        Option<Res<crate::combos::ComboRun>>,
         MessageWriter<crate::trample::Start>,
     ),
     (creatures, corpses, ranks, experience, followers, ways, bearers): (
@@ -124,7 +133,9 @@ pub(crate) fn aim(
             }
         }
     }
-    if !buttons.just_pressed(MouseButton::Right) {
+    if !buttons.just_pressed(MouseButton::Right)
+        || combo.is_some_and(|combo| combo.running.is_some() || combo.mark)
+    {
         return;
     }
     let (Some(cursor), Some(art), Some(arts)) = (pointer.0, selected.0, arts) else {
@@ -158,100 +169,79 @@ pub(crate) fn aim(
         });
         let launch = launch(&arts, art);
         let spell = art < 1000;
+        let ctrl = keys.pressed(crate::controls::Action::StrikeAtOnce);
+        // Ctrl held skips the launch test of a leap, a special arrow or a class's bow art with a
+        // bow in hand (`0x4FD462`).
+        let skips = ctrl
+            && opensacred_rules::arts::launch_skipped(
+                art,
+                arts.kind,
+                holding.map_or(0, |holding| holding.class),
+            );
         // The right button on the hero himself, picked, makes him the target (seen: the
         // Gladiator's 1015, of the launch type 2, made on himself so, and on himself by a click
         // on the ground too; refused on a hostile creature).
         let on_hero = under == Some(hero);
-        // The order's point, the walkable cell under the cursor whatever it picks, as the hero's
-        // walk takes it (`0x617BF6` to `0x617C1D`; `pick`), else where the cursor's line meets
-        // the hero's height (docs/re/arts.md, "The right button").
-        let along = (at.translation().y - ray.origin.y) / ray.direction.y;
-        let ground = heights
-            .as_deref()
-            .zip(buildings.as_deref())
-            .and_then(|(heights, buildings)| {
-                crate::pick::pick(ray, heights, buildings, (at.translation().y, body.level()))
-            })
-            .map_or(ray.origin + ray.direction.as_vec3() * along, |picked| {
-                picked.point
-            });
-        // Whether a creature alive is under the cursor, which an art of the launch type 2 that
-        // is no friend's refuses.
-        let over_creature =
-            under.is_some_and(|entity| entity != hero && creatures.contains(entity));
-        // The order's target, the place the hero walks to where the art is not ready, and its
-        // point; none where the launch test makes him his own target, so that he keeps his
-        // facing (`0x51D840`; docs/decisions/arts.md, "Self-made arts keep the maker's facing").
-        let (target, place, point) = match (launch, on_hero, picked) {
-            (Some(3), ..) => (hero, ground, Some(ground)),
-            (Some(4), ..) => match dead {
-                Some((corpse, place)) => (corpse, place, Some(ground)),
-                None => {
-                    info!("making: {art} wants a dead creature under the cursor");
-                    continue;
-                }
+        // The order's point, the walkable cell under the cursor with `bin/treppe.bin` remapping
+        // as the hero's walk takes it (`0x617BF6` to `0x617C1D`, `0x617030`; `hero::order_target`),
+        // falling back to height 0.0 on the ground floor (docs/re/arts.md, "The right button").
+        let (ground, ground_level) = heights.as_deref().zip(buildings.as_deref()).map_or_else(
+            || (crate::pick::at_height(ray, 0.0), body.level()),
+            |(heights, buildings)| {
+                crate::hero::order_target(
+                    ray,
+                    heights,
+                    buildings,
+                    data.as_deref().map(|data| &data.0.tables),
+                    (at.translation().y, body.level()),
+                )
             },
-            // A spell of the launch type 5 takes its caster for its target, whatever the cursor
-            // is on (`0x51D840`).
-            (Some(5), ..) if spell => (hero, at.translation(), Some(ground)),
-            (Some(2), true, _) => (hero, at.translation(), None),
-            // The Daemon's forms pass over any creature alive, made on her with it for the
-            // order's target, which she and her mount turn to (`0x51D840`, its type 2 case;
-            // `arts::mount_turn`, `boons`).
-            (Some(2), false, _)
-                if arts::forms(art)
-                    && let Some(creature) =
-                        under.filter(|&entity| entity != hero).and_then(|entity| {
-                            let (_, place, _, health) = creatures.get(entity).ok()?;
-                            (health.current > 0).then(|| (entity, place.translation()))
-                        }) =>
-            {
-                (creature.0, creature.1, Some(ground))
+        );
+        // What lies under the cursor, for the launch test: a creature alive or dead other than
+        // the hero, and a follower of his alive on his floor, his friend (#3124).
+        let other = under.filter(|&entity| entity != hero);
+        let alive = other.and_then(|entity| {
+            let (_, place, _, health) = creatures.get(entity).ok()?;
+            (health.current > 0).then(|| (entity, place.translation()))
+        });
+        let friend = alive.filter(|&(entity, _)| {
+            followers.get(entity).is_ok_and(|(follower, way)| {
+                follower.master == hero && way.is_none_or(|way| way.level == body.level())
+            })
+        });
+        let aimed = arts::aim(
+            art,
+            launch,
+            skips,
+            arts::Under {
+                maker: on_hero,
+                hostile: picked,
+                dead,
+                alive,
+                friend,
+                creature: other.is_some_and(|entity| creatures.contains(entity)),
+            },
+        );
+        // The order's target, the place the hero walks to where the art is not ready, and its
+        // point; none where he is his own target, so that he keeps his facing.
+        let (target, place, point) = match aimed {
+            Aim::Ground => (hero, ground, Some(ground)),
+            Aim::Toward => (hero, at.translation(), Some(ground)),
+            Aim::Itself => (hero, at.translation(), None),
+            Aim::At((entity, place)) => (entity, place, Some(ground)),
+            Aim::WantsDead => {
+                info!("making: {art} wants a dead creature under the cursor");
+                continue;
             }
-            // A follower of his alive on his floor, his friend (`0x5490B0`, #3124).
-            (Some(2), false, _)
-                if let Some(friend) = under.and_then(|entity| {
-                    let (_, place, _, health) = creatures.get(entity).ok()?;
-                    let (follower, way) = followers.get(entity).ok()?;
-                    let on_floor = way.is_none_or(|way| way.level == body.level());
-                    (follower.master == hero && health.current > 0 && on_floor)
-                        .then(|| (entity, place.translation()))
-                }) =>
-            {
-                (friend.0, friend.1, Some(ground))
-            }
-            (Some(2), false, _) if over_creature => {
+            Aim::WantsFriend => {
                 info!("making: {art} wants a friend, or the hero himself, under the cursor");
                 continue;
             }
-            // On the ground the launch test makes him its target (`0x51D840`; seen, #4046).
-            (Some(2), false, _) => (hero, at.translation(), None),
-            (_, true, _)
-                if matches!(
-                    arts::style(art),
-                    Some(Style::Boon | Style::Frenzy | Style::Bolts | Style::Glance)
-                ) =>
-            {
-                (hero, at.translation(), None)
-            }
-            // The dash is made at the ground under the cursor; the changeling, of the launch
-            // type 0, keeps a creature under it for its target and is made where the hero
-            // stands (`0x51D840`; seen, #4124).
-            _ if arts::style(art) == Some(Style::Dash) => (hero, ground, Some(ground)),
-            // An art of the launch type 5 over a creature is made on himself (`0x51D840`; seen,
-            // #4046), and on the ground on himself toward its point.
-            (Some(5), _, Some(_)) => (hero, at.translation(), None),
-            (Some(5), _, None) => (hero, at.translation(), Some(ground)),
-            (_, _, Some((entity, place))) => (entity, place, Some(ground)),
-            // An art of the launch type 0 admits the ground under the cursor, of no target, the
-            // pick of himself dropped (`0x51D840`, `0x61762A`; seen for the traps, the guns and
-            // the spells, #4046).
-            (Some(0), _, None) => (hero, ground, Some(ground)),
-            // Not followed (#5441): Ctrl held makes a leap, a special arrow or a class's bow art
-            // with a bow in hand at the ground's point, its launch test skipped (`0x4FD462`).
-            _ => continue,
+            Aim::Nothing => continue,
         };
         let riding = crate::riding::riding_with(seat, holding);
+        // The class of what the hero holds, which the launch test asks (`0x546F80(0)`).
+        let class = holding.map_or(0, |holding| holding.class);
         // From the saddle an art that may not be made on horseback reaches the horse, whose
         // trample it starts where it may (`0x52FEEB`, `trample`).
         if let Some(bow) = riding
@@ -266,21 +256,14 @@ pub(crate) fn aim(
         // nothing played, nothing told (`arts::click`).
         let ready = arts.arts.get(art).is_none() || arts.arts.ready(art);
         let refusal = 'refusal: {
-            if !ready {
+            if !ready || skips {
                 break 'refusal None;
             }
             // The launch test's levels (`opensacred_rules::arts::launch_refused`, #3857): the
-            // target's level, a corpse's where it lies, or the floor under the cursor of a point.
-            let point_level = || {
-                let (Some(heights), Some(buildings)) = (heights.as_deref(), buildings.as_deref())
-                else {
-                    return body.level();
-                };
-                crate::pick::pick(ray, heights, buildings, (at.translation().y, body.level()))
-                    .and_then(|picked| picked.level)
-            };
+            // target's level, a corpse's where it lies, or the remapped floor under the cursor of
+            // a point.
             let target_level = match launch {
-                Some(3) => Some(point_level()),
+                Some(3) => Some(ground_level),
                 _ if target == hero => None,
                 _ => crate::npcs::level_of(
                     ways.get(target).ok(),
@@ -339,7 +322,6 @@ pub(crate) fn aim(
             }
             None
         };
-        let ctrl = keys.pressed(crate::controls::Action::StrikeAtOnce);
         match arts::click(ready, ctrl, || refusal.is_none()) {
             arts::Click::Nothing => {
                 info!("making: {art} is not ready: under Ctrl the hero does nothing");
@@ -369,7 +351,7 @@ pub(crate) fn aim(
                 match may_make(
                     &arts,
                     art,
-                    (effects, locks, pack.as_deref(), riding),
+                    (effects, locks, (pack.as_deref(), class), riding),
                     standing,
                 ) {
                     Ok(()) => {

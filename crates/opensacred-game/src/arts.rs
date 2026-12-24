@@ -44,8 +44,20 @@ impl HeroArts {
     /// crossbow or a gun) where `bow`, by its own record's flags (a spell's, else a weapon art's;
     /// `0x52FEEB`, [`opensacred_rules::arts::on_horseback`]); an art of no record may.
     pub fn on_horseback(&self, art: u16, bow: bool) -> bool {
-        let flags = self
-            .tables
+        opensacred_rules::arts::on_horseback(self.flags(art), bow)
+    }
+
+    /// Whether the launch test refuses the art `art` to the hero holding what is of the class
+    /// `class` (`0x546F80(0)`), by its own record's flags: one made with a two-handed weapon
+    /// only (`0x51D840`, [`opensacred_rules::arts::refused_one_handed`]).
+    pub fn refused_one_handed(&self, art: u16, class: u8) -> bool {
+        opensacred_rules::arts::refused_one_handed(self.flags(art), class)
+    }
+
+    /// The flags of the art `art`'s own record, a spell's (`+0x90`), else a weapon art's
+    /// (`+0x74`); 0 for an art of no record.
+    fn flags(&self, art: u16) -> u8 {
+        self.tables
             .spells
             .iter()
             .find(|spell| spell.id == art)
@@ -57,8 +69,7 @@ impl HeroArts {
                     .find(|weapon| weapon.id == art)
                     .map(|weapon| weapon.flags)
             })
-            .unwrap_or(0);
-        opensacred_rules::arts::on_horseback(flags, bow)
+            .unwrap_or(0)
     }
 
     /// The arts of a new game of the hero of creature type `kind` and skills `skills`, of its
@@ -109,11 +120,7 @@ impl HeroArts {
     /// Teaches `art`, below 1000 a spell, by `levels`, as that many runes would, whatever the
     /// hero's class.
     pub fn learn(&mut self, art: u16, levels: u8) -> Result<(), String> {
-        let table = if art < 1000 {
-            Table::Spells
-        } else {
-            Table::WeaponArts
-        };
+        let table = opensacred_rules::arts::table_of(art);
         let mut arts = std::mem::take(&mut self.arts);
         let rose = arts.teach(table, art, levels, &self.context());
         self.arts = arts;
@@ -124,11 +131,92 @@ impl HeroArts {
         }
     }
 
-    /// Every art ready at once.
+    /// Reads a rune of `art` for the hero's class (`cItemUpgrade`, `0x5CD100`,
+    /// [`Arts::read_rune`]): refused with [`opensacred_rules::arts::Refusal::NotForClass`] where
+    /// neither table holds `art` for the hero's class.
+    pub fn read_rune(&mut self, art: u16) -> Result<(), opensacred_rules::arts::Refusal> {
+        let mut arts = std::mem::take(&mut self.arts);
+        let result = arts.read_rune(art, &self.context());
+        self.arts = arts;
+        result
+    }
+
+    /// Every art ready at once (the console's `arts ready`).
     pub fn ready(&mut self) {
         for entry in &mut self.arts.entries {
             entry.remaining = 0.0;
         }
+    }
+
+    /// Keeps the hero's skills, its arts' bonuses of its items and sets, their recomputed times
+    /// and its regeneration speeds in line with `base`, `level`, `holds` and `effects`
+    /// (`0x5796A0`, `0x562730`).
+    pub fn refit(
+        &mut self,
+        base: &Base,
+        level: u32,
+        holds: &opensacred_rules::fight::Holds,
+        effects: &[opensacred_rules::fight::Effect],
+    ) {
+        let speeds = opensacred_rules::fight::arts_speeds_with(base, level, holds, effects);
+        self.refit_with(base, level, holds, speeds);
+    }
+
+    /// As [`Self::refit`] using precomputed regeneration `speeds` so [`regenerate`] computes
+    /// `arts_speeds_with` once per tick.
+    fn refit_with(
+        &mut self,
+        base: &Base,
+        level: u32,
+        holds: &opensacred_rules::fight::Holds,
+        speeds: opensacred_rules::arts::Speeds,
+    ) {
+        if self.speeds != speeds {
+            self.speeds = speeds;
+        }
+        let skills = crate::fight::hero_skills(base, level, holds);
+        let skills_changed = self.skills != skills;
+        if skills_changed {
+            self.skills = skills;
+        }
+        let bonuses = opensacred_rules::fight::art_bonuses(base, level, holds);
+        let weapon_arts = opensacred_rules::fight::concentration(base, level, holds);
+        let every = u16::try_from(holds.sets.all_arts).unwrap_or(u16::MAX);
+        let mut raised = self.arts.clone();
+        raised.set_bonuses(&bonuses, (weapon_arts, every), self.kind);
+        let raised_anew = raised != self.arts;
+        if raised_anew {
+            self.arts = raised;
+        }
+        if skills_changed || raised_anew {
+            let mut list = std::mem::take(&mut self.arts);
+            list.recompute(&self.context());
+            self.arts = list;
+        }
+    }
+
+    /// Whether [`Self::refit_with`] would modify any field of `self`, allowing [`regenerate`] to
+    /// skip mutably dereferencing `ResMut<HeroArts>` on idle 10 Hz ticks.
+    fn needs_refit(
+        &self,
+        base: &Base,
+        level: u32,
+        holds: &opensacred_rules::fight::Holds,
+        speeds: opensacred_rules::arts::Speeds,
+    ) -> bool {
+        if self.speeds != speeds {
+            return true;
+        }
+        let skills = crate::fight::hero_skills(base, level, holds);
+        if self.skills != skills {
+            return true;
+        }
+        let bonuses = opensacred_rules::fight::art_bonuses(base, level, holds);
+        let weapon_arts = opensacred_rules::fight::concentration(base, level, holds);
+        let every = u16::try_from(holds.sets.all_arts).unwrap_or(u16::MAX);
+        let mut raised = self.arts.clone();
+        raised.set_bonuses(&bonuses, (weapon_arts, every), self.kind);
+        raised != self.arts
     }
 
     /// A use of `art`, as its executor starts the regeneration at its first strike or its cast
@@ -145,13 +233,7 @@ impl HeroArts {
     /// a start of every art of its kind, as an executor's group 0; #2995).
     pub fn start_with(&mut self, art: u16, share: f32, group: Option<u16>) {
         let kind = self.arts.get(art).map_or_else(
-            || {
-                if art < 1000 || matches!(art, 1019 | 1085..=1087) {
-                    Table::Spells
-                } else {
-                    Table::WeaponArts
-                }
-            },
+            || opensacred_rules::arts::art_kind(art),
             opensacred_rules::arts::Entry::kind,
         );
         let time = self.arts.time_of(art, &self.tables) * share;
@@ -159,7 +241,7 @@ impl HeroArts {
             uses.push(time);
             return;
         }
-        self.arts.start(time, kind, group, 0);
+        self.arts.start(time, kind, group);
     }
 
     /// The waits of the held arts of `arts` set whole, each to its time, as the Vampiress's change
@@ -184,10 +266,7 @@ impl HeroArts {
             .entries
             .iter()
             .map(|e| {
-                let table = match e.table {
-                    Table::Spells => "spell",
-                    Table::WeaponArts => "art",
-                };
+                let table = table_name(e.table);
                 let bonus = if e.bonus > 0 {
                     format!("+{}", e.bonus)
                 } else {
@@ -204,6 +283,77 @@ impl HeroArts {
                 )
             })
             .collect()
+    }
+
+    /// Its arts as JSON: an object each of the values of its line ([`Self::lines`]), unrounded,
+    /// the slot null for none.
+    pub fn json(&self) -> serde_json::Value {
+        self.arts
+            .entries
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "table": table_name(e.table),
+                    "art": e.art,
+                    "level": e.level,
+                    "bonus": e.bonus,
+                    "learnt": e.taught(),
+                    "slot": (e.slot() != 0).then_some(e.slot()),
+                    "time": e.time,
+                    "factor": e.factor,
+                    "to_run": e.remaining,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Readies every art of the hero, or fills every combo while a combo runs or its mark holds
+/// (`0x562470` with −1000 s for both kinds; docs/re/arts.md, "The regeneration"): the statue's
+/// power-up (`0x58420B`, `0x584235`) and the combat master's talk (`0x52A83F`, `0x52A863`).
+pub(crate) fn refresh(world: &mut World) {
+    let in_combo = world.get_resource::<crate::combos::ComboRun>().map_or_else(
+        || {
+            world
+                .get_resource::<HeroArts>()
+                .is_some_and(|arts| arts.combo_uses.is_some())
+        },
+        |run| run.running.is_some() || run.mark,
+    );
+    if in_combo {
+        let running = world
+            .get_resource_mut::<crate::combos::ComboRun>()
+            .and_then(|mut run| {
+                let index = run.running.map(|running| running.index);
+                if index.is_some() {
+                    run.mark = true;
+                }
+                index
+            });
+        let pending = world
+            .get_resource_mut::<HeroArts>()
+            .and_then(|mut arts| arts.combo_uses.as_mut().map(std::mem::take))
+            .unwrap_or_default();
+        if let Some(mut combos) = world.get_resource_mut::<crate::combos::HeroCombos>() {
+            for time in pending {
+                opensacred_rules::combos::used(&mut combos.0, running, time);
+            }
+            // A negative time of −1000 s takes `DriversComboCocktail` over `PotionDiv`, held at
+            // each combo's time (`0x562470`), filling every combo and leaving single arts alone.
+            opensacred_rules::combos::refilled(&mut combos.0, 1.0);
+        }
+        return;
+    }
+    if let Some(mut arts) = world.get_resource_mut::<HeroArts>() {
+        arts.ready();
+    }
+}
+
+/// The name of an art's table in the lines and the JSON of `arts`.
+fn table_name(table: Table) -> &'static str {
+    match table {
+        Table::Spells => "spell",
+        Table::WeaponArts => "art",
     }
 }
 
@@ -230,40 +380,24 @@ fn regenerate(
     else {
         return;
     };
-    let holds = holding.map(|holding| holding.0.clone()).unwrap_or_default();
+    let empty = opensacred_rules::fight::Holds::default();
+    let holds = holding.map_or(&empty, |holding| &holding.0);
     let effects = effects
         .map(crate::effects::Effects::list)
         .unwrap_or_default();
-    let speeds =
-        opensacred_rules::fight::arts_speeds_with(base, experience.level, &holds, &effects);
+    let speeds = opensacred_rules::fight::arts_speeds_with(base, experience.level, holds, &effects);
     // Not while the effect 57 holds, a brain-footer's stare's (`0x562730`, #2567).
     let frozen = effects
         .iter()
         .any(|effect| effect.id == opensacred_rules::casts::FREEZES_REGENERATION);
-    if !frozen {
+    let regenerating = !frozen && arts.arts.entries.iter().any(|entry| entry.remaining > 0.0);
+    if regenerating {
         arts.arts.regenerate(seconds, speeds);
     }
-    arts.speeds = speeds;
-    // The skills with the bonuses of the items it holds and wears (#1717), as they change.
-    let skills = crate::fight::hero_skills(base, experience.level, &holds);
-    if arts.skills != skills {
-        arts.skills = skills;
+    if arts.needs_refit(base, experience.level, holds, speeds) {
+        arts.refit_with(base, experience.level, holds, speeds);
     }
-    // The arts' bonuses of the items it holds and wears (#1725) and of its sets (#1727), as they
-    // change.
-    let bonuses = opensacred_rules::fight::art_bonuses(base, experience.level, &holds);
-    let weapon_arts = opensacred_rules::fight::concentration(base, experience.level, &holds);
-    let every = u16::try_from(holds.sets.all_arts).unwrap_or(u16::MAX);
-    let mut raised = arts.arts.clone();
-    raised.set_bonuses(&bonuses, (weapon_arts, every), arts.kind);
-    let raised_anew = raised != arts.arts;
-    if raised_anew {
-        arts.arts = raised;
-    }
-    // The times made again from their records at the levels with their bonuses and shortened by
-    // the skills, as the skills or the bonuses change (`0x5796A0`, #2374), whoever changed the
-    // skills (`statistics::refit` too).
-    if raised_anew || timed.as_ref() != Some(&arts.skills) {
+    if timed.as_ref() != Some(&arts.skills) {
         let mut list = std::mem::take(&mut arts.arts);
         list.recompute(&arts.context());
         arts.arts = list;
@@ -343,5 +477,195 @@ mod tests {
         assert!(arts.learn(18, 255).is_err());
         arts.arts.entries.clear();
         assert_eq!(arts.lines(), ["no combat arts"]);
+    }
+
+    #[test]
+    fn the_arts_json_holds_the_values_of_their_lines() {
+        let template = [HeroArt {
+            table: 2,
+            id: 1071,
+            level: 3,
+            bonus: 2,
+            flags: 0x0300,
+            time: 15.375,
+            factor: 0.5,
+            remaining: 7.125,
+        }];
+        let mut arts = HeroArts::new_game(Path::new("no assets"), 1, &template, Vec::new(), None);
+        arts.learn(18, 2).unwrap();
+        // A factor of its own, which a new game and a learning make anew.
+        arts.arts.entries[0].factor = 0.5;
+        assert_eq!(
+            arts.lines(),
+            [
+                "art 1071 level 3+2 slot 3 time 15.4 s, factor 0.5, to run 7.1 s",
+                "spell 18 level 2 learnt time 0.0 s, factor 1, to run 0.0 s"
+            ]
+        );
+        assert_eq!(
+            arts.json(),
+            serde_json::json!([
+                {
+                    "table": "art", "art": 1071, "level": 3, "bonus": 2, "learnt": false,
+                    "slot": 3, "time": 15.375, "factor": 0.5, "to_run": 7.125,
+                },
+                {
+                    "table": "spell", "art": 18, "level": 2, "bonus": 0, "learnt": true,
+                    "slot": null, "time": 0.0, "factor": 1.0, "to_run": 0.0,
+                },
+            ])
+        );
+        arts.arts.entries.clear();
+        assert_eq!(arts.json(), serde_json::json!([]));
+    }
+
+    #[test]
+    fn reading_a_rune_refuses_another_classs_weapon_art_and_a_missing_art() {
+        // docs/re/arts.md, "The runes" (`0x5CD100`): both tables are checked against the hero's
+        // class, and an art neither table holds (such as the rune stone 5620's 1011) is refused.
+        let weapon_art = |id, classes| opensacred_data::tables::WeaponArt {
+            id,
+            name: 0,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            value_3c: 0,
+            regeneration: [10.0, 5.0],
+            distance: 130,
+            launch: 1,
+            factor: [0.75, 0.05],
+            value_58: [0.0; 2],
+            value_60: [0; 2],
+            value_68: [0; 2],
+            classes,
+            flags: 0,
+        };
+        let mut seraphim = HeroArts::new_game(Path::new("no assets"), 1, &[], Vec::new(), None);
+        seraphim.tables = Arc::new(Tables {
+            spells: Vec::new(),
+            weapon_arts: vec![weapon_art(1071, 1), weapon_art(1057, 2)],
+        });
+        assert_eq!(
+            seraphim.read_rune(1011),
+            Err(opensacred_rules::arts::Refusal::NotForClass)
+        );
+        assert_eq!(
+            seraphim.read_rune(1057),
+            Err(opensacred_rules::arts::Refusal::NotForClass)
+        );
+        assert!(seraphim.arts.entries.is_empty());
+        assert_eq!(seraphim.read_rune(1071), Ok(()));
+        assert_eq!(seraphim.arts.get(1071).map(|entry| entry.level), Some(1));
+    }
+
+    #[test]
+    fn refresh_fills_combos_while_a_combo_runs_or_its_mark_holds_and_readies_arts_otherwise() {
+        // docs/re/arts.md, "The regeneration" (`0x562470` with −1000 s for both kinds): while a
+        // combo runs or its mark holds, the power-up and combat master talk fill every combo and
+        // leave single arts untouched; otherwise every art is readied and combos stay as they were.
+        let template = [HeroArt {
+            table: 2,
+            id: 1071,
+            level: 1,
+            bonus: 0,
+            flags: 0,
+            time: 15.0,
+            factor: 1.0,
+            remaining: 10.0,
+        }];
+        let mut world = World::new();
+        let mut arts = HeroArts::new_game(Path::new("no assets"), 1, &template, Vec::new(), None);
+        arts.arts.entries[0].remaining = 10.0;
+        let mut combos = crate::combos::HeroCombos::default();
+        combos.0[0].time = 20.0;
+        combos.0[0].regenerated = 3.0;
+        combos.0[1].time = 12.0;
+        combos.0[1].regenerated = 0.0;
+        world.insert_resource(arts);
+        world.insert_resource(combos);
+        world.insert_resource(crate::combos::ComboRun {
+            running: None,
+            mark: true,
+        });
+
+        refresh(&mut world);
+        assert_eq!(
+            world.resource::<HeroArts>().arts.entries[0].remaining,
+            10.0,
+            "single arts stay unready while a combo's mark holds"
+        );
+        assert_eq!(
+            world.resource::<crate::combos::HeroCombos>().0[0].regenerated,
+            20.0
+        );
+        assert_eq!(
+            world.resource::<crate::combos::HeroCombos>().0[1].regenerated,
+            12.0
+        );
+
+        // Once the mark clears, every art is readied and combos are left untouched.
+        world.resource_mut::<crate::combos::ComboRun>().mark = false;
+        world.resource_mut::<crate::combos::HeroCombos>().0[0].regenerated = 4.0;
+        refresh(&mut world);
+        assert_eq!(world.resource::<HeroArts>().arts.entries[0].remaining, 0.0);
+        assert_eq!(
+            world.resource::<crate::combos::HeroCombos>().0[0].regenerated,
+            4.0
+        );
+    }
+
+    #[test]
+    fn idle_regenerate_does_not_mark_hero_arts_changed() {
+        let template = [HeroArt {
+            table: 2,
+            id: 1071,
+            level: 1,
+            bonus: 0,
+            flags: 0,
+            time: 15.0,
+            factor: 1.0,
+            remaining: 0.0,
+        }];
+        let mut app = App::new();
+        app.init_resource::<crate::frame::WorldTick>()
+            .init_resource::<Experience>()
+            .insert_resource(HeroArts::new_game(
+                Path::new("no assets"),
+                1,
+                &template,
+                Vec::new(),
+                None,
+            ))
+            .add_systems(Update, regenerate);
+        app.world_mut().spawn((Base::default(), Body::standing()));
+
+        // First tick syncs initial speeds/skills/bonuses.
+        let before_first = app.world().resource_ref::<HeroArts>().last_changed();
+        app.world_mut()
+            .resource_mut::<crate::frame::WorldTick>()
+            .seconds = Some(0.1);
+        app.update();
+        let after_first = app.world().resource_ref::<HeroArts>().last_changed();
+        assert_ne!(after_first, before_first);
+
+        // Subsequent idle tick with no art regenerating leaves `HeroArts` unchanged.
+        app.world_mut()
+            .resource_mut::<crate::frame::WorldTick>()
+            .seconds = Some(0.1);
+        app.update();
+        let after_idle = app.world().resource_ref::<HeroArts>().last_changed();
+        assert_eq!(after_idle, after_first);
+
+        // Starting an art causes the next tick to regenerate and mark `HeroArts` changed.
+        app.world_mut().resource_mut::<HeroArts>().start(1071);
+        let after_start = app.world().resource_ref::<HeroArts>().last_changed();
+        app.world_mut()
+            .resource_mut::<crate::frame::WorldTick>()
+            .seconds = Some(0.1);
+        app.update();
+        let after_regen = app.world().resource_ref::<HeroArts>().last_changed();
+        assert_ne!(after_regen, after_start);
+        assert!(app.world().resource::<HeroArts>().arts.entries[0].remaining < 15.0);
     }
 }

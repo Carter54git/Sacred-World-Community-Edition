@@ -147,7 +147,7 @@ pub(crate) fn cage_silently(
 /// does, an NPC's clips and gait (`npc_time`, `npcs::refit`), the hero as `hero_held` holds it.
 fn hold(commands: &mut Commands, target: Entity, seconds: f32) {
     let effect = opensacred_rules::fight::Effect {
-        id: opensacred_rules::spells::HELD,
+        id: opensacred_rules::fight::TIME,
         whole: 0,
         value: 0.0,
         art: u32::from(opensacred_rules::spells::CAGE),
@@ -411,7 +411,7 @@ mod tests {
                     effects
                         .list()
                         .iter()
-                        .filter(|effect| effect.id == opensacred_rules::spells::HELD)
+                        .filter(|effect| effect.id == opensacred_rules::fight::TIME)
                         .count()
                 })
         };

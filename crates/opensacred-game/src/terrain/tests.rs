@@ -1161,3 +1161,380 @@ fn a_sector_taken_out_leaves_no_cell_layer_or_floor_of_its_own_and_its_closed_ce
     heights.remove((5, 5));
     assert_eq!(heights.sectors().collect::<Vec<_>>(), [(1, 0)]);
 }
+
+#[test]
+fn a_mortar_impacts_level_follows_the_buildings_floors_at_its_landing_cell() {
+    // docs/re/fight.md, "Across a building's levels" (`0x5FCCB0`, #5915): a floor above ground
+    // stays on a building's matching floor and drops to ground off any building; a ground impact
+    // snaps onto floor 1 over a building's mass where floor 1 is walkable.
+    let heights = Heights::built_house();
+    let floor = Some((0, 0, 1));
+    assert_eq!(heights.impact_level((5, 5), floor), floor);
+    assert_eq!(heights.impact_level((5, 6), floor), floor);
+    assert_eq!(heights.impact_level((5, 8), floor), None);
+    assert_eq!(heights.impact_level((5, 5), None), floor);
+    assert_eq!(heights.impact_level((5, 6), None), None);
+    assert_eq!(heights.impact_level((5, 4), None), None);
+    assert_eq!(heights.impact_level((5, 8), None), None);
+}
+
+#[test]
+fn on_floor_uses_building_at_without_scanning_other_buildings() {
+    // docs/re/movement.md, "Which cells may be walked on" (`0x6354D0`, #6125, #6111):
+    // a non-building ground cell inside a floor grid stays on ground, while a building cell
+    // outside its floor-1 grid still resolves to that building's floor 1 (unwalkable) instead of
+    // ground or another building.
+    let mut heights = Heights::built_house();
+    let floor1 = Some((0, 0, 1));
+    // Cell (7, 5) lies inside floor 1's 4x4 layer grid (4..=7, 4..=7), yet is not a building cell.
+    assert_eq!(heights.building_at((7, 5)), None);
+    assert_eq!(heights.building_on_floor((7, 5), 1), Some((4, 4)));
+    assert_eq!(heights.on_floor((7, 5), 1), None);
+    assert_eq!(heights.on_floor((5, 5), 1), floor1);
+    assert_eq!(heights.on_floor((5, 5), 0), None);
+
+    // Building A anchored at (4, 4) owns cell (3, 5) outside its floor-1 grid (4..=7), while
+    // building B anchored at (10, 10) has a floor-1 grid overlapping (3, 5).
+    use opensacred_data::world::{Building, Layer};
+    let cell = |ground, flags, offsets| Cell {
+        tile: 0,
+        overlays: Vec::new(),
+        heights: [0; 4],
+        light: [255; 4],
+        heights2: [0; 4],
+        offsets,
+        flags,
+        ground,
+    };
+    let mut cells = vec![cell(0x40, 0, [0, 0]); SIDE * SIDE];
+    cells[4 * SIDE + 4] = cell(0xD1, 0x1, [0, 0]);
+    cells[5 * SIDE + 3] = cell(0xD1, 0x1, [1, -1]);
+    cells[10 * SIDE + 10] = cell(0xD1, 0x1, [0, 0]);
+    let layer_cell = LayerCell {
+        heights2: [0; 4],
+        offsets: [0, 0],
+        flags: 0,
+        ground: 0xD0,
+    };
+    let mut two = Heights::default();
+    two.add(&Sector {
+        x: 0,
+        y: 0,
+        id: 0,
+        liquids: [0; 2],
+        cells,
+        statics: Vec::new(),
+        layers: vec![
+            Layer {
+                x: 4,
+                y: 4,
+                width: 2,
+                height: 2,
+                cells: vec![layer_cell; 4],
+            },
+            Layer {
+                x: 2,
+                y: 4,
+                width: 3,
+                height: 3,
+                cells: vec![layer_cell; 9],
+            },
+        ],
+        buildings: vec![
+            Building {
+                cell: u16::try_from(4 * SIDE + 4).unwrap(),
+                floors: vec![1],
+                heights: vec![0],
+                open: false,
+            },
+            Building {
+                cell: u16::try_from(10 * SIDE + 10).unwrap(),
+                floors: vec![2],
+                heights: vec![0],
+                open: false,
+            },
+        ],
+    });
+    assert_eq!(two.building_at((3, 5)), Some((4, 4)));
+    assert_eq!(two.on_floor((3, 5), 1), Some((0, 0, 1)));
+    assert!(!two.walkable_on((3, 5), Some((0, 0, 1))));
+    // Removing sector clears the spatial floor-cell index too.
+    heights.remove((0, 0));
+    assert_eq!(heights.building_on_floor((7, 5), 1), None);
+}
+
+#[test]
+fn barred_to_riders_blocks_only_teleports_and_stairs_on_ground_and_floors() {
+    // Ground nibbles 0..=10 laid along row 0.
+    let ground: Vec<u8> = (0..=10_u8).map(|n| 0x40 | n).collect();
+    let heights = Heights::row(&ground);
+    for nibble in 0..=10_i32 {
+        let barred = matches!(nibble, 3 | 5..=8);
+        assert_eq!(
+            heights.barred_to_riders((nibble, 0), None),
+            barred,
+            "ground nibble {nibble}"
+        );
+    }
+    // On inside layers (`two_floors()`): ordinary floor cell `(5, 5)`, entrance `(5, 6)`, and exit
+    // `(5, 7)` are not barred, while stairs `(6, 5)` (nibble 5) and `(5, 4)` (nibble 6) are barred.
+    let house = two_floors();
+    let floor1 = Some((0, 0, 1));
+    let floor2 = Some((0, 0, 2));
+    assert!(!house.barred_to_riders((5, 5), floor1));
+    assert!(!house.barred_to_riders((5, 6), floor1));
+    assert!(!house.barred_to_riders((5, 7), floor1));
+    assert!(house.barred_to_riders((6, 5), floor1));
+    assert!(house.barred_to_riders((5, 4), floor2));
+    assert!(!house.barred_to_riders((4, 4), floor2));
+}
+
+#[test]
+fn building_mass_lift_uses_ground_nibbles_and_switches_adjacent_buildings() {
+    // docs/re/movement.md, "Changing layers" (`0x5FCCB0`, `0x5FCEAE`–`0x5FCFE6`):
+    // - ground building-mass lift matches low nibbles 1 and 2 (ignoring bit-3 non-mass cells and
+    //   including door-flagged mass cells);
+    // - moving off a building drops to ground; moving from building A onto adjacent building B
+    //   switches to B's matching floor or drops to ground when B lacks that floor.
+    use opensacred_data::world::{Building, Layer};
+    let cell = |ground, flags, offsets| Cell {
+        tile: 0,
+        overlays: Vec::new(),
+        heights: [0; 4],
+        light: [255; 4],
+        heights2: [0; 4],
+        offsets,
+        flags,
+        ground,
+    };
+    let mut cells = vec![cell(0x40, 0, [0, 0]); SIDE * SIDE];
+    // Building A anchored at (4, 4), 2 floors, ground footprint (4..=6, 4..=5):
+    // - (4, 4): bit 3 + nibble 0 (unwalkable, NOT a mass cell -> must not lift)
+    // - (5, 4): bit 2 (DOOR) + nibble 1 (walkable mass -> must lift)
+    // - (6, 4): bit 2 (DOOR) + nibble 2 (walkable flown-over mass -> must lift)
+    // - (4..=6, 5): nibble 1 ordinary mass
+    cells[4 * SIDE + 4] = cell(0xD0, 0x1 | 0x8, [0, 0]);
+    cells[4 * SIDE + 5] = cell(0xD1, 0x1 | 0x4, [-1, 0]);
+    cells[4 * SIDE + 6] = cell(0xD2, 0x1 | 0x4, [-2, 0]);
+    for x in 4..=6_i8 {
+        cells[5 * SIDE + usize::try_from(x).unwrap()] = cell(0xD1, 0x1, [4 - x, -1]);
+    }
+    // Adjacent building B anchored at (7, 4), 1 floor only, ground footprint (7..=8, 4..=5).
+    for y in 4..=5_i8 {
+        for x in 7..=8_i8 {
+            cells[usize::try_from(y).unwrap() * SIDE + usize::try_from(x).unwrap()] =
+                cell(0xD1, 0x1, [7 - x, 4 - y]);
+        }
+    }
+    // Adjacent building C anchored at (9, 4), 2 floors, ground footprint (9..=10, 4..=5).
+    for y in 4..=5_i8 {
+        for x in 9..=10_i8 {
+            cells[usize::try_from(y).unwrap() * SIDE + usize::try_from(x).unwrap()] =
+                cell(0xD1, 0x1, [9 - x, 4 - y]);
+        }
+    }
+    let open_layer = |x, y, width, height| Layer {
+        x,
+        y,
+        width,
+        height,
+        cells: vec![
+            LayerCell {
+                heights2: [0; 4],
+                offsets: [0; 2],
+                flags: 0,
+                ground: 0xD0,
+            };
+            usize::try_from(width * height).unwrap()
+        ],
+    };
+    let mut heights = Heights::default();
+    heights.add(&Sector {
+        x: 0,
+        y: 0,
+        id: 0,
+        liquids: [0; 2],
+        cells,
+        statics: Vec::new(),
+        layers: vec![
+            open_layer(4, 4, 3, 2), // A floor 1 -> (0, 0, 1)
+            open_layer(4, 4, 3, 2), // A floor 2 -> (0, 0, 2)
+            open_layer(7, 4, 2, 2), // B floor 1 -> (0, 0, 3)
+            open_layer(9, 4, 2, 2), // C floor 1 -> (0, 0, 4)
+            open_layer(9, 4, 2, 2), // C floor 2 -> (0, 0, 5)
+        ],
+        buildings: vec![
+            Building {
+                cell: u16::try_from(4 * SIDE + 4).unwrap(),
+                floors: vec![1, 2],
+                heights: vec![0, 112],
+                open: false,
+            },
+            Building {
+                cell: u16::try_from(4 * SIDE + 7).unwrap(),
+                floors: vec![3],
+                heights: vec![0],
+                open: false,
+            },
+            Building {
+                cell: u16::try_from(4 * SIDE + 9).unwrap(),
+                floors: vec![4, 5],
+                heights: vec![0, 112],
+                open: false,
+            },
+        ],
+    });
+    let (a1, a2) = (Some((0, 0, 1)), Some((0, 0, 2)));
+    let b1 = Some((0, 0, 3));
+    let (c1, c2) = (Some((0, 0, 4)), Some((0, 0, 5)));
+    // Bit-3 nibble-0 does not lift; door-flagged nibble 1 and nibble 2 lift onto floor 1.
+    assert_eq!(heights.lifted_onto((4, 4)), None);
+    assert_eq!(heights.flown_level((4, 4), None), None);
+    assert_eq!(heights.lifted_onto((5, 4)), a1);
+    assert_eq!(heights.lifted_onto((6, 4)), a1);
+    // Moving off building drops to ground.
+    assert_eq!(heights.flown_level((3, 5), a1), None);
+    assert_eq!(heights.flown_level((3, 5), a2), None);
+    // Moving from A onto adjacent B switches floor 1 -> B floor 1 and drops floor 2 -> ground.
+    assert_eq!(heights.flown_level((7, 5), a1), b1);
+    assert_eq!(heights.flown_level((7, 5), a2), None);
+    // Moving from A onto C (2 floors) switches floor 1 -> C1 and floor 2 -> C2.
+    assert_eq!(heights.flown_level((9, 5), a1), c1);
+    assert_eq!(heights.flown_level((9, 5), a2), c2);
+}
+
+#[test]
+fn put_at_preserves_upper_floor_and_marks_transitions_stairs_and_teleports() {
+    let heights = two_floors();
+    let (floor1, floor2) = (Some((0, 0, 1)), Some((0, 0, 2)));
+    // Floor 2 -> another floor-2 cell over building keeps floor 2 without marking just_placed.
+    let same = heights.put_at((5, 5), floor2, false);
+    assert_eq!(
+        (same.cell, same.level, same.just_placed),
+        ((5, 5), floor2, false)
+    );
+    // Floor 1 -> exit cell (5, 7) transitions to ground and marks just_placed.
+    let exit = heights.put_at((5, 7), floor1, false);
+    assert_eq!(
+        (exit.cell, exit.level, exit.just_placed),
+        ((5, 7), None, true)
+    );
+    // Ground -> entrance cell (5, 6) enters floor 1 and marks just_placed.
+    let enter = heights.put_at((5, 6), None, false);
+    assert_eq!(
+        (enter.cell, enter.level, enter.just_placed),
+        ((5, 6), floor1, true)
+    );
+    // Floor 1 -> stair up (6, 5) climbs to (5, 4) on floor 2 and marks just_placed.
+    let climb = heights.put_at((6, 5), floor1, false);
+    assert_eq!(
+        (climb.cell, climb.level, climb.climbed, climb.just_placed),
+        ((5, 4), floor2, true, true)
+    );
+    // Ground -> nibble 3 (teleport cell) marks just_placed.
+    let tp_heights = Heights::row(&[0x40, 0x43]);
+    let tp = tp_heights.put_at((1, 0), None, false);
+    assert_eq!((tp.level, tp.just_placed), (None, true));
+}
+
+#[test]
+fn trigger_patches_override_static_walls_and_unpatched_door_walls_stay_closed() {
+    // docs/re/movement.md, "Which cells may be walked on" (`0x636C10`):
+    // (a) static bit-2 cell with ground nibble 1 and no trigger is closed;
+    // (b) nibble-2 cell without static bit 2 patched by a trigger is closed while occupied and
+    //     walkable after opening (`free`);
+    // (d) an open-trigger override on an unloaded cell stays unwalkable.
+    let cell = |ground, flags| Cell {
+        tile: 0,
+        overlays: Vec::new(),
+        heights: [0; 4],
+        light: [255; 4],
+        heights2: [0; 4],
+        offsets: [0; 2],
+        flags,
+        ground,
+    };
+    let mut cells = vec![cell(0x40, 0); SIDE * SIDE];
+    cells[1] = cell(0xD1, DOOR);
+    cells[2] = cell(0x42, 0);
+    let mut heights = Heights::default();
+    heights.add(&Sector {
+        x: 0,
+        y: 0,
+        id: 0,
+        liquids: [0; 2],
+        cells,
+        statics: Vec::new(),
+        layers: Vec::new(),
+        buildings: Vec::new(),
+    });
+    // (a) Unpatched static bit-2 + nibble 1 wall stays closed.
+    assert!(!heights.walkable_on((1, 0), None));
+    // (b) Patched nibble-2 cell without static bit 2: closed while occupied, open after `free`.
+    heights.occupy((2, 0), None);
+    assert!(!heights.walkable_on((2, 0), None));
+    heights.free((2, 0), None);
+    assert!(heights.walkable_on((2, 0), None));
+    // Closing again overrides back to closed.
+    heights.occupy((2, 0), None);
+    assert!(!heights.walkable_on((2, 0), None));
+    // (d) Open-trigger override on an unloaded cell still returns false.
+    heights.free((200, 200), None);
+    assert!(!heights.walkable_on((200, 200), None));
+}
+
+#[test]
+fn beckons_matches_teleports_and_stairs_on_building_floors() {
+    // #6152 (`0x616AD0`, docs/re/cursor.md): `Heights::beckons` returns true for teleport (nibble
+    // 3) and stair (nibbles 5–8) cells on building inside layers as well as on the ground.
+    use opensacred_data::world::{Building, Layer};
+    let cell = |ground| Cell {
+        tile: 0,
+        overlays: Vec::new(),
+        heights: [0; 4],
+        light: [255; 4],
+        heights2: [0; 4],
+        offsets: [0; 2],
+        flags: 0,
+        ground,
+    };
+    let layer_cells: Vec<LayerCell> = (0..=10_u8)
+        .map(|nibble| LayerCell {
+            heights2: [0; 4],
+            offsets: [0; 2],
+            flags: 0,
+            ground: 0xD0 | nibble,
+        })
+        .collect();
+    let mut heights = Heights::default();
+    heights.add(&Sector {
+        x: 0,
+        y: 0,
+        id: 0,
+        liquids: [0; 2],
+        cells: vec![cell(0x40); SIDE * SIDE],
+        statics: Vec::new(),
+        layers: vec![Layer {
+            x: 4,
+            y: 4,
+            width: 11,
+            height: 1,
+            cells: layer_cells,
+        }],
+        buildings: vec![Building {
+            cell: u16::try_from(4 * SIDE + 4).unwrap(),
+            floors: vec![1],
+            heights: vec![0],
+            open: false,
+        }],
+    });
+    let floor1 = Some((0, 0, 1));
+    for nibble in 0..=10_i32 {
+        assert_eq!(
+            heights.beckons((4 + nibble, 4), floor1),
+            matches!(nibble, 3 | 5..=8),
+            "inside-layer nibble {nibble}"
+        );
+    }
+    assert!(!heights.beckons((100, 100), floor1));
+}

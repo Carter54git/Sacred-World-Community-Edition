@@ -388,7 +388,8 @@ pub struct Figure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub enum IdleSound {
-    /// A variant of the group 0 of a profile, a slot of `sndProfiles.pak`.
+    /// A variant of a profile (group 0 for peaceful creatures, the state's group 0, 1, 4, 5 or 6
+    /// for hostile ones), a slot of `sndProfiles.pak`.
     Profile(u16),
     /// One of `count` sound ids from `first`, at random.
     Ids { first: u16, count: u16 },

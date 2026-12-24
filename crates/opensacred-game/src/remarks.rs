@@ -15,12 +15,12 @@
 //! settlement's ground outside the dungeons (`0x593CE0`), waiting for silence and for its line's
 //! wait, setting the clock back and making the line wait 60 s.
 //!
-//! On the quests' places (#1563): `APPROACHQLOC` as the hero steps into a cell within 1,500 world
-//! units on both axes of the centre of the newest main quest's target's cell, else the newest side
-//! quest's, posted once until it is near neither (a latch of the entry's index, which the log's
-//! first entry never holds, so that it posts at every step, `0x593CE0`); its case out of the fight,
-//! every post setting its timer back, speaking past 180 s one time in four (`0x67D1D0`), waiting
-//! for silence and for its line's wait as the settlement's.
+//! On the quests' places (#1563): `APPROACHQLOC` as the hero walks within 1,500 world units
+//! (strictly `< 1500`) on both axes of the centre of the newest main quest's target's cell, else
+//! the newest side quest's, posted once until it is near neither (a latch of the entry's index,
+//! which the log's first entry never holds, so that it posts at every step, `0x593CE0`); its case
+//! out of the fight, every post setting its timer back, speaking past 180 s one time in four
+//! (`0x67D1D0`), waiting for silence and for its line's wait as the settlement's.
 //!
 //! On the strikes (#1673): `NOARMOR<kind>` as the hero takes a strike that its armour did not
 //! resist and `NOWEAPON<kind>` as its weak strike does not get through (`fight`'s resolution,
@@ -37,10 +37,10 @@
 //! in the fight or out of it, its case's timer made at 2.1 s and letting it speak past 2.0 s,
 //! stopping the line by name.
 //!
-//! On a click (#1674): a press of the left or the right button on a hireling of the types 361, 368
-//! and 224, or on a companion by the beginning of its name's text, alive or dead, that the cursor
-//! picks, says one of that creature's four click lines (the event (9, `0x5C`), `0x67E645`), while
-//! no line by name plays.
+//! On a click (#1674): a press of the left or the right button on a living hired follower — a
+//! hireling of the types 361, 368 and 224, or a companion by the beginning of its name's text —
+//! that the cursor picks, says one of that creature's four click lines (the event (9, `0x5C`),
+//! `0x67E645`), while no line by name plays.
 
 use crate::sfx::PlayMiles;
 use std::collections::HashMap;
@@ -49,16 +49,17 @@ use bevy::input::keyboard::KeyboardInput;
 use bevy::input::mouse::{MouseButtonInput, MouseWheel};
 use bevy::log::debug;
 use bevy::prelude::{
-    App, AssetServer, Assets, ButtonInput, Commands, CursorMoved, Entity, GlobalTransform,
+    App, AssetServer, Assets, ButtonInput, CursorMoved, Entity, GlobalTransform,
     IntoScheduleConfigs, Message, MessageReader, MessageWriter, MouseButton, NonSend, OnEnter,
     Plugin, Query, Res, ResMut, Resource, Time, Transform, Update, Vec2, Vec3, With, Without,
 };
-use bevy_kira_audio::prelude::{AudioChannel, AudioControl, AudioInstance};
+use bevy_kira_audio::prelude::{AudioChannel, AudioInstance};
 use opensacred_rules::quests::{self, Marker};
 use opensacred_rules::spawning::Rng;
 
 use crate::ai::Mind;
 use crate::daynight::Dungeons;
+use crate::events::{PlayNoted, Played};
 use crate::fight::Health;
 use crate::frame::{Playing, Unpaused};
 use crate::game::{AppState, Data};
@@ -66,7 +67,7 @@ use crate::hero::{self, Body};
 use crate::npcs::{Dies, Npcs};
 use crate::sfx::{self, Sfx};
 use crate::terrain::Heights;
-use crate::voices::{self, NamedLine, Speaking, Voices};
+use crate::voices::{self, NamedLine, Voices};
 use crate::{music, paths, scripts};
 
 /// A remark of the hero's, which a module asks for.
@@ -362,8 +363,11 @@ impl Remarks {
         match remark {
             Remark::Region { .. } => self.passes(REGION, 40.0, 41.0),
             Remark::Pacified { forced } => {
+                if !calm {
+                    return false;
+                }
                 let timer = *self.timers.entry(PACIFIED).or_insert(0.0);
-                if !calm || !(forced || timer > 40.0) {
+                if !(forced || timer > 40.0) {
                     return false;
                 }
                 self.timers.insert(PACIFIED, 0.0);
@@ -522,17 +526,28 @@ fn land(
         .replace((cell, body.placed()))
         .filter(|&(before, placed)| before != cell && placed == body.placed())
         .map(|(before, _)| before);
-    // The newest quests' places (`0x593CE0`): the main quest's, else the side quest's, within
-    // 1,500 on both axes; posted while the latch holds no entry, which the log's first entry
-    // leaves so.
-    if stepped.is_some() {
+    // The newest quests' places (`0x593CE0`, `0x4A61A1`): checked on walk steps (including
+    // sub-cell and post-teleport steps), aiming directly at the target inside a hidden sector so
+    // an outside target never triggers at the dungeon exit, and via `shown_at` outside; strictly
+    // `< NEAR_QUEST` on both axes, skipping finished and unpinned quests
+    // (docs/decisions/sound.md, "Quest approach remarks skip finished and unpinned quests");
+    // posted while the latch holds no entry, which the log's first entry leaves so.
+    if body.moving().is_some() {
+        let inside = dungeons.as_deref().is_some_and(|dungeons| {
+            let (Ok(sx), Ok(sy)) = (i32::try_from(sector.0), i32::try_from(sector.1)) else {
+                return false;
+            };
+            dungeons.hides((sx, sy))
+        });
         let near = scripts.as_ref().and_then(|live| {
             [Marker::Main, Marker::Side].into_iter().find_map(|marker| {
                 let (entry, compass) = live.marked_entry(marker)?;
                 let (quest, _) = live.quests().marked(marker)?;
-                // Where the compass's resolve last wrote the entry's cell: its object's where it
-                // stands, else the way into its hidden sector (`0x4A5980`).
-                let target = seek.shown_at(live, quest, compass)?;
+                let target = if inside {
+                    seek.target_of(compass)?
+                } else {
+                    seek.shown_at(live, quest, compass)?
+                };
                 near_quest(target, (x, z)).then_some(entry)
             })
         });
@@ -565,16 +580,24 @@ fn land(
     }
 }
 
-/// Whether the hero at `at` stands out of the fight (`0x678F80`): no living creature hostile to it
-/// within [`FIGHT_WITHIN`], nor one that fights, wherever it stands (**hypothesis** for the
-/// states 1, 3 and 4 of the sound manager's records, and the foes engaged within them).
+/// Whether the hero at `at` stands out of the fight (`0x678F80`): `engaged == 0` and no living
+/// hostile non-follower record within [`FIGHT_WITHIN`] (unless dying, state 6) nor in an active
+/// fight state (1 striking, 3 coming, 4 following) at any distance.
 pub(crate) fn calm<'a>(
+    engaged: usize,
     at: Vec3,
-    creatures: impl IntoIterator<Item = (&'a GlobalTransform, &'a Mind)>,
+    creatures: impl IntoIterator<Item = (&'a GlobalTransform, &'a Mind, Option<&'a voices::Motions>)>,
 ) -> bool {
-    !creatures.into_iter().any(|(place, mind)| {
-        mind.hostile()
-            && (mind.fighting() || sfx::screen_distance(place.translation(), at) < FIGHT_WITHIN)
+    if engaged != 0 {
+        return false;
+    }
+    !creatures.into_iter().any(|(place, mind, motions)| {
+        if !mind.hostile() || mind.flags & opensacred_rules::minds::FOLLOWS != 0 {
+            return false;
+        }
+        let dying = motions.is_some_and(voices::Motions::is_dying);
+        let active = motions.is_some_and(voices::Motions::is_active_fight);
+        active || (!dying && sfx::screen_distance(place.translation(), at) < FIGHT_WITHIN)
     })
 }
 
@@ -588,20 +611,24 @@ pub(crate) fn calm<'a>(
     reason = "a Bevy system takes its queries with their filters"
 )]
 fn remark(
-    mut commands: Commands,
     mut posts: MessageReader<Remark>,
-    (mut remarks, mut voices, time): (ResMut<Remarks>, Option<ResMut<Voices>>, Res<Time>),
-    (hero, mut sfx): (Option<Res<hero::Hero>>, ResMut<Sfx>),
-    (heroes, creatures): (
-        Query<(Entity, &GlobalTransform), With<Body>>,
-        Query<(&GlobalTransform, &Mind), (Without<Body>, Without<Dies>)>,
+    (mut remarks, mut voices, engaged, time): (
+        ResMut<Remarks>,
+        Option<ResMut<Voices>>,
+        Option<Res<voices::Engaged>>,
+        Res<Time>,
     ),
-    (assets, audio, mut instances, mut named): (
+    (hero, mut sfx, played): (Option<Res<hero::Hero>>, ResMut<Sfx>, Res<Played>),
+    (heroes, creatures): (
+        Query<&GlobalTransform, With<Body>>,
+        Query<(&GlobalTransform, &Mind, Option<&voices::Motions>), (Without<Body>, Without<Dies>)>,
+    ),
+    (assets, audio, mut instances, (mut named, mut sounding)): (
         Res<AssetServer>,
         // The lines by name, at the speech's volume (`volumes`).
         Res<AudioChannel<crate::volumes::Speech>>,
         ResMut<Assets<AudioInstance>>,
-        ResMut<NamedLine>,
+        (ResMut<NamedLine>, ResMut<crate::sounding::Sounding>),
     ),
     (names, texts, settings): (
         Query<&crate::npcs::TextName>,
@@ -614,7 +641,8 @@ fn remark(
         *timer += seconds;
     }
     let now = time.elapsed_secs_f64();
-    let hero_at = heroes.single().ok().map(|(_, at)| at.translation());
+    let hero_at = heroes.single().ok().map(GlobalTransform::translation);
+    let engaged = engaged.map_or(0, |engaged| engaged.0);
     for &post in posts.read() {
         // `REJECTNQ` none at the lowest sound quality (`0x6960A4`).
         if post == Remark::RejectsQuest && crate::settings::low_sound(settings.as_deref()) {
@@ -633,12 +661,12 @@ fn remark(
             voices.clock_back(now);
         }
         // A click speaks only while no line by name plays, before its roll (`0x67E691`).
-        if matches!(post, Remark::Click { .. }) && named.plays(&audio) {
+        if matches!(post, Remark::Click { .. }) && named.plays(&sounding, &audio) {
             continue;
         }
         let quiet = post.timer().is_none()
             || matches!(post, Remark::Region { .. })
-            || hero_at.is_some_and(|at| calm(at, creatures.iter()));
+            || hero_at.is_some_and(|at| calm(engaged, at, creatures.iter()));
         // The roll first, as the cases draw it, but the approach's after its one in four, and
         // none for the strike's comments.
         let first = post != Remark::Approach;
@@ -654,7 +682,7 @@ fn remark(
         if !first {
             n = remarks.dice.below(post.count());
         }
-        let (Some(hero), Ok((entity, _))) = (hero.as_ref(), heroes.single()) else {
+        let (Some(hero), Ok(_)) = (hero.as_ref(), heroes.single()) else {
             continue;
         };
         let name = match post {
@@ -683,7 +711,7 @@ fn remark(
                 let Some(id) = equipment_line(key, value, n) else {
                     continue;
                 };
-                if named.plays(&audio) {
+                if named.plays(&sounding, &audio) {
                     continue;
                 }
                 if let Some(voices) = voices.as_mut() {
@@ -699,61 +727,68 @@ fn remark(
         };
         let waits = matches!(post, Remark::Settlement { .. } | Remark::Approach);
         if waits
-            && (named.plays(&audio)
+            && (named.plays(&sounding, &audio)
                 || voices
                     .as_ref()
                     .is_some_and(|voices| voices.waiting(id, now)))
         {
             continue;
         }
-        // A line by name in the middle, at the speech's level alone (#4009).
+        // A line by name in the middle, at the speech's level alone (#4009; music kept at its
+        // level, docs/decisions/sound.md, "Music kept under lines by name").
         let (volume, pan) = sfx::IN_THE_MIDDLE;
         debug!(
             "remarks: {post:?} says {}",
             name.as_deref().unwrap_or(&file)
         );
         let sample = sfx.sample(id, file, &assets);
-        let instance = audio.play(sample).miles(volume, pan).handle();
+        let instance = audio
+            .play_noted(sample.clone(), &played)
+            .miles(volume, pan)
+            .handle();
+        sounding.keep::<crate::volumes::Speech>(&instance, &sample, 1.0, now);
         if waits && let Some(voices) = voices.as_mut() {
             voices.commented(id, now, 60.0);
         }
         // The hero's own, but a companion's click or equipment line.
         let hero = !matches!(post, Remark::Click { .. } | Remark::Equipment { .. });
-        named.name(&mut instances, Some(instance.clone()), hero);
-        commands.entity(entity).insert(Speaking(instance, true));
+        named.name((&mut instances, &mut sounding), Some(instance), hero);
     }
 }
 
-/// A press of the left or the right button on a creature, alive or dead, that the cursor picks
+/// A press of the left or the right button on a living hired follower that the cursor picks
 /// (`under_cursor`, whose pick takes a living foe before it) posts its click (the mouse handler
-/// `0x6172C0`'s event (9, `0x5C`) at `0x617536`, with its type, its name and its id, #1674), none
-/// in the scripts' cinema (`frame::OnWorld`).
+/// `0x6172C0`'s event (9, `0x5C`) at `0x617536`, filtered by `0x67E6C2`, #1674), none in the
+/// scripts' cinema (`frame::OnWorld`).
 fn clicked(
     buttons: Res<ButtonInput<MouseButton>>,
     (pointer, under): (
         Res<crate::hud::Pointer>,
         Res<crate::under_cursor::UnderCursor>,
     ),
-    creatures: Query<&Mind>,
+    creatures: Query<(&Mind, Option<&Health>), Without<Dies>>,
     mut posts: MessageWriter<Remark>,
 ) {
     if !buttons.any_just_pressed([MouseButton::Left, MouseButton::Right]) || pointer.0.is_none() {
         return;
     }
-    let picked = under
-        .0
-        .and_then(|entity| Some((entity, creatures.get(entity).ok()?.creature)));
+    let picked = under.0.and_then(|entity| {
+        let (mind, health) = creatures.get(entity).ok()?;
+        let hired = mind.flags & opensacred_rules::minds::FOLLOWS != 0;
+        let alive = health.is_none_or(|health| health.current > 0);
+        (hired && alive).then_some((entity, mind.creature))
+    });
     if let Some((entity, creature)) = picked {
         posts.write(Remark::Click { creature, entity });
     }
 }
 
-/// Whether the hero at `x`, `z` stands near a quest's target at `target`, on the ground: within
-/// [`NEAR_QUEST`] on both axes of the centre of the target's cell, which the step reads
-/// (`0x497540`).
+/// Whether the hero at `x`, `z` stands near a quest's target at `target`, on the ground: strictly
+/// within [`NEAR_QUEST`] on both axes of the centre of the target's cell, which the step reads
+/// (`0x497540`, `0x593CE0`).
 fn near_quest(target: Vec2, (x, z): (f32, f32)) -> bool {
     let place = paths::centre(paths::cell_of(target.x, target.y));
-    (place.x - x).abs() <= NEAR_QUEST && (place.y - z).abs() <= NEAR_QUEST
+    (place.x - x).abs() < NEAR_QUEST && (place.y - z).abs() < NEAR_QUEST
 }
 
 /// The hero's remarks, the idle clock and the land's.
@@ -761,6 +796,7 @@ pub struct RemarksPlugin;
 
 impl Plugin for RemarksPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         app.add_message::<Remark>()
             .init_resource::<Remarks>()
             .add_systems(OnEnter(AppState::InGame), begin)
@@ -865,16 +901,16 @@ mod tests {
     #[test]
     fn a_quests_target_is_near_by_its_cells_centre() {
         let centre = paths::centre((100, 200));
-        // A target off its cell's centre measures from the centre.
+        // A target off its cell's centre measures strictly `< NEAR_QUEST` from the centre.
         let target = centre + Vec2::new(20.0, -15.0);
-        assert!(near_quest(target, (centre.x + NEAR_QUEST, centre.y)));
-        assert!(!near_quest(target, (centre.x - NEAR_QUEST - 1.0, centre.y)));
-        assert!(near_quest(target, (centre.x, centre.y - NEAR_QUEST)));
-        assert!(!near_quest(target, (centre.x, centre.y + NEAR_QUEST + 1.0)));
+        assert!(near_quest(target, (centre.x + NEAR_QUEST - 1.0, centre.y)));
+        assert!(!near_quest(target, (centre.x + NEAR_QUEST, centre.y)));
+        assert!(near_quest(target, (centre.x, centre.y - NEAR_QUEST + 1.0)));
+        assert!(!near_quest(target, (centre.x, centre.y - NEAR_QUEST)));
     }
 
     #[test]
-    fn a_left_or_right_press_on_a_creature_alive_or_dead_posts_its_click() {
+    fn a_left_or_right_press_on_a_living_hired_follower_posts_its_click() {
         let clicks = |button, dead| {
             let mut world = World::new();
             let mut buttons = ButtonInput::<MouseButton>::default();
@@ -882,8 +918,24 @@ mod tests {
             world.insert_resource(buttons);
             world.insert_resource(crate::hud::Pointer(Some(Vec2::new(512.0, 384.0))));
             world.init_resource::<Messages<Remark>>();
-            let mind = Mind::new(Vec3::ZERO, 0, (false, false), None, [70.0, 180.0], (361, 2));
-            let creature = world.spawn(mind).id();
+            let mind = Mind::new(
+                Vec3::ZERO,
+                opensacred_rules::minds::FOLLOWS,
+                (false, false),
+                None,
+                [70.0, 180.0],
+                (361, 2),
+            );
+            let creature = world
+                .spawn((
+                    mind,
+                    Health {
+                        current: 50,
+                        most: 50,
+                        level: 2,
+                    },
+                ))
+                .id();
             if dead {
                 world.entity_mut(creature).insert(Dies::default());
             }
@@ -892,12 +944,8 @@ mod tests {
             let posted: Vec<_> = world.resource_mut::<Messages<Remark>>().drain().collect();
             (posted, creature)
         };
-        for (button, dead) in [
-            (MouseButton::Left, false),
-            (MouseButton::Right, false),
-            (MouseButton::Left, true),
-        ] {
-            let (posted, entity) = clicks(button, dead);
+        for button in [MouseButton::Left, MouseButton::Right] {
+            let (posted, entity) = clicks(button, false);
             assert_eq!(
                 posted,
                 [Remark::Click {
@@ -906,6 +954,7 @@ mod tests {
                 }]
             );
         }
+        assert!(clicks(MouseButton::Left, true).0.is_empty());
         assert!(clicks(MouseButton::Middle, false).0.is_empty());
     }
 
@@ -1142,5 +1191,230 @@ mod tests {
         assert!(!remarks.lets(Remark::CantCarry, true));
         remarks.timers.insert(CANT_CARRY, 2.05);
         assert!(remarks.lets(Remark::CantCarry, true));
+    }
+
+    #[test]
+    fn pacified_in_fight_does_not_insert_timer() {
+        let mut remarks = Remarks::default();
+        assert!(!remarks.lets(Remark::Pacified { forced: false }, false));
+        assert!(!remarks.timers.contains_key(&PACIFIED));
+        assert!(!remarks.lets(Remark::Pacified { forced: true }, false));
+        assert!(!remarks.timers.contains_key(&PACIFIED));
+    }
+
+    #[test]
+    fn clicked_emits_only_for_living_hired_followers() {
+        let mut world = World::new();
+        world.init_resource::<Messages<Remark>>();
+        world.insert_resource(crate::hud::Pointer(Some(Vec2::new(100.0, 100.0))));
+
+        let mk_mind = |flags| {
+            Mind::new(
+                Vec3::ZERO,
+                flags,
+                (false, false),
+                None,
+                [70.0, 180.0],
+                (361, 1),
+            )
+        };
+        let living_hired = world
+            .spawn((
+                mk_mind(opensacred_rules::minds::FOLLOWS),
+                Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+            ))
+            .id();
+        let unhired = world
+            .spawn((
+                mk_mind(0),
+                Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+            ))
+            .id();
+        let dying_hired = world
+            .spawn((
+                mk_mind(opensacred_rules::minds::FOLLOWS),
+                Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+                Dies::default(),
+            ))
+            .id();
+        let zero_hp_hired = world
+            .spawn((
+                mk_mind(opensacred_rules::minds::FOLLOWS),
+                Health {
+                    current: 0,
+                    most: 50,
+                    level: 1,
+                },
+            ))
+            .id();
+        let corpse = world
+            .spawn(crate::npcs::Corpse {
+                creature: 361,
+                class: 0,
+                dialogue: false,
+                level: None,
+                hostile: false,
+                flags: opensacred_rules::minds::FOLLOWS,
+                spell: 0,
+            })
+            .id();
+
+        let click_entity = |world: &mut World, entity: Entity| -> Vec<Remark> {
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Left);
+            world.insert_resource(buttons);
+            world.insert_resource(crate::under_cursor::UnderCursor(Some(entity)));
+            world.run_system_cached(clicked).unwrap();
+            world.resource_mut::<Messages<Remark>>().drain().collect()
+        };
+
+        assert_eq!(
+            click_entity(&mut world, living_hired),
+            [Remark::Click {
+                creature: 361,
+                entity: living_hired,
+            }]
+        );
+        assert!(click_entity(&mut world, unhired).is_empty());
+        assert!(click_entity(&mut world, dying_hired).is_empty());
+        assert!(click_entity(&mut world, zero_hp_hired).is_empty());
+        assert!(click_entity(&mut world, corpse).is_empty());
+    }
+
+    #[test]
+    fn calm_checks_engaged_and_sound_record_states_1_3_4_and_dying() {
+        let hostile = Mind::new(
+            Vec3::ZERO,
+            0x1,
+            (false, false),
+            None,
+            [70.0, 180.0],
+            (76, 1),
+        );
+        assert!(!hostile.fighting());
+        let follower = Mind::new(
+            Vec3::ZERO,
+            0x1 | opensacred_rules::minds::FOLLOWS,
+            (false, false),
+            None,
+            [70.0, 180.0],
+            (76, 1),
+        );
+        let far = GlobalTransform::from_xyz(1200.0, 0.0, 0.0);
+        let near = GlobalTransform::from_xyz(100.0, 0.0, 0.0);
+        assert!(sfx::screen_distance(far.translation(), Vec3::ZERO) > FIGHT_WITHIN);
+        assert!(sfx::screen_distance(near.translation(), Vec3::ZERO) < FIGHT_WITHIN);
+
+        // `Engaged(1)` is never calm, even with no listed creatures.
+        assert!(!calm(1, Vec3::ZERO, []));
+        assert!(calm(0, Vec3::ZERO, []));
+
+        // Far hostile in states 1 (striking), 3 (coming), 4 (following) breaks calm even when
+        // `!mind.fighting()`.
+        for state in [1_u8, 3, 4] {
+            let m = voices::Motions::with_state(state);
+            assert!(
+                !calm(0, Vec3::ZERO, [(&far, &hostile, Some(&m))]),
+                "state {state}"
+            );
+        }
+        // Far hostile at rest (0) or fleeing (5) stays calm.
+        for state in [0_u8, 5] {
+            let m = voices::Motions::with_state(state);
+            assert!(
+                calm(0, Vec3::ZERO, [(&far, &hostile, Some(&m))]),
+                "state {state}"
+            );
+        }
+        // Near hostile in dying state (6) stays calm; near hostile at rest (0) breaks calm.
+        let dying = voices::Motions::with_state(6);
+        let resting = voices::Motions::with_state(0);
+        assert!(calm(0, Vec3::ZERO, [(&near, &hostile, Some(&dying))]));
+        assert!(!calm(0, Vec3::ZERO, [(&near, &hostile, Some(&resting))]));
+        // Hired follower within 800 stays calm.
+        assert!(calm(0, Vec3::ZERO, [(&near, &follower, Some(&resting))]));
+    }
+
+    #[test]
+    fn approach_aims_at_target_inside_hidden_sector_on_walk_steps_with_strict_boundary() {
+        // Strict `< NEAR_QUEST` boundary.
+        let target = paths::centre((10, 10));
+        assert!(!near_quest(target, (target.x + NEAR_QUEST, target.y)));
+        assert!(near_quest(target, (target.x + NEAR_QUEST - 0.5, target.y)));
+
+        // Hero inside hidden sector (1, 0): walking checks `APPROACHQLOC` on sub-cell steps and
+        // aims at `target_of` (never substituting a dungeon exit for an outside target).
+        let sector = (1_u32, 0_u32);
+        let hero_cell = (i32::try_from(sector.0 * 32 + 10).unwrap(), 10);
+        let hero_at = paths::centre(hero_cell);
+        let outside_cell = (320, 10);
+        let outside_at = paths::centre(outside_cell);
+        let inside_near_cell = (hero_cell.0 + 2, hero_cell.1);
+        let inside_near_at = paths::centre(inside_near_cell);
+
+        let run_land = |body: Body, target_at: Vec2| -> Vec<Remark> {
+            let mut app = App::new();
+            app.add_plugins(bevy::prelude::MinimalPlugins)
+                .insert_resource(Remarks::default())
+                .insert_resource(Heights::default())
+                .insert_resource(Dungeons::with_sectors([sector]))
+                .add_message::<Remark>()
+                .insert_non_send(scripts::live_of(&[
+                    (
+                        "start.luau",
+                        "local F = {}\n\
+                         F[\"StartCode\"] = function()\n\
+                           quest_compass_obj { _01 = \"TARGET\", _0B = 1 }\n\
+                           set_up_quest { _0B = 1 }\n\
+                           trigger_quest { _0B = 1 }\n\
+                           return true\n\
+                         end\n\
+                         return F",
+                    ),
+                    (
+                        "quests/1.luau",
+                        "local F = {}\n\
+                         F[\"QIS_Trigger1\"] = function() return true end\n\
+                         F[\"QIS_OnEnter1\"] = function() return true end\n\
+                         return F",
+                    ),
+                ]));
+            // Seed `remarks.cell` to the hero's exact current cell so `stepped` is `None`,
+            // testing sub-cell / post-teleport walk steps.
+            app.world_mut().resource_mut::<Remarks>().cell = Some((hero_cell, body.placed()));
+            app.world_mut()
+                .spawn((Transform::from_xyz(hero_at.x, 0.0, hero_at.y), body));
+            app.world_mut().spawn((
+                crate::npcs::ScriptName("target".into()),
+                GlobalTransform::from_xyz(target_at.x, 0.0, target_at.y),
+            ));
+            app.world_mut().run_system_cached(land).unwrap();
+            app.world_mut()
+                .resource_mut::<Messages<Remark>>()
+                .drain()
+                .collect()
+        };
+
+        // Walking inside hidden sector near an interior target posts `Approach` on a sub-cell step.
+        assert_eq!(
+            run_land(Body::moving_with(hero::Gait::Walk), inside_near_at),
+            [Remark::Approach]
+        );
+        // Standing still does not post `Approach`.
+        assert!(run_land(Body::standing(), inside_near_at).is_empty());
+        // Walking inside hidden sector with an outside target does not falsely trigger.
+        assert!(run_land(Body::moving_with(hero::Gait::Walk), outside_at).is_empty());
     }
 }

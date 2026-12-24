@@ -49,10 +49,8 @@ pub(super) enum Flight {
 #[derive(Component, Debug, Clone, Copy)]
 pub(crate) struct HellDisk;
 
-/// The Mage's objects' loops while they live: the purgatory's `MAGE_HELLFIRE_LOOP`
-/// (`cParticleSystem_hellFire`, 820, `0x776860`) and the fire spiral's `MAGE_FIRECIRCLE_LOOP`,
-/// which the first of its five flames alone starts (`cParticleSystem_fireCircle`, 790, `0x775DF0`,
-/// the event's `+0x38` 0).
+/// The purgatory's `MAGE_HELLFIRE_LOOP` while it lives (`cParticleSystem_hellFire`, 820,
+/// `0x776860`).
 pub(super) const HELLFIRE_LOOP: u32 = 2006;
 /// Makes the purgatory's disk at `point`, the Mage's (`hero`) or a creature's (#1854): it flies
 /// among what is hostile to its caster on the level `on` for the record's value 0 in seconds,
@@ -310,6 +308,7 @@ pub(super) fn disk(
                         word: fight::Word::None,
                         ward: true,
                         object: true,
+                        weapon: None,
                     });
                     disk.cooldown = BEAT;
                 }
@@ -468,6 +467,7 @@ pub(super) fn disk(
                 word: fight::Word::None,
                 ward: true,
                 object: true,
+                weapon: None,
             });
         }
         disk.cooldown = BEAT;

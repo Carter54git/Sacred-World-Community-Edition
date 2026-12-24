@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 /// The index of a tree's functions, `index.ron` in its directory: for each name the functions of
 /// that name in the tree's order, a name that several share (the quests' `ToDo:-1.1`, 1,986
-/// functions of 142 names in a campaign tree) by each of them (**hypothesis**: the client's
-/// lookup by name, `0x460590`, takes the first).
+/// functions of 142 names in a campaign tree) by each of them (the client's lookup by name,
+/// `0x460590`, takes the first; docs/re/netscript.md, "Quests").
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct Index {
@@ -37,6 +37,27 @@ pub struct Index {
     /// index written before it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub places: BTreeMap<String, Vec<i32>>,
+    /// The quests' ids by their lower-cased names (`0xAABF18`; docs/re/netscript.md, "Quests"),
+    /// excluding quest 0: used by `ExitQuest` and `LoseQuest` (`0x48EE20`) when a `0x01` operand
+    /// names a quest. None in an index written before it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quest_names: BTreeMap<String, u32>,
+    /// The dialogues' table entries (type 40, `Body::Dialog`) of `StartCode` and then `FunkCode`
+    /// in file order (`0x46F9B0`; docs/re/netscript.md, "The tree's load and its tables"): each
+    /// entry's name and icon (`values[1]`), without the doubled slot 0, which the game prepends
+    /// on load. None in an index written before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogues: Vec<(String, i32)>,
+    /// The `TriggerPatch` (50, `0x496F20`) cells of `StartCode` and then `FunkCode` in file order
+    /// (`0x46F9B0`; docs/re/netscript.md, "The tree's load and its tables"): each trigger's
+    /// lower-cased name and `(x, y, floor)` cell. None in an index written before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_patches: Vec<(String, (i32, i32, i32))>,
+    /// The base triggers' bound functions from `StartCode` type-39 records (`0x4918B0`,
+    /// `0xAB44AC`; docs/re/netscript.md, "Base triggers") in `StartCode` order: each trigger's
+    /// lower-cased name and its function's name. None in an index written before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<(String, String)>,
 }
 
 /// Where a `Teleport` leads, as its record names it: its last operand of the tags `0x04`,
@@ -71,14 +92,17 @@ pub const BYTECODE: &str = "luauc";
 /// two markers or more (#993): the operands' table keeps no order of its keys.
 pub const MARKS: &str = "marks";
 
-/// The key of a record's operands that lists the tags of its valued operands in their order, a
-/// tag for each, for a record of [`ORDERED`] whose order differs from its tags' (#1835).
+/// The key of a record's operands that lists the tags of its operands (valued and markers alike)
+/// in their order, a tag for each, for a record of [`ORDERED`] whose order differs from its
+/// tags' (#1835, #6006).
 pub const ORDER: &str = "order";
 
-/// The record types whose handlers read their valued operands in their order across tags, so
-/// that their calls keep it ([`ORDER`]): `Attack` (92, `0x4A2B40`), whose first `0x01` or `0x11`
-/// is the attacker and the next the target (#1835).
-pub const ORDERED: [u16; 1] = [92];
+/// The record types whose handlers read their operands in stream order across tags, so that their
+/// calls keep it ([`ORDER`]): `SetNPCState` (3, `0x48BB40`, `0x7F`/`0x80` sharing `+0x14C`),
+/// `SetBaseTrigger` (4, `0x4819A0`, mixed `0x0C`/`0x04` corners), `SetTriggerState` (49,
+/// `0x4968A0`, state markers and `0x0B`), and `Attack` (92, `0x4A2B40`, whose first `0x01` or
+/// `0x11` is the attacker and the next the target; #1835).
+pub const ORDERED: [u16; 4] = [3, 4, 49, 92];
 
 /// The record type of the dialogues' table's entries, whose call is [`DIALOG_ENTRY`].
 pub const DIALOG: u16 = 40;

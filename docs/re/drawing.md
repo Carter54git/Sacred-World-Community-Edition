@@ -3,7 +3,7 @@
 Recovered from the GOG `Sacred.exe` 2.28 with Ghidra 12.1.4 on 2026-10-18.
 The draw lists and the cells' chains are in [docs/02 §6.1](../02-data-formats.md#61-itemspak-itm-v5-the-object-template-database) and [§5.5](../02-data-formats.md#55-staticpak-floorpak-triggerspak); the depth formula is in [§5.3](../02-data-formats.md#53-heights-and-the-render-contract).
 Status: **confirmed** on the code unless marked otherwise.
-Implemented in `opensacred-convert` (`world`), `opensacred-data` (`world`), `opensacred-formats` (`items`, `world`), `opensacred-game` (`backpack`, `blended`, `buildings`, `daynight`, `fade_points`, `fliers`, `footprints`, `fx`, `game`, `hero`, `iso`, `liquids`, `marks`, `model_effects`, `models`, `models.wesl`, `nearest.wesl`, `npcs`, `npcs/dying`, `npcs/entities`, `npcs/records`, `order.wesl`, `shadow_dots`, `shadows`, `shadows.wesl`, `sprites.wesl`, `srgb`, `standard.wesl`, `statics`, `terrain`, `veil`) and `opensacred-rules` (`fight/split`, `particles/footprints`) (generated from the code's citations of this note).
+Implemented in `opensacred-convert` (`world`), `opensacred-data` (`world`), `opensacred-formats` (`items`, `world`), `opensacred-game` (`backpack`, `blended`, `buildings`, `daynight`, `fade_points`, `fliers`, `footprints`, `fx`, `game`, `hero`, `iso`, `liquids`, `marks`, `model_effects`, `models`, `models.wesl`, `nearest.wesl`, `npcs`, `npcs/dying`, `npcs/entities`, `npcs/records`, `order.wesl`, `shadow_dots`, `shadows`, `shadows.wesl`, `sprites.wesl`, `srgb`, `standard.wesl`, `statics`, `steps`, `terrain`, `veil`) and `opensacred-rules` (`fight/split`, `particles/footprints`) (generated from the code's citations of this note).
 
 ## The rows
 
@@ -93,7 +93,8 @@ The addresses and the numbers below are the code's; what they make on the screen
 - The two prints are one shape in two colours (**confirmed** on the converted textures): an upright oval sole of 16 × 27 texels in the texture's middle (the columns 8 to 23, the rows 1 to 27), with neither toes nor a heel, so that it reads alike for either foot and either way round; its alpha is 255 over the sole and falls at its rim alone, so a print covers the ground under it.
   The ripples' frames are faint: their alphas reach 136 to 238 and average 6 to 19 over a frame.
 - The bytes `+0xF7` and `+0xF8` of the sector's record choose no picture: the step reads the cell's liquid material only to leave the ripple out on a drained cell (the material 13, docs/re/sound.md, "Footprints"; "The liquid cells" above).
-- On a bridge over the water the step still lays the ripple, at the deck's height: the bridge's test changes the nature of the sound alone (docs/re/sound.md, "Footsteps by the ground").
+- On a bridge over the water the step still lays the ripple, at the deck's height, unless cleared by the drained basin of sector 55,20: `0x639687` switches the sound's nature to `BRIDGE` without clearing the five `footstepWaterA` ripple textures (`0x6397A3`, docs/re/sound.md, "Footsteps by the ground" and "Footprints").
+  **Seen**: walking across a bridge over `WATERA` in sector 52,40 kept all five ripple textures populated at `0x6397C7` (docs/re/evidence/sound.md, "Water ripples kept on a bridge over WATERA").
 - On a building's floor the nature is still the ground's: the step takes the cell of the sector's own grid (`+0x6C`) by the place's `x` and `y` (`0x6390AE`–`0x6390F2`), never a floor's grid, and reads the floor's byte only for the height the print lies at (`0x639853`–`0x639913`: the floor's `+0x33` times 28 over the floor's layer).
 - Where a creature can step on them (**confirmed** on the sector files, the cells whose low nibble is neither 1 nor 2, docs/02 §5.2): 948,560 cells of `DESERT` in 583 sectors, 66,399 of `ARCTIC` in 106, 186,090 of `WATERA` in 866 and 8,891 of `WATERB` in 50, of which 9,812 and 368 pass the bridge's test, and 494 of `SUMPF` in 9.
 
@@ -114,7 +115,10 @@ The world (`0xAD3560`) holds 64 slots of `0xCC` bytes from its `+0x842C`:
 
 - The step takes the first slot not in use, else the slot of the smallest count, the oldest (`0x639917` to `0x63993B`), and fills it (`0x41EA30` a print, `0x41EAF0` a ripple).
 - It sets bit `0x10` of the cell's flags (`+0x1E`), which no cell of the files holds (docs/02 §5.2): the cell holds a footprint.
-- The point (`0x622620`): `x' = 48·(x − y)/53.66563` and `y' = 24·(x + y)/53.66563 − h`, truncated, `(x, y)` the creature's place and `h` the height it stands at there (`0x636520`, with the floor's `+0x33` times 28 on a building's floor; docs/re/movement.md, "The height"): where the creature's own origin is drawn, on the bed of a water, on the deck of a bridge.
+- The point, which the fill writes (`+0x2C`, `+0x30`; `0x41EA30`, `0x41EAF0`): `x' = 48·(x − y)/53.66563` and `y' = 24·(x + y)/53.66563 − h`, each truncated toward 0 (`0x84A1F4`), `(x, y)` the creature's place (**confirmed** by code).
+  - The fill takes the place's `x` and `y` through the iso plane's projection `0x622620` (at `0x41EA97`, `0x41EB89`), which maps those two alone and copies the third, here the place's floor number, unread (`0x622620`–`0x622659`); the fill itself takes `h` from the second (`0x41EAB2`, `0x41EBA5`).
+  - `h` is the fill's second argument, the height that the step finds the creature standing at (`0x639853`–`0x639913`): the ground's at the place (`0x636520` on the layer 0), or on a building's floor the height on the floor's layer plus the floor's `+0x33` times 28 (docs/re/movement.md, "The height"), the ground's where no building's floor is found at the place's cell.
+  - So the point is where the creature's own origin is drawn: on the bed of a water, on the deck of a bridge.
 - A save holds the 64 slots (`0x41EF70`, from `0x63B580`), and a load gives each the count of its moment, a full life again.
 
 **The draw.**

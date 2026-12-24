@@ -1,8 +1,8 @@
 //! The scripts' cinema's look (#2393; docs/re/netscript.md, "The anim mode and the creatures'
-//! queues"): the interface manager takes each `SetCinemaMode` and each `SetPlayMode` as a flag
-//! (`cUI_Manager::receiveEvent`, `0x757840`'s case 5), and while it holds it draws only the Esc
-//! menu, the tooltips (the dialogues' windows among them) and two black bars that slide in over
-//! the top and the bottom of the original's 768-pixel-high screen (`cUI_Manager_render`,
+//! queues"): the interface manager takes each `SetAnimMode`, `SetCinemaMode` and `SetPlayMode` as
+//! a flag (`cUI_Manager::receiveEvent`, `0x757840`'s case 5), and while it holds it draws only the
+//! Esc menu, the tooltips (the dialogues' windows among them) and two black bars that slide in
+//! over the top and the bottom of the original's 768-pixel-high screen (`cUI_Manager_render`,
 //! `0x758ED0`). The bar, the portraits and every other window of the interface are hidden
 //! meanwhile ([`Interface`]), and the player's keys and clicks go to none of them (`Control`
 //! and `Menus` held back). After a mode of a second or more the bars slide out the same way, and the
@@ -42,6 +42,9 @@ pub struct Look {
     ending: bool,
     /// The real clock in seconds as last noted.
     since: f32,
+    /// Whether a tool holds the interface hidden with no bars until the game ends, the stand's
+    /// (`stage`), the scripts' flags aside.
+    held: bool,
 }
 
 impl Look {
@@ -82,9 +85,15 @@ impl Look {
         Some(high)
     }
 
-    /// Whether the look shows.
+    /// Whether the look shows, or a tool holds it ([`Self::hold`]).
     pub fn shown(&self) -> bool {
-        self.shown
+        self.shown || self.held
+    }
+
+    /// Holds the interface hidden with no bars until the game ends, as a tool's frames want it
+    /// (`stage`); the keys but the game's own tools' go to nothing meanwhile.
+    pub fn hold(&mut self) {
+        self.held = true;
     }
 }
 
@@ -154,7 +163,7 @@ fn show(
             Visibility::Hidden
         });
     }
-    if look.shown {
+    if look.shown() {
         for (entity, mut visibility) in &mut shown {
             commands.entity(entity).insert(Veiled(*visibility));
             *visibility = Visibility::Hidden;
@@ -234,6 +243,16 @@ mod tests {
         assert_eq!(look.height(61.0), Some(34.0));
         assert_eq!(look.height(62.2), None);
         assert!(!look.shown());
+    }
+
+    #[test]
+    fn a_same_frame_anim_and_play_mode_pair_leaves_the_next_cinema_sliding_in() {
+        let mut look = Look::default();
+        look.flag(true, 5.0);
+        look.flag(false, 5.0);
+        assert!(!look.shown());
+        look.flag(true, 10.0);
+        assert_eq!(look.height(10.5), Some(15.0));
     }
 
     #[test]

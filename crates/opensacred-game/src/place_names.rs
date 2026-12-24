@@ -15,8 +15,10 @@
 //! pixel, wrapped every 512 pixels, times the glyph's coverage; nothing behind the letters.
 //!
 //! The glyphs are hinted and their advances whole at the font's size, as GDI's cells are; the
-//! arc's angle takes no kerning in the original either. A glyph's cell is its advance across, the
-//! font 3's line of 25 up ([`LINE`], #3422; **hypothesis**: no margin beside the advance).
+//! arc's angle takes no kerning in the original either. The original's glyph cell (`0x64E1D0`) is
+//! its whole-pixel extent plus 2 (stepped `cell − 1` between glyphs, docs/re/interface.md, "The
+//! wrapped texts' lines (`cFontTTF2`)") and font 3's line is 25 up ([`LINE`]); this rasteriser
+//! steps each glyph by its rounded advance across.
 //!
 //! [`line()`] writes a text upright the same way, white and on no arc, for `info_lines` (#2499).
 
@@ -29,12 +31,72 @@ use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
 
-/// The font 3, AntiquaSSK 16, at the size the overview writes it (`overview`).
+/// The font 3, AntiquaSSK 16, rasterised at 24 px without `0x64E1D0`'s UV stretch
+/// (docs/decisions/interface.md, "Place names and info lines rasterised at 24 px without UV
+/// stretch").
 pub const SIZE: f32 = 24.0;
 /// The font 3's line and its glyphs' cells' height, in the original's pixels: its `tmHeight`
 /// (`0x651780`, GDI's font of `−MulDiv(16, 96, 72)`), the info lines measured 25 apart
 /// (docs/re/interface.md, "The info lines (`cUI_TextLines`)", #3422).
 pub const LINE: f32 = 25.0;
+/// Font 3's word-wrap space width (`tmHeight >> 2`, `0x64DEF5`–`0x64DF05`, `0x651810`): `25 >> 2`.
+const SPACE: f32 = 6.0;
+
+/// Wraps `text` into lines strictly narrower than `max_width` pixels in font 3 (`0x7237D0`,
+/// `0x64EC14`–`0x64EC8D`), splitting explicit line breaks first and wrapping words using rounded
+/// glyph advances at [`SIZE`]; falls back to explicit lines when `font` fails to parse.
+pub(crate) fn wrap_lines(font: &[u8], text: &str, max_width: f32) -> Vec<String> {
+    let Some(face) = FontRef::from_index(font, 0) else {
+        return text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+    };
+    let glyph_metrics = face.glyph_metrics(&[]).scale(SIZE);
+    let charmap = face.charmap();
+    wrap_with(text, max_width, SPACE, |word| {
+        word.chars()
+            .map(|c| glyph_metrics.advance_width(charmap.map(c)).round())
+            .sum()
+    })
+}
+
+/// Word-wraps each explicit line of `text` to stay strictly under `max_width` (`0x64EC14`–
+/// `0x64EC8D`): accepts the next word while `width + word < max_width`, starting a new line
+/// otherwise; a first word wider than `max_width` takes its own line.
+pub(crate) fn wrap_with(
+    text: &str,
+    max_width: f32,
+    space: f32,
+    mut measure: impl FnMut(&str) -> f32,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let mut current = String::new();
+        let mut width = 0.0_f32;
+        for word in raw.split_whitespace() {
+            let word_width = measure(word);
+            if current.is_empty() {
+                current.push_str(word);
+                width = word_width + space;
+            } else if width + word_width < max_width {
+                current.push(' ');
+                current.push_str(word);
+                width += word_width + space;
+            } else {
+                out.push(std::mem::take(&mut current));
+                current.push_str(word);
+                width = word_width + space;
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    out
+}
 /// The arc's angle a pixel of the text's width (`0x64E9C0`).
 const STEP: f32 = 0.01;
 /// The arc's inner radius times the curvature (`0x64E9C0`: the rectangle's width 256 times 20).

@@ -181,8 +181,8 @@ pub(super) fn set_bolts(
         };
         let level = blows_level(blow.level);
         let n = daemon_ratio(record, level);
-        // The struck one's multipliers, 1.0 for any creature but the Daemon's type (`0x4D22B0`,
-        // `0x4D22E0`).
+        // `0x4D22E0` answers 1.0 for every creature (including the Daemon); `0x4D22B0` answers 1.0
+        // for any creature but the Daemon's type.
         let physical = ring_poison(record, level, 1.0);
         let magic = fan_magic(record, level, 1.0);
         // The line to the struck one with its height, the bolts' directions brought to the

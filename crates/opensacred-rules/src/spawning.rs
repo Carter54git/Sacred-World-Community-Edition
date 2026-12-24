@@ -113,6 +113,19 @@ pub fn count(
     factor: f32,
     rng: &mut impl Dice,
 ) -> u32 {
+    count_in(fill, 4096, values, level, factor, rng)
+}
+
+/// How many creatures a `FillSector` or `FillRegion` (`0x47C610`) makes over `cells` cells for a
+/// hero of `level`: as [`count`], scaled by `cells` in place of a sector's 4,096; at least 1.
+pub fn count_in(
+    fill: &Fill,
+    cells: u32,
+    values: SpawnValues,
+    level: u32,
+    factor: f32,
+    rng: &mut impl Dice,
+) -> u32 {
     let (a, b, area) = fill.per_area;
     let (a, b) = (a.min(b), a.max(b));
     let raised_a = if a == b {
@@ -135,8 +148,8 @@ pub fn count(
         reason = "a few dozen creatures, truncated as the client's integer density is"
     )]
     let density = (density as f32 * factor) as u32;
-    let cells = 4096;
-    (cells * density / area.max(1)).max(1)
+    let total = u64::from(cells) * u64::from(density) / u64::from(area.max(1));
+    u32::try_from(total).unwrap_or(u32::MAX).max(1)
 }
 
 /// A type by the entries' weights, as the client picks it (`0x47C610`): `r` at random below the
@@ -165,17 +178,38 @@ fn allowed(cell: Cell, class: u8, flags: &impl Fn(Cell) -> Option<u8>) -> bool {
     flags(cell).is_some_and(|f| f & REFUSED == 0 || class & 0xF == 0)
 }
 
-/// A cell at random of the sector of origin `(x0, y0)`.
-fn anywhere((x0, y0): Cell, rng: &mut impl Dice) -> Option<Cell> {
+/// A cell at random inside the box of origin `(x0, y0)` and dimensions `(w, h)`.
+fn anywhere_in((x0, y0): Cell, (w, h): (u32, u32), rng: &mut impl Dice) -> Option<Cell> {
+    if w == 0 || h == 0 {
+        return None;
+    }
     Some((
-        x0 + i32::try_from(rng.below(64)).ok()?,
-        y0 + i32::try_from(rng.below(64)).ok()?,
+        x0 + i32::try_from(rng.below(w)).ok()?,
+        y0 + i32::try_from(rng.below(h)).ok()?,
     ))
 }
 
-/// A cell of the sector of origin `origin` for a creature of `class`, of up to 50 tried at
-/// random: one that `walkable` takes with three more in a row after it, along `+x`, `-x`, `+y` or
-/// `-y`, that its flags allow, and that `free` takes.
+/// A cell of the box of origin `origin` and dimensions `size` for a creature of `class`, of up to
+/// 50 tried at random: one that `walkable` takes with three more in a row after it, along `+x`,
+/// `-x`, `+y` or `-y`, that its flags allow, and that `free` takes.
+fn spot_in(
+    origin: Cell,
+    size: (u32, u32),
+    class: u8,
+    rng: &mut impl Dice,
+    walkable: &impl Fn(Cell) -> bool,
+    flags: &impl Fn(Cell) -> Option<u8>,
+    free: impl Fn(Cell) -> bool,
+) -> Option<Cell> {
+    (0..TRIES).find_map(|_| {
+        let cell = anywhere_in(origin, size, rng)?;
+        let row = |(dx, dy): Cell| (0..=ROW).all(|k| walkable((cell.0 + k * dx, cell.1 + k * dy)));
+        (ROWS.into_iter().any(row) && allowed(cell, class, flags) && free(cell)).then_some(cell)
+    })
+}
+
+/// A cell of the sector of origin `origin` for a creature of `class` ([`spot_in`] over 64 × 64).
+#[cfg(test)]
 fn spot(
     origin: Cell,
     class: u8,
@@ -184,11 +218,7 @@ fn spot(
     flags: &impl Fn(Cell) -> Option<u8>,
     free: impl Fn(Cell) -> bool,
 ) -> Option<Cell> {
-    (0..TRIES).find_map(|_| {
-        let cell = anywhere(origin, rng)?;
-        let row = |(dx, dy): Cell| (0..=ROW).all(|k| walkable((cell.0 + k * dx, cell.1 + k * dy)));
-        (ROWS.into_iter().any(row) && allowed(cell, class, flags) && free(cell)).then_some(cell)
-    })
+    spot_in(origin, (64, 64), class, rng, walkable, flags, free)
 }
 
 /// A creature that a fill makes: its type, its cell, and whether it is hostile.
@@ -291,12 +321,8 @@ pub struct Ground<C, W, F> {
     pub flags: F,
 }
 
-/// The creatures a fill makes, `count` of them (`0x47C610`): first each one's type by the
-/// weights, whether it leads a pack ([`lead`]), and a cell ([`spot`]; a leader's also no nearer
-/// an earlier leader than [`LEADERS_APART`]), a creature without one dropped; then each one that
-/// does not lead put by the first leader of its class with slots left, within two cells of it,
-/// and joined to its pack, or else on any walkable cell of the sector, or else left where it was;
-/// last, some of them made of their type's variants ([`variant`]).
+/// The creatures a fill makes in a 64 × 64 sector, `count` of them (`0x47C610`): see
+/// [`make_in`].
 pub fn make<C, W, F>(
     fill: &Fill,
     count: u32,
@@ -308,6 +334,31 @@ where
     W: Fn(Cell) -> bool,
     F: Fn(Cell) -> Option<u8>,
 {
+    make_in(fill, count, (64, 64), ground, rng)
+}
+
+/// The creatures a `FillSector` or `FillRegion` makes in the box of origin `ground.origin` and
+/// dimensions `size` (`(width, height)` in cells), `count` of them (`0x47C610`): first each one's
+/// type by the weights, whether it leads a pack ([`lead`]), and a cell ([`spot_in`]; a leader's
+/// also no nearer an earlier leader than [`LEADERS_APART`]), a creature without one dropped; then
+/// each one that does not lead put by the first leader of its class with slots left, within two
+/// cells of it, and joined to its pack, or else on any walkable cell of the box, or else left
+/// where it was; last, some of them made of their type's variants ([`variant`]).
+pub fn make_in<C, W, F>(
+    fill: &Fill,
+    count: u32,
+    size: (u32, u32),
+    ground: &Ground<C, W, F>,
+    rng: &mut impl Dice,
+) -> Vec<Made>
+where
+    C: Fn(u32) -> Option<u8>,
+    W: Fn(Cell) -> bool,
+    F: Fn(Cell) -> Option<u8>,
+{
+    if size.0 == 0 || size.1 == 0 {
+        return Vec::new();
+    }
     let mut placed: Vec<(Entry, Cell, Role)> = Vec::new();
     let mut counters = Counters::default();
     for _ in 0..count {
@@ -322,8 +373,9 @@ where
                     !matches!(role, Role::Leader(_)) || distance(at, cell) >= LEADERS_APART
                 })
         };
-        let cell = spot(
+        let cell = spot_in(
             ground.origin,
+            size,
             class.unwrap_or(0),
             rng,
             &ground.walkable,
@@ -359,9 +411,9 @@ where
                 *slots -= 1;
             }
             placed[index] = (entry, cell, Role::Follower(leader));
-        } else if let Some(cell) = (0..TRIES)
-            .find_map(|_| anywhere(ground.origin, rng).filter(|&cell| (ground.walkable)(cell)))
-        {
+        } else if let Some(cell) = (0..TRIES).find_map(|_| {
+            anywhere_in(ground.origin, size, rng).filter(|&cell| (ground.walkable)(cell))
+        }) {
             placed[index].1 = cell;
         }
     }
@@ -532,9 +584,6 @@ pub fn types(fill: &Fill) -> impl Iterator<Item = u32> + '_ {
 /// The weapon kinds (`Weapon.pak +0x1E`) of the crossbows and the muskets (`0x427E80`), which a
 /// model shoots with the motion slot `0x8B`.
 const CROSSBOWS: [u8; 2] = [12, 14];
-/// The weapon kinds of the ranged weapons (`0x427ED0`): the bows, the crossbows, the cannons and
-/// the muskets.
-const RANGED: [u8; 4] = [7, 12, 13, 14];
 /// The weapon kinds that a creature's weapon that its model cannot shoot becomes: a bow, or a
 /// weapon of kind 1 (the swords and the axes).
 pub const BOW: u8 = 7;
@@ -754,7 +803,7 @@ pub fn created_weapon(step: Step, kind: Option<u8>, shots: Shots) -> Option<u8> 
     let of = |kinds: &[u8]| kind.is_some_and(|kind| kinds.contains(&kind));
     match step {
         Step::Crossbow => (of(&CROSSBOWS) && !shots.crossbow).then_some(BOW),
-        Step::Ranged => (of(&RANGED) && !shots.bow).then_some(BLADE),
+        Step::Ranged => (of(&crate::equipment::RANGED) && !shots.bow).then_some(BLADE),
     }
 }
 
@@ -1348,5 +1397,66 @@ mod tests {
         own_items(76, (1800, None), &mut kept);
         own_items(187, (3651, Some(3653)), &mut kept);
         assert_eq!(kept, rng());
+    }
+
+    #[test]
+    fn fill_region_count_in_and_make_in_bound_creatures_to_box() {
+        // `Region20Init`'s box is 89 × 62 = 5,518 cells with `35:(1, 1, 200)` -> 27 creatures
+        // at factor 1.0 and density 0 (`0x47C610`).
+        let region_fill = Fill {
+            per_area: (1, 1, 200),
+            entries: vec![
+                Entry {
+                    creature: 32,
+                    weight: 20,
+                    hostile: true,
+                },
+                Entry {
+                    creature: 48,
+                    weight: 4,
+                    hostile: true,
+                },
+                Entry {
+                    creature: 33,
+                    weight: 5,
+                    hostile: true,
+                },
+            ],
+            hostile: true,
+            word: 1,
+        };
+        let values = SpawnValues {
+            density: 0,
+            lowest: 1,
+            highest: 3,
+        };
+        let mut rng = Rng::of(76, 22, 0);
+        assert_eq!(count_in(&region_fill, 5518, values, 1, 1.0, &mut rng), 27);
+        // Smaller clipped box scales down linearly, floored at 1.
+        assert_eq!(count_in(&region_fill, 100, values, 1, 1.0, &mut rng), 1);
+        assert_eq!(count_in(&region_fill, 600, values, 1, 1.0, &mut rng), 3);
+        // `make_in` stays strictly inside `(origin .. origin + size)`.
+        let ground = Ground {
+            origin: (100, 200),
+            dungeon: false,
+            class: |_| Some(1),
+            walkable: |_| true,
+            flags: |_| Some(0),
+        };
+        let made = make_in(&rabbits(), 25, (10, 8), &ground, &mut rng);
+        assert_eq!(made.len(), 25);
+        assert!(
+            made.iter()
+                .all(|m| (100..110).contains(&m.cell.0) && (200..208).contains(&m.cell.1))
+        );
+        // Zero width or height yields nothing without drawing from `rng`.
+        let mut s0 = Script::new(vec![1, 2, 3]);
+        assert!(make_in(&rabbits(), 5, (0, 8), &ground, &mut s0).is_empty());
+        assert_eq!(s0.taken(), 0);
+        let mut s1 = Script::new(vec![1, 2, 3]);
+        assert!(make_in(&rabbits(), 5, (10, 0), &ground, &mut s1).is_empty());
+        assert_eq!(s1.taken(), 0);
+        assert_eq!(anywhere_in((10, 20), (0, 5), &mut rng), None);
+        assert_eq!(anywhere_in((10, 20), (5, 0), &mut rng), None);
     }
 }

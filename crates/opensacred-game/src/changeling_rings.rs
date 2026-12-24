@@ -102,7 +102,7 @@ fn lay(
             let cell = crate::paths::cell_of(x, z);
             let Some(ground) = heights
                 .standing(x, z, level)
-                .filter(|_| heights.walkable_at(cell, level))
+                .filter(|_| heights.walkable_on(cell, level))
             else {
                 continue;
             };

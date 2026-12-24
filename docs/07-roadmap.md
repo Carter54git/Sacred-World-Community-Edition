@@ -9,7 +9,6 @@
   Version 1.0 is not hurried: it waits for every subsystem's audit, a review of the architecture and then the maintainer's own play-through (PLAN.md G5, #4465).
 * No estimates of time or cost are kept.
   Those of 2026-10-16, in agent-hours, maintainer hours and dollars, were dropped on 2026-11-17 as out of date (#2846).
-  What the work takes is recorded as it is done, in every pull request's usage and the README's badge (`docs/usage.md`).
 
 ## 1. Milestones
 
@@ -78,14 +77,17 @@
 
 * The upscale pipeline and alpha processing into masters that stage B builds (#694), path-based substitution; HD packs for the ground, characters and UI.
 * The mods (PLAN.md ADR-14, docs/13): the loader with the manifest and the asset layers, the patches of the tables by record and key, the saves' and the heroes' record of their mods, the menus' Mods entry, the HD packs as mods, and the release's own mods, the hero's fifteen skill slots the first; their order is docs/13 §10.
+* Multilingual support (the maintainer's decision of 2026-12-21, #5887; docs/06 §7): localized GOG 2.28 Russian and French installations (#5888, #5889), font metric repairs and glyph coverage in the converter (#5890), locale-scoped text repairs (#5891), and runtime language selection, localized `own_texts` and translation mods alongside M7's mods (#5892).
 * **Exit criterion of the mods:** a player turns the release's fifteen skill slots on in the menus, makes a hero under them and loads its save under them, and a save made without them still loads as it was made.
 * **Status 2026-11-17:** research begun, on the lighting, the shading and the sprites' depth (#2622, #1437, #2604, #2621; PLAN.md §10); the upscale pipeline has not started.
 * **Status 2026-12-17:** the mods designed (#5624); none of their loader started.
+* **Status 2026-12-21:** multilingual support added to M7 (#5887); its depot research (#5888) and implementation (#5889–#5892) await M7.
 
 ### M8. Platforms
 
-* Linux; macOS on Apple silicon; Android (the maintainer's decision of 2026-12-06, #4331); the browser version was dropped on 2026-10-23.
+* Linux; macOS on Apple silicon; Android (the maintainer's decision of 2026-12-06, #4331); the browser on WebAssembly and WebGPU (returned on 2026-12-21, reversing #718; #5893).
 * macOS, added on 2026-11-28 by the maintainer's decision (#3956) after a player's build from source had played natively on an Apple M1 Max (#3937): what differed there is filed (#3952 to #3955), and CI's job on macOS and the release's macOS archive get their issues when M8's work starts (PLAN.md §10).
+* The browser version (#5893, PLAN.md §10): clean WebAssembly and WebGPU architecture researched first (#5894) to avoid brittle toolchain hacks, followed by platform abstractions for archives, saves and time (#5895), incremental sector streaming for single-threaded WebAssembly (#5896), and the `wasm32` WebGPU build, browser host, audio and CI check (#5897).
 * The gamepad, moved from M6 on 2026-11-09 by the maintainer's decision: after version 1.0, beside the other platforms' input (#1097).
 
 ### M9. Multiplayer
@@ -114,7 +116,7 @@ The plan of 2026-10-16 with what came of it; its items on the estimates left wit
 3. A Granny 1.2b parser; one hero model with its skeleton in glTF, checked in Blender.
 4. Reading one sector of the starting region.
 5. A Bevy application: one sector and the hero model at 3840×2160.
-6. Usage tracking in `docs/usage.md`.
+6. Usage tracking, kept until 2026-12-21 (#5869).
 
 All six were done by 2026-10-17.
 
@@ -133,11 +135,12 @@ Of item 4: Bevy has not broken yet, the game being on 0.20 since its first day, 
 * **Task queue:** the issues on GitHub (PLAN.md §10.1, docs/03 §3.6); each task has a definition of done and a link to the notes.
 * **Session = task:** Claude Code gets a task, does it, runs the checks and opens a pull request, which it merges with `--auto` once the checks are green, except those that wait for the maintainer (`needs-maintainer`, docs/03 §3.6).
   Contributors' pull requests are merged by the maintainer.
-* **Definition of done:** formatting, clippy without warnings, tests, the mutants of the changed lines of the crates without Bevy (`CLAUDE.md`, "Before finishing a task"), updated `docs/re/` notes when the original's behavior was studied, an entry in `docs/decisions/` when deviating from the original.
-* **Daily:** the dependency update, made by the Dependencies workflow without a session (#1550; `CLAUDE.md`, "Work order").
+* **Definition of done:** formatting, clippy without warnings, tests, the mutants of the changed lines of the crates without Bevy (`AGENTS.md`, "Before finishing a task"), updated `docs/re/` notes when the original's behavior was studied, an entry in `docs/decisions/` when deviating from the original.
+* **Daily:** the dependency update, made by the Dependencies workflow without a session (#1550; `AGENTS.md`, "Work order").
 * **Weekly:** a usage review, the plan for the week.
 
 ## Open questions
 
 1. How multiplayer is made: when M9 starts (PLAN.md §13).
 2. How the release's macOS build reaches the players, Apple's notarization needing the paid Apple Developer Program: before M8's archive (PLAN.md §13).
+3. Clean WebAssembly and WebGPU architecture for M8's browser target (#5894): before M8's browser build (PLAN.md §13).

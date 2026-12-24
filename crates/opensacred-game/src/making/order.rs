@@ -8,6 +8,63 @@
 
 use super::*;
 
+/// What the order of an art finds of its creature at a run ([`order_target`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Aim {
+    /// Its place, and the reach of the hero and it.
+    At(Vec3, u32),
+    /// On the order's walk, gone from the world, its id naming no object: the art is made at
+    /// once where the hero stands (`0x4FDE34`).
+    Gone,
+    /// Refused by the launch test (`0x51D840`, its cases 1 and 2).
+    Refused,
+}
+
+/// What the order of an art at `target` finds of it (`0x4FD0F0`; docs/re/arts.md, "The order's
+/// distance"), its reach of the hero by `reach`: at its first run a creature alive and hostile,
+/// or a friend for an art of the launch type 2 (`friendly`); on its walk (`walking`), which no
+/// later run ends, any creature living or struck down (peaceful included), or dying or lying dead
+/// where its body lies by its mind, and [`Aim::Gone`] where no creature of the id nor body of a
+/// mind is left.
+pub(super) fn order_target(
+    (target, walking, friendly): (Entity, bool, bool),
+    (creatures, dying): (&Living, &Lying),
+    reach: impl Fn(&Mind) -> u32,
+) -> Aim {
+    let creature = creatures.get(target).ok();
+    if !walking {
+        return creature
+            .filter(|(_, _, mind, health)| (mind.hostile() || friendly) && health.current > 0)
+            .map_or(Aim::Refused, |(_, at, mind, _)| {
+                Aim::At(at.translation(), reach(mind))
+            });
+    }
+    creature
+        .map(|(_, at, mind, _)| Aim::At(at.translation(), reach(mind)))
+        .or_else(|| {
+            let (_, at, mind, stashed) = dying.get(target).ok()?;
+            let mind = mind.or(stashed.map(|stashed| &stashed.mind))?;
+            Some(Aim::At(at.translation(), reach(mind)))
+        })
+        .unwrap_or(Aim::Gone)
+}
+
+/// The hero's shot of the combat art `special` that `making` orders: at its target, or, made on
+/// `hero` himself as an art whose launch test Ctrl skipped on the ground, at its point, else
+/// where he stands at `here` (`0x4FD462`).
+fn art_shot(
+    making: &Making,
+    hero: Entity,
+    here: Vec3,
+    special: crate::arrows::Special,
+) -> crate::attack::Attack {
+    if making.target == hero {
+        crate::attack::Attack::shot_at(making.point.unwrap_or(here), special)
+    } else {
+        crate::attack::Attack::shot(making.target, special)
+    }
+}
+
 /// The hero's order before its art plays (`0x4FD0F0`; docs/re/arts.md, "The order's distance"):
 /// an art made at a point wants a straight way there, a spell is cast where the hero stands, and
 /// any other art comes on to its distance `D` (the record's 1 to 99, else the reach of the two
@@ -23,6 +80,7 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         tick,
         speed,
         buttons,
+        rules,
         experience,
         dice,
         animations,
@@ -31,12 +89,17 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         tables,
         graphs,
         creatures,
+        dying,
+        children,
+        bones,
         cries,
+        made,
         corpses,
         ways,
         nearest,
         crowd,
         heights,
+        worn,
         dungeons,
         ..
     } = around;
@@ -49,6 +112,7 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         effects,
         on_the_way,
         riding,
+        pass,
         mount,
         flight_times,
         here,
@@ -78,7 +142,11 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
     {
         let level = body.level();
         let walkable = |cell| heights.walkable_on(cell, level);
-        let flown = |cell| heights.flown_onto(cell, level, dungeon);
+        let flown = |cell| {
+            heights
+                .straight_level(cell, level)
+                .is_some_and(|at| heights.flown_onto(cell, at, dungeon))
+        };
         if !point_reached((here, level), (point, level), (flown, walkable)) {
             info!(
                 "making: no straight way leads to {}'s point, or it may not be stood on",
@@ -136,7 +204,9 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
             .find(|a| a.style == Style::Cast(slot) && a.node.is_some())
             .or_else(|| {
                 let mut arts = clips.arts.iter();
-                arts.find(|a| a.style == Style::Cast(154) && a.node.is_some())
+                arts.find(|a| {
+                    a.style == Style::Cast(opensacred_rules::casts::CAST_SLOT) && a.node.is_some()
+                })
             });
         let (Some(level), Some(share), Some(action)) = (level, spells::share(making.art), action)
         else {
@@ -158,41 +228,29 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         // `0x521BD2`).
         let rate = arts::cast_rate(cast);
         let played = speed.0 * rate * factors.of(clip);
-        let blend = Duration::from_secs_f32(arts::clip_blend(action.blend, rate));
-        transitions.play(player, node, blend).set_speed(played);
+        let blend = arts::clip_blend(action.blend, rate);
+        transitions
+            .play(player, node, Duration::from_secs_f32(blend))
+            .set_speed(played);
         // Its clip starts here: the spells' captures time their frames from this record
         // (`tools/game/arts.py`, #4285).
         info!(
             "making: the hero casts {} at level {level} on {}",
             making.art, making.target
         );
-        commands.entity(hero).insert(Playing {
-            style: Style::Cast(slot),
-            node,
-            length,
-            seconds: length / played.max(f32::EPSILON),
-            point,
-            points: vec![1.0 - share],
-            struck: 0,
-            fired: 0,
-            gathered: Vec::new(),
-            regenerated: false,
-            target: making.target,
-            last: None,
+        made.write(crate::events::Made {
+            maker: hero,
+            art: making.art,
             level,
-            factor: 1.0,
-            resume: false,
-            clip: Some(clip.clone()),
-            graph: clips.graph_id(),
-            played: 0.0,
-            figures: Vec::new(),
-            acted: None,
-            stance: None,
-            lost: false,
-            // A spell's cast acts at its share whatever its blend (`0x522480` and
-            // `0x51D150` read no `+0x241`).
-            blend: 0.0,
         });
+        commands.entity(hero).insert(cast_playing(
+            slot,
+            (node, clip.clone(), clips.graph_id()),
+            (length, played),
+            (point, share),
+            (making.target, level),
+            (action.blend, cast),
+        ));
         return;
     }
     let Some(record) = arts.tables.weapon_arts.iter().find(|a| a.id == making.art) else {
@@ -220,7 +278,11 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         };
         let at = at.translation();
         if (at - here).xz().length() > arts::RAISES_WITHIN
-            || !crate::paths::clear(here.xz(), at.xz(), |cell| heights.walkable_on(cell, level))
+            || !crate::paths::straight(here.xz(), at.xz(), |cell| {
+                heights
+                    .straight_level(cell, level)
+                    .is_some_and(|at| heights.walkable_on(cell, at))
+            })
         {
             info!(
                 "making: {}'s dead creature lies too far or out of the way",
@@ -242,7 +304,9 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         let point = aimed.or_else(|| making.point.map(|point| (point, level)));
         let reaches = point.is_some_and(|point| {
             mortar_reaches((here, level), point, dungeon, |cell| {
-                heights.flown_onto(cell, level, dungeon)
+                heights
+                    .straight_level(cell, level)
+                    .is_some_and(|at| heights.flown_onto(cell, at, dungeon))
             })
         });
         if !reaches {
@@ -255,30 +319,56 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
             return;
         }
     }
-    // A boon is made where the hero stands, on itself, and the changeling there whatever
-    // its target (`0x50E6C0`, #4124); any other art on its target alive, within its
-    // distance.
+    // A boon is made where the hero stands, on itself, and the changeling, launch-type-3 point
+    // arts, and launch-type-0 arts on non-hostile or dead targets there whatever their target
+    // (`0x50E6C0`, #4124; docs/re/arts.md, "The Dark Elf's", "The special weapon arts"); any
+    // other art on its target alive, within its distance.
     let changeling = arts::style(making.art) == Some(Style::Changeling);
-    // The changeling's creature, at its place of this tick.
-    let changelings_target = creatures
-        .get(making.target)
-        .ok()
-        .filter(|_| changeling && making.target != hero)
-        .map(|(_, at, ..)| at.translation());
-    if making.target != hero && !raises && !changeling {
+    let art_launch = launch(arts, making.art);
+    let direct_art = art_launch == Some(3)
+        || (!on_the_way
+            && art_launch == Some(0)
+            && !creatures
+                .get(making.target)
+                .is_ok_and(|(_, _, mind, health)| mind.hostile() && health.current > 0));
+    // The creature targeted by a changeling, launch-type-3, or non-hostile launch-type-0 art, at
+    // its place of this tick.
+    let direct_target = ((changeling || direct_art) && making.target != hero)
+        .then(|| {
+            creatures
+                .get(making.target)
+                .ok()
+                .map(|(_, at, ..)| at.translation())
+                .or_else(|| {
+                    direct_art
+                        .then(|| {
+                            corpses
+                                .get(making.target)
+                                .ok()
+                                .map(|(at, _)| at.translation())
+                        })
+                        .flatten()
+                })
+        })
+        .flatten();
+    if making.target != hero && !raises && !changeling && !direct_art {
         // On an enemy hostile; one of the launch type 2 on a friend, which the aim
         // admitted (#3124); else its launch test refuses it (`0x51D840`, its cases 1 and 2).
         let friendly = launch(arts, making.art) == Some(2);
-        let Some((target, target_reach)) = creatures
-            .get(making.target)
-            .ok()
-            .filter(|(_, _, mind, health)| (mind.hostile() || friendly) && health.current > 0)
-            .map(|(_, at, mind, _)| (at.translation(), reach(mind)))
-        else {
-            // Not followed (#5621): on its walk the order goes on to its creature's body and
-            // makes the art there, its target dead (`0x4FD0F0`'s later runs).
-            refuse(commands);
-            return;
+        let aim = order_target(
+            (making.target, on_the_way, friendly),
+            (creatures, dying),
+            &reach,
+        );
+        let gone = aim == Aim::Gone;
+        let (target, target_reach) = match aim {
+            Aim::At(target, target_reach) => (target, target_reach),
+            // Made at once where the hero stands, of no distance.
+            Aim::Gone => (here, 0),
+            Aim::Refused => {
+                refuse(commands);
+                return;
+            }
         };
         // With a bow, the `Rundum`, the `Hardhit` and the `Attacke` are shots made where
         // the hero stands (`0x4FD0F0`); with a gun the Dwarf's own three too, a pistol's
@@ -302,7 +392,16 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         let distance = (target - here).with_y(0.0).length();
         // On the level it stands on, which the hero's way to it is tested on
         // (`0x4F8560`).
-        let onto = ways.get(making.target).ok().map(|way| way.level);
+        let onto = ways
+            .get(making.target)
+            .ok()
+            .map(|way| way.level)
+            .or_else(|| {
+                dying
+                    .get(making.target)
+                    .ok()
+                    .and_then(|(.., stashed)| stashed.map(|stashed| stashed.way.level))
+            });
         // A rider within 120 of it at the order (`0x4FE630`).
         let within = if riding { arts::RIDER_WITHIN } else { within };
         let reach = if !on_the_way {
@@ -311,7 +410,11 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
             // Its walk over, it makes the art where it stands (`0x4FD87A`).
             Reach::Make
         } else if tick.seconds.is_some() {
-            arts::on_the_way(at, distance)
+            if gone {
+                Reach::Make
+            } else {
+                arts::on_the_way(at, distance)
+            }
         } else {
             return;
         };
@@ -336,8 +439,10 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
                     .map(|[x, z]| Vec3::new(x, here.y, z))
                     .find(|point| {
                         heights.walkable_on(crate::paths::cell_of(point.x, point.z), floor)
-                            && crate::paths::clear(here.xz(), point.xz(), |cell| {
-                                heights.walkable_on(cell, floor)
+                            && crate::paths::straight(here.xz(), point.xz(), |cell| {
+                                heights
+                                    .straight_level(cell, floor)
+                                    .is_some_and(|at| heights.walkable_on(cell, at))
                             })
                     });
                 match point {
@@ -370,13 +475,14 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         // line of sight (`0x518484` to `0x51852B`); refused, he stands with no turn and it ends
         // without its clip or its regeneration, his own play blending his stance in
         // (docs/decisions/arts.md, "Refused art's stance at the hero's blend").
-        if arts::first_run_tests_way(record.launch, record.distance)
+        if !gone
+            && arts::first_run_tests_way(record.launch, record.distance)
             && !first_run_way(
                 (here, level),
                 target,
                 gun.is_some(),
                 (heights, dungeon),
-                |cell, at| crowd.stops_but(cell, at, (hero, true), making.target),
+                |cell, at| pass.passes_but(heights, Some(crowd), cell, at, making.target),
             )
         {
             info!("making: {} finds no way to its target", making.art);
@@ -387,10 +493,22 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         // From the saddle his order turns the horse with him by its executor, off the
         // line to its target, a shot of a bow as a shot does (`0x4DBAD0`, `0x4DBB70`;
         // docs/re/horses.md, "The mount's turns"; seen, #2908, #4045); an art of no such
-        // turn keeps the pair's facing.
-        let toward = (target - here).with_y(0.0);
-        if !riding {
-            transform.rotation = hero::facing(toward);
+        // turn keeps the pair's facing. The Daemon's breath 1102 turns her on foot to the
+        // order's point rather than the creature (`0x51B764`; docs/re/arts.md, "The
+        // Daemon's").
+        let breath = arts::style(making.art) == Some(Style::Breath);
+        let toward = if breath {
+            making.point.unwrap_or(target)
+        } else {
+            target
+        };
+        let toward = (toward - here).with_y(0.0);
+        if gone && !breath {
+            // Its creature gone, he keeps his facing.
+        } else if !riding {
+            if toward.length() > f32::EPSILON {
+                transform.rotation = hero::facing(toward);
+            }
         } else if let Some(turn) = bow
             .map(|_| opensacred_rules::horses::MountTurn::Shot)
             .or_else(|| arts::mount_turn(arts.kind, making.art, true))
@@ -408,8 +526,10 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
                 .get(making.target)
                 .ok()
                 .map(|(at, _)| at.translation())
-        } else if changeling {
-            changelings_target.or(making.point)
+        } else if arts::style(making.art) == Some(Style::Breath) {
+            making.point
+        } else if changeling || direct_art {
+            direct_target.or(making.point)
         } else {
             making.point
         };
@@ -420,7 +540,7 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         {
             transform.rotation = facing;
         }
-    } else if arts::turns_to_point(arts.kind, making.art) {
+    } else if direct_target.is_some() || arts::turns_to_point(arts.kind, making.art) {
         // Made on no living creature, it turns him on foot at once, before its clip, to the
         // dead one it raises, else to its point where his executor turns to the order's
         // point (docs/re/arts.md, "The maker's turn"); one made on himself, of no point,
@@ -432,8 +552,10 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
                 .get(making.target)
                 .ok()
                 .map(|(at, _)| at.translation())
-        } else if changeling {
-            changelings_target.or(making.point)
+        } else if arts::style(making.art) == Some(Style::Breath) {
+            making.point
+        } else if changeling || direct_art {
+            direct_target.or(making.point)
         } else {
             making.point
         };
@@ -536,9 +658,9 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         // Its comets at her left hand for its seconds (861, `0x50C633`).
         crate::elf_sights::multi_shot(commands, hero, level, seconds);
         arts.start(making.art);
-        // Not followed (#5622): under a combo the runner gives the next step at once, its
-        // test of the clip waived (`0x50C773`).
-        end(commands);
+        // Under a combo the runner gives the next step at once, its test of the clip waived
+        // (`0x50C773`).
+        call_runner(commands, hero);
         return;
     }
     // The `Rundum` with a bow is the hero's shot of its arrows at its target and its
@@ -583,7 +705,7 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         );
         commands
             .entity(hero)
-            .insert(crate::attack::Attack::shot(making.target, special));
+            .insert(art_shot(making, hero, here, special));
         // The `Hardhit`'s and the `Attacke`'s start of the group 0, their time to every art
         // of their kind, the Vampiress's bites and the Dark Elf's traps too (`0x5133A1`,
         // `0x50A29C`, `0x50A409`; #2995); the `Rundum`'s executor starts none, its shot
@@ -591,16 +713,16 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         if shot != arts::BOW_RUNDUM {
             arts.start_with(making.art, 1.0, None);
         }
-        // Not followed (#5622): under a combo the runner gives the next step at the shot's end
-        // (`0x4FDAC8`), and a special arrow's without a bow at once (`0x50C7AF`).
+        // Under a combo the runner gives the next step at the shot's end (`0x4FDAC8`,
+        // `crate::attack`).
         end(commands);
         return;
     }
-    // A special arrow is the hero's shot at its target, of the art's own arrows, with a
-    // bow or a crossbow in hand, its regeneration started; without one, nothing
-    // (`0x50AC00`).
+    // A special arrow is the hero's shot at its target, or at its point where Ctrl skipped
+    // its launch test, of the art's own arrows, with a bow or a crossbow in hand, its
+    // regeneration started; without one, nothing (`0x50AC00`).
     if style == Style::Arrow {
-        if holding.is_some_and(|holding| holding.0.ranged) && making.target != hero {
+        if holding.is_some_and(|holding| holding.0.ranged) {
             // The blades' strikes carry their own factor, and fly for a time.
             let (seconds, factor) = if making.art == 1008 {
                 let (seconds, factor) = arts::blades(record, level);
@@ -621,12 +743,15 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
             );
             commands
                 .entity(hero)
-                .insert(crate::attack::Attack::shot(making.target, special));
+                .insert(art_shot(making, hero, here, special));
             arts.start(making.art);
+            // Under a combo the runner gives the next step at the shot's end (`0x4FDAC8`).
+            end(commands);
         } else {
+            // Under a combo the runner gives the next step at once (`0x50C7AF`).
             info!("making: {} wants a bow or a crossbow", making.art);
+            call_runner(commands, hero);
         }
-        end(commands);
         return;
     }
     let Some(action) = clips.arts.iter().find(|a| a.style == style) else {
@@ -701,11 +826,10 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         .get(&clip)
         .map_or(1.0, AnimationClip::duration)
         .max(0.01);
-    // At the attack speed, quickened by the Dwarf's frenzy (`0x584FE0`), or the casts'
-    // rate.
-    let clip_speed = combat.map_or(1.0, |combat| {
-        arts::quickened(combat.speed, frenzy.map_or(0.0, |frenzy| frenzy.0)) / 100.0
-    });
+    // At the attack speed, quickened by the Dwarf's frenzy and braked by `Kampfdaemonbremse`
+    // (`0x584FE0`), or the casts' rate.
+    let clip_speed =
+        fight::attack_speed(combat, frenzy, (arts.kind, effects, Some(&*rules))) / 100.0;
     let cast_rate =
         arts::cast_rate(combat.map_or(opensacred_rules::fight::CAST_SPEED, |combat| combat.cast));
     // The target's place, the jump's point, else the order's point; the order's point,
@@ -751,9 +875,13 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         // along its longer axis, where she may stand, else at its point (`0x50F6AD`).
         let aimed = making.point.unwrap_or(point);
         let floor = body.level();
-        let walkable = |cell| heights.walkable_on(cell, floor);
-        let stands = |at: Vec3| walkable(crate::paths::cell_of(at.x, at.z));
-        if !stands(aimed) || !crate::paths::clear(here.xz(), aimed.xz(), walkable) {
+        let stands = |at: Vec3| heights.walkable_on(crate::paths::cell_of(at.x, at.z), floor);
+        let straight_walkable = |cell| {
+            heights
+                .straight_level(cell, floor)
+                .is_some_and(|at| heights.walkable_on(cell, at))
+        };
+        if !stands(aimed) || !crate::paths::straight(here.xz(), aimed.xz(), straight_walkable) {
             info!(
                 "making: the dash's point {:?} from {:?} has no straight way or may not \
                  be stood on",
@@ -776,7 +904,11 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         // `0x51B65D`, #3173).
         let level = body.level();
         let walkable = |cell| heights.walkable_on(cell, level);
-        let flown = |cell| heights.flown_onto(cell, level, dungeon);
+        let flown = |cell| {
+            heights
+                .straight_level(cell, level)
+                .is_some_and(|at| heights.flown_onto(cell, at, dungeon))
+        };
         if !point_reached((here, level), (point, level), (flown, walkable)) {
             info!("making: no straight way for the jump or the charge to its target");
             // Ended, it still reaches its executor's switch, which streaks its weapons
@@ -824,16 +956,16 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
     } else {
         arts::strike_factor(arts.kind, record, level, action.halved)
     };
-    // The backbreaker takes its target up, by its neck in his hand, and holds it (`0x4FF0B0`,
-    // `backbreaker`).
+    // The backbreaker tries the hold first (`0x502DF5`–`0x50317E`): where the target holds its
+    // neck bone and the Gladiator holds his right hand bone, it stops and holds the target and
+    // takes it up; else nothing is held or stunned and his clip plays alone (`0x4FF0B0`,
+    // `0x5030E4`, `backbreaker`).
     if style == Style::Backbreaker
         && let Ok((_, at, _, health)) = creatures.get(making.target)
+        && crate::backbreaker::can_hold(making.target, hero, children, (bones, worn))
     {
         let seconds = arts::backbreaker_hold(experience.level, health.level);
-        let mut held = commands.entity(making.target);
-        held.remove::<(crate::npcs::Walk, crate::npcs::Strikes)>();
-        held.entry::<Mind>()
-            .and_modify(move |mut mind| mind.stunned(seconds));
+        crate::making::stun(commands, making.target, seconds);
         crate::backbreaker::take_up(commands, making.target, hero, at.rotation());
     }
     // A smite strikes at its own point of its clip, the hurled blades throw at theirs.
@@ -875,10 +1007,10 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
                 });
         }
     }
-    // A `Rundum` and the whirling blow start their regeneration as they start, by their
-    // classes' groups (`arts::rundum_starts`, #2995), but the Gladiator's and the
-    // Dwarf's, later; the hurled blades likewise, its own group. The backbreaker starts
-    // its at its let-go and the domination at its point (#4073).
+    // A `Rundum` starts its regeneration as it starts, by its class's group
+    // (`arts::rundum_starts`, #2995), but the Gladiator's, the Dwarf's, and the Seraphim's 1020
+    // and 1069, later; the hurled blades likewise, its own group. The backbreaker starts its at
+    // its let-go and the domination at its point (#4073).
     if matches!(style, Style::Rundum | Style::Whirl) {
         if let Some(group) = arts::rundum_starts(making.art) {
             arts.start_with(making.art, 1.0, group);
@@ -891,8 +1023,8 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         making.art
     );
     // The hero's battle cry (`0x67A7A0`'s event 5, `0x693FE0`, #713, #3938), after a walk
-    // to the art's distance too, where the original's post finds no maker (#3947;
-    // docs/decisions/sound.md, "Battle cry after a walk to the art's distance").
+    // to the art's distance too, where the original's post finds an unused record of the type 0
+    // (#3947; docs/decisions/sound.md, "Battle cry after a walk to the art's distance").
     if let Some(cry) = crate::art_sounds::battle_cry(making.art, arts.kind) {
         cries.write(crate::voices::BattleCry {
             hero,
@@ -916,6 +1048,11 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
     } else {
         Vec::new()
     };
+    made.write(crate::events::Made {
+        maker: hero,
+        art: making.art,
+        level,
+    });
     commands.entity(hero).remove::<OnTheWay>().insert(Playing {
         style,
         node,
@@ -948,4 +1085,46 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         (making.art, arts.kind, true),
         crate::weapon_streaks::Lasts::clip(seconds),
     );
+}
+
+/// Builds [`Playing`] for a hero's spell cast (`0x51D150`, `0x51D472`), whose first clip blends
+/// in over `arts::clip_blend(action_blend, arts::cast_rate(cast))` before it may act
+/// (docs/re/arts.md, "The spells' cast").
+pub(super) fn cast_playing(
+    slot: u16,
+    (node, clip, graph): (
+        AnimationNodeIndex,
+        Handle<AnimationClip>,
+        AssetId<AnimationGraph>,
+    ),
+    (length, played): (f32, f32),
+    (point, share): (Vec3, f32),
+    (target, level): (Entity, u32),
+    (action_blend, cast): (f32, f32),
+) -> Playing {
+    Playing {
+        style: Style::Cast(slot),
+        node,
+        length,
+        seconds: length / played.max(f32::EPSILON),
+        point,
+        points: vec![1.0 - share],
+        struck: 0,
+        fired: 0,
+        gathered: Vec::new(),
+        regenerated: false,
+        target,
+        last: None,
+        level,
+        factor: 1.0,
+        resume: false,
+        clip: Some(clip),
+        graph,
+        played: 0.0,
+        figures: Vec::new(),
+        acted: None,
+        stance: None,
+        lost: false,
+        blend: arts::clip_blend(action_blend, arts::cast_rate(cast)),
+    }
 }

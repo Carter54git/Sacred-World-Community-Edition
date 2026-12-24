@@ -24,39 +24,34 @@ use opensacred_rules::fight::{self, KINDS};
 
 use super::{Line, Piece, WHITE};
 
+/// The metres a unit of the world's distance tells, as the float `0x890E10` (docs/re/arts.md, "The
+/// art's tooltip").
+const UNIT_METRES: f32 = 0.02;
+/// The block's chance's own value a level of the art, and its base, which the hero's level is
+/// added to as well (`0x890754`, `0x890CB4`).
+const BLOCK_PER_LEVEL: f64 = 5.0;
+const BLOCK_BASE: f64 = 9.0;
+
 /// The colours: the restriction's red, the level line's, the grey of an art not held, and the
 /// damage's kinds' (fire, magic, poison; the physical in the line's own).
 const RED: u32 = 0xFFFF_0000;
 const LEVEL: u32 = 0xFFFF_FF80;
 const GREY: u32 = 0xFFAF_AFAF;
 const DAMAGE_COLOURS: [u32; 3] = [0xFFFF_5A09, 0xFF09_77FF, 0xFF09_FF15];
-/// The classes' colours by the creature type (`0x43C250`), any other black.
-const CLASS_COLOURS: [u32; 10] = [
-    0xFF00_0000,
-    0xFF87_CEFA,
-    0xFFE3_8217,
-    0xFF6C_4CE5,
-    0xFFA0_20F0,
-    0xFF22_8B22,
-    0xFFB7_5555,
-    0xFFB7_5555,
-    0xFF00_FFFF,
-    0xFFFF_6C00,
-];
-/// The class `Rundum` and `Hardhit` arts that a bow in hand makes 1061 and 1062.
-const RUNDUM: [u16; 6] = [1057, 1065, 1069, 1073, 1078, 1090];
-const HARDHIT: [u16; 6] = [1058, 1066, 1070, 1074, 1079, 1091];
-/// The weapon arts that cast a spell, and its id (`0x4D1E10`).
-const CASTS: [(u16, u16); 8] = [
-    (1018, 8),
-    (1019, 51),
-    (1044, 47),
-    (1049, 45),
-    (1050, 6),
-    (1051, 48),
-    (1052, 12),
-    (1053, 46),
-];
+
+/// The art id whose record the tooltip shows for `art` (`0x5893B0`, `0x6A6550`): with a ranged
+/// weapon in hand (`ranged`), a class's `Rundum` (and the Daemon's 1090) becomes
+/// [`arts::BOW_RUNDUM`] and a class's `Hardhit` (and the Daemon's 1091) becomes
+/// [`arts::BOW_HARDHIT`].
+fn shown_id(art: u16, ranged: bool) -> u16 {
+    if ranged && (arts::bow_rundum(art) || art == 1090) {
+        arts::BOW_RUNDUM
+    } else if ranged && (arts::bow_hardhit(art) || art == 1091) {
+        arts::BOW_HARDHIT
+    } else {
+        art
+    }
+}
 
 /// The hero that the tooltip weighs the art for: its creature type, its level, its arts, their
 /// speeds, its damages' multipliers (the stats' `+0x96` and `+0xA6`) and its spells' (`+0x96`
@@ -176,14 +171,10 @@ impl Values<'_> {
         self.spell.map_or(0, |s| word(s.effects[k], self.level))
     }
 
-    /// The value `j` held at its cap (`v_j`, `0x4D26B0`).
+    /// The value `j` held at its cap (`v_j`, [`opensacred_rules::spells::value`]).
     fn v(&self, j: usize) -> i64 {
         self.spell.map_or(0, |s| {
-            let value = word(s.values[j], self.level);
-            match s.caps[j] {
-                0 => value,
-                cap => value.min(i64::from(cap)),
-            }
+            i64::from(opensacred_rules::spells::value(s, j, self.level))
         })
     }
 
@@ -195,15 +186,21 @@ impl Values<'_> {
         })
     }
 
-    /// The four damages, each the effect times its multiplier truncated, `weapon` the stats'
+    /// The four damages dealt by the spell (`opensacred_rules::arts::bolt_damages`, held at
+    /// 65,534 as the spell's hit deals them, where `0x5893B0` wraps each `D_k` at 16 bits;
+    /// docs/decisions/arts.md, "Arts' tooltips' numbers from their code"), `weapon` the stats'
     /// damage multipliers rather than the spells'.
     fn damages(&self, weapon: bool) -> [i64; KINDS] {
+        let Some(spell) = self.spell else {
+            return [0; KINDS];
+        };
         let multipliers = if weapon {
             self.hero.multipliers
         } else {
             self.hero.spells
         };
-        std::array::from_fn(|k| ftol(float(self.e(k)) * f64::from(multipliers[k])))
+        let level = i32::try_from(self.level).unwrap_or(i32::MAX);
+        arts::bolt_damages(spell, level, multipliers).map(|d| ftol(f64::from(d)))
     }
 
     /// The weapon art's values by the level: `W50`, `W58` (floats), `W60`, `W68` (whole).
@@ -278,17 +275,14 @@ impl Values<'_> {
 
     /// The chance to block of the level `⌊100·min(1, n(5L + 9)/(H + 9 + n(5L + 9)))⌋`.
     fn block(&self, n: f64) -> i64 {
-        let own = n * (5.0 * self.l() + 9.0);
-        let chance = (own / (f64::from(self.hero.level) + 9.0 + own)).min(1.0);
+        let own = n * BLOCK_PER_LEVEL.mul_add(self.l(), BLOCK_BASE);
+        let chance = (own / (f64::from(self.hero.level) + BLOCK_BASE + own)).min(1.0);
         ftol(100.0 * chance)
     }
 
-    /// The kicks' reach's factor `min(1, 5L/H)`, 1 at the level 0.
+    /// The kicks' reach's factor ([`arts::kick_ratio`]).
     fn kick(&self) -> f64 {
-        match self.hero.level {
-            0 => 1.0,
-            level => (5.0 * self.l() / f64::from(level)).min(1.0),
-        }
+        arts::kick_ratio(self.level, self.hero.level)
     }
 
     /// The trap's factor `1 + 0.01f·(c₂ + c₂₆) + (e2 + a2)/BalanceGeschick`, as its strikes take
@@ -394,39 +388,31 @@ pub(crate) fn lines(
         return Vec::new();
     }
     // The level in play, 0 where the hero holds none (`0x580A10`).
-    let held = hero
+    let (base_level, bonus) = hero
         .arts
         .entries
         .iter()
         .find(|entry| entry.art == art)
-        .map_or(0, |entry| entry.in_play());
-    let id = if hero.ranged && RUNDUM.contains(&art) {
-        1061
-    } else if hero.ranged && HARDHIT.contains(&art) {
-        1062
-    } else {
-        art
-    };
+        .map_or((0, 0), |entry| {
+            (u32::from(entry.level), u32::from(entry.bonus))
+        });
+    let held = base_level + bonus;
+    let id = shown_id(art, hero.ranged);
     let spell = tables.spells.iter().find(|s| s.id == id);
     let weapon = tables.weapon_arts.iter().find(|w| w.id == id);
     let (name, description) = spell
         .map(|s| (s.name, s.short_description))
         .or_else(|| weapon.map(|w| (w.name, w.short_description)))
         .unwrap_or((0, 0));
-    let cast = CASTS
-        .iter()
-        .find(|&&(of, _)| weapon.is_some() && of == id)
-        .and_then(|&(_, spell)| tables.spells.iter().find(|s| s.id == spell));
+    let cast = weapon
+        .and_then(|_| arts::cast_spell(id))
+        .and_then(|spell| tables.spells.iter().find(|s| s.id == spell));
     let spell = cast.or(spell);
     let base = if held == 0 { GREY } else { WHITE };
     let name_colour = if held == 0 {
         GREY
     } else {
-        usize::try_from(hero.kind)
-            .ok()
-            .and_then(|kind| CLASS_COLOURS.get(kind))
-            .copied()
-            .unwrap_or(CLASS_COLOURS[0])
+        crate::game::class_colour(hero.kind)
     };
     // Each line as the window breaks it, those after a colour's code counting it.
     let mut lines: Vec<Line> =
@@ -446,34 +432,21 @@ pub(crate) fn lines(
         let level = format!("{} {}: {held}", words.n(1109), words.n(1070));
         lines.extend(wrapped(&level, CODE, LEVEL));
     }
-    // The regeneration time over its kind's speed: the entry's, else its record's at 0, or with
-    // `next` at 1, the level its block shows (`0x582A20`). A class's own `Rundum` with a bow tells
-    // 1061's, its entry's else its record's at 0, which its shot starts whatever the class's own
-    // art's level, and the `Hardhit` with a bow its class's own (docs/decisions/arts.md, "Bow
-    // arts' tooltips tell the times they start").
-    let speed = if id < 999 || id == 1019 {
-        hero.speeds.spells
-    } else {
-        hero.speeds.weapon_arts
-    };
-    let bow_shot = id == arts::BOW_RUNDUM && art != arts::BOW_RUNDUM;
-    let (timed, at) = if bow_shot {
-        (arts::BOW_RUNDUM, 0)
-    } else {
-        (art, u32::from(next))
-    };
-    // A weapon art that casts a spell tells its own record's time where the hero does not hold
-    // it, as its entry's is made (docs/decisions/arts.md, "A casting art's tooltip tells its own
-    // time").
-    let time = hero
-        .arts
-        .entries
-        .iter()
-        .find(|entry| entry.art == timed)
-        .map(|entry| f64::from(entry.time))
-        .or_else(|| opensacred_rules::arts::time(tables, timed, at))
-        .unwrap_or(0.0)
-        / f64::from(speed).max(f64::EPSILON);
+    // The regeneration time of the level its block shows, and of the next where the spells page
+    // shows it.
+    let (time, next_time) = arts::told_times(
+        tables,
+        (art, id),
+        ((base_level, bonus), next),
+        |timed| {
+            hero.arts
+                .entries
+                .iter()
+                .find(|entry| entry.art == timed)
+                .map(|entry| entry.time)
+        },
+        hero.speeds,
+    );
     // The block of the level `level`, its time `time`.
     let block = |level: u32, time: f64| {
         let values = Values {
@@ -498,26 +471,26 @@ pub(crate) fn lines(
             .collect::<Vec<_>>()
     };
     lines.extend(block(held.max(1), time));
-    // The spells page's next level of a held art (the flags 1): its line, then its block, its time
-    // the entry's scaled by the record's growth.
-    if next && held != 0 {
-        // The bow's `Rundum` starts 1061's time at any level of the class's own; a casting art
-        // grows by its own record (docs/decisions/arts.md, "A casting art's tooltip tells its
-        // own time").
-        let growth = match (
-            opensacred_rules::arts::time(tables, timed, held),
-            opensacred_rules::arts::time(tables, timed, held + 1),
-        ) {
-            _ if bow_shot => 1.0,
-            (Some(now), Some(then)) if now > f64::from(f32::EPSILON) => then / now,
-            _ => 1.0,
-        };
+    // The spells page's next level of a held art (the flags 1): its line, then its block.
+    if let Some(next_time) = next_time {
         lines.push(Line::default());
         lines.push(Line::of(
             format!("{}:", words.of("UI_TT_NEXTLEARNEDLEVEL")),
             LEVEL,
         ));
-        lines.extend(block(held + 1, time * growth));
+        lines.extend(block(held + 1, next_time));
+    }
+    // On the spells page a not-held art uses style `0x8B | 0x4000`, whose font flag `0x10`
+    // ignores `\c` and `\w` and keeps `\d`'s grey throughout (docs/re/arts.md, "The spells page";
+    // docs/re/interface.md, "The tooltip").
+    if next && held == 0 {
+        for line in &mut lines {
+            for piece in &mut line.0 {
+                match piece {
+                    Piece::Text(_, colour) | Piece::Image(_, colour) => *colour = GREY,
+                }
+            }
+        }
     }
     lines
 }
@@ -525,35 +498,32 @@ pub(crate) fn lines(
 /// The statistics window's damage of the art `art` (`0x6A6550`, docs/re/character.md, "The
 /// hovered lines and their panels"): each kind's least and most at the hero's level of it, a
 /// spell's of its record's effects times its multipliers (the traps' times their factor), a
-/// weapon art's of the weapon's damages `weapon` (or of its own values) times its factor by the
-/// art, each end `f·d + 0.5`; none where the hero holds no such art or neither record is found.
+/// weapon art's of the weapon's damages `weapon` (1013's and 1054's of `hero.thrown`, or of its
+/// own values) times its factor by the art, each end `f·d + 0.5`; none where the hero holds no
+/// such art or neither record is found.
 pub(crate) fn window_damage(
     art: u16,
     hero: &Hero,
     tables: &Tables,
     weapon: [[f32; 2]; KINDS],
 ) -> Option<[[f64; 2]; KINDS]> {
-    let held = hero
+    let (base_level, bonus) = hero
         .arts
         .entries
         .iter()
         .find(|entry| entry.art == art)
-        .map_or(0, |entry| entry.in_play());
+        .map_or((0, 0), |entry| {
+            (u32::from(entry.level), u32::from(entry.bonus))
+        });
+    let held = base_level + bonus;
     if held == 0 {
         return None;
     }
-    let id = if hero.ranged && RUNDUM.contains(&art) {
-        1061
-    } else if hero.ranged && HARDHIT.contains(&art) {
-        1062
-    } else {
-        art
-    };
+    let id = shown_id(art, hero.ranged);
     let weapon_art = tables.weapon_arts.iter().find(|w| w.id == id);
-    let cast = CASTS
-        .iter()
-        .find(|&&(of, _)| weapon_art.is_some() && of == id)
-        .and_then(|&(_, spell)| tables.spells.iter().find(|s| s.id == spell));
+    let cast = weapon_art
+        .and_then(|_| arts::cast_spell(id))
+        .and_then(|spell| tables.spells.iter().find(|s| s.id == spell));
     let spell = cast.or_else(|| tables.spells.iter().find(|s| s.id == id));
     let values = Values {
         level: held,
@@ -582,9 +552,24 @@ pub(crate) fn window_damage(
     let weapons = weapon.map(|ends| ends.map(f64::from));
     let mut d = [[0.0; 2]; KINDS];
     let f = match id {
-        1004 | 1009 | 1060 | 1064 | 1068 | 1072 | 1076 | 1013 | 1054 => {
+        1004 | 1009 | 1060 | 1064 | 1068 | 1072 | 1076 => {
             d = weapons;
             w50
+        }
+        // 1013 takes the hurled weapon's own damages by its glance factor and its strike factor;
+        // 1054 takes the strike's damages by its strike factor, halved with two weapons as the
+        // strike carries it (docs/decisions/arts.md, "Arts' tooltips' numbers from their code").
+        1013 | 1054 => {
+            let (source, times) = if id == 1013 {
+                (hero.thrown.hurled, values.glance())
+            } else {
+                (hero.thrown.strike, 1.0)
+            };
+            let Some(source) = source else {
+                return Some([[0.0; 2]; KINDS]);
+            };
+            d = source.map(|ends| ends.map(f64::from));
+            times * values.strike()
         }
         1008 => {
             d = weapons;
@@ -692,7 +677,12 @@ fn restriction(spell: Option<u8>, weapon: Option<u8>) -> Option<&'static str> {
             kind = if may(flags, true) { 2 } else { 1 };
         }
     }
-    if [spell, weapon].into_iter().flatten().any(|f| f & 4 != 0) {
+    let two_handed = opensacred_rules::arts::TWO_HANDED_ONLY;
+    if [spell, weapon]
+        .into_iter()
+        .flatten()
+        .any(|f| f & two_handed != 0)
+    {
         kind = 4;
     }
     match kind {
@@ -756,7 +746,7 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
         // from their code").
         1 => vec![metres(
             n(1083),
-            f64::from(0.02_f32)
+            f64::from(UNIT_METRES)
                 * f64::from(opensacred_rules::spells::TELEPORT_STEP)
                 * float((v.v(0) - 1).max(0)),
         )],
@@ -918,11 +908,7 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
         ],
         1003 | 1091 => {
             let level = v.hero.level;
-            let chance = if level == 0 {
-                100
-            } else {
-                ftol(100.0 * 5.0 * v.l() / f64::from(level)).min(100)
-            };
+            let chance = ftol(100.0 * arts::kick_ratio(v.level, level));
             let mut lines = vec![
                 signed_pc(n(1116), per_cent(v.strike())),
                 plain(format!(
@@ -956,7 +942,7 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
         ],
         1009 | 1060 | 1064 | 1068 | 1072 | 1076 | 1093 | 1041 => {
             let base_60 = v.weapon.map_or(0.0, |w| f64::from(w.value_60[0]));
-            let reach = metres(n(1083), f64::from(0.02_f32) * base_60 * v.kick());
+            let reach = metres(n(1083), f64::from(UNIT_METRES) * base_60 * v.kick());
             let strike = if id == 1041 {
                 pc(
                     n(1116),
@@ -991,7 +977,7 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
         1021 | 1034 => vec![],
         1014 => {
             let mage = v.weapon.map_or(0.0, |w| {
-                f64::from(0.02_f32)
+                f64::from(UNIT_METRES)
                     * ((f64::from(w.value_60[1]) + 1.0) * v.l() - f64::from(w.value_68[1])
                         + f64::from(w.value_68[0])
                         + f64::from(w.value_60[0]))
@@ -1031,7 +1017,7 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
             plain(format!(
                 "{}: {:2.2}",
                 k("TOOLTIP_RUECKWURF_HELF"),
-                f64::from(0.02_f32) * v.w58()
+                f64::from(UNIT_METRES) * v.w58()
             )),
             plain(format!("{}: +{}%", n(1104), v.w60() - 100)),
         ],
@@ -1055,14 +1041,18 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
             ftol(if id == 1031 { v.w58() } else { v.w50() }),
         )],
         1026 | 1027 => {
-            let level = float(ftol(f64::from(0.4_f32) * f64::from(v.hero.level)));
-            let per = if v.hero.day { 2.5 } else { 3.0 };
+            let level = float(ftol(arts::WOLF_BY_HERO * f64::from(v.hero.level)));
+            let per = if v.hero.day {
+                arts::WOLF_BY_DAY
+            } else {
+                arts::WOLF_BY_NIGHT
+            };
             vec![whole(n(1070), ftol(per * v.l() + level))]
         }
-        1028 | 1029 => vec![metres(n(1083), f64::from(0.02_f32) * float(v.w60()))],
+        1028 | 1029 => vec![metres(n(1083), f64::from(UNIT_METRES) * float(v.w60()))],
         1030 => vec![whole(k("TOOLTIP_LEBEN_ABSAUGUNG2"), ftol(v.w50()))],
         1032 => vec![
-            metres(n(1104), f64::from(0.02_f32) * v.w50()),
+            metres(n(1104), f64::from(UNIT_METRES) * v.w50()),
             whole(n(1085), ftol(v.w58())),
         ],
         // The death's kiss: its bleeding a second, the curse of its target's attack and defence,
@@ -1087,10 +1077,13 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
             i64::from(opensacred_rules::arts::bats_most(v.level)),
         )],
         1042 => vec![
-            metres(n(1104), f64::from(0.02_f32) * v.w50()),
+            metres(n(1104), f64::from(UNIT_METRES) * v.w50()),
             seconds(n(1097), ftol(v.w58())),
         ],
-        1043 => vec![metres(n(1083), f64::from(0.02_f32) * float(ftol(v.w50())))],
+        1043 => vec![metres(
+            n(1083),
+            f64::from(UNIT_METRES) * float(ftol(v.w50())),
+        )],
         1044 => vec![plain(format!("{}: +{}", n(1073), v.v(1))), duration()],
         1045 | 1046 => vec![
             pc(k("CHANCE4BLOCK"), v.block(1.0)),
@@ -1140,9 +1133,9 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
         ],
         // The guns' damages and the flames' seconds as the Dwarf's guns deal them
         // (`opensacred_rules::arts::gun_damage`, `flame_seconds`, `cannon_damages`), where the
-        // original's lines leave out the flames' least of 2 s and pair the cannon's damages with
-        // their own kinds' multipliers, which its shot crosses (docs/decisions/arts.md, "Arts'
-        // tooltips' numbers from their code").
+        // original's lines leave out the flames' least of 2 s, pair the cannon's damages with
+        // their own kinds' multipliers, which its shot crosses, and sum its untruncated products
+        // before truncating (docs/decisions/arts.md, "Arts' tooltips' numbers from their code").
         1085..=1087 if weapon => {
             let w = v.weapon?;
             let m = v.hero.multipliers;
@@ -1198,7 +1191,10 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
             // tooltip tells set 59's factor", #3136).
             seconds(
                 n(1097),
-                ftol(v.w50().min(180.0) * f64::from(v.hero.flight_times)),
+                ftol(
+                    v.w50().min(f64::from(arts::FORM_SECONDS_MOST))
+                        * f64::from(v.hero.flight_times),
+                ),
             ),
         ],
         // The effects 1 and 3 of `W68/100` and `W60/100`, in per cent their whole `W68` and `W60`,
@@ -1212,7 +1208,10 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
                 k("INVENTAR_RES_PHYSICAL"),
                 ftol(v.w58())
             )),
-            whole(n(1097), ftol(v.w50().min(180.0))),
+            whole(
+                n(1097),
+                ftol(v.w50().min(f64::from(arts::FORM_SECONDS_MOST))),
+            ),
         ],
         1098..=1100 if weapon => {
             let (redirect, resistance) = match id {
@@ -1250,7 +1249,10 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
             }
             lines.extend([
                 plain(format!("{} {:+}", k(resistance), ftol(v.w58()))),
-                seconds(n(1097), ftol(v.w50().min(180.0))),
+                seconds(
+                    n(1097),
+                    ftol(v.w50().min(f64::from(arts::FORM_SECONDS_MOST))),
+                ),
             ]);
             lines
         }
@@ -1275,7 +1277,8 @@ fn own_lines(id: u16, v: &Values, words: &Words, base: u32) -> Option<Vec<Line>>
         }
         1103 if weapon => {
             let w = v.weapon?;
-            let physical = ftol(f64::from(arts::ring_poison(w, v.level, v.daemon(0))));
+            // `0x4D22E0` answers 1.0 for every creature, the Daemon's type included.
+            let physical = ftol(f64::from(arts::ring_poison(w, v.level, 1.0)));
             let magic = ftol(f64::from(arts::fan_magic(w, v.level, v.daemon(2))));
             vec![
                 damage_line(n(1085), physical + magic, [physical, 0, magic, 0], base),
@@ -1794,5 +1797,263 @@ mod tests {
         // A negative share rounds to the nearest (#1741), where the original's `_ftol` gives −19.
         assert_eq!(per_cent(0.8_f32.into()), -20);
         assert_eq!(per_cent(1.3), 30);
+    }
+
+    #[test]
+    fn an_arts_next_level_grows_by_bonus_and_spell_damages_cap_at_bolts_limit() {
+        // 10 + 5L with base level 1 and bonus 2: t(1,2) = 20, t(2,2) = 25 -> ×1.25 (not 1.2).
+        let mut fire = spell(5);
+        fire.regeneration = [10, 5];
+        fire.effects[1] = [50_000, 0];
+        let tables = Tables {
+            spells: vec![fire],
+            weapon_arts: Vec::new(),
+        };
+        let mut e = entry(Table::Spells, 5, 1, 20.0);
+        e.bonus = 2;
+        let arts = Arts { entries: vec![e] };
+        // Speeds::spells = 2.0 in shown_next -> 10.0s growing by 1.25 to 12.5s (not 12.0s).
+        // Fire 50,000 × 1.5 = 75,000, capped at 65,534 as arts::bolt_damages deals it.
+        let lines = shown_next(5, &arts, &tables, true);
+        assert_eq!(
+            lines[5..],
+            [
+                "<1107>: 10.0s",
+                "<1085>: 65534 = 0+65534+0+0",
+                "",
+                "<UI_TT_NEXTLEARNEDLEVEL>:",
+                "<1107>: 12.5s",
+                "<1085>: 65534 = 0+65534+0+0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_not_held_arts_page_tooltip_keeps_every_span_grey() {
+        // docs/re/arts.md, "The spells page"; docs/re/interface.md, "The tooltip" (#5352): a
+        // not-held art's page tooltip (`0x8B | 0x4000`) renders its restriction line, damage parts
+        // and `+` all in `GREY`.
+        let mut fire = spell(5);
+        fire.flags = 1;
+        fire.effects[1] = [10, 5];
+        fire.effects[2] = [20, 5];
+        fire.effects[3] = [30, 5];
+        let tables = Tables {
+            spells: vec![fire],
+            weapon_arts: Vec::new(),
+        };
+        let rules = opensacred_rules::fight::Rules::of(None);
+        let not_held = Arts::default();
+        let held = Arts {
+            entries: vec![entry(Table::Spells, 5, 1, 10.0)],
+        };
+        let text = |name: &str| Some(format!("<{name}>"));
+        let id = |n: u32| Some(format!("#{n}"));
+        let words = Words {
+            text: &text,
+            id: &id,
+        };
+        let make = |arts: &Arts, next: bool| {
+            let hero = Hero {
+                kind: 3,
+                level: 1,
+                arts,
+                speeds: Speeds {
+                    spells: 1.0,
+                    weapon_arts: 1.0,
+                },
+                multipliers: [1.0; KINDS],
+                spells: [1.0; KINDS],
+                attributes: [0.0; 6],
+                spent: [0; 6],
+                skills: &[],
+                ranged: false,
+                day: true,
+                rules: &rules,
+                halved: false,
+                thrown: Thrown::default(),
+                night_times: 1.0,
+                flight_times: 1.0,
+            };
+            lines(5, &hero, &tables, &words, next)
+        };
+        let plain = |line: &Line| -> String {
+            line.0
+                .iter()
+                .map(|piece| match piece {
+                    Piece::Text(s, _) => s.as_str(),
+                    Piece::Image(..) => "",
+                })
+                .collect()
+        };
+        let colours = |ls: &[Line]| -> Vec<u32> {
+            ls.iter()
+                .flat_map(|line| line.0.iter())
+                .map(|piece| match *piece {
+                    Piece::Text(_, c) | Piece::Image(_, c) => c,
+                })
+                .collect()
+        };
+        // Not held on spells page: restriction line and multi-piece damage line are present, and
+        // every span across the entire tooltip is GREY.
+        let page_unheld = make(&not_held, true);
+        assert!(
+            page_unheld
+                .iter()
+                .any(|l| plain(l) == "<UI_HORSE_CANTCAST>")
+        );
+        let damage = page_unheld
+            .iter()
+            .find(|l| plain(l).starts_with("<1085>:"))
+            .expect("damage line present");
+        assert!(damage.0.len() > 1);
+        assert!(colours(&page_unheld).into_iter().all(|c| c == GREY));
+        // Held on spells page: restriction stays RED and damage parts keep their colours and WHITE.
+        let page_held = make(&held, true);
+        let held_colours = colours(&page_held);
+        assert!(held_colours.contains(&RED));
+        assert!(held_colours.contains(&DAMAGE_COLOURS[0]));
+        assert!(held_colours.contains(&WHITE));
+        // Not held on bar slot (`next == false`, style `0x8B`): restriction and damage keep colour.
+        let slot_unheld = make(&not_held, false);
+        let slot_colours = colours(&slot_unheld);
+        assert!(slot_colours.contains(&RED));
+        assert!(slot_colours.contains(&DAMAGE_COLOURS[0]));
+        assert!(slot_colours.contains(&WHITE));
+    }
+
+    #[test]
+    fn the_daemons_1103_physical_part_takes_multiplier_one() {
+        // `0x4D22E0` answers 1.0 for every creature, the Daemon included.
+        let mut bolts = weapon_art(1103);
+        bolts.factor = [5.0, 0.0];
+        bolts.value_58 = [0.0, 0.0];
+        let tables = Tables {
+            spells: Vec::new(),
+            weapon_arts: vec![bolts],
+        };
+        let arts = Arts {
+            entries: vec![entry(Table::WeaponArts, 1103, 1, 5.0)],
+        };
+        let rules = opensacred_rules::fight::Rules::default();
+        let hero = Hero {
+            kind: 9,
+            level: 4,
+            arts: &arts,
+            speeds: Speeds {
+                spells: 1.0,
+                weapon_arts: 1.0,
+            },
+            multipliers: [2.0, 1.0, 3.0, 1.0],
+            spells: [1.0; KINDS],
+            attributes: [10.0; 6],
+            spent: [0; 6],
+            skills: &[],
+            ranged: false,
+            day: true,
+            rules: &rules,
+            halved: false,
+            thrown: Thrown::default(),
+            night_times: 1.0,
+            flight_times: 1.0,
+        };
+        let words = Words {
+            text: &|name| Some(format!("<{name}>")),
+            id: &|id| Some(format!("#{id}")),
+        };
+        let shown: Vec<String> = lines(1103, &hero, &tables, &words, false)
+            .iter()
+            .map(texts)
+            .collect();
+        assert!(
+            shown.contains(&"<1085>: 5 = 5+0+0+0".to_owned()),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn the_statistics_window_damage_of_1013_and_1054_takes_their_thrown_damages() {
+        // docs/decisions/arts.md, "Arts' tooltips' numbers from their code": 1013 takes
+        // `thrown.hurled` by its glance and strike factors, and 1054 takes `thrown.strike` by its
+        // strike factor (halved with two weapons), ignoring the passed weapon damages.
+        let tables = Tables {
+            spells: Vec::new(),
+            weapon_arts: vec![weapon_art(1013), weapon_art(1054)],
+        };
+        let arts = Arts {
+            entries: vec![
+                entry(Table::WeaponArts, 1013, 1, 5.0),
+                entry(Table::WeaponArts, 1054, 1, 5.0),
+            ],
+        };
+        let rules = opensacred_rules::fight::Rules::default();
+        let strike = [[10.0, 20.0], [0.0, 0.0], [5.0, 5.0], [0.0, 0.0]];
+        let hurled = [[8.0, 12.0], [0.0, 0.0], [0.0, 0.0], [2.0, 4.0]];
+        let other_weapon = [[99.0, 99.0]; KINDS];
+        let hero = |kind, halved, thrown| Hero {
+            kind,
+            level: 4,
+            arts: &arts,
+            speeds: Speeds {
+                spells: 1.0,
+                weapon_arts: 1.0,
+            },
+            multipliers: [1.0; KINDS],
+            spells: [1.0; KINDS],
+            attributes: [10.0; 6],
+            spent: [0; 6],
+            skills: &[],
+            ranged: false,
+            day: true,
+            rules: &rules,
+            halved,
+            thrown,
+            night_times: 1.0,
+            flight_times: 1.0,
+        };
+        let thrown = Thrown {
+            strike: Some(strike),
+            hurled: Some(hurled),
+        };
+        // 1013: glance = 1 + 10/200 = 1.05, strike factor = 1.3 (unhalved even with two weapons).
+        let glance = rules.glance_factor(&[], 10.0);
+        let factor_1013 = glance * f64::from(1.2_f32 + 0.1_f32);
+        let expected_1013 = hurled.map(|ends| ends.map(|e| factor_1013 * f64::from(e) + 0.5));
+        assert_eq!(
+            window_damage(1013, &hero(2, true, thrown), &tables, other_weapon),
+            Some(expected_1013)
+        );
+        // 1054: strike factor = 1.3 whole, 0.65 halved with two weapons.
+        let factor_1054 = f64::from(1.2_f32 + 0.1_f32);
+        let expected_1054 = strike.map(|ends| ends.map(|e| factor_1054 * f64::from(e) + 0.5));
+        assert_eq!(
+            window_damage(1054, &hero(1, false, thrown), &tables, other_weapon),
+            Some(expected_1054)
+        );
+        let expected_halved =
+            strike.map(|ends| ends.map(|e| 0.5 * factor_1054 * f64::from(e) + 0.5));
+        assert_eq!(
+            window_damage(1054, &hero(1, true, thrown), &tables, other_weapon),
+            Some(expected_halved)
+        );
+        // Without a weapon in hand, both return zeros.
+        assert_eq!(
+            window_damage(
+                1013,
+                &hero(2, false, Thrown::default()),
+                &tables,
+                other_weapon
+            ),
+            Some([[0.0; 2]; KINDS])
+        );
+        assert_eq!(
+            window_damage(
+                1054,
+                &hero(1, false, Thrown::default()),
+                &tables,
+                other_weapon
+            ),
+            Some([[0.0; 2]; KINDS])
+        );
     }
 }

@@ -225,7 +225,7 @@ fn a_and_d_take_their_multipliers_as_the_originals_world_at_53_bits() {
     let base = |id: u32, attributes: [u8; 6], skills: [u8; 4]| Base {
         id,
         attributes,
-        skills: [skills[0], skills[1], skills[2], skills[3], 0, 0, 0, 0],
+        skills: slots([skills[0], skills[1], skills[2], skills[3], 0, 0, 0, 0]),
         ..Base::default()
     };
     for (base, level, attack, defence) in [

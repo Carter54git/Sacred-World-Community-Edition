@@ -21,6 +21,7 @@ mod item_names;
 mod item_patches;
 mod ktx;
 mod locate;
+mod lock;
 mod luau;
 mod manifest;
 mod model_repairs;
@@ -382,6 +383,56 @@ impl Command {
         }
     }
 
+    /// The command's short name, recorded in the assets writer lock.
+    fn name(&self) -> &'static str {
+        match self {
+            Command::All { .. } => "all",
+            Command::Build { .. } => "build",
+            Command::Coverage => "coverage",
+            Command::Install { .. } => "install",
+            Command::Locate { .. } => "locate",
+            Command::Verify { .. } => "verify",
+            Command::Textures { .. } => "textures",
+            Command::Models { .. } => "models",
+            Command::World { .. } => "world",
+            Command::Sound { .. } => "sound",
+            Command::Text { .. } => "text",
+            Command::Ui { .. } => "ui",
+            Command::Netscript { .. } => "netscript",
+            Command::Tables { .. } => "tables",
+            Command::Heroes { .. } => "heroes",
+            Command::Video { .. } => "video",
+        }
+    }
+
+    /// Output directories this command writes, each covered by the exclusive assets lock.
+    fn write_targets(&self) -> Vec<PathBuf> {
+        match self {
+            Command::All {
+                assets_src, out, ..
+            }
+            | Command::Build {
+                assets_src, out, ..
+            } => vec![assets_src.clone(), out.clone()],
+            Command::Textures { out, .. }
+            | Command::Models { out, .. }
+            | Command::World { out, .. }
+            | Command::Sound { out, .. }
+            | Command::Text { out, .. }
+            | Command::Ui { out, .. }
+            | Command::Netscript { out, .. }
+            | Command::Tables { out, .. }
+            | Command::Heroes { out, .. }
+            | Command::Video { out, .. } => vec![out.clone()],
+            Command::Install { out, .. } => out
+                .clone()
+                .or_else(opensacred_data::converted::assets_dir)
+                .into_iter()
+                .collect(),
+            Command::Coverage | Command::Locate { .. } | Command::Verify { .. } => Vec::new(),
+        }
+    }
+
     /// The manifest a run records: the installation, the output directory, the command's name,
     /// and whether the run writes all of its outputs.
     fn manifest(&self) -> Option<(&PathBuf, &PathBuf, &'static str, bool)> {
@@ -436,6 +487,7 @@ fn main() -> Result<ExitCode> {
         }
         *game_dir = dir;
     }
+    let _assets_lock = lock::acquire_many(&command.write_targets(), command.name())?;
     match command {
         Command::All {
             game_dir,

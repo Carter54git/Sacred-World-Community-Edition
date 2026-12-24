@@ -1,4 +1,4 @@
-//! Tests of how a creature is armed by the `MakeGroup` rules and by the general maker (docs/re/spawning.md, "`MakeGroup`").
+//! Tests of how a creature is armed by the `MakeGroup` rules and by the general maker (docs/re/spawning.md, "`MakeGroup`"), and by a spawn's items.
 
 use super::*;
 
@@ -268,4 +268,78 @@ fn a_filled_creature_is_called_by_the_last_named_rule_of_its_type() {
         name: Some(7),
     });
     assert_eq!(called_of(&later, 146), Some(7));
+}
+
+#[test]
+fn a_spawn_of_items_holds_them_as_a_create_npc_of_them_does() {
+    let (makers, mut slots) = soldiers();
+    let op = |tag, value| Operand { tag, value };
+    let ops = vec![
+        op(0x01, Value::Str("NON_UNIQUE".into())),
+        op(0x02, Value::I32(279)),
+        op(0x02, Value::I32(1211)),
+        op(0x04, Value::I32x3([3200, 2500, 0])),
+    ];
+    let record = Record {
+        kind: CREATE_NPC,
+        body: Body::Operands(ops.clone()),
+    };
+    let created = makers
+        .placement(
+            &record,
+            &ops,
+            Origin::default(),
+            (&Places::default(), &HashMap::new()),
+            &mut slots,
+        )
+        .expect("made")
+        .expect("placed");
+    let mut npcs = bare_npcs();
+    npcs.makers = makers;
+    npcs.slots = slots;
+    npcs.templates.insert(
+        279,
+        Placement {
+            model: "models/soldier.glb".into(),
+            class: 3,
+            ..Placement::default()
+        },
+    );
+    let request = |items| Spawn {
+        creature: 279,
+        cells: vec![(3200, 2500)],
+        floor: 0,
+        level: None,
+        rank: fight::Rank::Common,
+        hostile: Some(false),
+        immortal: false,
+        roams: true,
+        heading: None,
+        items,
+    };
+    let assets = std::path::Path::new("no assets");
+    let held = npcs
+        .requested(&request(vec![1211]), assets)
+        .expect("placed");
+    assert_eq!(held.items, created.items);
+    assert_eq!(held.equipment[0].model, "models/shield_a.glb");
+    assert_eq!(
+        (held.held, &held.holding, &held.clips),
+        (created.held, &created.holding, &created.clips)
+    );
+    // None asked: its template's hands, empty.
+    let bare = npcs
+        .requested(&request(Vec::new()), assets)
+        .expect("placed");
+    assert!(bare.items.is_empty() && bare.equipment.is_empty());
+    // A type of no model holds nothing.
+    npcs.templates.insert(9999, Placement::default());
+    let none = npcs.requested(
+        &Spawn {
+            creature: 9999,
+            ..request(vec![1211])
+        },
+        assets,
+    );
+    assert_eq!(none.err().as_deref(), Some("type 9999 has no model"));
 }

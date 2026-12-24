@@ -26,6 +26,10 @@ exclude_re = [
     # Equivalent: the breath's wall's spreads, steps of 30.000002 in f32 (`200 · 0.15`), never
     # land on 200, so that `spread < 200` as `<=` takes the same six (#5019).
     'replace < with <= in wall_spreads$',
+    # Equivalent: the Dwarf's frenzy's `frenzy < whole` as `<=` differs only at `frenzy == whole`,
+    # where its rise `frenzy + (whole − frenzy)·FRENZY_RISES` is exactly the `whole` returned
+    # (#5427); the function's one `<`.
+    'replace < with <= in frenzy_rises$',
     # The game's own generator's mixing of its seed and state (SplitMix64): its numbers' quality,
     # which no test of the rules measures; the original rolls the C library's rand() (#1433). The
     # bound of `Rng::below` stays.
@@ -60,5 +64,5 @@ exclude_re = [
     # Equivalent: the marks that bar a hero's killer from its fixed amount, a raised one's, a
     # follower's and an escort's bits `0x100000 | 0x100 | 4` as `^`, the three apart (#4596); a
     # constant's mutant names no function.
-    'fight\.rs:\d+:\d+: replace \| with \^$',
+    'fight/experience\.rs:\d+:\d+: replace \| with \^$',
 ]

@@ -209,7 +209,13 @@ impl Plugin for FxLightsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Slots>().add_systems(
             Update,
-            (release, kindle, follow, shine)
+            // A gone light's removal is read in the frame after it, held or not.
+            (
+                release.in_set(crate::fixed_step::Builds),
+                kindle,
+                follow,
+                shine,
+            )
                 .chain()
                 .before(crate::frame::Step::Models)
                 .run_if(in_state(crate::game::AppState::InGame)),

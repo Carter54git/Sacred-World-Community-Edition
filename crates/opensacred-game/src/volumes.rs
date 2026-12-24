@@ -1,7 +1,8 @@
-//! The sound's three volumes and its switch (#2341; docs/re/sound.md, "The volumes"): the
-//! effects', the speech's and the music's, each a level from 0 to 1 (the sound manager's `+0x78`,
-//! `+0x74` and `+0x7C`) that every sound of its kind plays at, times its own, both raised to the
-//! power 5/3 as Miles raises their product (`sfx::decibels`, #4012).
+//! The sound's three volumes and its switch (#2341; docs/re/sound.md, "The volumes";
+//! docs/decisions/sound.md, "Volumes' tracks scale what plays" and "Sound's switch silences the
+//! tracks"): the effects', the speech's and the music's, each a level from 0 to 1 (the sound
+//! manager's `+0x78`, `+0x74` and `+0x7C`) that every sound of its kind plays at, times its own,
+//! both raised to the power 5/3 as Miles raises their product (`sfx::decibels`, #4012).
 //!
 //! Each channel plays through a track of its own whose volume control holds its kind's level: the
 //! main channel's effects, the water's and the rain's loops at the effects'; the lines by name on
@@ -74,7 +75,8 @@ impl Levels {
         }
     }
 
-    /// The level of the kind `kind`, none while the sound is off.
+    /// The level of the kind `kind`, none while the sound is off (docs/decisions/sound.md,
+    /// "Sound's switch silences the tracks").
     pub fn of(&self, kind: Kind) -> f32 {
         if !self.on {
             return 0.0;
@@ -142,9 +144,10 @@ fn level(
 #[derive(Resource, Default)]
 struct Controls(Vec<(Lane, VolumeControlHandle, Option<f32>)>);
 
-/// A track with a volume control for the channel `T`, its control kept in `controls`, and the
-/// recording's tap after it, which takes the channel's sound at its level (`sound_tap`, #1230);
-/// silent from the start in a run muted.
+/// A track with a volume control for the channel `T`, its control kept in `controls`
+/// (docs/decisions/sound.md, "Volumes' tracks scale what plays"), and the recording's tap after
+/// it, which takes the channel's sound at its level (`sound_tap`, #1230); silent from the start
+/// in a run muted.
 fn track<T: Resource>(app: &mut App, controls: &mut Controls, lane: Lane) {
     let muted = app.world().contains_resource::<Mute>();
     let mut track = AudioTrack::new();

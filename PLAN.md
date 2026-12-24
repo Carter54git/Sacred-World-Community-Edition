@@ -1,11 +1,11 @@
 # Plan: OpenSacred
 
 The main plan document.
-The project's goal is to **play Sacred Gold 2.28 (GOG) comfortably on modern hardware**: Windows 11 x64 at 4K, later Linux, macOS on Apple silicon and Android.
+The project's goal is to **play Sacred Gold 2.28 (GOG) comfortably on modern hardware**: Windows 11 x64 at 4K, later Linux, macOS on Apple silicon, Android and the browser (WebAssembly + WebGPU).
 The tools work on the user's own installation, the GOG release or, for the converter alone, the Steam one (#1484); the repository holds no game files (§12).
 This document is self-contained; details are in `docs/01…10`, analysis scripts in `tools/` ([description](tools/README.md)).
 
-A claim's status is one of the words of `CLAUDE.md`, "Documentation".
+A claim's status is one of the words of `AGENTS.md`, "Documentation".
 
 ## Summary
 
@@ -16,14 +16,14 @@ A claim's status is one of the words of `CLAUDE.md`, "Documentation".
   The original is the reference, followed in spirit and not copied: the game departs from it where that makes the design simpler without harm to the play, makes the play better, or repairs a defect of the original (§1.1).
 * **Language: Rust for the entire product**: the game, the converter, the tools.
   VC6 and old toolchains are not needed: byte-for-byte matching is not a goal.
-* **Engine: Bevy 0.20 on wgpu** (Vulkan on Windows, Linux and Android, Metal on macOS).
+* **Engine: Bevy 0.20 on wgpu** (Vulkan on Windows, Linux and Android, Metal on macOS, WebGPU in the browser).
   The game rules live in a separate crate with no engine dependency, so if needed we can switch to Godot with godot-rust without losing the logic.
   Unreal Engine and Godot with C++ were considered and rejected (§5).
 * **Multiplayer after version 1.0:** until then nothing networked, no server and no lobby, but nothing that rules multiplayer out (ADR-09).
   Compatibility with the original saves is not needed.
 * **Only free tools and dependencies:** Ghidra 12.2 with an MCP server for Claude Code, Rust, Visual Studio Build Tools 2026, Vulkan SDK, Unicorn, FFmpeg, Blender, RenderDoc.
 * **Solo development, almost entirely through Claude Code.**
-  Every pull request records its Claude Code usage, which the README's badge sums (§9.1); no estimates of time or cost are kept.
+  No estimates of time or cost are kept, and the usage is not counted (§9.1).
   The first visible result, a walk through the starting region in 4K, came on 2026-10-17 (G2).
   By 2026-11-17 M0 to M5 were done and every issue then planned for M6 was closed.
   M6 has since taken what the documents' audit, the sortings of the notes and the fight's audit found (#2787, #2845, #2950, #4344).
@@ -40,11 +40,11 @@ A claim's status is one of the words of `CLAUDE.md`, "Documentation".
 | Multiplayer after version 1.0 (changed 2026-10-23: no network components were planned before) | No network code, TinCat, lobby or server before 1.0; the game is built so that a host can later run it for several players (ADR-09) |
 | Work only with the GOG version (changed 2026-10-30: the converter also takes a player's Steam installation, #1484) | The reference is GOG ENG 2.28; the tools read the user's own installation, the development tools (the oracle, the original's driver, the research scripts) the GOG one alone |
 | The game does not have to read the original formats and saves | An offline converter into open formats; the runtime reads only those; HD and upscale packs in the future |
-| Solo development almost entirely through Claude Code | The process is built around tests and text artifacts; every pull request records its usage (§9.1) |
+| Solo development almost entirely through Claude Code | The process is built around tests and text artifacts |
 | Modern toolchains: Visual Studio Build Tools 2026, latest Vulkan, newest dependencies | Latest stable Rust, scheduled dependency updates |
 | One language for the whole project, preferably Rust | Rust everywhere |
 | Only free tools and dependencies | Ghidra instead of IDA/Binary Ninja; all software and libraries are open source or free of charge |
-| Platforms: Windows 11 x64; then Linux, macOS on Apple silicon and Android (changed 2026-10-23: the browser version dropped; changed 2026-11-28: macOS added, #3956; changed 2026-12-06: Android planned, #4331) | wgpu covers all four targets with one codebase, through Metal on macOS |
+| Platforms: Windows 11 x64; then Linux, macOS on Apple silicon, Android and the browser (WebAssembly + WebGPU) (changed 2026-10-23: browser dropped, #718; changed 2026-11-28: macOS added, #3956; changed 2026-12-06: Android planned, #4331; changed 2026-12-21: browser returned to M8, #5893) | wgpu covers all five targets with one codebase, through Metal on macOS and WebGPU in the browser |
 | Consider an existing engine (UE, Godot) | Comparison in §5 and `docs/04-language-and-engine.md` |
 
 ### 1.2 Goals and measurable criteria
@@ -57,13 +57,14 @@ A claim's status is one of the words of `CLAUDE.md`, "Documentation".
 | G4 | Campaign content | Quests, dialogues and triggers of the Sacred and Underworld campaigns run from converted scripts; both campaigns are completable from start to finish. Both were played through to their ends in Claude Code's driven runs on 2026-11-10 (#1099); the maintainer's play-through of G5 checks it again |
 | G5 | Playable version 1.0 for Windows 11 x64 | Full UI, saves, settings; 4K and HiDPI; a playthrough without critical bugs; the gamepad after G5, in M8 (the maintainer's decision of 2026-11-09, #1097); version 1.0 is released once the maintainer has tested the game and says so, not when M6 closes (the maintainer's decision of 2026-11-10, #2479). The research of the shadows that it also waited for ended on 2026-11-11 (#1436); every issue of M6 was closed by 2026-11-17, the audit of the documents then filed the defects it read (#2787) and the sortings of the notes what the game does not follow yet (#2845, #2950), and the maintainer's play-through comes after them (the maintainer's decisions of 2026-11-18). Before that play-through every subsystem is audited and the architecture reviewed as a whole, until the quality stands high and the bugs are cleaned out as far as they can be, however long it takes (the maintainer's decision of 2026-12-06, #4465) |
 | G6 | HD assets | The upscale pipeline produces HD packs that the game picks up on top of the base assets |
-| G7 | Other platforms | Linux and macOS on Apple silicon: the same functionality (macOS since 2026-11-28, #3956); Android after G5 too (the maintainer's decision of 2026-12-06, #4331) |
+| G7 | Other platforms | Linux and macOS on Apple silicon: the same functionality (macOS since 2026-11-28, #3956); Android after G5 too (the maintainer's decision of 2026-12-06, #4331); the browser (WebAssembly + WebGPU) in M8, researched first for a clean architecture (the maintainer's decision of 2026-12-21, #5893, #5894) |
 | G8 | Multiplayer | After G5: the Sacred and Underworld campaigns played together over the network; how is decided when the work starts (§13) |
 
-**Out of scope:** networking before version 1.0 (multiplayer comes after it, G8); loading the original saves; byte-for-byte compatibility; iOS; the browser version (dropped 2026-10-23); publishing the game assets in any form.
-The Steam version left this list on 2026-10-30: the converter takes a player's Steam installation, its four files that differ from the GOG ones checked against `docs/manifest-steam-2.28.txt` (#1484), while the reference and the development tools stay with the GOG release; other builds of the game are not supported.
+**Out of scope:** networking before version 1.0 (multiplayer comes after it, G8); loading the original saves; byte-for-byte compatibility; iOS; publishing the game assets in any form.
+The Steam version left this list on 2026-10-30: the converter takes a player's Steam installation, its four files that differ from the GOG ones checked against `docs/manifest-steam-2.28.txt` (#1484), while the reference and the development tools stay with the GOG release; localized GOG 2.28 depots (Russian and French) join M7 (#5887), while other builds of the game remain unsupported.
 macOS left it on 2026-11-28 by the maintainer's decision (#3956), after a player's build from source had run natively on an Apple M1 Max (#3937): M8 brings it on Apple silicon beside Linux (§9.2, §10).
 Intel Macs are not a target: Apple announced at WWDC 2025 that macOS 26 Tahoe is the last release to support them ([macOS Tahoe 26.4 Release Notes](https://developer.apple.com/documentation/macos-release-notes/macos-26_4-release-notes), "Rosetta").
+The browser version (WebAssembly + WebGPU), dropped on 2026-10-23 (#718), returned to M8 on 2026-12-21 by the maintainer's decision (#5893), with its architecture researched first (#5894) to avoid brittle toolchain hacks (§9.2, §10).
 
 ## 2. What is already known
 
@@ -94,14 +95,15 @@ Details: [docs/01-binary-analysis.md](docs/01-binary-analysis.md), [docs/02-data
 | ADR-04 Engine | Bevy 0.20 (wgpu 30) for presentation; the rules crate `opensacred-rules` does not depend on the engine (created 2026-10-21 with the spawning's rolls, then the fight's formulas, the ways and the creatures' decisions moved into it from `opensacred-game`, #364); the rules stay Rust under their tests, and a mod changes the data they take, never their code (ADR-14) | Pure Rust, everything in code and text, which suits Claude Code; Vulkan and Android from one codebase; the fallback is Godot 4.7 with godot-rust on top of the same rules crate |
 | ADR-05 Assets | Offline converter `opensacred-convert` (Rust CLI) in two stages (#694, the maintainer's choice of 2026-10-23): **extract**, the installation → lossless masters in open formats that tools edit, with the repairs of the data, in `assets-src/` (textures → PNG, models and animations → glTF 2.0, world → binary sectors + RON, tables → RON, texts → Fluent, sound and music → FLAC, video → FFV1 and FLAC in Matroska, scripts → Luau, ADR-13); **build**, the masters → the game's packed assets in `assets/` (textures → KTX2 with BC7 and mipmaps, sound → Opus in Ogg, video → AV1 and Opus in WebM, scripts → Luau bytecode, all in ZIP archives); `all` does both; the game reads only the built assets; an HD pack's and a mod's assets are made in the masters' formats and built by the same stage B (§7), each into a mod's own folder outside the converted assets (ADR-14) | Requirement (§1.1); the masters can be checked and edited with third-party tools (Blender, glTF-Validator) and lose nothing, so a build from them gives what a direct conversion would; the game's formats load fast and fit the GPU |
 | ADR-06 Graphics and 4K | Rendering at native resolution through wgpu (Vulkan by default on Windows, DX12 as fallback); an orthographic camera with the original's angle and adjustable zoom; the ground is real 3D terrain from a heightmap; scalable UI; HD packs on top of the base assets | The original is bound by the CPU and by 1024×768, not by the GPU; a modern renderer removes both limits |
-| ADR-07 Sound, input, video | Kira via `bevy_kira_audio`, the sound and the music as Ogg Opus decoded through libopus (#701), the one C library of the sound, which the build compiles with CMake; Bevy input with every key remapped in `controls.toml` (#1553), and the gamepad after version 1.0 (M8, #1097); video: AV1 and Opus in WebM, the AV1 decoded by rav1d (#1945) | Everything is free and builds for Windows, Linux and Android, and for macOS, where a player's build from source played with its sound on 2026-11-28 (#3937) |
+| ADR-07 Sound, input, video | Kira via `bevy_kira_audio`, the sound and the music as Ogg Opus decoded through libopus (#701), the one C library of the sound, which the build compiles with CMake; Bevy input with every key remapped in `controls.toml` (#1553), and the gamepad after version 1.0 (M8, #1097); video: AV1 and Opus in WebM, the AV1 decoded by rav1d (#1945) | Everything is free and builds for Windows, Linux and Android, and for macOS, where a player's build from source played with its sound on 2026-11-28 (#3937); for M8's browser target (#5893), clean Web Audio / Opus and AV1 playback without brittle patching are evaluated in #5894 |
 | ADR-08 Saves and settings | Our own save format, a ZIP of RON parts through serde: a header and the picture's PNG, then the hero's character, its game's state, the scripts, the world and what lives, in `saves/` beside the settings' file (`saves.rs`, #1095, #4095; docs/re/saves.md), and a hero exported as its character alone in `heroes/` beside them, the installation's two of the Underworld campaign written there as the folder is made (`exports.rs`, #4192, #4193); the version a record of the layout that wrote a save, a load refusing a save only where a part does not read, the saves before a change kept reading field by field (an `Option`, a default, an alias), guarded by a test that reads samples of every layout recorded since (#4097); settings in TOML in the user directory | The original saves are not needed; a text that a player can read and edit is easier to debug, and a change of a saved structure does not strand the saves made before it |
 | ADR-09 Network | Multiplayer after version 1.0 (M9), no network code, server or lobby before it; until then the game does not rule it out: the rules stay apart from the engine (ADR-04), the world's state lives in the rules and the ECS rather than in presentation or input, and the scripts run on the host, as in the original (docs/02 §7.5); `GameServer.exe` is an auxiliary binary when analyzing shared functions, and a reference for the server's part once M9 starts | Requirement (§1.1), changed 2026-10-23 |
 | ADR-10 Tools | Free only: Ghidra 12.2 + pyghidra-mcp (GhidraMCP 2.0 as the alternative with the GUI), Unicorn (emulating the original's functions for tests), Frida (driving the running original for Claude Code, #448), dgVoodoo2 (optional), RenderDoc, Vulkan SDK 1.4, Blender, FFmpeg, Visual Studio Build Tools 2026 | Requirement (§1.1); IDA Pro and Binary Ninja are excluded |
 | ADR-11 Process | Claude Code as the main executor: `CLAUDE.md` with rules, MCP to Ghidra, tests as guardrails (the readers' cross-checks against the Python prototypes, oracle vectors, property tests, mutation testing of the lines a pull request changes, screenshot tests; docs/03 §3.4), small tasks, maintainer review | Solo development; quality rests on automated checks, not on manual review of every line |
 | ADR-12 Repository and legal | The repository is public and holds no game bytes: no game files, converted assets, HD packs or dumps, in the repository or in CI; users supply their own copy, GOG's or Steam's, and run the converter locally; converted output is never published (§12, docs/08) | The game belongs to the rights holder; every user needs their own copy |
-| ADR-13 Scripts | The converter translates the NetScript bytecode into Luau, a source file per quest, sector, region and start script, with its bytecode; the game runs only Luau, through mlua and its vendored Luau in a crate of its own (`opensacred-scripts`), sandboxed and bounded; what each record type does is the scripts' API, recovered from the original and implemented in `opensacred-rules` and `opensacred-game`; the quests' state, the variables and the triggers live in the engine and the saves, not in Luau; a mod's scripts, after 1.0, are Luau on the same API, taken as sources that the game compiles itself, never as bytecode (ADR-14); the translated scripts are converted assets, never published (#720) | Decided 2026-10-23: the operands of the 113 types are decoded once, in the translator, not in an interpreter and again in a translator; the reference is the running original (#448), not an interpreter of ours; Luau rather than Rhai or Lua 5.4 for its types, its sandbox and interrupts, its bytecode compiled ahead and its speed; its WebAssembly needs Emscripten, which the dropped browser version makes moot |
+| ADR-13 Scripts | The converter translates the NetScript bytecode into Luau, a source file per quest, sector, region and start script, with its bytecode; the game runs only Luau, through mlua and its vendored Luau in a crate of its own (`opensacred-scripts`), sandboxed and bounded; what each record type does is the scripts' API, recovered from the original and implemented in `opensacred-rules` and `opensacred-game`; the quests' state, the variables and the triggers live in the engine and the saves, not in Luau; a mod's scripts, after 1.0, are Luau on the same API, taken as sources that the game compiles itself, never as bytecode (ADR-14); the translated scripts are converted assets, never published (#720) | Decided 2026-10-23: the operands of the 113 types are decoded once, in the translator, not in an interpreter and again in a translator; the reference is the running original (#448), not an interpreter of ours; Luau rather than Rhai or Lua 5.4 for its types, its sandbox and interrupts, its bytecode compiled ahead and its speed; with the browser version returning to M8 on 2026-12-21 (#5893), how mlua's C++ Luau build targets WebAssembly cleanly without brittle toolchain hacks is researched first (#5894) |
 | ADR-14 Mods | The base game follows the original, and a departure of taste is a mod that the player turns on: a folder, or a ZIP of it, with a manifest (its id, its version, the mods' API it was made for, what it requires and what it conflicts with) and up to three layers: assets laid over the game's by path (pictures, models, sounds, movies; an HD pack is such a mod, built on the player's machine), patches of the tables by record and key, the rules' own tables of what the original keeps in its code among them, and Luau taken as source and run in ADR-13's sandbox; the rules stay Rust (ADR-04), a value or a count that a mod needs becoming data whose default is the original's, and no rule moves into scripts; a mod that changes the play is bound to a game when the game is made, named by its save and its hero (ADR-08) and compared between a host and its clients (ADR-09), while one of the look and the sound is each player's own; the release ships mods of the project's own, off until the player turns them on, the hero's fifteen skill slots the first; a mod carries nothing of the game and patches the player's own converted assets (ADR-12); the audits and the architect's review weigh how far a mod's data reaches the play; the engine's part is M6's and the loader, the menus' Mods entry and the mods themselves M7's ([docs/13-mods.md](docs/13-mods.md)) | The maintainer's decision of 2026-12-17 (#5624), on a request for more skill slots than the original's (#5614): the game stays the original's by default (§1.1), and what is a matter of taste is the player's choice rather than a row of `docs/decisions/` that waits; patches by key let two mods touch one table, hold through every new conversion and carry none of the game's data, where a table replaced whole would carry all of it; data and sandboxed Luau keep the rules under the oracle's vectors and the mutants and a mod inside its sandbox, where rules in scripts would lose both |
+| ADR-15 Agents | The process rests on no tool of one agent's own (the maintainer's choice of 2026-12-21, #5868): the rules live in `AGENTS.md`, which an agent of any tool loads by itself, and `CLAUDE.md` only imports it for Claude Code; the skills and the subagents' briefs are plain documents that the rules list, the guardrails live in Git, CI and GitHub, the tools tell sessions apart by themselves, and no model is named; #5868's issues bring each of these about, and ADR-11's tests as guardrails stay | Any agent may work on the project, not Claude Code alone; what every agent has is that it loads `AGENTS.md`, reads files, runs commands and uses Git and `gh` |
 
 ## 4. Strategy
 
@@ -232,9 +234,10 @@ OpenSacred/
 ├─ rust-toolchain.toml        stable, updated together with the dependencies
 ├─ build.rs                   the converter's and the game's --version from git describe (Cargo.toml has no version)
 ├─ pyproject.toml  uv.lock    the repository's Python through uv: the packages of tools/ (docs/03 §2)
-├─ CLAUDE.md                  project rules for Claude Code
-├─ .claude/                   Claude Code's hooks, settings and the project skills `game` and `original`
-├─ .github/                   the issue forms, the pull request template and the workflows: CI, Mutants, Release, Dependencies, Usage, FFmpeg
+├─ AGENTS.md                  the project's rules, for a session of any agent and for people
+├─ CLAUDE.md                  one line that imports AGENTS.md for Claude Code
+├─ .agents/                   the project's skills (`.agents/skills/`) and role briefs (`.agents/roles/`), plain documents for every agent
+├─ .github/                   the issue forms, the pull request template and the workflows: CI, Mutants, Merge guard, Release, Dependencies, Priority, FFmpeg
 ├─ crates/
 │  ├─ opensacred-formats/     reading the original formats (PAK, TEX, GRN, sectors, NetScript, global.res, AMH templates)
 │  ├─ opensacred-locate/      (#1496, #1556) finding the installation: the player's GOG or Steam one for the converter, the developer's for the tools and the tests
@@ -250,7 +253,8 @@ OpenSacred/
 ├─ tools/ghidra/              scripts of the local Ghidra project (classes, names, library marks) and the bridge to pyghidra-mcp
 ├─ tools/game/                the game's remote-control client and the conformance tools
 ├─ tools/original/            the original's driver under Frida (#448)
-├─ tools/usage/  tools/stack/  tools/deps/   the process: Claude Code usage per pull request, the issues' claims and stacked pull requests, the daily dependency update
+├─ tools/stack/  tools/deps/   the process: the issues' claims and stacked pull requests, the daily dependency update
+├─ tools/guards/  tools/githooks/   the guardrails: the Rust checks at a commit and a push, the merge guard, and the Git hooks that run them (docs/03 §3.4)
 ├─ tools/ffmpeg/              the release's own FFmpeg build under the LGPL and its pinned sources (#1499)
 ├─ release/                   the player's archive's own files: its read-me, the licenses' template, the Fira Mono license (#1500)
 ├─ docs/                      the plan's details (§14): format specifications, prose notes on the original's behavior (docs/re/), decision log (docs/decisions/), the manifests of the GOG and Steam installations
@@ -314,7 +318,7 @@ MIT-licensed community work (open-grn, grn2glb, sacred-sdk, SacredEngineRemake) 
 Details: [docs/05-renderer-vulkan-4k.md](docs/05-renderer-vulkan-4k.md).
 
 * Rendering at the screen's native resolution; 3840×2160 is the main target mode.
-* Vulkan through wgpu by default on Windows and Linux; DX12 as the fallback on Windows; Metal on macOS; Vulkan or GLES on Android.
+* Vulkan through wgpu by default on Windows and Linux; DX12 as the fallback on Windows; Metal on macOS; Vulkan or GLES on Android; WebGPU in the browser (M8, #5893).
 * The original's bottleneck is thousands of draw calls on the CPU.
   Tile and sprite batching, instancing and Bevy's GPU skinning remove it.
 * Visible area: as in the original, whose 768-pixel-high screen at zoom 1.0 fills the window's height, but with 4K pixel density; the zoom keeps to the original's range, 0.5 to 2.0, and no wider view is offered.
@@ -328,11 +332,10 @@ Details: [docs/05-renderer-vulkan-4k.md](docs/05-renderer-vulkan-4k.md).
 ### 9.1 Usage
 
 The work is done solo and almost entirely through Claude Code.
-Every pull request records the Claude Code usage of its branch: the tokens per model, the cost of the same tokens at API prices and the agent-hours; the README's badge sums them (`docs/usage.md`).
-The dollars are hypothetical: development runs on a Claude subscription, so they are not money spent.
 
-No estimates of time or cost are kept.
-The plan of 2026-10-16 estimated each milestone in agent-hours, maintainer hours and dollars; those estimates were dropped on 2026-11-17 as out of date (#2846), and the recorded usage is the count that stays.
+No estimates of time or cost are kept, and the usage is not counted.
+The plan of 2026-10-16 estimated each milestone in agent-hours, maintainer hours and dollars; those estimates were dropped on 2026-11-17 as out of date (#2846).
+Every pull request recorded the Claude Code usage of its branch until 2026-12-21 (#16, #5869); the merged pull requests' descriptions keep those blocks.
 
 ### 9.2 Milestones
 
@@ -347,8 +350,8 @@ What each milestone holds; its exit criterion and its status are in [docs/07-roa
 | M4 Quests and world | NetScript translated into Luau and run, dialogues, triggers, NPCs, day and night, the weather's choice (the trade and the blacksmith moved to M5 on 2026-10-26); closed 2026-10-26 |
 | M5 UI and effects | full UI with the inventory, the trade and the blacksmith (from M4, 2026-10-26), 178 effects, the weather drawn, profile-driven sound, movies, saves (from M6 on 2026-11-03, ahead of the rest of M5, so that the campaigns could be played through and checked); closed 2026-11-09 |
 | M6 Version 1.0 for Windows 11 | settings, 4K and HiDPI, polish, campaign playthroughs; the add-on's script forms and the difficulty's remaining AI chances, which waited for M6's Underworld campaign and bosses (from M5, 2026-11-03); the hero's export, which carries a hero from the Ancaria campaign into the Underworld's (from M9, 2026-11-10, #2358); the gamepad moved to M8 on 2026-11-09; every issue closed by 2026-11-17; since 2026-11-18 the defects that the documents' audit read (#2787) and what the notes list as not followed (#2845, #2950); since 2026-12-06 what the subsystems' audits and the review of the architecture find (#4344, #4465); since 2026-12-17 the engine's part of the mods (ADR-14, docs/13 §10): the hero's skill slots by data, the statistics window's lists of any length, and modifiability among what the audits weigh; before the maintainer's play-through and version 1.0 (G5) |
-| M7 HD assets and mods | upscaling, HD packs, built by stage B; the mods (ADR-14, docs/13 §10, from 2026-12-17): the loader, the patches of the tables, the saves' and the heroes' record of their mods, the menus' Mods entry, the HD packs as mods, and the release's own mods, the hero's fifteen skill slots the first; its research begun (§10), the rest after version 1.0 |
-| M8 Platforms | Linux; macOS on Apple silicon (from 2026-11-28, #3956); Android; the gamepad (from M6, 2026-11-09, #1097) |
+| M7 HD assets and mods | upscaling, HD packs, built by stage B; the mods (ADR-14, docs/13 §10, from 2026-12-17): the loader, the patches of the tables, the saves' and the heroes' record of their mods, the menus' Mods entry, the HD packs as mods, and the release's own mods, the hero's fifteen skill slots the first; multilingual support (from 2026-12-21, #5887): localized Sacred Gold 2.28 installations (Russian and French GOG depots), localized font metric repairs, locale-scoped text repairs, and runtime language selection, localized `own_texts` and translation mods alongside M7's mods; its research begun (§10), the rest after version 1.0 |
+| M8 Platforms | Linux; macOS on Apple silicon (from 2026-11-28, #3956); Android; the browser on WebAssembly and WebGPU (returned 2026-12-21, #5893, researched first in #5894); the gamepad (from M6, 2026-11-09, #1097) |
 | M9 Multiplayer | the campaigns played together over the network: the protocol, a host or a server, joining a game, the multiplayer script trees (docs/02 §7.2); how it is made is an open question (§13) |
 
 ## 10. Work order
@@ -361,7 +364,7 @@ The details are in their own documents: the formats in docs/02, the original's b
 * **M0 Foundation: done 2026-10-16.**
   The Cargo workspace (`opensacred-formats`, `opensacred-data`, `opensacred-convert` with its `verify`), `CLAUDE.md`, `rust-toolchain.toml`, `deny.toml`, CI on GitHub Actions, and the SHA-256 manifest of the reference GOG installation, `docs/manifest-gog-2.28.txt`, which the converter checks an installation against.
   The manifest lists 313 files: the files the game writes left it on 2026-10-17 (docs/02 §13), and the six that nothing of the project reads on 2026-10-29 (#1482).
-  The process followed on 2026-10-17: every change reaches `main` through a squash-merged pull request with green checks (#1), each pull request carries its Claude Code usage (#16, docs/usage.md), and the queue is the issues (§10.1).
+  The process followed on 2026-10-17: every change reaches `main` through a squash-merged pull request with green checks (#1), each pull request carried its Claude Code usage until 2026-12-21 (#16, #5869), and the queue is the issues (§10.1).
 * **M1 Converter: done 2026-10-17**, its four exit criteria met (docs/07 §1).
   The readers of `opensacred-formats`, cross-checked against the Python prototypes of `tools/analysis/`, and the converter's extractions: the textures, the Granny models with their animations as glTF that glTF-Validator passes without errors or warnings, the 6,050 sectors of the world with the statics' sprites, the sound, the texts, the videos, the interface, the tables, the hero templates and the NetScript trees (§7, docs/02).
   `coverage` accounts for every file of the manifest (G1), and each command records a manifest of its run, by which `all` skips what still holds.
@@ -375,7 +378,7 @@ The details are in their own documents: the formats in docs/02, the original's b
   The rules moved out of the game into `opensacred-rules` on 2026-10-21 (#328, #364), and `opensacred-oracle` (#363) recorded its first vectors, which found five bugs of the rules, all fixed (§4.2).
   The driver of the running original (#448, 2026-10-22; docs/03 §3.8) lets Claude Code make the checks in the original itself (those of #227 closed on 2026-10-25), and `tools/game/compare.py` and `conformance.py` compare the two games' creatures, values, drops, strikes and arts.
   The converter took its two stages on 2026-10-23 and 2026-10-24 (#694, from M7): the masters in `assets-src/`, and `build` into KTX2 (#700), Ogg Opus (#701) and ZIP archives (#699); since 2026-10-21 it repairs the defects of the original's data as it writes them (#348).
-  The maintainer's choices of 2026-10-23: multiplayer after version 1.0 (M9), the browser version dropped, and the scripts translated into Luau (ADR-09, ADR-13).
+  The maintainer's choices of 2026-10-23: multiplayer after version 1.0 (M9), the browser version dropped (reversed on 2026-12-21, #5893), and the scripts translated into Luau (ADR-09, ADR-13).
 * **M4 Quests and world: closed 2026-10-26.**
   The converter translates the NetScript trees into Luau and compiles them (#723), `opensacred-scripts` runs them sandboxed and bounded (#725), `opensacred-rules` holds the quests' state, the variables and the dialogues' table (#724), and the game runs the scripts through the play (#726): the start's, the sectors' and the regions' functions, the base triggers and their teleports, the timers, the creatures and objects that the records make, move and remove, the deaths' functions, and the world's changes (`RegionChange`, `ReplaceSpawn`).
   With them came the dialogues and the icons over the creatures (#1028), the scripts' hired followers (#657) and the weather's choice (#1072).
@@ -407,17 +410,19 @@ The details are in their own documents: the formats in docs/02, the original's b
   Open with it: the statics' sprites with a depth per texel (#1437), the sprites receiving the sun's soft shadows (#2604), and the statics placed from a depth model's view of the whole scene (#2621).
   The upscaling and the HD packs of §8 have not started.
   The mods are M7's by the maintainer's decision of 2026-12-17 (ADR-14, #5624): the loader and what stands on it, in the order of docs/13 §10; the engine's part of them is M6's.
+  Multilingual support joined M7 on 2026-12-21 by the maintainer's decision (#5887): researching and converting localized GOG 2.28 depots (Russian and French, #5888, #5889), repairing localized font metrics and glyph coverage in the converter (#5890), scoping English text repairs and added strings by locale (#5891), and runtime language selection, localized `own_texts` and translation mods (#5892).
 * **M8 Platforms and M9 Multiplayer: after version 1.0.**
   M8 holds the gamepad (#1097), the ASTC textures for Android (#702) and the Linux first start's folder dialog made transient for its window (#3878).
   macOS on Apple silicon joined it on 2026-11-28 by the maintainer's decision (#3956): a player built the converter and the game from source at `bdc951c` with no change, converted an installation with `opensacred-convert install --game-dir`, and played natively on an Apple M1 Max under macOS 27.0 through wgpu's Metal, the movies, the menus, a Gladiator's start with its fights, a level, items worn, a follower, a save, the sound, the mouse and the keyboard all working (#3937).
   What differed there is filed in M8: `--hidden` drawing black frames (#3952), the locator's places for a Mac's installation (#3953), the data, the settings and the logs in the system's directories under `~/Library` (#3954), and the first start's folder dialog (#3955).
   The rest of macOS's work, CI's job on macOS and the release's macOS archive with an FFmpeg of its own like the Windows one of `tools/ffmpeg/`, gets its issues when M8's work starts, as the other milestones were broken down when their time came; how that archive is signed is open (§13).
+  The browser version (WebAssembly + WebGPU) returned to M8 on 2026-12-21 by the maintainer's decision, reversing #718 (#5893): clean architecture researched first (#5894) to avoid brittle toolchain hacks, followed by platform abstractions for archives, saves and time (#5895), incremental sector streaming for single-threaded WebAssembly (#5896), and the `wasm32` WebGPU build, browser host, audio and CI check (#5897).
   M9 has no issue yet (§13).
 
 ### 10.1 Priority queue
 
 The queue is the repository's open issues, and the milestones M2–M9 of §9.2 are GitHub milestones.
-Its order is `CLAUDE.md`'s, "Work order"; the daily update of the dependencies is docs/03 §3.3's, and the taking of an issue the skill `pr`'s.
+Its order is `AGENTS.md`'s, "Work order"; the daily update of the dependencies is docs/03 §3.3's, and the taking of an issue the skill `pr`'s.
 On 2026-11-22 the queue holds M6's issues and no `deps` issue; beside them are open the research of M7 (#1437, #2604, #2621, #2622) and M8's gamepad (#1097) and ASTC textures (#702).
 
 ## 11. Top risks
@@ -431,7 +436,7 @@ Where its first rows stand on 2026-11-17: the animations converted and passed th
 | Combat and loot rules are recovered incorrectly | medium | medium | the Unicorn oracle and vectors; observations of the running original (#227, #448); a departure is a recorded choice, never an error left unnoticed |
 | NetScript semantics are harder than expected | medium | high | a disassembler and listings early; opcodes are covered by frequency: 45 types account for 95% of records; the translator refuses a control flow or a type it does not know (#723), and the running original is the reference (#448) |
 | Bevy breaks its API more often than is worthwhile | high | medium | scheduled updates; rules outside the engine; the fallback is Godot + godot-rust |
-| Claude Code usage limits slow the pace | medium | medium | the usage tracked from day one (docs/usage.md); a cheaper model for mechanical work; small tasks |
+| Claude Code usage limits slow the pace | medium | medium | a cheaper model for mechanical work; small tasks |
 | Maintainer burnout | medium | high | the vertical slice gives a visible result early; milestones are short |
 | Claude Code misunderstands the original's behavior | medium | medium | vector tests, screenshot tests, the decision log; Claude Code's own observations of the running original (#448); maintainer review of key formulas |
 | Game content gets into the repository (a test fixture, an issue attachment, converter output) | low | high | no game bytes in the repository or CI; tests use synthetic data or the user's local installation; the same rules for issues and pull requests (§12) |
@@ -457,6 +462,8 @@ This is not legal advice.
 1. How multiplayer is made after version 1.0 (M9): our own protocol between OpenSacred games or the original's (TinCat 2, docs/09 §3.2), so that the original clients could join; a host's game or a dedicated server; which network crate.
 2. How the release's macOS build reaches the players (M8): since macOS 10.15 Gatekeeper lets software downloaded from the web open without the player's override only when it is signed with a Developer ID certificate and notarized by Apple ([Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)), and only a member of the paid Apple Developer Program gets that certificate ([Signing Mac Software with Developer ID](https://developer.apple.com/developer-id/)), while §1.1 keeps to free tools.
    An archive that is not notarized is opened past Gatekeeper by hand, in the system settings' Privacy & Security; the other way is macOS as a build from source alone.
+3. Clean WebAssembly and WebGPU architecture for M8's browser target (#5894): C/C++ dependencies (mlua's Luau, Opus, zstd), AV1 movies (`rav1d` vs browser `VideoDecoder` / `<video>`), Web Audio / `AudioWorklet` without duplicate `cpal` patching, local asset and save storage (File System Access API / OPFS / IndexedDB vs local HTTP server, keeping assets strictly local per §12), and single-threaded incremental streaming vs WASM worker threads.
+4. Localized Sacred Gold 2.28 GOG depots (Russian and French) for M7 (#5888): verifying PE fingerprints, data-table offsets, `global.res` headers and font metrics locally (docs/09-ecosystem.md, "Open questions", 3).
 
 Closed on 2026-10-16: the container and codecs of `sound.pak` (docs/02, §10.2), the channel order of format 6 textures (docs/02, §3.1), how completely the Granny animation curves carry over to glTF (all of them do, docs/02 §4.5); on 2026-10-17, where the image of the extensionless static templates of `Items.pak` lives (the `mixed.pak` sprite named at `+0x10`, docs/02 §3.3, §6.1); on 2026-12-06, whether Android is needed: it is, in M8 after version 1.0, by the maintainer's decision (#4331).
 
@@ -466,7 +473,7 @@ Closed on 2026-10-16: the container and codecs of `sound.pak` (docs/02, §10.2),
 |---|---|
 | [docs/01-binary-analysis.md](docs/01-binary-analysis.md) | executables: compiler, functions, classes, modules, what to analyze |
 | [docs/02-data-formats.md](docs/02-data-formats.md) | data formats and conversion targets |
-| [docs/03-toolchain.md](docs/03-toolchain.md) | free tools, toolchains, the workflow with Claude Code |
+| [docs/03-toolchain.md](docs/03-toolchain.md) | free tools, toolchains, the workflow with agents |
 | [docs/04-language-and-engine.md](docs/04-language-and-engine.md) | Rust or C++, engine comparison |
 | [docs/05-renderer-vulkan-4k.md](docs/05-renderer-vulkan-4k.md) | rendering on Bevy and wgpu, 4K, HD assets |
 | [docs/06-platform-backends.md](docs/06-platform-backends.md) | platforms, sound, input, video, files, saves |
@@ -475,19 +482,19 @@ Closed on 2026-10-16: the container and codecs of `sound.pak` (docs/02, §10.2),
 | [docs/09-ecosystem.md](docs/09-ecosystem.md) | game versions, community work, comparable projects |
 | [docs/10-game-tools.md](docs/10-game-tools.md) | tools to test and drive the game: settings, menu, overlays, log, console, remote control |
 | [docs/11-code-map.md](docs/11-code-map.md) | the map of the code: a line per source file of `crates/`, generated from the file's own header |
+| [docs/12-game-reference.md](docs/12-game-reference.md) | the game's command line, its commands and its keys, generated from the code's registries |
 | [docs/13-mods.md](docs/13-mods.md) | the mods: what one is, its layers and what each costs, the saves and the network game with them, what one may hold, modifiability in the audits, and the order of the work |
+| [docs/14-playing.md](docs/14-playing.md) | for the player: a release, what to expect before version 1.0, the unofficial builds from source on Linux and macOS |
 | [docs/re/](docs/re/) | the original's behavior described in prose, per subsystem |
 | [docs/decisions/](docs/decisions/) | deliberate deviations from the original's behavior, a table per subsystem ([README](docs/decisions/README.md)) |
-| [docs/usage.md](docs/usage.md) | how Claude Code usage is recorded per pull request; the sessions before |
 | [docs/manifest-gog-2.28.txt](docs/manifest-gog-2.28.txt), [docs/manifest-steam-2.28.txt](docs/manifest-steam-2.28.txt) | the SHA-256 of the reference GOG installation's files, and of the Steam release's four files that differ |
 | [tools/README.md](tools/README.md) | the research analysis scripts, the Ghidra project's scripts, the game's remote control, the original's driver and the process tools |
-| [README.md](README.md) | the project's overview: status, requirements, getting started, the keys |
-| [CLAUDE.md](CLAUDE.md) | the conventions of development with Claude Code |
-| [.claude/skills/game/SKILL.md](.claude/skills/game/SKILL.md), [.claude/skills/original/SKILL.md](.claude/skills/original/SKILL.md) | Claude Code's project skills: how to run and drive the game, and the original |
+| [README.md](README.md) | the project in short, for the player who sees it first |
+| [AGENTS.md](AGENTS.md) | the rules and the conventions of the work, for a session of any agent and for people; `CLAUDE.md` imports it for Claude Code |
+| [.agents/skills/game/SKILL.md](.agents/skills/game/SKILL.md), [.agents/skills/original/SKILL.md](.agents/skills/original/SKILL.md) | the project's skills: how to run and drive the game, and the original |
 | [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) | the notices of the community projects whose facts the readers follow |
 | [release/README.txt](release/README.txt) | the read-me of the player's archive |
 
 ## Sources
 
 * Versions as of 2026-10-16: crates.io (bevy 0.20.0, wgpu 30.0.1, fyrox 1.0.1, godot 0.5.5, kira 0.12.5, symphonia 0.6.1, rav1d 1.1.0, egui 0.37.0, cosmic-text 0.19.0); the Rust stable channel (1.99.1); Bevy 0.20 news (bevy.org/news/bevy-0-20); Godot 4.7.2 (godotengine.org); Unreal Engine 5.8 (unrealengine.com); Vulkan SDK 1.4.357.0 (lunarg.com); Visual Studio 2026 with MSVC 14.50 (devblogs.microsoft.com/cppblog); Ghidra 12.1.4 and GhidraMCP 2.0.
-* Claude prices: the Claude API reference (cached as of 2026-10-06).

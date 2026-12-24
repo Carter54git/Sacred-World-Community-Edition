@@ -58,9 +58,10 @@ use web_time::Instant;
 use anyhow::{Context, Result};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::{
-    Added, App, Commands, DetectChangesMut, Entity, IntoScheduleConfigs, Message, MessageReader,
-    MessageWriter, NonSendMut, OnEnter, OnExit, Plugin, PostUpdate, PreUpdate, Query, Res, ResMut,
-    Resource, Transform, Update, With, Without, World,
+    Added, App, Changed, Commands, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs,
+    Local, Message, MessageReader, MessageWriter, NonSendMut, OnEnter, OnExit, Or, Plugin,
+    PostUpdate, PreUpdate, Query, RemovedComponents, Res, ResMut, Resource, Transform, Update,
+    Vec3, With, Without, World,
 };
 use opensacred_data::luau::{BYTECODE, CALLS, INDEX, Index, Lead, calls, differing_calls};
 use opensacred_data::netscript::{self, Function, Record, Tree, Value};
@@ -118,6 +119,9 @@ pub struct Started {
     /// Whether the game is a loaded save's, whose first sight of the hero's sector runs no
     /// region's `Enter` ([`Live::walk`]).
     resumed: bool,
+    /// The functions that the load ran, by their names in the order they began, which the
+    /// events tell ([`Live::take_loaded`]).
+    ran: Vec<String>,
 }
 
 impl Started {
@@ -126,6 +130,12 @@ impl Started {
         let mut places = quests::Positions::default();
         places.underlay(loaded_places(&self.index));
         places
+    }
+
+    /// The tree's preloaded index (`Index`), holding dialogues and `TriggerPatch` cells from all
+    /// `StartCode` + `FunkCode` records (`0x46F9B0`).
+    pub fn index(&self) -> &Index {
+        &self.index
     }
 
     /// The scripts as a loaded save left them, in place of the start's run (#1958): its state, its
@@ -187,27 +197,63 @@ pub struct ObjState {
     pub trigger: bool,
 }
 
-/// The state word that a `SetTriggerState`'s tags `tags` make, in their order (`0x4968A0`): from
+/// The state word that a `SetTriggerState`'s tags make, in record order (`0x4968A0`): from
 /// none, `0x06` and `0x2C` set the bar `0x8000` and clear the open bit 0, `0x07` and `0x2D`
 /// clear the bar, `0x0F` and `0x26` set bit 0, `0x10` and `0x27` clear it, `0x0B` gives the word
 /// whole; none without one of them.
-fn trigger_state<'a>(tags: impl Iterator<Item = (&'a str, &'a Operand)>) -> Option<u16> {
-    let mut word: Option<u16> = None;
-    for (key, operand) in tags {
-        let current = word.unwrap_or(0);
-        word = match key {
-            "_06" | "_2C" => Some((current & !1) | 0x8000),
-            "_07" | "_2D" => Some(current & 0x7FFF),
-            "_0F" | "_26" => Some(current | 1),
-            "_10" | "_27" => Some(current & !1),
-            "_0B" => match operand {
-                Operand::Number(n) => int(*n)
-                    .and_then(|n| u16::try_from(n & 0xFFFF).ok())
-                    .or(word),
-                _ => word,
-            },
-            _ => word,
+fn trigger_state_step(word: Option<u16>, tag: u8, number: Option<i32>) -> Option<u16> {
+    let current = word.unwrap_or(0);
+    match tag {
+        0x06 | 0x2C => Some((current & !1) | 0x8000),
+        0x07 | 0x2D => Some(current & 0x7FFF),
+        0x0F | 0x26 => Some(current | 1),
+        0x10 | 0x27 => Some(current & !1),
+        0x0B => number.and_then(|n| u16::try_from(n & 0xFFFF).ok()).or(word),
+        _ => word,
+    }
+}
+
+/// Evaluates `SetTriggerState` operands in record order (`0x4968A0`, #6006): honours `order` across
+/// markers and `0x0B`, falls back to unsorted `marks`, and otherwise walks `BTreeMap` tag order
+/// (which already equals stream order when `order` and unsorted `marks` are absent).
+fn trigger_state(tags: &Tags<'_>) -> Option<u16> {
+    let tags_of = tags.0?;
+    let mut numbers = tags.numbers("_0B").into_iter();
+    if let Some(order) = tags.tag_list(opensacred_data::luau::ORDER) {
+        let mut word = None;
+        for tag in order {
+            let number = (tag == 0x0B).then(|| numbers.next()).flatten();
+            word = trigger_state_step(word, tag, number);
+        }
+        return word;
+    }
+    if let Some(marks) = tags.tag_list(opensacred_data::luau::MARKS)
+        && !marks.is_sorted()
+    {
+        let mut word = None;
+        for n in numbers {
+            word = trigger_state_step(word, 0x0B, Some(n));
+        }
+        for tag in marks {
+            word = trigger_state_step(word, tag, None);
+        }
+        return word;
+    }
+    let mut word = None;
+    for key in tags_of.keys() {
+        let Some(tag) = key
+            .strip_prefix('_')
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        else {
+            continue;
         };
+        if tag == 0x0B {
+            for n in numbers.by_ref() {
+                word = trigger_state_step(word, 0x0B, Some(n));
+            }
+        } else {
+            word = trigger_state_step(word, tag, None);
+        }
     }
     word
 }
@@ -251,13 +297,17 @@ pub const GAME_END: i32 = -120;
 pub struct Popups(pub Vec<Begins>);
 
 /// A script's `Partikel` (99, `0x4A8BB0`; #1828): the generic system 856 started by its FX
-/// event `0x50` at the creature of its first `0x01` (`hero` the hero), else at its cell, the first
-/// two of its `0x0B` where both are above 0, in its colour (`0xAARRGGBB`, the alpha forced opaque)
-/// and of its variant, which `script_particles` makes.
+/// event `0x50` at the creature of its first `0x01` (`hero` the hero), else at its cell on its
+/// floor (`n4`, `0x4A8CEE`–`0x4A8D5E`, `0x4A9351`), the first two of its `0x0B` where both are
+/// above 0, in its colour (`0xAARRGGBB`, the alpha forced opaque) and of its variant, which
+/// `script_particles` makes.
 #[derive(Message, Clone, Debug, PartialEq, Eq)]
 pub struct Partikel {
     pub at: Option<String>,
     pub cell: Option<(i32, i32)>,
+    /// Floor/layer index (`0` ground, `> 0` building floor) on the world-point path (`n4`,
+    /// `0x4A8CEE`–`0x4A8D5E`, `0x4A9351`; `CreateNPC`/`CreateObj` tag `0x79` spot floor).
+    pub floor: u8,
     pub colour: u32,
     pub variant: u8,
     /// The statues' power-up of the record's two numbers and no name: the hero's effect 33 of
@@ -268,9 +318,10 @@ pub struct Partikel {
 impl Partikel {
     /// The generic system that a `CreateNPC`'s or a `CreateObj`'s `0x79` starts, its colour and
     /// its variant, at the place that its `0x04` makes the creature or the object at: a creature's
-    /// (`CPOS:`, the hero's for `CPOS:HERO`), a `DefPos`'s or a cell (`0x48371D`, `0x4878CA`;
-    /// #1838); none without one or of the variant 0, nor for a `CreateObj` without a random
-    /// item's `0x54`, which the original tests before the system (`0x4878CA`, `0x486FA1`; #1888).
+    /// (`CPOS:`, the hero's for `CPOS:HERO`), a `DefPos`'s or a cell with its floor (`0x48371D`,
+    /// `0x4878CA`; #1838); none without one or of the variant 0, nor for a `CreateObj` without a
+    /// random item's `0x54`, which the original tests before the system (`0x4878CA`, `0x486FA1`;
+    /// #1888).
     fn made(object: bool, tags: &Tags, positions: &quests::Positions) -> Option<Self> {
         let &[colour, variant, ..] = tags.numbers("_79").as_slice() else {
             return None;
@@ -284,16 +335,17 @@ impl Partikel {
             let place = place.to_ascii_lowercase();
             place.strip_prefix("cpos:").map(str::to_owned)
         });
-        let (at, cell) = match creature {
-            Some(creature) => (Some(creature), None),
+        let (at, cell, floor) = match creature {
+            Some(creature) => (Some(creature), None, 0),
             None => {
-                let (x, y, _) = tags.spot("_04", positions)?;
-                (None, Some((x, y)))
+                let (x, y, layer) = tags.spot("_04", positions, None)?;
+                (None, Some((x, y)), layer.to_le_bytes()[0])
             }
         };
         Some(Self {
             at,
             cell,
+            floor,
             colour,
             variant,
             power_up: None,
@@ -301,10 +353,11 @@ impl Partikel {
     }
 
     /// The `Partikel` of the names `names` and the numbers `numbers` (`0x4A8BB0`): the numbers
-    /// the cell, the colour and the variant, −1, −1, −1 and 0 where they are missing. Of fewer
-    /// than three numbers only two and no name do anything, the statues' power-up (`statue_ok`,
-    /// `0x4A9502`): the gold sparks of the variant 2 on the hero with its effect 33 (#1846);
-    /// a second name's label and its removal, which no record takes, do nothing.
+    /// the cell, the colour, the variant and the floor (`n4`, `0x4A8CEE`–`0x4A8D5E`, `0x4A9351`),
+    /// −1, −1, −1, 0 and 0 where they are missing. Of fewer than three numbers only two and no
+    /// name do anything, the statues' power-up (`statue_ok`, `0x4A9502`): the gold sparks of the
+    /// variant 2 on the hero with its effect 33 (#1846); a second name's label and its removal do
+    /// nothing (docs/decisions/netscript.md, "Partikel non-creature label and removal omitted").
     pub fn of(names: &[&str], numbers: &[i32]) -> Option<Self> {
         if let &[whole, seconds] = numbers
             && names.iter().all(|name| name.is_empty())
@@ -312,6 +365,7 @@ impl Partikel {
             return Some(Self {
                 at: Some("hero".to_owned()),
                 cell: None,
+                floor: 0,
                 colour: opensacred_rules::particles::STATUE_COLOUR,
                 variant: opensacred_rules::particles::STATUE_SPARKS,
                 power_up: Some((whole, seconds)),
@@ -328,6 +382,7 @@ impl Partikel {
                 .filter(|name| !name.is_empty())
                 .map(|name| name.to_ascii_lowercase()),
             cell: (x > 0 && y > 0).then_some((x, y)),
+            floor: number(4, 0).to_le_bytes()[0],
             colour: u32::from_ne_bytes(number(2, -1).to_ne_bytes()) | 0xFF00_0000,
             variant: number(3, 0).to_le_bytes()[0],
             power_up: None,
@@ -410,17 +465,18 @@ impl Mode {
         }
     }
 
-    /// Whether the record `name` of the operands `tags` is a `SetPlayMode` that ends both modes
-    /// at once and posts the interface its flag 0 (`0x4A4040`): one naming no creature, or any
-    /// outside the anim mode; no record of the trees names one.
-    fn plays(self, name: &str, tags: &Tags) -> bool {
-        name == "set_play_mode" && (tags.texts("_01").is_empty() || !self.anim)
+    /// Whether the record `name` is a `SetPlayMode` that ends both modes at once and posts the
+    /// interface its flag 0 (`0x4A4040`; docs/decisions/netscript.md, "SetPlayMode ends modes
+    /// immediately regardless of creature name").
+    fn plays(self, name: &str, _tags: &Tags) -> bool {
+        name == "set_play_mode"
     }
 }
 
-/// A `SetCinemaMode` (true) or a `SetPlayMode` that ends the modes (false), as the scripts run
-/// them, in order: the engine's event `0x13` of the subtype 3 that they post to the interface,
-/// which follows them whatever the modes were (`0x757840`'s case 5, `cinema`, #2393).
+/// A `SetAnimMode` or `SetCinemaMode` (true) or a `SetPlayMode` that ends the modes (false), as
+/// the scripts run them, in order: the engine's event `0x13` of the subtype 3 that they post to
+/// the interface, which follows them whatever the modes were (`0x47738B`, `0x47740E`, `0x757840`'s
+/// case 5, `cinema`, #2393).
 #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CinemaFlag(pub bool);
 
@@ -467,6 +523,27 @@ pub const SHOWN: usize = 4;
 
 /// The record kind of `SetIcon` (86, `0x4A1A50`).
 const SET_ICON: u16 = 86;
+/// The record kind of `Morph` (79, `0x4A15A0`).
+const MORPH: u16 = 79;
+
+/// Rewrites `Morph` (`0x4A15A0`) `0x01` operands naming `DLGNPC` (case aside) to the current
+/// dialogue speaker's script name (`+0x75C0`, `0x465590`, `0x499DA0`), or empties them when no
+/// speaker is active.
+fn resolve_dlgnpc(dlgnpc: Option<&str>, records: &mut [Record]) {
+    for record in records.iter_mut().filter(|r| r.kind == MORPH) {
+        let netscript::Body::Operands(ops) = &mut record.body else {
+            continue;
+        };
+        for op in ops {
+            if op.tag == 0x01
+                && let Value::Str(name) = &mut op.value
+                && name.eq_ignore_ascii_case("dlgnpc")
+            {
+                *name = dlgnpc.unwrap_or_default().to_owned();
+            }
+        }
+    }
+}
 
 /// What a run of the scripts did to the world beyond their state: the hero's teleports and the
 /// objects' states, in order.
@@ -577,12 +654,17 @@ pub fn run(
     let runtime = runtime(assets, tree, index)?;
     let mut state = new_state(difficulty, runtime.index());
     let mut rng = seed.dice(SEED);
-    let (start, begins, infos) = {
+    let (start, begins, infos, mut ran) = {
         let mut recorder = Recorder::new((tree, &creatures), runtime.index(), &mut state, &mut rng);
         if let Err(e) = runtime.call_entry(START, 0, &mut recorder) {
             bevy::log::warn!("scripts: {e}");
         }
-        (recorder.records, recorder.popups, recorder.infos)
+        (
+            recorder.records,
+            recorder.popups,
+            recorder.infos,
+            recorder.ran,
+        )
     };
     let mut functions = Vec::new();
     let mut regions = 0;
@@ -597,10 +679,10 @@ pub fn run(
                 made.extend(records(
                     &runtime,
                     (tree, &creatures),
-                    &init,
-                    entry,
+                    (&init, entry),
                     &mut state,
                     &mut rng,
+                    &mut ran,
                 ));
             }
             functions.push(Function {
@@ -612,7 +694,14 @@ pub fn run(
             regions += 1;
         }
         functions.push(Function {
-            records: records(&runtime, (tree, &creatures), &name, 0, &mut state, &mut rng),
+            records: records(
+                &runtime,
+                (tree, &creatures),
+                (&name, 0),
+                &mut state,
+                &mut rng,
+                &mut ran,
+            ),
             name,
             quest: -1,
             region: 0,
@@ -646,8 +735,45 @@ pub fn run(
             infos,
             mode: Mode::default(),
             resumed: false,
+            ran,
         },
     })
+}
+
+/// The scripts of a bare game, the stand's (`stage`): the tree `tree` over an empty index, so
+/// that no start, sector, region, quest or timer's function runs and no file of the tree is read,
+/// with a new game's state on the difficulty `difficulty`; the assets `assets`, the creatures'
+/// types `creatures` and the game's seed `seed` as [`run`] takes them.
+pub fn bare(
+    assets: &Path,
+    (tree, difficulty): (&str, u8),
+    creatures: HashSet<u32>,
+    seed: crate::seed::Game,
+) -> Ran {
+    let index = Index::default();
+    Ran {
+        tree: Tree {
+            start: Vec::new(),
+            quest: Vec::new(),
+            functions: Vec::new(),
+            quests: Vec::new(),
+            regions: Vec::new(),
+        },
+        started: Started {
+            assets: assets.to_owned(),
+            tree: tree.to_owned(),
+            state: new_state(difficulty, &index),
+            index,
+            done: Vec::new(),
+            rng: seed.dice(SEED),
+            creatures,
+            begins: Vec::new(),
+            infos: Vec::new(),
+            mode: Mode::default(),
+            resumed: false,
+            ran: Vec::new(),
+        },
+    }
 }
 
 /// The scripts' state of a new game on the difficulty `difficulty` as its start begins, the
@@ -756,8 +882,19 @@ pub struct Live {
     /// The script names of the items that the hero carries, by which `0x3A` answers besides the
     /// list of the main quest's items ([`carried`], #3147), taken at each frame.
     carried: HashSet<String>,
-    /// Whether a talk's dialogue function runs ([`Self::talk`]).
+    /// The world cells and floors of `"hero"`, named creatures (`ScriptName`), and named
+    /// non-creature objects (`ObjectName`) for `CPOS:<name>` operands (`0x474222`, `0x474295`),
+    /// taken on demand before each script run.
+    spots: HashMap<String, (i32, i32, i32)>,
+    /// Whether `SetOnCollect` / `SetDrop` state may have changed since [`wanted`] last synced
+    /// `pickup::Wanted`.
+    wanted_dirty: bool,
+    /// Whether a talk's dialogue function runs ([`Self::talk_as`]).
     talking: bool,
+    /// The script name (lower-cased) of the creature whose talk opened last (`+0x75C0`,
+    /// `0x465590`, `0x499DA0`), kept across its dialogue and button functions so `Morph`
+    /// (`0x4A15A0`) resolves `DLGNPC`.
+    dlgnpc: Option<String>,
     /// The scripts' modes as the last run left them, which the next begins in ([`Mode`], #1892).
     mode: Mode,
     /// The flags its runs posted to the interface, not yet handed on ([`CinemaFlag`]).
@@ -765,6 +902,11 @@ pub struct Live {
     /// The ways across the dungeons' mouths that the markers keep by their sectors for the run
     /// ([`Self::toward`], #3419), which the systems that read the scripts take turns at.
     ways: std::cell::RefCell<opensacred_rules::mouths::Ways>,
+    /// The functions that the load ran, until the events take them ([`Self::take_loaded`]).
+    loaded: Vec<String>,
+    /// The functions that began since the events last took them, by their names in the order they
+    /// began ([`Self::take_ran`]).
+    ran: Vec<String>,
 }
 
 /// A `Teleport` of the hero (`0x491D40`): the global cell and the layer it is put on, and the
@@ -778,16 +920,62 @@ pub struct Teleport {
 }
 
 impl Live {
+    /// Minimal [`Live`] backed by an empty script runtime and pre-populated quests, for unit
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn for_test_quests(quests: quests::Quests) -> Self {
+        let state = quests::Scripts {
+            quests,
+            ..quests::Scripts::default()
+        };
+        Self {
+            runtime: Runtime::new("test", Index::default(), |_| None)
+                .expect("empty script runtime starts"),
+            tree: "test".to_owned(),
+            state,
+            rng: Rng::of(0, 0, 0),
+            triggered: HashMap::new(),
+            at: None,
+            sector: None,
+            resumed: false,
+            minute: None,
+            creatures: HashSet::new(),
+            living: HashSet::new(),
+            party: HashSet::new(),
+            carried: HashSet::new(),
+            spots: HashMap::new(),
+            wanted_dirty: false,
+            talking: false,
+            dlgnpc: None,
+            mode: Mode::default(),
+            flags: Vec::new(),
+            ways: std::cell::RefCell::default(),
+            loaded: Vec::new(),
+            ran: Vec::new(),
+        }
+    }
+
     /// The scripts of `runtime` taking on the state `started` left.
     fn new(runtime: Runtime, started: Started) -> Self {
         runtime.mark_done(started.done);
         let mut triggered: HashMap<String, Vec<String>> = HashMap::new();
-        for name in runtime.index().functions.keys() {
-            if let Some((_, trigger)) = quests::trigger_function(name) {
+        // `0xAB44AC` keeps `StartCode` type-39 order (`0x4918B0`, `0x4C5DB0`); indices built
+        // before `Index::triggers` fall back to `OMO*` function names.
+        if !runtime.index().triggers.is_empty() {
+            for (trigger, function) in &runtime.index().triggers {
                 triggered
                     .entry(trigger.to_lowercase())
                     .or_default()
-                    .push(name.clone());
+                    .push(function.clone());
+            }
+        } else {
+            for name in runtime.index().functions.keys() {
+                if let Some((_, trigger)) = quests::trigger_function(name) {
+                    triggered
+                        .entry(trigger.to_lowercase())
+                        .or_default()
+                        .push(name.clone());
+                }
             }
         }
         Self {
@@ -804,11 +992,63 @@ impl Live {
             living: HashSet::new(),
             party: HashSet::new(),
             carried: HashSet::new(),
+            spots: HashMap::new(),
+            wanted_dirty: true,
             talking: false,
+            dlgnpc: None,
             mode: started.mode,
             flags: Vec::new(),
             ways: std::cell::RefCell::default(),
+            loaded: started.ran,
+            ran: Vec::new(),
         }
+    }
+
+    /// The functions that the load ran, by their names in the order they began, at the first take
+    /// and none after (`events`' kind `script`, #5759).
+    pub fn take_loaded(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.loaded)
+    }
+
+    /// The functions that began in the play since the last take, by their names in the order they
+    /// began (`events`' kind `script`, #5759).
+    pub fn take_ran(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ran)
+    }
+
+    /// Whether the game is a loaded save's ([`Started`]).
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// The quests of the tree played, those whose files (`quests/<n>.luau`) hold their triggers
+    /// ([`quests::Section::Trigger`]), each with whether it has its `OnLose`
+    /// ([`quests::Section::OnLose`]): the coverage's quests (#5761). A file of no trigger is no
+    /// quest's: the tree's quest 0 holds a function of no name alone.
+    pub fn quests_held(&self) -> BTreeMap<u32, bool> {
+        let index = self.runtime.index();
+        let has = |section: quests::Section, quest| {
+            index.functions.contains_key(&section.function(quest))
+        };
+        index
+            .functions
+            .values()
+            .flatten()
+            .filter_map(|entry| quest_file(&entry.file))
+            .filter(|&quest| has(quests::Section::Trigger, quest))
+            .map(|quest| (quest, has(quests::Section::OnLose, quest)))
+            .collect()
+    }
+
+    /// The names of the tree's functions that the runner may run: the index's, but those it
+    /// refuses ([`opensacred_scripts::refused`]), the coverage's functions (#5759).
+    pub fn functions(&self) -> impl Iterator<Item = &str> {
+        self.runtime
+            .index()
+            .functions
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !opensacred_scripts::refused(name))
     }
 
     /// Where the base trigger `trigger` leads, where its function begins with a `Teleport`
@@ -862,7 +1102,8 @@ impl Live {
 
     /// Where the world map's icons and the quest book's picture show the quest `quest`'s target
     /// of the cell `target`: in a hidden sector, the way into it, as the original's markers write
-    /// it into the quest's entry (`0x4A61A1`, #3419); else the target.
+    /// it into the quest's entry (`0x4A61A1`, docs/decisions/interface.md, "Every quest in a
+    /// dungeon shown at its way in"); else the target.
     pub fn shown_at(
         &self,
         target: paths::Cell,
@@ -890,21 +1131,13 @@ impl Live {
     }
 
     /// The function of the name `name` as the client's search of its table finds it by name
-    /// (`0x46BF40`): of a length from 1 to 63, the name itself, else the first of the same name
-    /// case aside (`0x859690`).
+    /// (`0x46BF40`): of a length from 1 to 63, its canonical name in the tree's index, case aside
+    /// (`0x859690`).
     fn named(&self, name: &str) -> Option<String> {
         if name.is_empty() || name.len() >= 64 {
             return None;
         }
-        if self.runtime.entries(name) > 0 {
-            return Some(name.to_owned());
-        }
-        self.runtime
-            .index()
-            .functions
-            .keys()
-            .find(|key| key.eq_ignore_ascii_case(name))
-            .cloned()
+        self.runtime.canonical(name).map(str::to_owned)
     }
 
     /// Whether the areas' table's entry `entry` stands pacified (`0x61DB10`), the number that the
@@ -1011,10 +1244,22 @@ impl Live {
     /// Runs the dialogue `dialogue`'s function as a creature's talk runs it (`0x46B480`,
     /// `0x46BA90`; #1028): `Dialog:<name>`, else the name itself, found case aside; what it did,
     /// its window's contents among it; none where the tree has no such function.
+    #[cfg(test)]
     pub fn talk(&mut self, dialogue: &str) -> Option<Effects> {
+        self.talk_as(dialogue, None)
+    }
+
+    /// Runs the dialogue `dialogue`'s function as a creature's talk runs it (`0x46B480`,
+    /// `0x46BA90`; #1028), setting `DLGNPC` (`+0x75C0`, `0x465590`, `0x499DA0`) to `speaker`
+    /// (lower-cased) for the dialogue and any subsequent button function ([`Self::answer`]), so
+    /// `Morph` (`0x4A15A0`) resolves `DLGNPC`: `Dialog:<name>`, else the name itself, found case
+    /// aside; what it did, its window's contents among it; none where the tree has no such
+    /// function.
+    pub fn talk_as(&mut self, dialogue: &str, speaker: Option<&str>) -> Option<Effects> {
         let function = self
             .named(&format!("Dialog:{dialogue}"))
             .or_else(|| self.named(dialogue))?;
+        self.dlgnpc = speaker.map(str::to_ascii_lowercase);
         // The talk's function runs with the hero in its talk.
         self.talking = true;
         let mut effects = self.run(&function, 0);
@@ -1068,22 +1313,45 @@ impl Live {
         }
     }
 
+    /// The item types wanted by active `SetOnCollect` entries and the count left on each, for
+    /// `pickup::Wanted`: a creature-typed entry lists every active `SetDrop` item of that
+    /// creature.
+    pub fn wanted_collect(&self) -> Vec<(Vec<u32>, u32)> {
+        self.state
+            .collecting
+            .entries()
+            .filter_map(|(kind, left)| {
+                if left == 0 {
+                    return None;
+                }
+                let items: Vec<u32> = if self.creatures.contains(&kind) {
+                    self.state.drops.of(kind).map(|(item, _)| item).collect()
+                } else {
+                    vec![kind]
+                };
+                (!items.is_empty()).then_some((items, left))
+            })
+            .collect()
+    }
+
     /// Counts an item of the type `item` that the hero picks up (`SetOnCollect`, `0x4AAAE0`;
-    /// #1021), the counts of a creature's type first taking the item of its `SetDrop`: what the
-    /// count's function did to the world where one counts it, which keeps the item among the
-    /// quest's, none where none counts it.
+    /// #1021), matching creature-typed entries against every active `SetDrop` item of that
+    /// creature: what the count's function did to the world where one counts it, none where none
+    /// counts it.
     pub fn collect(&mut self, item: u32) -> Option<Effects> {
         let quests::Scripts {
             collecting, drops, ..
         } = &mut self.state;
         let creatures = &self.creatures;
-        collecting.retype(|kind| {
-            creatures
-                .contains(&kind)
-                .then(|| drops.of(kind).next().map(|(item, _)| item))
-                .flatten()
-        });
-        match self.state.collecting.count(item)? {
+        let counted = collecting.count_matching(|kind| {
+            if creatures.contains(&kind) {
+                drops.of(kind).any(|(drop, _)| drop == item)
+            } else {
+                kind == item
+            }
+        })?;
+        self.wanted_dirty = true;
+        match counted {
             Counted::Done(function) => {
                 bevy::log::info!("scripts: the items {item} are collected and run {function}");
                 let mut effects = Effects::default();
@@ -1117,11 +1385,15 @@ impl Live {
     /// Runs the `entry`-th function of the name `function` as [`Self::run`] does: what it did to
     /// the world and how it ended, none where its quest is not set up.
     fn call(&mut self, function: &str, entry: usize) -> (Effects, Option<Outcome>) {
-        let quest = self.quest_of(function);
-        if let Some(quest) = quest
+        let canonical = self
+            .runtime
+            .canonical(function)
+            .unwrap_or(function)
+            .to_owned();
+        if let Some(quest) = self.quest_of(&canonical)
             && self.state.quests.flags(quest) & quests::SET_UP == 0
         {
-            bevy::log::debug!("scripts: {function} waits for its quest {quest}");
+            bevy::log::debug!("scripts: {canonical} waits for its quest {quest}");
             return (Effects::default(), None);
         }
         let mut recorder = Recorder::new(
@@ -1133,19 +1405,21 @@ impl Live {
         recorder.living = Some(&self.living);
         recorder.party = Some(&self.party);
         recorder.carried = Some(&self.carried);
-        recorder.quest = quest;
+        recorder.spots = Some(&self.spots);
         recorder.talking = self.talking;
         recorder.mode = self.mode;
-        let outcome = match self.runtime.call_entry(function, entry, &mut recorder) {
+        let outcome = match self.runtime.call_entry(&canonical, entry, &mut recorder) {
             Ok(outcome) => Some(outcome),
             Err(e) => {
                 bevy::log::warn!("scripts: {e}");
                 Some(Outcome::Stopped)
             }
         };
+        self.ran.append(&mut recorder.ran);
         // A run that begins under the anim mode another left on queues its records as the
         // mode's own (#1892): `npcs` reads the mode from the records it is handed.
         let mut records = recorder.records;
+        resolve_dlgnpc(self.dlgnpc.as_deref(), &mut records);
         if self.mode.anim && !records.is_empty() {
             records.insert(
                 0,
@@ -1160,6 +1434,13 @@ impl Live {
         }
         self.mode = recorder.mode;
         self.flags.extend(recorder.flags);
+        if !recorder.triggers.is_empty() {
+            for (trigger, function) in recorder.triggers {
+                self.triggered.entry(trigger).or_default().push(function);
+            }
+            *self.ways.borrow_mut() = opensacred_rules::mouths::Ways::default();
+        }
+        self.wanted_dirty = true;
         let effects = Effects {
             teleports: recorder.teleports,
             states: recorder.states,
@@ -1208,11 +1489,38 @@ impl Live {
         effects
     }
 
+    /// Whether advancing the clock to `now` will fire at least one due timer (`0x416F00`),
+    /// letting [`timers`] skip building `living_groups` and `CPOS` maps on quiet minute ticks.
+    pub fn has_due_timer(&self, now: u16) -> bool {
+        let Some(last) = self.minute else {
+            return false;
+        };
+        let passed = (now + DAY - last % DAY) % DAY;
+        if passed == 0 {
+            return false;
+        }
+        let Some(latest) = (1..=passed)
+            .rev()
+            .find(|&minute| (last + minute) % DAY != 0)
+            .map(|minute| {
+                self.state
+                    .timers
+                    .minutes()
+                    .saturating_add(u64::from(minute))
+            })
+        else {
+            return false;
+        };
+        self.state.timers.list().iter().any(|timer| {
+            u64::try_from(timer.time).is_ok_and(|time| timer.set.saturating_add(time) <= latest)
+        })
+    }
+
     /// The game's clock at the minute `now` of its day (`0x416F00`): each minute completed since
     /// it was last seen counts on the timers, and at each but the one that ends a day the timers
     /// due run in turn, each the first due of the list as it stands, its function run unless the
-    /// function's quest is finished (`0x41715F`), and every timer of its id taken out after;
-    /// what they did to the world.
+    /// function's quest is finished (`0x41715F`), and every timer of its id taken out after
+    /// (docs/decisions/netscript.md, "Creature-id timers omitted"); what they did to the world.
     pub fn clock(&mut self, now: u16) -> Effects {
         let Some(last) = self.minute.replace(now) else {
             return Effects::default();
@@ -1225,8 +1533,10 @@ impl Live {
                 continue;
             }
             while let Some(timer) = self.state.timers.due().cloned() {
-                let finished = self
-                    .quest_of(&timer.function)
+                let canonical = self.named(&timer.function);
+                let finished = canonical
+                    .as_deref()
+                    .and_then(|name| self.quest_of(name))
                     .is_some_and(|quest| self.state.quests.flags(quest) & quests::FINISHED != 0);
                 if finished {
                     bevy::log::debug!(
@@ -1234,19 +1544,37 @@ impl Live {
                         timer.id,
                         timer.function
                     );
-                } else {
+                } else if let Some(name) = canonical {
                     bevy::log::info!(
                         "scripts: the timer {} runs {} after {} minutes",
                         timer.id,
-                        timer.function,
+                        name,
                         timer.time
                     );
-                    effects.extend(self.run(&timer.function, 0));
+                    effects.extend(self.run(&name, 0));
+                } else {
+                    bevy::log::warn!(
+                        "scripts: the timer {} names no function {} in {}",
+                        timer.id,
+                        timer.function,
+                        self.tree
+                    );
                 }
                 self.state.timers.ran(timer.id);
             }
         }
         effects
+    }
+
+    /// Whether stepping onto `(cell, layer)` matches a base trigger with at least one bound
+    /// function, letting [`step_on`] skip building `living_groups` and `CPOS` maps on ordinary
+    /// cell crossings.
+    pub fn has_trigger(&self, cell: (i32, i32), layer: u8) -> bool {
+        self.state.triggers.at(cell, layer).is_some_and(|trigger| {
+            self.triggered
+                .get(&trigger.to_lowercase())
+                .is_some_and(|functions| !functions.is_empty())
+        })
     }
 
     /// The hero steps onto the global cell `cell` on the layer `layer` (`0x5941A0`, at
@@ -1276,14 +1604,16 @@ impl Live {
         effects
     }
 
-    /// Whether the base trigger that holds the global cell `cell` on the layer `layer` has
-    /// functions, its name a key of the triggers' functions (`0xAB44AC`, case aside), whatever
-    /// they would run: the hero's first step after a placement onto it is refused (`0x593CE0`;
-    /// docs/re/movement.md, "The first step after a placement").
-    pub fn keyed(&self, cell: (i32, i32), layer: u8) -> bool {
+    /// Whether the base trigger that holds the global cell `cell` on the layer `layer` in `from`'s
+    /// sector (`+0x18`, `0x6230C0`) has functions, its name a key of the triggers' functions
+    /// (`0xAB44AC`, case aside), whatever they would run: the hero's first step after a placement
+    /// onto it is refused (`0x593CE0`; docs/re/movement.md, "The first step after a placement").
+    pub fn keyed(&self, from: (i32, i32), cell: (i32, i32), layer: u8) -> bool {
+        let side = i32::try_from(opensacred_data::world::SIDE).unwrap_or(64);
+        let sector = (from.0.div_euclid(side), from.1.div_euclid(side));
         self.state
             .triggers
-            .at(cell, layer)
+            .at_in_sector(sector, cell, layer)
             .is_some_and(|trigger| self.triggered.contains_key(&trigger.to_lowercase()))
     }
 
@@ -1333,13 +1663,17 @@ impl Live {
 /// the quest whose file of the tree holds it (`quests/<n>.luau`, the function's quest of
 /// `Vectoren.bin`, `+0x48` of its entry), none for another.
 fn quest_of(index: &Index, function: &str) -> Option<u32> {
-    let entry = index.functions.get(function)?.first()?;
-    entry
-        .file
-        .strip_prefix("quests/")?
+    quest_file(&index.functions.get(function)?.first()?.file)
+}
+
+/// The quest whose file `file` is, `quests/<n>.luau` with `n > 0` (`+0x48 != 0`, `0x46BA90`),
+/// none for another.
+fn quest_file(file: &str) -> Option<u32> {
+    file.strip_prefix("quests/")?
         .strip_suffix(".luau")?
         .parse()
         .ok()
+        .filter(|&quest| quest > 0)
 }
 
 /// Which of the functions of a region's `Init`, `entries` of one name, run, in their order: of a
@@ -1360,15 +1694,16 @@ fn region_entries(entries: usize) -> Vec<usize> {
 fn records(
     runtime: &Runtime,
     of: (&str, &HashSet<u32>),
-    function: &str,
-    entry: usize,
+    (function, entry): (&str, usize),
     state: &mut quests::Scripts,
     rng: &mut Rng,
+    ran: &mut Vec<String>,
 ) -> Vec<Record> {
     let mut recorder = Recorder::new(of, runtime.index(), state, rng);
     if let Err(e) = runtime.call_entry(function, entry, &mut recorder) {
         bevy::log::warn!("scripts: {e}");
     }
+    ran.append(&mut recorder.ran);
     recorder.records
 }
 
@@ -1393,6 +1728,8 @@ struct Recorder<'a> {
     party: Option<&'a HashSet<String>>,
     /// The script names of the items that the hero carries, in the play; at the start, none.
     carried: Option<&'a HashSet<String>>,
+    /// The cells and floors of `"hero"`, creatures, and non-creature objects for `CPOS:<name>`.
+    spots: Option<&'a HashMap<String, (i32, i32, i32)>>,
     window: Window,
     infos: Vec<(i32, String)>,
     popups: Vec<Begins>,
@@ -1404,12 +1741,12 @@ struct Recorder<'a> {
     /// Whether no function runs, the runner's index of the running function at −1 (`0x94E07C`):
     /// before the first begins, and after any ends, until the next begins ([`Host::ends`]).
     between: bool,
-    /// The quest of the function that runs, which the rewards ask ([`REWARDS`]).
-    quest: Option<u32>,
     /// The quests of the functions that run, the innermost last, each as the record walker takes
-    /// its function's (`+0x48`, `0x46BA90`), and their names.
+    /// its function's (`+0x48`, `0x46BA90`, `DAT_00aacf98`), and their names.
     running: Vec<Option<u32>>,
     names: Vec<String>,
+    /// The functions that began, by their names in the order they began ([`Host::begins`]).
+    ran: Vec<String>,
     /// The items that its `CreateObj`s gave the hero straight among the main quest's items
     /// ([`Recorder::given`], #1256).
     given: Vec<u32>,
@@ -1430,8 +1767,12 @@ struct Recorder<'a> {
     active: Option<bool>,
     /// The scripts' modes as the run goes, from those it began in ([`Mode`]; #1278, #1892).
     mode: Mode,
-    /// The flags its `SetCinemaMode`s and `SetPlayMode`s posted to the interface ([`CinemaFlag`]).
+    /// The flags its `SetAnimMode`s, `SetCinemaMode`s and `SetPlayMode`s posted to the interface
+    /// ([`CinemaFlag`]).
     flags: Vec<bool>,
+    /// Runtime `MoveOver` (record 16, `0x4915A0`) trigger bindings added during the call:
+    /// `(lower_cased_trigger, SelfTriggerQuest<quest>)`.
+    triggers: Vec<(String, String)>,
 }
 
 /// The kind of a `CallFunktion` record (22), which a deferred call hands to the world as
@@ -1470,6 +1811,7 @@ impl<'a> Recorder<'a> {
             living: None,
             party: None,
             carried: None,
+            spots: None,
             window: Window::default(),
             infos: Vec::new(),
             popups: Vec::new(),
@@ -1477,9 +1819,9 @@ impl<'a> Recorder<'a> {
             remarks: Vec::new(),
             talking: false,
             between: true,
-            quest: None,
             running: Vec::new(),
             names: Vec::new(),
+            ran: Vec::new(),
             given: Vec::new(),
             random_items: 0,
             particles: Vec::new(),
@@ -1491,18 +1833,31 @@ impl<'a> Recorder<'a> {
             active: None,
             mode: Mode::default(),
             flags: Vec::new(),
+            triggers: Vec::new(),
         }
     }
 
     /// The quest that an `ExitQuest` or a `LoseQuest` of the operands `tags` ends (`0x48EE20`):
-    /// that of its number, where the tree has it, else the quest of the function that runs.
+    /// scanning all `0x0B` quest numbers and `0x01` quest names (`index.quest_names`, ignoring
+    /// quest 0) before falling back to the quest of the function that runs.
     fn ending(&self, tags: &Tags) -> Option<u32> {
-        let named = tags
+        let by_number = tags
             .numbers("_0B")
-            .first()
-            .and_then(|&quest| u32::try_from(quest).ok())
-            .filter(|&quest| self.has_quest(quest));
-        named.or_else(|| self.running.last().copied().flatten())
+            .into_iter()
+            .filter_map(|quest| u32::try_from(quest).ok())
+            .find(|&quest| self.has_quest(quest));
+        let by_name = || {
+            tags.texts("_01").into_iter().find_map(|name| {
+                self.index
+                    .quest_names
+                    .get(&name.to_lowercase())
+                    .copied()
+                    .filter(|&quest| quest != 0)
+            })
+        };
+        by_number
+            .or_else(by_name)
+            .or_else(|| self.running.last().copied().flatten())
     }
 
     /// The quest and the compass of a `QuestKompassPos` or a `QuestKompassObj` (docs/re/
@@ -1565,9 +1920,12 @@ impl<'a> Recorder<'a> {
         Some((quest, compass))
     }
 
-    /// Whether the tree has the quest `quest`: a file of its functions (`0xAABF18`'s records,
-    /// **hypothesis**: a quest of none is not one of them).
+    /// Whether the tree has the quest `quest`: a non-zero quest whose functions file exists
+    /// (`0xAABF18`'s records, index 0 unused; **hypothesis**: a quest of none is not one of them).
     fn has_quest(&self, quest: u32) -> bool {
+        if quest == 0 {
+            return false;
+        }
         let file = format!("quests/{quest}.luau");
         self.index
             .functions
@@ -1576,9 +1934,19 @@ impl<'a> Recorder<'a> {
             .any(|entry| entry.file == file)
     }
 
-    /// Whether a reward may act: no function's quest, or one set up and not finished.
+    /// The quest of the function the runner's index (`0x94E07C`) currently names, or `None`
+    /// between calls (`self.between`, `0x94E07C == -1`) or for a non-quest function (`+0x48 == 0`).
+    fn active_quest(&self) -> Option<u32> {
+        (!self.between)
+            .then(|| self.running.last().copied().flatten())
+            .flatten()
+    }
+
+    /// Whether a reward or `CreateObj` may act (`0x48D480`, `0x48DA40`, `0x4AC940`, `0x485D9C`):
+    /// no active function's quest (`0x94E07C == -1` or `+0x48 == 0`), or one set up and not
+    /// finished.
     fn rewards(&self) -> bool {
-        self.quest.is_none_or(|quest| {
+        self.active_quest().is_none_or(|quest| {
             let flags = self.state.quests.flags(quest);
             flags & quests::SET_UP != 0 && flags & quests::FINISHED == 0
         })
@@ -1588,8 +1956,9 @@ impl<'a> Recorder<'a> {
     /// answers so far `ran` find it (`0x485C10`, docs/re/netscript.md, "The log's quest items";
     /// #1256): one of `0x61` or `0x62`, an item type and no `0x8E` makes no object and gives the
     /// item among the main quest's items, then runs its `0x41` function, unless that very
-    /// function runs, where it makes the object in the world instead (its record kept for
-    /// `npcs`). None for any other `CreateObj`.
+    /// function is currently named by `0x94E07C` (`!self.between`), where `0x48680B` skips
+    /// `addMainQuestItem` and makes the object in the world instead (its record kept for `npcs`).
+    /// None for any other `CreateObj`.
     fn given(&mut self, tags: &Tags, operands: &[Operand], ran: &[bool]) -> Option<Handled> {
         let marked = |key: &str| matches!(tags.values(key).first(), Some(Operand::Bool(true)));
         if !(marked("_61") || marked("_62")) || marked("_8E") {
@@ -1602,24 +1971,25 @@ impl<'a> Recorder<'a> {
         if !ran.is_empty() {
             return Some(Handled::Done);
         }
+        let take = tags.texts("_41").first().map(|&take| take.to_owned());
+        if let Some(ref take) = take
+            && !self.between
+            && self
+                .names
+                .last()
+                .is_some_and(|running| running.eq_ignore_ascii_case(take))
+        {
+            if let Some(record) = opensacred_scripts::record("create_obj", operands) {
+                self.records.push(record);
+            }
+            return Some(Handled::Done);
+        }
         bevy::log::info!("scripts: CreateObj gives the hero {item}");
         self.given.push(item);
         // Into its list by the key of the record's first name, the key 0 for none (`0x4868DB`).
         let key = tags.texts("_01").first().map_or("", |name| name);
         self.state.items.add(item, key);
-        let take = tags.texts("_41").first().map(|&take| take.to_owned());
         match take {
-            Some(take)
-                if self
-                    .names
-                    .last()
-                    .is_some_and(|running| running.eq_ignore_ascii_case(&take)) =>
-            {
-                if let Some(record) = opensacred_scripts::record("create_obj", operands) {
-                    self.records.push(record);
-                }
-                Some(Handled::Done)
-            }
             Some(take) => Some(Handled::Run(take)),
             None => Some(Handled::Done),
         }
@@ -1635,7 +2005,11 @@ impl Host for Recorder<'_> {
             Some(Operand::Tags(tags)) => Tags(Some(tags)),
             _ => Tags(None),
         };
-        let Some(creature) = tags.texts("_01").first().map(|&c| c.to_owned()) else {
+        let Some(creature) = tags
+            .texts("_01")
+            .first()
+            .map(|&c| expand(c, &self.state.variables))
+        else {
             return false;
         };
         if !self.mode.anim {
@@ -1655,14 +2029,20 @@ impl Host for Recorder<'_> {
 
     fn record(&mut self, name: &str, operands: &[Operand], ran: &[bool]) -> Handled {
         let expanded = match operands.first() {
-            Some(Operand::Tags(tags)) => expanded_tags(tags, &self.state.variables),
+            Some(Operand::Tags(tags)) => {
+                expanded_tags(tags, &self.state.variables).map(Operand::Tags)
+            }
             _ => None,
         };
-        let tags = match (&expanded, operands.first()) {
-            (Some(tags), _) | (None, Some(Operand::Tags(tags))) => Tags(Some(tags)),
+        let effective: &[Operand] = match &expanded {
+            Some(one) => std::slice::from_ref(one),
+            None => operands,
+        };
+        let tags = match effective.first() {
+            Some(Operand::Tags(tags)) => Tags(Some(tags)),
             _ => Tags(None),
         };
-        if name == "set_cinema_mode" {
+        if matches!(name, "set_anim_mode" | "set_cinema_mode") {
             self.flags.push(true);
         } else if self.mode.plays(name, &tags) {
             self.flags.push(false);
@@ -1711,9 +2091,24 @@ impl Host for Recorder<'_> {
             bevy::log::debug!("scripts: {name} inside a finished quest gives nothing");
             return Handled::Done;
         }
+        // `CreateObj` (`0x485D9C`) does nothing inside a function whose quest is finished or not
+        // set up, while `0x94E07C` names one (`!self.between`).
+        if name == "create_obj" && !self.rewards() {
+            bevy::log::debug!("scripts: create_obj inside a finished quest makes nothing");
+            return Handled::Done;
+        }
         // The generic system that its colour and variant start where it makes its creature or
-        // random item (`0x48371D`, `0x4878CA`; #1838, #1888).
+        // random item (`0x48371D`, `0x4878CA`; #1838, #1888): under anim mode a `CreateObj` with a
+        // second `_01` queues its sparks as kind 13 alongside the deferred object (`0x486FA1`).
+        let deferred_obj = name == "create_obj"
+            && self.mode.anim
+            && !tags.numbers("_02").is_empty()
+            && tags
+                .texts("_01")
+                .get(1)
+                .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("hero"));
         if matches!(name, "create_npc" | "create_obj")
+            && !deferred_obj
             && ran.is_empty()
             && let Some(sparks) = Partikel::made(name == "create_obj", &tags, &self.state.positions)
         {
@@ -1721,7 +2116,7 @@ impl Host for Recorder<'_> {
         }
         // A `CreateObj` that gives its item straight to the hero (#1256).
         if name == "create_obj"
-            && let Some(handled) = self.given(&tags, operands, ran)
+            && let Some(handled) = self.given(&tags, effective, ran)
         {
             return handled;
         }
@@ -1737,7 +2132,7 @@ impl Host for Recorder<'_> {
             return Handled::Done;
         }
         if ran.is_empty()
-            && let Some(mut record) = opensacred_scripts::record(name, operands)
+            && let Some(mut record) = opensacred_scripts::record(name, effective)
         {
             // A reward's numbers as its variables hold them now (`+0xA860`).
             if REWARDS.contains(&name)
@@ -1851,6 +2246,8 @@ impl Host for Recorder<'_> {
                 }
                 Handled::Done
             }
+            // Applied at once without second-name queuing (docs/decisions/netscript.md,
+            // "SetVarBit and UnsetVarBit act at once without second-name queuing").
             "set_var_bit" => {
                 if let Some(name) = tags.names("_01", variables).first() {
                     // `HeroQBit` sets the hero's quest bits of the difficulty played
@@ -1909,8 +2306,27 @@ impl Host for Recorder<'_> {
                 }
                 Handled::Done
             }
+            "dec_var" => {
+                let names = tags.names("_01", variables);
+                let step = match (tags.numbers("_0B").last(), names.get(1)) {
+                    (Some(&step), _) => step,
+                    (None, Some(other)) => variables.value(other),
+                    (None, None) => 1,
+                };
+                if let Some(name) = names.first() {
+                    // Subtracts `step`, clamping below 0 to 0, and creates a missing variable at 0
+                    // (`0x49CEC0`; docs/re/netscript.md, "Variables and groups").
+                    let value = match variables.get(name) {
+                        Some(old) => old.saturating_sub(step).max(0),
+                        None => 0,
+                    };
+                    variables.set(name, value);
+                }
+                Handled::Done
+            }
             // A quest's log entry's title or line (`QuestBook`, 53, `0x496080`): the text, then
-            // the quest's number and the line's index.
+            // the quest's number and the line's index (docs/decisions/netscript.md, "QuestBook
+            // reads tags 0x01 and 0x0B alone").
             "quest_book" => {
                 if let (Some(text), [quest, line, ..]) =
                     (tags.texts("_01").first(), tags.numbers("_0B").as_slice())
@@ -2003,7 +2419,7 @@ impl Host for Recorder<'_> {
                 };
                 // Its place a cell or a `DefPos`'s name, as any record's (`0x472BC0`; #2455):
                 // quest 61's elements lie at named places.
-                if let Some((x, y, floor)) = tags.spot("_04", &self.state.positions) {
+                if let Some((x, y, floor)) = tags.spot("_04", &self.state.positions, self.spots) {
                     let function = tags.texts("_41").first().copied().unwrap_or_default();
                     let corner = |key: &str| {
                         let numbers = tags.numbers(key);
@@ -2033,27 +2449,35 @@ impl Host for Recorder<'_> {
             }
             "set_base_trigger" => {
                 let positions = &self.state.positions;
-                // Each `0C` (or `04`) puts the first corner anew, and the other corner, where no
-                // `0D` gives it, is the first of them (`0x4819A0`): two `DefPos` names under one
-                // tag, as each tree's second dungeon's exit gives them (`teleportTrigger12_rg1`,
-                // #2588), are the box's two corners.
-                let named: Vec<(i32, i32, i32)> = tags
-                    .texts("_0C")
-                    .iter()
-                    .filter_map(|name| {
-                        let place = positions.place(name)?;
-                        Some((place.cell.0, place.cell.1, place.level))
-                    })
-                    .collect();
-                let first = match named.as_slice() {
-                    [_, .., last] => Some(*last),
-                    _ => tags
-                        .spot("_0C", positions)
-                        .or_else(|| tags.spot("_04", positions)),
-                };
+                let spots = self.spots;
+                // Each `0C` or `04` puts the first corner anew, and the other corner, where no
+                // `0D` gives it, is the first of them (`0x4819A0`, #2588, #6005).
+                let corners: Vec<(i32, i32, i32)> =
+                    if let Some(order) = tags.tag_list(opensacred_data::luau::ORDER) {
+                        let mut c_spots = tags.raw_spots("_0C", positions, spots).into_iter();
+                        let mut p_spots = tags.raw_spots("_04", positions, spots).into_iter();
+                        let mut out = Vec::new();
+                        for tag in order {
+                            let spot = match tag {
+                                0x0C => c_spots.next().flatten(),
+                                0x04 => p_spots.next().flatten(),
+                                _ => None,
+                            };
+                            if let Some(spot) = spot {
+                                out.push(spot);
+                            }
+                        }
+                        out
+                    } else {
+                        tags.spots("_04", positions, spots)
+                            .into_iter()
+                            .chain(tags.spots("_0C", positions, spots))
+                            .collect()
+                    };
+                let first = corners.last().copied();
                 let second = tags
-                    .spot("_0D", positions)
-                    .or_else(|| (named.len() > 1).then(|| named[0]))
+                    .spot("_0D", positions, spots)
+                    .or_else(|| (corners.len() > 1).then(|| corners[0]))
                     .map(|(x, y, _)| (x, y));
                 if let (Some(name), Some(first)) = (tags.texts("_01").first(), first) {
                     self.state.triggers.set(name, first, second);
@@ -2062,17 +2486,36 @@ impl Host for Recorder<'_> {
             }
             "del_base_trigger" => {
                 let positions = &self.state.positions;
+                let spots = self.spots;
                 // The lower of the corners given (`0x4817F0`).
-                let about = [tags.spot("_0C", positions), tags.spot("_0D", positions)]
-                    .into_iter()
-                    .flatten()
-                    .map(|(x, y, _)| (x, y))
-                    .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)));
+                let about = [
+                    tags.spot("_0C", positions, spots),
+                    tags.spot("_0D", positions, spots),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|(x, y, _)| (x, y))
+                .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)));
                 if let Some(name) = tags.texts("_01").first() {
                     self.state.triggers.delete(name, about);
                 }
                 Handled::Done
             }
+            // `MoveOver` (16, `0x4915A0`): binds `SelfTriggerQuest<quest>` of the running function's
+            // quest under the trigger's name in `0xAB44AC` (docs/re/netscript.md, "The talks' binds
+            // and `SelfTriggerQuest<n>`").
+            "move_over" => {
+                if let (Some(trigger), Some(quest)) = (
+                    tags.texts("_01").first(),
+                    self.running.last().copied().flatten(),
+                ) {
+                    self.triggers
+                        .push((trigger.to_lowercase(), format!("SelfTriggerQuest{quest}")));
+                }
+                Handled::Done
+            }
+            // The hero's immediate teleport lands on its cell (docs/decisions/netscript.md,
+            // "Hero's script teleports land on their cell").
             "teleport" => {
                 // The hero, named `hero` or not at all; another creature's is `npcs`', by its
                 // record.
@@ -2081,9 +2524,20 @@ impl Host for Recorder<'_> {
                     .first()
                     .is_none_or(|name| name.eq_ignore_ascii_case("hero"));
                 let positions = &self.state.positions;
+                // `Teleport` (`0x491D40`) accepts cell/place tags `0x04`/`0x0C`/`0x0D` or raw
+                // world coordinates `0x20` (`0x491E3B`–`0x491E75`).
                 let spot = ["_04", "_0C", "_0D"]
                     .iter()
-                    .find_map(|key| tags.spot(key, positions));
+                    .find_map(|key| tags.spot(key, positions, self.spots))
+                    .or_else(|| {
+                        tags.tuples("_20")
+                            .first()
+                            .and_then(|coords| match *coords.as_slice() {
+                                [x, y, layer, ..] => Some(crate::npcs::world_to_cell(x, y, layer)),
+                                [x, y] => Some(crate::npcs::world_to_cell(x, y, 0)),
+                                _ => None,
+                            })
+                    });
                 match spot {
                     // Under the anim mode it waits its turn in the hero's queue, which `npcs`
                     // keeps (seen: `annehmen2003`'s after its walk, #1280).
@@ -2158,11 +2612,10 @@ impl Host for Recorder<'_> {
             }
             // A trigger's whole state by its name (#2450), a building's by a cell (`0x04`, #2888).
             "set_trigger_state" => {
-                let Some(tags_of) = tags.0 else {
+                if tags.0.is_none() {
                     return Handled::Unknown;
-                };
-                let word =
-                    trigger_state(tags_of.iter().map(|(key, operand)| (key.as_str(), operand)));
+                }
+                let word = trigger_state(&tags);
                 if let (Some(word), Some(name), true) = (
                     word,
                     tags.texts("_01").first(),
@@ -2177,7 +2630,7 @@ impl Host for Recorder<'_> {
                     });
                 }
                 if let (Some(word), Some((x, y, _))) =
-                    (word, tags.spot("_04", &self.state.positions))
+                    (word, tags.spot("_04", &self.state.positions, self.spots))
                 {
                     self.buildings.push(((x, y), word));
                 }
@@ -2190,10 +2643,12 @@ impl Host for Recorder<'_> {
             "set_npc_state" => {
                 let hero = tags
                     .texts("_01")
-                    .first()
+                    .last()
                     .is_some_and(|name| name.eq_ignore_ascii_case("hero"));
+                // `0x8C` and `0x84` apply to the hero alone (docs/decisions/netscript.md,
+                // "SetNPCState 0x84, 0x8C and 0x63 hero branches omitted").
                 if hero
-                    && let Some(&art) = tags.numbers("_8C").first()
+                    && let Some(&art) = tags.numbers("_8C").last()
                     && let Ok(art @ 1..) = u32::try_from(art)
                 {
                     self.knock_outs.push(crate::knockouts::KnockOut {
@@ -2202,9 +2657,11 @@ impl Host for Recorder<'_> {
                     });
                 }
                 // `0x84 (v, s)`: the effect 23 of the value `v` for `s` seconds with no source,
-                // both above 0; `(0, 0)` ends every effect 23 (`0x461D1F`–`0x461DBD`, #3444). Every
-                // record of the trees names the hero.
-                if hero && let [value, seconds, ..] = tags.numbers("_84").as_slice() {
+                // both above 0; `(0, 0)` ends every effect 23 (`0x461D1F`–`0x461DBD`, #3444).
+                if hero
+                    && let Some(pair) = tags.tuples("_84").last()
+                    && let [value, seconds, ..] = pair.as_slice()
+                {
                     let bleeding = match (*value, *seconds) {
                         (0, 0) => Some(crate::effects::ScriptBleeding(None)),
                         (1.., 1..) => Some(crate::effects::ScriptBleeding(Some((
@@ -2215,7 +2672,10 @@ impl Host for Recorder<'_> {
                     };
                     self.bleedings.extend(bleeding);
                 }
-                if hero && let [x, y, rest @ ..] = tags.numbers("_4D").as_slice() {
+                if hero
+                    && let Some(home) = tags.tuples("_4D").last()
+                    && let [x, y, rest @ ..] = home.as_slice()
+                {
                     self.home = Some(Teleport {
                         cell: (*x, *y),
                         layer: rest
@@ -2307,10 +2767,11 @@ impl Host for Recorder<'_> {
             // At once as the line by name, outside the anim mode whatever its second name; under
             // it, a second name of the hero or of a creature waits its turn in that one's queue
             // (the kind 14), which `npcs` follows, playing the line at once where it finds none
-            // (`0x4A9730`; #1826).
+            // (`0x4A9730`; #1826). Tag `0x16` (`0x4A97AD`) replaces any `0x01` name via
+            // `0xAB4974`.
             "play_sound" => {
                 let names = tags.texts("_01");
-                if let Some(sound) = names.first()
+                if let Some(sound) = tags.texts("_16").last().or_else(|| names.first())
                     && !(self.mode.anim && names.get(1).is_some_and(|name| !name.is_empty()))
                 {
                     self.window.sounds.push((*sound).to_owned());
@@ -2318,7 +2779,8 @@ impl Host for Recorder<'_> {
                 Handled::Done
             }
             // A music by its name, crossfaded onto the peace stream or played once (`0x4ADAA0`,
-            // `0x4ADD60`); `PlayMusic`'s number is never read.
+            // `0x4ADD60`); `PlayMusic`'s first `0x0B` is unread and a second `0x0B` (absent in
+            // release trees) sets `playMusic`'s cut flag (`0x4ADD24`).
             "play_music" | "play_jingle" => {
                 if let Some(&music) = tags.texts("_01").first() {
                     let music = music.to_owned();
@@ -2345,12 +2807,20 @@ impl Host for Recorder<'_> {
                 Handled::Answer(false)
             }
             "exit_dlg" => Handled::Done,
-            // What is shown to the player: its mode, its first `0x0B`, and its text's name, its
-            // first `0x01`, which the modes of a movie have none of (`0x4AE350`, #1033, #1946).
+            // What is shown to the player: its mode, its first `0x0B`, and its text's name from
+            // `0x01`, `0x1E`, `0x16` or `0x1D` (`0x4AE350`, `0x4AE3E2`–`0x4AE424`; #1033, #1946).
             "info_player" => {
                 if let Some(&mode) = tags.numbers("_0B").first() {
-                    let text = tags.texts("_01").first().copied().unwrap_or_default();
-                    self.infos.push((mode, text.to_owned()));
+                    let text = tags
+                        .texts("_01")
+                        .first()
+                        .copied()
+                        .or_else(|| tags.texts("_1E").first().copied())
+                        .or_else(|| tags.texts("_16").first().copied())
+                        .map(str::to_owned)
+                        .or_else(|| tags.numbers("_1D").first().map(i32::to_string))
+                        .unwrap_or_default();
+                    self.infos.push((mode, text));
                 }
                 Handled::Done
             }
@@ -2405,7 +2875,8 @@ impl Host for Recorder<'_> {
             }
             // A pair of types for the fills of an area (`0x4A79D0`, #55): exactly two `0x02`s
             // and no `0x19`, its area `0x69`'s number, hostile with `0x08`, and the flags word of
-            // its tags (`quests::spawn_word`, #3073); any other record stores nothing
+            // its tags (`quests::spawn_word`, #3073; docs/decisions/netscript.md, "ReplaceSpawn
+            // ignores tags 0x14, 0x04 and 0x19"); any other record without a `0x19` stores nothing
             // (`0x4A7BC8`).
             "replace_spawn" => {
                 if let ([from, to], Some(area)) = (
@@ -2433,7 +2904,7 @@ impl Host for Recorder<'_> {
             // The pairs of types of an area for its later `CreateNPC`s (`0x4ABB60`,
             // `0x4ABFE0`; #1063); its change of the creatures that exist is `npcs`' (#1064).
             "region_change" => {
-                if let Some(record) = opensacred_scripts::record(name, operands)
+                if let Some(record) = opensacred_scripts::record(name, effective)
                     && let netscript::Body::Operands(ops) = &record.body
                     && let Some(change) = quests::AreaChange::of(ops)
                 {
@@ -2481,20 +2952,64 @@ impl Host for Recorder<'_> {
         }
     }
 
-    fn var(&mut self, name: &str) -> i32 {
-        self.state.variables.value(name)
+    fn var(&mut self, name: &str) -> Option<i32> {
+        self.state.variables.get(name)
+    }
+
+    fn may_run(&mut self, function: &str) -> bool {
+        if let Some(quest) = quest_of(self.index, function)
+            && self.state.quests.flags(quest) & quests::SET_UP == 0
+        {
+            bevy::log::debug!("scripts: {function} waits for its quest {quest}");
+            return false;
+        }
+        true
     }
 
     fn begins(&mut self, function: &str) {
         self.between = false;
         self.running.push(quest_of(self.index, function));
         self.names.push(function.to_owned());
+        self.ran.push(function.to_owned());
     }
 
     fn ends(&mut self) {
         self.between = true;
         self.running.pop();
         self.names.pop();
+    }
+}
+
+/// Resolves one cell, `CPOS:<name>`, or `DefPos` operand to `(x, y, layer)`.
+fn spot_of(
+    operand: &Operand,
+    positions: &quests::Positions,
+    spots: Option<&HashMap<String, (i32, i32, i32)>>,
+) -> Option<(i32, i32, i32)> {
+    match operand {
+        Operand::Text(name) => {
+            let lower = name.to_ascii_lowercase();
+            if let Some(target) = lower.strip_prefix("cpos:") {
+                return spots.and_then(|spots| spots.get(target).copied());
+            }
+            let place = positions.place(name)?;
+            Some((place.cell.0, place.cell.1, place.level))
+        }
+        Operand::List(list) => {
+            let numbers: Vec<i32> = list
+                .iter()
+                .map(|v| match v {
+                    Operand::Number(n) => int(*n),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            match numbers.as_slice() {
+                [x, y] => Some((*x, *y, 0)),
+                [x, y, layer, ..] => Some((*x, *y, *layer)),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -2528,6 +3043,33 @@ impl Tags<'_> {
             .collect()
     }
 
+    /// The numeric tuples of a tuple-valued tag `key` in record order, supporting both a single
+    /// `{ a, b, … }` table and repeated `{ { a, b }, { c, d } }` lists (`0x48BB40`).
+    fn tuples(&self, key: &str) -> Vec<Vec<i32>> {
+        let Some(Operand::List(list)) = self.0.and_then(|tags| tags.get(key)) else {
+            return Vec::new();
+        };
+        let nums = |items: &[Operand]| -> Option<Vec<i32>> {
+            let out: Vec<i32> = items
+                .iter()
+                .filter_map(|v| match v {
+                    Operand::Number(n) => int(*n),
+                    _ => None,
+                })
+                .collect();
+            (!out.is_empty() && out.len() == items.len()).then_some(out)
+        };
+        if let Some(one) = nums(list) {
+            return vec![one];
+        }
+        list.iter()
+            .filter_map(|item| match item {
+                Operand::List(inner) => nums(inner),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The variables' names of the tag `key`, as the engine expands them ([`expand`]).
     fn names(&self, key: &str, variables: &quests::Variables) -> Vec<String> {
         self.texts(key)
@@ -2536,24 +3078,70 @@ impl Tags<'_> {
             .collect()
     }
 
-    /// The cell of the tag `key`: its numbers `(x, y)` or `(x, y, layer)`, or the cell and the
-    /// level of the place its `DefPos` name names (`quests::Place`), as the operand reader gives a
-    /// cell (`+0xA860` to `+0xA868`), the layer 0 where it is missing. A place's radius is not
-    /// drawn here: a `Teleport` or an `NPC_Goto` to one goes to its cell (#2442).
-    fn spot(&self, key: &str, positions: &quests::Positions) -> Option<(i32, i32, i32)> {
-        let numbers = match (self.numbers(key).as_slice(), self.texts(key).as_slice()) {
-            (numbers @ [_, _, ..], _) => numbers.to_vec(),
-            ([], [name]) => {
-                let place = positions.place(name)?;
-                return Some((place.cell.0, place.cell.1, place.level));
-            }
-            _ => return None,
+    /// The cell of the tag `key`: its numbers `(x, y)` or `(x, y, layer)`, a `CPOS:<name>`
+    /// creature or object's cell and floor (`0x474222`, `0x474295`), or the cell and the level of
+    /// the place its `DefPos` name names (`quests::Place`), as the operand reader gives a cell
+    /// (`+0xA860` to `+0xA868`), the layer 0 where it is missing. A place's radius is not drawn
+    /// here: a `Teleport` or an `NPC_Goto` to one goes to its cell (docs/decisions/netscript.md,
+    /// "Places' cells drawn by their records").
+    fn spot(
+        &self,
+        key: &str,
+        positions: &quests::Positions,
+        spots: Option<&HashMap<String, (i32, i32, i32)>>,
+    ) -> Option<(i32, i32, i32)> {
+        self.spots(key, positions, spots).into_iter().next()
+    }
+
+    /// Every cell, `CPOS:<name>`, or `DefPos` spot of the tag `key` in record order, keeping one
+    /// entry per operand (`None` for an unresolved name) so callers walking `order` stay aligned.
+    fn raw_spots(
+        &self,
+        key: &str,
+        positions: &quests::Positions,
+        spots: Option<&HashMap<String, (i32, i32, i32)>>,
+    ) -> Vec<Option<(i32, i32, i32)>> {
+        let Some(operand) = self.0.and_then(|tags| tags.get(key)) else {
+            return Vec::new();
         };
-        match numbers[..] {
-            [x, y] => Some((x, y, 0)),
-            [x, y, layer, ..] => Some((x, y, layer)),
-            _ => None,
+        if let Some(one) = spot_of(operand, positions, spots) {
+            return vec![Some(one)];
         }
+        match operand {
+            Operand::List(list) => list
+                .iter()
+                .map(|item| spot_of(item, positions, spots))
+                .collect(),
+            _ => vec![None],
+        }
+    }
+
+    /// Every resolved cell, `CPOS:<name>`, or `DefPos` spot of the tag `key` in record order,
+    /// supporting both single operands and repeated lists of names or `[x, y(, layer)]` tuples
+    /// (#6005).
+    fn spots(
+        &self,
+        key: &str,
+        positions: &quests::Positions,
+        spots: Option<&HashMap<String, (i32, i32, i32)>>,
+    ) -> Vec<(i32, i32, i32)> {
+        self.raw_spots(key, positions, spots)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// A list of tag bytes stored under a metadata key such as `order` or `marks`.
+    fn tag_list(&self, key: &str) -> Option<Vec<u8>> {
+        let Operand::List(list) = self.0.and_then(|tags| tags.get(key))? else {
+            return None;
+        };
+        list.iter()
+            .map(|item| match item {
+                Operand::Number(n) => u8::try_from(int(*n)?).ok(),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The texts of the tag `key`.
@@ -2604,21 +3192,31 @@ impl Tags<'_> {
                 continue;
             }
             // `0x3A`: the creature holds the named object, the hero by its list of the main
-            // quest's items (#1257) or its 256 slots, the items it carries (#3147); another
-            // creature never (its slots, which no creature of the game fills).
+            // quest's items (#1257) or its 256 slots, the items it carries (#3147); every repeated
+            // `0x3A` pair must hold (`0x4987B0`), and non-hero creatures are omitted
+            // (docs/decisions/netscript.md, "Only a held item answers 0x3A").
             if key == "_3A" {
-                let Operand::List(pair) = operand else {
-                    return Handled::Unknown;
+                let pairs: Vec<&Operand> = match operand {
+                    Operand::List(list) if list.iter().all(|t| matches!(t, Operand::List(_))) => {
+                        list.iter().collect()
+                    }
+                    one => vec![one],
                 };
-                let [Operand::Text(creature), Operand::Text(name)] = pair.as_slice() else {
-                    return Handled::Unknown;
-                };
-                let holds = creature.eq_ignore_ascii_case("hero")
-                    && (state.items.holds(name)
-                        || carried.is_some_and(|carried| carried.contains(&name.to_lowercase())));
-                bevy::log::debug!("scripts: {creature} holds {name}: {holds}");
-                if !holds {
-                    return Handled::Answer(false);
+                for pair in pairs {
+                    let Operand::List(pair) = pair else {
+                        return Handled::Unknown;
+                    };
+                    let [Operand::Text(creature), Operand::Text(name)] = pair.as_slice() else {
+                        return Handled::Unknown;
+                    };
+                    let holds = creature.eq_ignore_ascii_case("hero")
+                        && (state.items.holds(name)
+                            || carried
+                                .is_some_and(|carried| carried.contains(&name.to_lowercase())));
+                    bevy::log::debug!("scripts: {creature} holds {name}: {holds}");
+                    if !holds {
+                        return Handled::Answer(false);
+                    }
                 }
                 continue;
             }
@@ -2672,8 +3270,26 @@ impl Tags<'_> {
                 let [Operand::Number(n), Operand::Text(name)] = pair.as_slice() else {
                     return Handled::Unknown;
                 };
-                let (Some(n), Some(value)) = (int(*n), variables.get(&expand(name, variables)))
-                else {
+                let expanded = expand(name, variables);
+                // `0x48` with a `LOC_RG*` name (case-insensitive, 6 bytes) looks up `DefPos`
+                // (`+0x334`) instead of `Variables`: holds when missing, else holds when `x == n`
+                // (`0x4987B0`; docs/re/netscript.md, "Variables and groups").
+                if key == "_48"
+                    && expanded
+                        .get(..6)
+                        .is_some_and(|head| head.eq_ignore_ascii_case("loc_rg"))
+                {
+                    let Some(n) = int(*n) else {
+                        return Handled::Answer(false);
+                    };
+                    if let Some(numbers) = state.positions.get(&expanded)
+                        && numbers.first().copied() != Some(n)
+                    {
+                        return Handled::Answer(false);
+                    }
+                    continue;
+                }
+                let (Some(n), Some(value)) = (int(*n), variables.get(&expanded)) else {
                     return Handled::Answer(false);
                 };
                 let bits = u32::from_ne_bytes(value.to_ne_bytes());
@@ -2709,14 +3325,14 @@ pub(crate) const QUEST_BITS: &str = "HeroQBit";
 const EXPANDED: [&str; 8] = ["_01", "_1E", "_29", "_63", "_68", "_69", "_6A", "_9D"];
 
 /// A record's tags `tags` with their strings of [`EXPANDED`] expanded by `variables`; none where
-/// no such string holds a `+Var(…)`, the record's own tags serving then.
+/// no such string holds a `+`, the record's own tags serving then.
 fn expanded_tags(
     tags: &std::collections::BTreeMap<String, Operand>,
     variables: &quests::Variables,
 ) -> Option<std::collections::BTreeMap<String, Operand>> {
     fn holds(operand: &Operand) -> bool {
         match operand {
-            Operand::Text(text) => text.to_ascii_lowercase().contains("+var("),
+            Operand::Text(text) => text.contains('+'),
             Operand::List(items) => items.iter().any(holds),
             _ => false,
         }
@@ -2744,11 +3360,11 @@ fn expanded_tags(
     Some(tags)
 }
 
-/// A name as the engine expands it as it runs: each `+Var(NAME)` the value of the variable `NAME`
-/// (`grabstein_dialog_+Var(grvarNr)`, docs/re/netscript.md, "Operand reader `FUN_00472BC0`";
-/// `opensacred_scripts::expand`).
+/// A name as the engine expands it as it runs: each `+Var(NAME)` the value of `NAME` when set or
+/// empty when unset (`grabstein_dialog_+Var(grvarNr)`, docs/re/netscript.md, "Operand reader
+/// `FUN_00472BC0`"; `opensacred_scripts::expand`).
 fn expand(name: &str, variables: &quests::Variables) -> String {
-    opensacred_scripts::expand(name, |variable| variables.value(variable))
+    opensacred_scripts::expand(name, |variable| variables.get(variable))
 }
 
 /// A whole number of the scripts, if it is one an `i32` holds.
@@ -2782,7 +3398,11 @@ pub(crate) fn begin(world: &mut World) {
     world.insert_resource(ScriptReplacements(started.state.replacements.clone()));
     world.insert_resource(ScriptAreaTypes(started.state.area_types.clone()));
     match runtime(&started.assets, &started.tree, started.index.clone()) {
-        Ok(runtime) => world.insert_non_send(Live::new(runtime, started)),
+        Ok(runtime) => {
+            let live = Live::new(runtime, started);
+            world.insert_resource(crate::pickup::Wanted(live.wanted_collect()));
+            world.insert_non_send(live);
+        }
         Err(e) => bevy::log::warn!("scripts: {e:#}; the scripts do not run on"),
     }
 }
@@ -2791,20 +3411,21 @@ pub(crate) fn begin(world: &mut World) {
 fn end(world: &mut World) {
     world.remove_non_send::<Live>();
     world.insert_resource(Mode::default());
+    world.insert_resource(crate::pickup::Wanted::default());
     world.remove_resource::<ScriptDrops>();
     world.remove_resource::<ScriptReplacements>();
     world.remove_resource::<ScriptAreaTypes>();
 }
 
-/// Hands the scripts' drops to the deaths' drops, their replacements to the fills and their
-/// `RegionChange` lists to the `Enter`s' creatures, as the scripts change them.
+/// Hands the scripts' drops to the deaths' drops, their replacements to the fills, their
+/// `RegionChange` lists to the `Enter`s' creatures, and their `SetOnCollect` entries to `pickup`,
+/// as the scripts change them.
 fn share(
     live: Option<NonSendMut<Live>>,
     shared: Option<ResMut<ScriptDrops>>,
-    (replacements, area_types): (
-        Option<ResMut<ScriptReplacements>>,
-        Option<ResMut<ScriptAreaTypes>>,
-    ),
+    replacements: Option<ResMut<ScriptReplacements>>,
+    area_types: Option<ResMut<ScriptAreaTypes>>,
+    wanted: Option<ResMut<crate::pickup::Wanted>>,
 ) {
     let Some(live) = live else {
         return;
@@ -2824,24 +3445,59 @@ fn share(
     {
         shared.0 = live.state.area_types.clone();
     }
+    if let Some(mut wanted) = wanted {
+        let next = live.wanted_collect();
+        if wanted.0 != next {
+            wanted.0 = next;
+        }
+    }
+}
+
+/// A cell tested by the local hero's teleport (`0x522742`, message `0x45`), whose base trigger
+/// runs as if stepped on.
+#[derive(bevy::prelude::Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellTrigger {
+    /// The global cell tested along the teleport line.
+    pub cell: (i32, i32),
+    /// The floor layer of the test.
+    pub layer: u8,
 }
 
 /// Runs the base trigger of the hero's cell as the cell changes on its way, not by a teleport,
 /// puts the hero where its functions teleport it, on its level (`Arrival::On`, as the command
 /// `cell` does, as the scripts' `Teleport` puts a player), and hands on the rest of what they did.
+/// Also runs base triggers sent for cells tested along a local hero's teleport (`CellTrigger`).
 fn step_on(
     live: Option<NonSendMut<Live>>,
-    heights: Option<Res<Heights>>,
-    mut heroes: Query<(&mut Transform, &mut Body)>,
+    mut heroes: Query<(Entity, &mut Transform, &mut Body)>,
     mut queues: Queues,
-    (npcs, minds): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>),
+    (npcs, minds, spots): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>, Spots),
+    cell_triggers: Option<bevy::prelude::MessageReader<CellTrigger>>,
 ) {
-    let (Some(mut live), Some(heights)) = (live, heights) else {
+    let (Some(mut live), Some(heights)) = (live, spots.heights.as_deref()) else {
         return;
     };
-    let Ok((mut transform, mut body)) = heroes.single_mut() else {
+    let Ok((hero_entity, mut transform, mut body)) = heroes.single_mut() else {
         return;
     };
+    if let Some(mut triggers) = cell_triggers {
+        let queued: Vec<CellTrigger> = triggers.read().copied().collect();
+        if queued
+            .iter()
+            .any(|trigger| live.has_trigger(trigger.cell, trigger.layer))
+        {
+            live.living = living_groups(npcs.as_deref(), minds.iter());
+            live.spots = spots.gather(Some((hero_entity, transform.translation, body.level())));
+            for CellTrigger { cell, layer } in queued {
+                if !live.has_trigger(cell, layer) {
+                    continue;
+                }
+                let effects = live.step_on(cell, layer);
+                put(&mut live, &effects.teleports, &mut transform, &mut body);
+                queues.hand(effects);
+            }
+        }
+    }
     let cell = paths::cell_of(transform.translation.x, transform.translation.z);
     let before = live.at.replace(cell);
     // A teleport onto a trigger's cell runs nothing (seen: the original's `cell` onto one called
@@ -2850,7 +3506,11 @@ fn step_on(
         return;
     }
     let layer = heights.floor(body.level()).map_or(0, |(_, floor)| floor);
+    if !live.has_trigger(cell, layer) {
+        return;
+    }
     live.living = living_groups(npcs.as_deref(), minds.iter());
+    live.spots = spots.gather(Some((hero_entity, transform.translation, body.level())));
     let effects = live.step_on(cell, layer);
     put(&mut live, &effects.teleports, &mut transform, &mut body);
     // Everything else its functions did, their `Popup`s and `InfoPlayer`s among it (#2421).
@@ -2862,14 +3522,14 @@ fn step_on(
 fn walk(
     live: Option<NonSendMut<Live>>,
     streamer: Res<crate::sectors::Streamer>,
-    mut heroes: Query<(&mut Transform, &mut Body)>,
+    mut heroes: Query<(Entity, &mut Transform, &mut Body)>,
     mut queues: Queues,
-    (npcs, minds): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>),
+    (npcs, minds, spots): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>, Spots),
 ) {
     let Some(mut live) = live else {
         return;
     };
-    let Ok((mut transform, mut body)) = heroes.single_mut() else {
+    let Ok((hero_entity, mut transform, mut body)) = heroes.single_mut() else {
         return;
     };
     let sector = crate::music::sector_of(transform.translation.x, transform.translation.z);
@@ -2877,7 +3537,10 @@ fn walk(
         return;
     }
     let region = quests::region(streamer.area(sector).unwrap_or(0));
-    live.living = living_groups(npcs.as_deref(), minds.iter());
+    if !(live.sector.is_none() && live.resumed) {
+        live.living = living_groups(npcs.as_deref(), minds.iter());
+        live.spots = spots.gather(Some((hero_entity, transform.translation, body.level())));
+    }
     let effects = live.walk(sector, region);
     put(&mut live, &effects.teleports, &mut transform, &mut body);
     queues.hand(effects);
@@ -2888,18 +3551,27 @@ fn walk(
 fn timers(
     live: Option<NonSendMut<Live>>,
     clock: Option<Res<Clock>>,
-    mut heroes: Query<(&mut Transform, &mut Body)>,
+    mut heroes: Query<(Entity, &mut Transform, &mut Body)>,
     mut queues: Queues,
-    (npcs, minds): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>),
+    (npcs, minds, spots): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>, Spots),
 ) {
     let (Some(mut live), Some(clock)) = (live, clock) else {
         return;
     };
-    if live.minute != Some(clock.minute()) {
-        live.living = living_groups(npcs.as_deref(), minds.iter());
+    let minute = clock.minute();
+    if live.minute == Some(minute) {
+        return;
     }
-    let effects = live.clock(clock.minute());
-    if let Ok((mut transform, mut body)) = heroes.single_mut() {
+    if live.has_due_timer(minute) {
+        live.living = living_groups(npcs.as_deref(), minds.iter());
+        let hero = heroes
+            .iter()
+            .next()
+            .map(|(entity, at, body)| (entity, at.translation, body.level()));
+        live.spots = spots.gather(hero);
+    }
+    let effects = live.clock(minute);
+    if let Ok((_, mut transform, mut body)) = heroes.single_mut() {
         put(&mut live, &effects.teleports, &mut transform, &mut body);
     }
     // Everything else their functions did, their `Popup`s and `InfoPlayer`s among it (#2421).
@@ -2911,14 +3583,14 @@ fn timers(
 /// timer, its id, its function and the minutes it has still to run.
 pub fn run_function(world: &mut World, function: &str) -> Result<Vec<String>, String> {
     let run = |live: &mut Live| {
-        if live.runtime.entries(function) == 0 {
+        let Some(canonical) = live.runtime.canonical(function).map(str::to_owned) else {
             return Err(format!("no function {function} in {}", live.tree));
-        }
-        let (effects, outcome) = live.call(function, 0);
-        let line = match (outcome, live.quest_of(function)) {
-            (Some(outcome), _) => format!("{function} ran: {outcome:?}"),
-            (None, Some(quest)) => format!("{function} waits for its quest {quest}, not set up"),
-            (None, None) => format!("{function} did not run"),
+        };
+        let (effects, outcome) = live.call(&canonical, 0);
+        let line = match (outcome, live.quest_of(&canonical)) {
+            (Some(outcome), _) => format!("{canonical} ran: {outcome:?}"),
+            (None, Some(quest)) => format!("{canonical} waits for its quest {quest}, not set up"),
+            (None, None) => format!("{canonical} did not run"),
         };
         Ok((effects, line))
     };
@@ -2958,10 +3630,12 @@ fn carry_out(
 ) -> Result<Vec<String>, String> {
     let (effects, first, timers) = {
         let living = living_in(world);
+        let spots = spots_in(world);
         let mut live = world
             .get_non_send_mut::<Live>()
             .ok_or("the scripts do not run")?;
         live.living = living;
+        live.spots = spots;
         let (effects, first) = run(&mut live)?;
         let now = live.state.timers.minutes();
         let timers: Vec<String> = live
@@ -2987,6 +3661,101 @@ fn living_in(world: &mut World) -> HashSet<u32> {
     let mut minds = world.query_filtered::<&Mind, Without<Dies>>();
     let minds: Vec<Mind> = minds.iter(world).cloned().collect();
     living_groups(world.get_resource::<npcs::Npcs>(), minds.iter())
+}
+
+/// The current world cells and floors of `"hero"`, named creatures (`ScriptName`), and named
+/// non-creature objects (`ObjectName`) for `CPOS:<name>` operands (`0x474222`, `0x474295`).
+fn spots_in(world: &mut World) -> HashMap<String, (i32, i32, i32)> {
+    let mut out = HashMap::new();
+    let hero = {
+        let mut heroes = world.query::<(Entity, &Transform, &Body)>();
+        heroes
+            .iter(world)
+            .next()
+            .map(|(entity, at, body)| (entity, at.translation, body.level()))
+    };
+    let floor_of = |world: &World, level| {
+        world
+            .get_resource::<Heights>()
+            .and_then(|heights| heights.floor(level))
+            .map_or(0, |(_, floor)| i32::from(floor))
+    };
+    if let Some((entity, pos, level)) = hero {
+        let spot = match world.get_resource::<Heights>() {
+            Some(heights) => {
+                let crowd = world.get_resource::<crate::crowd::Crowd>();
+                let pass = crate::hero::HeroPass::from_world(world, entity);
+                let ((x, y), floor) =
+                    crate::paths::about_hero((pass, pos, level), (heights, crowd), true);
+                (x, y, floor)
+            }
+            None => {
+                let (x, y) = paths::cell_of(pos.x, pos.z);
+                (x, y, 0)
+            }
+        };
+        out.insert("hero".to_owned(), spot);
+    }
+    let named_creatures: Vec<(
+        String,
+        bevy::prelude::Vec3,
+        crate::terrain::Level,
+        Option<i32>,
+    )> = {
+        let mut q = world.query::<(
+            &ScriptName,
+            &Transform,
+            Option<&crate::crowd::InTheWay>,
+            Option<&crate::buildings::Layered>,
+        )>();
+        q.iter(world)
+            .map(|(name, at, way, layered)| {
+                (
+                    name.0.to_ascii_lowercase(),
+                    at.translation,
+                    way.and_then(|way| way.level),
+                    layered.map(|layered| layered.layer),
+                )
+            })
+            .collect()
+    };
+    for (name, pos, level, layer) in named_creatures {
+        let (x, y) = paths::cell_of(pos.x, pos.z);
+        let floor = layer.unwrap_or_else(|| floor_of(world, level));
+        out.entry(name).or_insert((x, y, floor));
+    }
+    let named_objects: Vec<(
+        String,
+        bevy::prelude::Vec3,
+        crate::terrain::Level,
+        Option<i32>,
+    )> = {
+        let mut q = world.query::<(
+            &npcs::ObjectName,
+            Option<&Transform>,
+            Option<&npcs::Object>,
+            Option<&crate::buildings::Layered>,
+        )>();
+        q.iter(world)
+            .filter_map(|(name, at, object, layered)| {
+                let pos = at
+                    .map(|at| at.translation)
+                    .or_else(|| object.map(|object| object.at))?;
+                Some((
+                    name.0.to_ascii_lowercase(),
+                    pos,
+                    object.and_then(|object| object.level),
+                    layered.map(|layered| layered.layer),
+                ))
+            })
+            .collect()
+    };
+    for (name, pos, level, layer) in named_objects {
+        let (x, y) = paths::cell_of(pos.x, pos.z);
+        let floor = layer.unwrap_or_else(|| floor_of(world, level));
+        out.entry(name).or_insert((x, y, floor));
+    }
+    out
 }
 
 /// Hands `effects` on to the modules that carry them out, the hero put where the last teleport
@@ -3045,6 +3814,8 @@ fn hand_world(world: &mut World, effects: Effects) -> Option<String> {
     if let Some(spot) = home {
         world.resource_mut::<HeroHome>().0 = Some(spot);
     }
+    // Lands on the teleport's cell (docs/decisions/netscript.md, "Hero's script teleports land on
+    // their cell").
     let &Teleport {
         cell: (x, y),
         layer,
@@ -3072,15 +3843,17 @@ fn hand_world(world: &mut World, effects: Effects) -> Option<String> {
     line
 }
 
-/// Runs the dialogue `dialogue`'s function for a talk (#1028, [`Live::talk`]), what it did to the
-/// world carried out: its window's contents, none where the scripts do not run or have no such
-/// function.
-pub fn speak(world: &mut World, dialogue: &str) -> Option<Window> {
+/// Runs the dialogue `dialogue`'s function for a talk (#1028, [`Live::talk_as`]), with
+/// `speaker` as `DLGNPC` (`+0x75C0`, `0x465590`), what it did to the world carried out: its
+/// window's contents, none where the scripts do not run or have no such function.
+pub fn speak(world: &mut World, dialogue: &str, speaker: Option<&str>) -> Option<Window> {
     let living = living_in(world);
+    let spots = spots_in(world);
     let effects = {
         let mut live = world.get_non_send_mut::<Live>()?;
         live.living = living;
-        live.talk(dialogue)?
+        live.spots = spots;
+        live.talk_as(dialogue, speaker)?
     };
     // Its sounds play as its window opens (`talk`).
     let mut effects = effects;
@@ -3093,11 +3866,13 @@ pub fn speak(world: &mut World, dialogue: &str) -> Option<Window> {
 /// creature (`0x499DA0`, `0x46BA90(index, 0, 0)`; #1028), what it did to the world carried out.
 pub fn answer(world: &mut World, function: &str) {
     let living = living_in(world);
+    let spots = spots_in(world);
     let effects = {
         let Some(mut live) = world.get_non_send_mut::<Live>() else {
             return;
         };
         live.living = living;
+        live.spots = spots;
         live.answer(function)
     };
     hand_world(world, effects);
@@ -3176,11 +3951,13 @@ impl Queues<'_> {
 }
 
 /// The info lines of the counts of `SetOnKill` and `SetOnCollect` (`0x4AA630`, `0x4AAAE0`;
-/// docs/re/netscript.md, "`SetGroupState`, `DelNPC`, `SetOnKill` and `SetOnCollect`", #3448): an
-/// `InfoPlayer`'s of the mode 3 (the engine's event `0xB` of `+0xC` `0x80000003`, its string
-/// itself; `(0xB, 0x10, 3)` at the end), the end's of the text 17631 for the kills and 17643 for
-/// the items, and the key by which a count that goes on asks its line ([`count_line`]).
-const COUNT_MODE: i32 = 3;
+/// docs/re/netscript.md, "`SetGroupState`, `DelNPC`, `SetOnKill` and `SetOnCollect`", #3448):
+/// pushed to [`Infos`] under a negative synthetic mode ([`COUNT_MODE`]) because no `InfoPlayer`
+/// uses a negative mode and the original's event `0xB` of `+0xC` `0x80000003` / `(0xB, 0x10, 3)`
+/// shows the text silently without playing `UI_CLICK01`; the end's of the text 17631 for the kills
+/// and 17643 for the items, and the key by which a count that goes on asks its line
+/// ([`count_line`]).
+pub(crate) const COUNT_MODE: i32 = -3;
 const KILLS_DONE: &str = "res:17631";
 const ITEMS_DONE: &str = "res:17643";
 const COUNT_KEY: &str = "count:";
@@ -3204,13 +3981,12 @@ pub(crate) fn count_line(key: &str, texts: &crate::lines::Texts) -> Option<Strin
 
 /// The scripts' groups that hold a living creature, wherever it stands (`GroupIsDead`,
 /// `0x48C860`): the world's creatures alive, but the raised dead (`+0x1F4` bit `0x2000000`), and
-/// those that live away from it (`npcs::Npcs::living_groups`).
+/// those that live away from it (`npcs::Npcs::living_groups`); `groups::prune` trims each asked
+/// group's list and clears the removed members' group (`0x48CAE8`, `0x48CB10`).
 fn living_groups<'a>(
     npcs: Option<&npcs::Npcs>,
     minds: impl Iterator<Item = &'a Mind>,
 ) -> HashSet<u32> {
-    // Not followed (#5554): `GroupIsDead` takes the members ahead of the first living one out of
-    // the group's list and sets their group to 0.
     let mut living = npcs.map(npcs::Npcs::living_groups).unwrap_or_default();
     living.extend(
         minds
@@ -3236,18 +4012,48 @@ fn party_of<'a>(
         .collect()
 }
 
-/// Takes the hero's followers and horse for the scripts' `0x40` at each frame, before any of
-/// them runs ([`party_of`]).
+/// Takes the hero's followers and horse for the scripts' `0x40` when followers, their names,
+/// deaths, or owned horse change ([`party_of`]).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "a Bevy system takes its change-detection queries and removal readers as arguments"
+)]
 fn party(
     live: Option<NonSendMut<Live>>,
     heroes: Query<Entity, With<Body>>,
     followers: Query<(&crate::followers::Follower, &ScriptName), Without<Dies>>,
     names: Query<&ScriptName>,
     owned: Option<Res<crate::riding::Owned>>,
+    changed: Query<
+        (),
+        Or<(
+            Changed<crate::followers::Follower>,
+            Changed<ScriptName>,
+            Added<Dies>,
+        )>,
+    >,
+    (mut dropped_followers, mut dropped_names, mut dropped_dies): (
+        RemovedComponents<crate::followers::Follower>,
+        RemovedComponents<ScriptName>,
+        RemovedComponents<Dies>,
+    ),
+    mut seen_hero: Local<Option<Entity>>,
 ) {
     let (Some(mut live), Ok(hero)) = (live, heroes.single()) else {
+        *seen_hero = None;
         return;
     };
+    let dirty = *seen_hero != Some(hero)
+        || !changed.is_empty()
+        || dropped_followers.read().next().is_some()
+        || dropped_names.read().next().is_some()
+        || dropped_dies.read().next().is_some()
+        || owned.as_ref().is_some_and(|owned| owned.is_changed());
+    if !dirty {
+        return;
+    }
+    *seen_hero = Some(hero);
     let horse = owned
         .and_then(|owned| owned.0)
         .and_then(|horse| names.get(horse).ok());
@@ -3263,29 +4069,149 @@ fn party(
     }
 }
 
-/// Takes the script names of the items that the hero carries for the scripts' `0x3A` at each
-/// frame, before any of them runs, in the pack and in the weapon sets
-/// (`pickup::Pack::carried_names`, #3147, #3217).
+/// Takes the script names of the items that the hero carries for the scripts' `0x3A` whenever
+/// the pack or weapon sets change (`pickup::Pack::carried_names`, #3147, #3217).
 fn carried(
     live: Option<NonSendMut<Live>>,
     pack: Option<Res<crate::pickup::Pack>>,
     sets: Option<Res<crate::sets::WeaponSets>>,
+    mut initialized: Local<bool>,
 ) {
     let (Some(mut live), Some(pack)) = (live, pack) else {
+        *initialized = false;
         return;
     };
+    if *initialized && !pack.is_changed() && !sets.as_ref().is_some_and(|sets| sets.is_changed()) {
+        return;
+    }
+    *initialized = true;
     let carried = pack.carried_names(sets.as_deref());
     if live.carried != carried {
         live.carried = carried;
     }
 }
 
+/// Gathers the cells and floors of `"hero"`, named creatures (`ScriptName`), and named
+/// non-creature objects (`ObjectName`) for `CPOS:<name>` operands (`0x474222`, `0x474295`) on
+/// demand right before a script runs, instead of rebuilding the map every frame in `PreUpdate`.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Spots<'w, 's> {
+    heights: Option<Res<'w, Heights>>,
+    crowd: Option<Res<'w, crate::crowd::Crowd>>,
+    passes: crate::hero::HeroPasses<'w, 's>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "a SystemParam query carries its component tuple and disjoint filter"
+    )]
+    creatures: Query<
+        'w,
+        's,
+        (
+            &'static ScriptName,
+            &'static Transform,
+            Option<&'static crate::crowd::InTheWay>,
+            Option<&'static crate::buildings::Layered>,
+        ),
+        Without<Body>,
+    >,
+    #[expect(
+        clippy::type_complexity,
+        reason = "a SystemParam query carries its component tuple and disjoint filter"
+    )]
+    objects: Query<
+        'w,
+        's,
+        (
+            &'static npcs::ObjectName,
+            Option<&'static Transform>,
+            Option<&'static npcs::Object>,
+            Option<&'static crate::buildings::Layered>,
+        ),
+        Without<Body>,
+    >,
+}
+
+impl Spots<'_, '_> {
+    /// Collects the live `CPOS:<name>` table for a script invocation.
+    fn gather(
+        &self,
+        hero: Option<(Entity, Vec3, crate::terrain::Level)>,
+    ) -> HashMap<String, (i32, i32, i32)> {
+        let floor_of = |level| {
+            self.heights
+                .as_deref()
+                .and_then(|heights| heights.floor(level))
+                .map_or(0, |(_, floor)| i32::from(floor))
+        };
+        let mut next = HashMap::new();
+        if let Some((entity, translation, level)) = hero {
+            let spot = match self.heights.as_deref() {
+                Some(heights) => {
+                    let ((x, y), floor) = crate::paths::about_hero(
+                        (self.passes.of(entity), translation, level),
+                        (heights, self.crowd.as_deref()),
+                        true,
+                    );
+                    (x, y, floor)
+                }
+                None => {
+                    let (x, y) = paths::cell_of(translation.x, translation.z);
+                    (x, y, 0)
+                }
+            };
+            next.insert("hero".to_owned(), spot);
+        }
+        for (name, at, way, layered) in &self.creatures {
+            let (x, y) = paths::cell_of(at.translation.x, at.translation.z);
+            let floor = layered
+                .map(|layered| layered.layer)
+                .unwrap_or_else(|| floor_of(way.and_then(|way| way.level)));
+            next.entry(name.0.to_ascii_lowercase())
+                .or_insert((x, y, floor));
+        }
+        for (name, at, object, layered) in &self.objects {
+            let Some(pos) = at
+                .map(|at| at.translation)
+                .or_else(|| object.map(|object| object.at))
+            else {
+                continue;
+            };
+            let (x, y) = paths::cell_of(pos.x, pos.z);
+            let floor = layered
+                .map(|layered| layered.layer)
+                .unwrap_or_else(|| floor_of(object.and_then(|object| object.level)));
+            next.entry(name.0.to_ascii_lowercase())
+                .or_insert((x, y, floor));
+        }
+        next
+    }
+}
+
+/// Syncs the active `SetOnCollect` targets to `pickup::Wanted` before `Step::HeroMove` picks
+/// items up, only when script runs or collection counts have dirtied the wanted list.
+fn wanted(live: Option<NonSendMut<Live>>, wanted: Option<ResMut<crate::pickup::Wanted>>) {
+    let (Some(mut live), Some(mut wanted)) = (live, wanted) else {
+        return;
+    };
+    if !live.wanted_dirty {
+        return;
+    }
+    live.wanted_dirty = false;
+    let next = live.wanted_collect();
+    if wanted.0 != next {
+        wanted.0 = next;
+    }
+}
+
 /// Runs the death's function of each creature that dies (the AI's state 9, `0x53E7C0`, and the
-/// death's event at `0x52F769`; #656): the first of its list's that is no item's, the others of
-/// its kind taken out ([`quests::DeathFunctions::take`]), by its name ([`Live::run_named`]),
-/// after its drops and its killer's experience, the hero put where it teleports it. A creature
-/// whose function gives it health back, its `SetHP` above 0, rises at that health (`0x53E460`)
-/// before it is laid down (`npcs::die`).
+/// death's event at `0x52F769`; #656): `SetOnKill` counts first for killed non-rising creatures
+/// (`0x534795`, `0x52F453`), then the first of its death functions that is no item's runs
+/// ([`quests::DeathFunctions::take`], including class-5 rising undead on their first death,
+/// `0x533BAC`, `0x53E915`), the hero put where it teleports it. A creature whose function leaves
+/// `⌊most · share / 100⌋ > 0` (`0x53E93C`) rises through `0x53E460(1)`: effects 23, 30 and 31 are
+/// cleared (`effects::Effects::rise`), health refills to 100%, `Dies` and `undead::Rises` are
+/// removed, and its `SetHealth` entries are consumed so `npcs::script_healths` does not replay
+/// them.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
@@ -3301,113 +4227,124 @@ fn deaths(
             &mut Health,
             &Dies,
             Option<&Mind>,
+            Option<&mut crate::effects::Effects>,
         ),
-        Added<Dies>,
+        (Added<Dies>, Without<Body>),
     >,
-    mut heroes: Query<(&mut Transform, &mut Body), With<Body>>,
+    mut heroes: Query<(Entity, &mut Transform, &mut Body), With<Body>>,
     mut queues: Queues,
-    (npcs, minds): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>),
+    (npcs, minds, spots): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>, Spots),
 ) {
     let Some(mut live) = live else {
         return;
     };
     let mut taken = false;
-    for (entity, on_death, name, mut health, dies, mind) in &mut dying {
+    for (entity, on_death, name, mut health, dies, mind, creature_effects) in &mut dying {
+        // A body put back lying (#2457) died before.
+        if dies.fallen {
+            continue;
+        }
         if !taken {
             live.living = living_groups(npcs.as_deref(), minds.iter());
+            let hero = heroes
+                .iter()
+                .next()
+                .map(|(entity, at, body)| (entity, at.translation, body.level()));
+            live.spots = spots.gather(hero);
             taken = true;
         }
-        // An undead that rises again is no kill and runs no death's function at this death
-        // (`0x5337AB`, #1199; **hypothesis** for the function), nor does a body put back
-        // lying (#2457), which died before.
-        if dies.rises || dies.fallen {
-            continue;
-        }
-        // A kill of a type that a `SetOnKill` counts, whoever killed it, but not a death at
-        // nobody's hands (`0x534795`, `0x534F60`; #1021).
-        let kill = mind.filter(|_| dies.killed).map(|mind| mind.creature);
-        let Some(function) = on_death.and_then(|mut on_death| on_death.0.take()) else {
-            if let Some(creature) = kill {
-                let effects = live.kill(creature);
-                if let Ok((mut transform, mut body)) = heroes.single_mut() {
-                    put(&mut live, &effects.teleports, &mut transform, &mut body);
-                }
-                queues.hand(effects);
-            }
-            continue;
+        // `SetOnKill` runs before the death function (`0x534795`, `0x52F453`) whenever the
+        // creature was killed and is not a class-5 rising undead (`0x5337AB`), even if the death
+        // function lifts it.
+        let mut effects = match mind.filter(|_| dies.killed && !dies.rises) {
+            Some(mind) => live.kill(mind.creature),
+            None => Effects::default(),
         };
-        bevy::log::info!(
-            "scripts: {} dies and runs {function}",
-            name.map_or("a creature", |name| name.0.as_str())
-        );
-        let mut effects = live.run_named(&function);
-        // The last `SetHP` of its own name decides its health (`0x53E93C`).
-        let rises = name
-            .and_then(|name| {
-                effects
-                    .healths
-                    .iter()
-                    .rev()
-                    .find(|set| set.name.as_deref() == Some(name.0.as_str()))
-            })
-            .filter(|set| set.share > 0);
-        if let Some(set) = rises {
-            health.current = (health.most * set.share / 100).max(1);
-            commands.entity(entity).remove::<Dies>();
+        if let Some(function) = on_death.and_then(|mut on_death| on_death.0.take()) {
             bevy::log::info!(
-                "scripts: {} rises at {}/{}",
-                name.map_or("a creature", |name| name.0.as_str()),
-                health.current,
-                health.most
+                "scripts: {} dies and runs {function}",
+                name.map_or("a creature", |name| name.0.as_str())
             );
-        } else if let Some(creature) = kill {
-            // One that rises is no kill: its event's handler ends there (`0x52F7A8`).
-            let counted = live.kill(creature);
-            effects.extend(counted);
+            let mut death = live.run_named(&function);
+            // The last `SetHP` of its own name decides whether it rises (`0x53E93C`).
+            let rises = name
+                .and_then(|name| {
+                    death
+                        .healths
+                        .iter()
+                        .rev()
+                        .find(|set| set.name.as_deref() == Some(name.0.as_str()))
+                })
+                .is_some_and(|set| u64::from(health.most) * u64::from(set.share) / 100 > 0);
+            // Consume all `SetHP` entries targeting this dying creature so `script_healths` does
+            // not replay them (overwriting the 100% refill or re-killing a low-health creature).
+            if let Some(name) = name {
+                death
+                    .healths
+                    .retain(|set| set.name.as_deref() != Some(name.0.as_str()));
+            }
+            if rises {
+                health.current = health.most;
+                if let Some(mut creature_effects) = creature_effects {
+                    creature_effects.rise();
+                }
+                commands
+                    .entity(entity)
+                    .remove::<(Dies, crate::undead::Rises)>();
+                bevy::log::info!(
+                    "scripts: {} rises at {}/{}",
+                    name.map_or("a creature", |name| name.0.as_str()),
+                    health.current,
+                    health.most
+                );
+            }
+            effects.extend(death);
         }
-        if let Ok((mut transform, mut body)) = heroes.single_mut() {
+        if let Ok((_, mut transform, mut body)) = heroes.single_mut() {
             put(&mut live, &effects.teleports, &mut transform, &mut body);
         }
         queues.hand(effects);
     }
 }
 
-/// Counts each item that the hero picks up on the scripts' collecting (`SetOnCollect`,
-/// `0x4AAAE0`; #1021): one that a count counts goes from its pack among the main quest's items
-/// (docs/re/items.md, "What becomes of the item"), and a count done runs its function. The
-/// quest's item sounds `UI_QUESTBOOK_WRITING`, any other `PICKUP01`, in the middle (the events
-/// `(9, 0x81)` and `(9, 0x80)`; #1167).
+/// Counts each item that `pickup` claimed for `SetOnCollect` (`0x4AAAE0`, `0x558175`; #1021),
+/// records it in the hero's main quest items list (`0x5D8280`), and runs any `Take:` function
+/// (`0x4A71F0`) afterward.
 fn collect(
     mut live: Option<NonSendMut<Live>>,
-    (mut taken, mut sounds): (
-        MessageReader<crate::pickup::Taken>,
-        bevy::prelude::MessageWriter<crate::sfx::Play>,
-    ),
-    mut pack: ResMut<crate::pickup::Pack>,
-    mut heroes: Query<(&mut Transform, &mut Body)>,
+    mut taken: MessageReader<crate::pickup::TakenForCollect>,
+    mut wanted: Option<ResMut<crate::pickup::Wanted>>,
+    mut heroes: Query<(Entity, &mut Transform, &mut Body)>,
     mut queues: Queues,
-    (npcs, minds): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>),
+    (npcs, minds, spots): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>, Spots),
 ) {
-    for &crate::pickup::Taken(item) in taken.read() {
-        let collected = live.as_mut().and_then(|live| {
-            live.living = living_groups(npcs.as_deref(), minds.iter());
-            live.collect(item)
-        });
-        let sound = if collected.is_some() {
-            crate::pickup::QUESTS_ITEM
-        } else {
-            crate::pickup::INTO_THE_PACK
-        };
-        sounds.write(crate::sfx::Play {
-            sound: crate::sfx::Of::Id(sound),
-            at: None,
-            rate: (0.4, crate::sfx::Roll::Share(0.2)),
-        });
-        let (Some(live), Some(effects)) = (live.as_mut(), collected) else {
+    for crate::pickup::TakenForCollect { item, name, take } in taken.read() {
+        let Some(live) = live.as_mut() else {
             continue;
         };
-        pack.keep_for_quest(item);
-        if let Ok((mut transform, mut body)) = heroes.single_mut() {
+        live.living = living_groups(npcs.as_deref(), minds.iter());
+        let hero = heroes
+            .iter()
+            .next()
+            .map(|(entity, at, body)| (entity, at.translation, body.level()));
+        live.spots = spots.gather(hero);
+        let mut effects = live.collect(*item).unwrap_or_default();
+        // Into the list by its script name's key, else `"-1"` so `quest_book` resolves its type's
+        // name and description without triggering key 0's lockup (`QuestItems::add`, `0x5D8280`).
+        let key = name.as_deref().unwrap_or("-1");
+        let added = live.state.items.add(*item, key);
+        bevy::log::debug!(
+            "scripts: collected {item} of the key {key} into the hero's list: {added}"
+        );
+        if let Some(take) = take {
+            bevy::log::info!("scripts: the hero collects {item} and runs {take}");
+            effects.extend(live.run_named(take));
+        }
+        if let Some(wanted) = wanted.as_deref_mut() {
+            wanted.0 = live.wanted_collect();
+            live.wanted_dirty = false;
+        }
+        if let Ok((_, mut transform, mut body)) = heroes.single_mut() {
             put(live, &effects.teleports, &mut transform, &mut body);
         }
         queues.hand(effects);
@@ -3416,13 +4353,14 @@ fn collect(
 
 /// Runs the taking's function of each quest's item that the scripts laid and the hero took
 /// (`Take:`, `0x4A71F0`, `0x46BF40`; #1256), and counts the item on the scripts' collecting
-/// (`SetOnCollect`, `0x4AAAE0`), the hero put where they teleport it.
+/// (`SetOnCollect`, `0x4AAAE0`) before `Take:`, the hero put where they teleport it.
 fn take_for_quest(
     mut live: Option<NonSendMut<Live>>,
     mut taken: MessageReader<crate::pickup::TakenForQuest>,
-    mut heroes: Query<(&mut Transform, &mut Body)>,
+    mut wanted: Option<ResMut<crate::pickup::Wanted>>,
+    mut heroes: Query<(Entity, &mut Transform, &mut Body)>,
     mut queues: Queues,
-    (npcs, minds): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>),
+    (npcs, minds, spots): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>, Spots),
 ) {
     for crate::pickup::TakenForQuest {
         item, take, name, ..
@@ -3431,20 +4369,30 @@ fn take_for_quest(
         let Some(live) = live.as_mut() else {
             continue;
         };
-        // Into the list by its script name's key, else its type's (`sdk_REFKEY`, `0x44A1C0`).
-        let key = name.clone().unwrap_or_else(|| format!("type:{item}"));
-        let added = live.state.items.add(*item, &key);
+        // Into the list by its script name's key, else `"-1"` so `quest_book` resolves its type's
+        // name and description without triggering key 0's lockup (`QuestItems::add`, `0x5D8280`).
+        let key = name.as_deref().unwrap_or("-1");
+        let added = live.state.items.add(*item, key);
         bevy::log::debug!("scripts: {item} of the key {key} into the hero's list: {added}");
         live.living = living_groups(npcs.as_deref(), minds.iter());
+        let hero = heroes
+            .iter()
+            .next()
+            .map(|(entity, at, body)| (entity, at.translation, body.level()));
+        live.spots = spots.gather(hero);
         let mut effects = Effects::default();
+        if let Some(counted) = live.collect(*item) {
+            effects.extend(counted);
+        }
         if let Some(take) = take {
             bevy::log::info!("scripts: the hero takes {item} and runs {take}");
             effects.extend(live.run_named(take));
         }
-        if let Some(counted) = live.collect(*item) {
-            effects.extend(counted);
+        if let Some(wanted) = wanted.as_deref_mut() {
+            wanted.0 = live.wanted_collect();
+            live.wanted_dirty = false;
         }
-        if let Ok((mut transform, mut body)) = heroes.single_mut() {
+        if let Ok((_, mut transform, mut body)) = heroes.single_mut() {
             put(live, &effects.teleports, &mut transform, &mut body);
         }
         queues.hand(effects);
@@ -3457,9 +4405,9 @@ fn take_for_quest(
 fn take_items(
     mut live: Option<NonSendMut<Live>>,
     mut taken: MessageReader<crate::pickup::TakenToRun>,
-    mut heroes: Query<(&mut Transform, &mut Body)>,
+    mut heroes: Query<(Entity, &mut Transform, &mut Body)>,
     mut queues: Queues,
-    (npcs, minds): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>),
+    (npcs, minds, spots): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>, Spots),
 ) {
     for crate::pickup::TakenToRun(take) in taken.read() {
         let Some(live) = live.as_mut() else {
@@ -3467,8 +4415,13 @@ fn take_items(
         };
         bevy::log::info!("scripts: the hero takes an item and runs {take}");
         live.living = living_groups(npcs.as_deref(), minds.iter());
+        let hero = heroes
+            .iter()
+            .next()
+            .map(|(entity, at, body)| (entity, at.translation, body.level()));
+        live.spots = spots.gather(hero);
         let effects = live.run_named(take);
-        if let Ok((mut transform, mut body)) = heroes.single_mut() {
+        if let Ok((_, mut transform, mut body)) = heroes.single_mut() {
             put(live, &effects.teleports, &mut transform, &mut body);
         }
         queues.hand(effects);
@@ -3480,9 +4433,9 @@ fn take_items(
 fn use_items(
     mut live: Option<NonSendMut<Live>>,
     mut used: MessageReader<crate::runes::Used>,
-    mut heroes: Query<(&mut Transform, &mut Body)>,
+    mut heroes: Query<(Entity, &mut Transform, &mut Body)>,
     mut queues: Queues,
-    (npcs, minds): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>),
+    (npcs, minds, spots): (Option<Res<npcs::Npcs>>, Query<&Mind, Without<Dies>>, Spots),
 ) {
     for crate::runes::Used(function) in used.read() {
         let Some(live) = live.as_mut() else {
@@ -3490,8 +4443,13 @@ fn use_items(
         };
         bevy::log::info!("scripts: the hero uses an item, which runs {function}");
         live.living = living_groups(npcs.as_deref(), minds.iter());
+        let hero = heroes
+            .iter()
+            .next()
+            .map(|(entity, at, body)| (entity, at.translation, body.level()));
+        live.spots = spots.gather(hero);
         let effects = live.run_named(function);
-        if let Ok((mut transform, mut body)) = heroes.single_mut() {
+        if let Ok((_, mut transform, mut body)) = heroes.single_mut() {
             put(live, &effects.teleports, &mut transform, &mut body);
         }
         queues.hand(effects);
@@ -3515,7 +4473,8 @@ fn run_due(world: &mut World) {
 }
 
 /// Puts the hero where the last of `teleports` names, on its level, turned to its heading where
-/// it gives one (`0x44DDC0`, #1372).
+/// it gives one (`0x44DDC0`, #1372; docs/decisions/netscript.md, "Hero's script teleports land on
+/// their cell").
 fn put(live: &mut Live, teleports: &[Teleport], transform: &mut Transform, body: &mut Body) {
     if let Some(&Teleport {
         cell: (x, y),
@@ -3554,6 +4513,7 @@ impl Plugin for ScriptsPlugin {
             .add_message::<ScriptSound>()
             .add_message::<ScriptLine>()
             .add_message::<Partikel>()
+            .add_message::<CellTrigger>()
             .add_message::<crate::knockouts::KnockOut>()
             .add_message::<crate::effects::ScriptBleeding>()
             .add_message::<crate::compass::GroupAsked>()
@@ -3567,7 +4527,7 @@ impl Plugin for ScriptsPlugin {
             .add_message::<CinemaFlag>()
             .configure_sets(Update, crate::frame::OnWorld.run_if(no_cinema))
             .add_systems(PostUpdate, hold_mode)
-            .add_systems(PreUpdate, (party, carried))
+            .add_systems(PreUpdate, (party, carried, wanted))
             .add_systems(
                 Update,
                 run_due
@@ -3599,11 +4559,15 @@ impl Plugin for ScriptsPlugin {
                 Update,
                 (collect, take_for_quest, take_items, use_items)
                     .after(crate::pickup::picking)
+                    .after(crate::pickup::collect)
                     .in_set(Playing)
                     .in_set(Unpaused),
             );
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::live_of;
 
 #[cfg(test)]
 mod tests;

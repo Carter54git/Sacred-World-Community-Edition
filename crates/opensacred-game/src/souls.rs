@@ -13,8 +13,9 @@
 //! his soulcatcher's object, which plays `DELF_SOULCATCHER_ABSORP` (#1173; [`ABSORBED_AFTER`]).
 
 use bevy::prelude::*;
-use opensacred_rules::arts::{SOUL_REACH, SOUL_SIZE, SOULCATCHER, soul_heals, soul_speed};
+use opensacred_rules::arts::{SOUL_REACH, SOUL_SIZE, soul_heals, soul_speed};
 use opensacred_rules::particles::SOUL_SECONDS;
+use opensacred_rules::spells::BORNE;
 
 use crate::arts::HeroArts;
 use crate::effects::Effects;
@@ -36,12 +37,11 @@ const NECK: [&str; 2] = [crate::making::NECK, "__Root"];
 const ABSORBED_AFTER: f32 = 255.0 / 250.0;
 const ABSORBED: u32 = 2069;
 
-/// Whether `effects` hold the Dark Elf's soulcatcher: the effect 35 that his 1044 gives him for
-/// the life of its object 869, which the souls and the dying look for (`0x5FF7C0`), not the effect
-/// 35 by which other spells lock themselves on their bearers (`opensacred_rules::spells::BORNE`,
-/// keyed by those spells; #5392).
+/// Whether `effects` hold the Dark Elf's soulcatcher: the effect [`BORNE`] that his 1044 gives him
+/// for the life of its object 869, which the souls and the dying look for (`0x5FF7C0`), not the one
+/// by which other spells lock themselves on their bearers, keyed by those spells (#5392).
 pub(crate) fn catches(effects: &Effects) -> bool {
-    effects.holds_keyed(SOULCATCHER, 1044)
+    effects.holds_keyed(BORNE, 1044)
 }
 
 /// A soul on its way to the Dark Elf: his entity, its level, its age in seconds and the health it
@@ -356,9 +356,9 @@ mod tests {
 
     #[test]
     fn the_souls_take_the_dark_elfs_1044_alone_for_a_soulcatcher() {
-        use opensacred_rules::{fight::Effect, spells::BORNE};
+        use opensacred_rules::fight::Effect;
         let effect = |art| Effect {
-            id: SOULCATCHER,
+            id: BORNE,
             whole: 0,
             value: 0.0,
             art,
@@ -366,7 +366,6 @@ mod tests {
         };
         // The Dwarf under the mines' sign 56, which locks it with its effect 35 (#5392).
         let mut dwarf = Effects::default();
-        assert_eq!(BORNE, SOULCATCHER);
         dwarf.add(effect(56), 10_000.0);
         assert!(!catches(&dwarf));
         let mut elf = Effects::default();

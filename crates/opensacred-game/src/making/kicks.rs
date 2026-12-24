@@ -16,9 +16,11 @@ pub(super) fn backbreaker(around: &mut Around, parts: &mut Parts, act: &mut Act)
         experience,
         dice,
         creatures,
+        dying,
         children,
         bones,
         hits,
+        blows,
         ranks,
         ways,
         heights,
@@ -57,16 +59,36 @@ pub(super) fn backbreaker(around: &mut Around, parts: &mut Parts, act: &mut Act)
         return;
     }
     arts.start_with(making.art, 1.0, None);
-    if let Ok((_, _, _, health)) = creatures.get(playing.target)
-        && health.current > 0
-    {
+    // The let-go acts on the target found by its id whether living or dead (`0x5013F5`–
+    // `0x501769`; docs/re/arts.md, "The Gladiator's").
+    let target = creatures
+        .get(playing.target)
+        .ok()
+        .map(|(_, _, _, health)| {
+            (
+                health.level,
+                ways.get(playing.target).ok().and_then(|way| way.level),
+            )
+        })
+        .or_else(|| {
+            let (_, _, mind, stashed) = dying.get(playing.target).ok()?;
+            let mind = mind.or(stashed.map(|stashed| &stashed.mind))?;
+            let level = ways
+                .get(playing.target)
+                .ok()
+                .map(|way| way.level)
+                .or_else(|| stashed.map(|stashed| stashed.way.level))
+                .flatten();
+            Some((mind.thinks.level, level))
+        });
+    if let Some((target_level, level)) = target {
         let speed = arts
             .tables
             .weapon_arts
             .iter()
             .find(|a| a.id == making.art)
             .map_or(0.0, |record| {
-                arts::backbreaker_throw(record, playing.level, experience.level, health.level)
+                arts::backbreaker_throw(record, playing.level, experience.level, target_level)
             });
         let hand = bone(
             hero,
@@ -75,20 +97,26 @@ pub(super) fn backbreaker(around: &mut Around, parts: &mut Parts, act: &mut Act)
             (bones, worn),
         )
         .unwrap_or(here);
-        let level = ways.get(playing.target).ok().and_then(|way| way.level);
         let ground = heights.standing(hand.x, hand.z, level).unwrap_or(here.y);
-        // Along the line from him to where the target stood as the art began
-        // (docs/decisions/arts.md, "Backbreaker's throw away from him").
-        let along = (playing.point - here).xz().normalize_or_zero() * speed;
-        let flight = arts::Flight {
-            height: crate::backbreaker::model_height(hand.y, ground),
-            ..arts::Flight::new(along.into(), arts::BACKBREAKER_RISE)
-        };
+        let flight = arts::backbreaker_flight(
+            (
+                crate::followers::spot(here),
+                crate::followers::spot(playing.point),
+            ),
+            speed,
+            crate::backbreaker::model_height(hand.y, ground),
+        );
         info!(
             "making: {} throws {} at {speed:.0}",
             making.art, playing.target
         );
         crate::backbreaker::throw(commands, playing.target, hand, flight);
+        if creatures.contains(playing.target) {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
+        }
         hits.write(hit(playing.target, playing));
         sparks.write(Spark {
             art: making.art,
@@ -99,7 +127,7 @@ pub(super) fn backbreaker(around: &mut Around, parts: &mut Parts, act: &mut Act)
             .get(playing.target)
             .is_ok_and(|rank| rank.0 == opensacred_rules::fight::Rank::Boss);
         let roll = dice.0.below(100);
-        if !arts::backbreaker_holds(playing.level, health.level, boss, roll) {
+        if !arts::backbreaker_holds(playing.level, target_level, boss, roll) {
             commands
                 .entity(playing.target)
                 .entry::<Mind>()
@@ -153,47 +181,46 @@ pub(super) fn viper(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     if let (Some(record), Ok((_, centre, ..))) = (record, creatures.get(playing.target)) {
         let (radius, seconds) = arts::viper(record, playing.level);
         let centre = centre.translation();
-        let mut stung = Vec::new();
         let others = nearest.hostiles.iter().filter(|&&e| e != playing.target);
-        for &entity in std::iter::once(&playing.target).chain(others) {
-            let Ok((_, at, mind, health)) = creatures.get(entity) else {
-                continue;
+        let near: Vec<arts::Sting<Entity>> = std::iter::once(&playing.target)
+            .chain(others)
+            .filter_map(|&entity| {
+                let (_, at, mind, health) = creatures.get(entity).ok()?;
+                Some(arts::Sting {
+                    id: entity,
+                    distance: to_f32(whole_distance(at.translation(), centre)),
+                    hostile: mind.hostile(),
+                    alive: health.current > 0,
+                    kind: (mind.creature, mind.level),
+                    rank: (is_boss(ranks, entity), mind.big),
+                })
+            })
+            .collect();
+        let stung = arts::viper_stung(playing.target, &near, (radius, playing.level), &mut dice.0);
+        for &entity in &stung {
+            let effect = opensacred_rules::fight::Effect {
+                id: opensacred_rules::spells::BORNE,
+                whole: 0,
+                value: 0.0,
+                art: u32::from(making.art),
+                level: 0,
             };
-            let near = entity == playing.target
-                || to_f32(whole_distance(at.translation(), centre)) < radius;
-            if !near || !mind.hostile() || health.current == 0 {
-                continue;
-            }
-            if knocks_back(&mut dice.0, playing.level, mind, is_boss(ranks, entity)) {
-                stung.push(entity);
-                let effect = opensacred_rules::fight::Effect {
-                    id: 35,
-                    whole: 0,
-                    value: 0.0,
-                    art: u32::from(making.art),
-                    level: 0,
-                };
-                let mut stunned = commands.entity(entity);
-                stunned.remove::<(crate::npcs::Walk, crate::npcs::Strikes)>();
-                // Each by its own period (docs/decisions/arts.md, "Viper holds each by its own
-                // period").
-                stunned
-                    .entry::<Mind>()
-                    .and_modify(move |mut mind| mind.stunned(seconds));
-                stunned
-                    .entry::<crate::effects::Effects>()
-                    .or_default()
-                    .and_modify(move |mut effects| effects.add(effect, seconds));
-                // Its object 864 at it, the magic circle for its time
-                // (`dark_sights`).
-                commands.spawn(crate::dark_sights::sight(crate::dark_sights::Sight {
-                    bearer: entity,
-                    kind: DarkSightKind::Circle,
-                    seconds,
-                    bone: None,
-                    follows: true,
-                }));
-            }
+            // Stopped first (`0x54E6D0`), each by its own period (docs/decisions/arts.md,
+            // "Viper holds each by its own period").
+            let mut stunned = crate::making::stun(commands, entity, seconds);
+            stunned
+                .entry::<crate::effects::Effects>()
+                .or_default()
+                .and_modify(move |mut effects| effects.add(effect, seconds));
+            // Its object 864 at it, the magic circle for its time
+            // (`dark_sights`).
+            commands.spawn(crate::dark_sights::sight(crate::dark_sights::Sight {
+                bearer: entity,
+                kind: DarkSightKind::Circle,
+                seconds,
+                bone: None,
+                follows: true,
+            }));
         }
         info!(
             "making: {} stuns {} creatures for {seconds} s",
@@ -205,8 +232,9 @@ pub(super) fn viper(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     playing.act();
 }
 
-/// The Gladiator's roar: at its first run the hostiles about him are knocked back by a kick's
-/// roll and held (`0x4FF0B0` at `0x4FFB75`).
+/// The Gladiator's roar: at its first run the hostiles about him take its slide's count where a
+/// caster keeps its deadline (`opensacred_rules::minds::Mind::roared`) and are knocked back by a
+/// kick's roll and held (`0x4FF0B0` at `0x4FFB75`).
 pub(super) fn roar(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let end = parts.end();
     let ready = act.ready();
@@ -243,7 +271,8 @@ pub(super) fn roar(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             .map_or(here, |(_, at, ..)| at.translation());
         if let Some(record) = arts.tables.weapon_arts.iter().find(|a| a.id == making.art) {
             let radius = arts::roar_radius(record, playing.level);
-            let left = to_f32(arts::roar_knockback(record, playing.level));
+            let slide = arts::roar_knockback(record, playing.level);
+            let left = to_f32(slide);
             let held = arts::roar_hold(record, playing.level);
             let mut roared = 0;
             for (entity, at, mind, health) in creatures.iter() {
@@ -261,6 +290,10 @@ pub(super) fn roar(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 });
                 // Its hit clip, roared at, knocked or not (`0x593770`, #3141).
                 hit_clip(commands, entity, left);
+                commands
+                    .entity(entity)
+                    .entry::<Mind>()
+                    .and_modify(move |mut mind| mind.roared(slide));
                 if knocks_back(&mut dice.0, playing.level, mind, is_boss(ranks, entity)) {
                     commands.entity(entity).queue(stop).insert(Knocked {
                         by: hero,
@@ -290,7 +323,9 @@ pub(super) fn hurl(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         commands,
         speed,
         creatures,
+        dying,
         hits,
+        blows,
         ..
     } = around;
     let Parts {
@@ -325,21 +360,39 @@ pub(super) fn hurl(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         return;
     }
     let record = arts.tables.weapon_arts.iter().find(|a| a.id == making.art);
-    if let (Some(record), Ok((_, at, mind, health))) = (record, creatures.get(playing.target))
-        && health.current > 0
-    {
+    let target = creatures
+        .get(playing.target)
+        .ok()
+        .map(|(_, at, mind, health)| (at.translation(), mind, health.current > 0))
+        .or_else(|| {
+            let (_, at, mind, stashed) = dying.get(playing.target).ok()?;
+            let mind = mind.or(stashed.map(|stashed| &stashed.mind))?;
+            Some((at.translation(), mind, false))
+        });
+    if let (Some(record), Some((at, mind, alive))) = (record, target) {
         let speed = arts::hurl_speed(record, playing.level, (mind.creature, mind.level), mind.big);
-        let along = (at.translation() - here).xz().normalize_or_zero() * speed;
-        let hold = arts::hurl_hold(playing.level, mind.level);
+        let along = (at - here).xz().normalize_or_zero() * speed;
+        let hold = if alive {
+            arts::hurl_hold(playing.level, mind.level)
+        } else {
+            0.0
+        };
         info!(
             "making: {} throws {} at {speed:.0}, held {hold:.1} s",
             making.art, playing.target
         );
-        // Its burning light for its hold's whole seconds (the FX event `0x2B`'s `[1]`,
-        // #3142).
-        crate::holding_sights::burn(commands, playing.target, hold);
-        // Its hit clip at the rate 1.0 (`0x5182F3`, seen, #3141).
-        commands.entity(playing.target).queue(stop).insert((
+        if alive {
+            // Its burning light for its hold's whole seconds (the FX event `0x2B`'s `[1]`,
+            // #3142).
+            crate::holding_sights::burn(commands, playing.target, hold);
+        }
+        // Its hit clip at the rate 1.0 (`0x5182F3`, seen, #3141), thrown and struck whether
+        // living or dead (`0x517EE2`; docs/re/arts.md, "The Dwarf's").
+        let mut target_commands = commands.entity(playing.target);
+        if alive {
+            target_commands.queue(stop);
+        }
+        target_commands.insert((
             Knocked {
                 by: hero,
                 left: 0.0,
@@ -349,6 +402,12 @@ pub(super) fn hurl(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             },
             crate::npcs::ScriptClip::fall(arts::HIT_CLIP),
         ));
+        if alive {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
+        }
         hits.write(fight::Hit {
             share: arts::hurl_factor(record, playing.level),
             ..hit(playing.target, playing)
@@ -424,7 +483,7 @@ pub(super) fn throw(around: &mut Around, parts: &mut Parts, act: &mut Act) {
 /// back, the target being a creature of `health` that lives or not, or one that dies or lies dead
 /// (`dying`): its sparks at any creature, its strike and knock at one living, as a body's entry
 /// drops the strike (`0x507A6A` to `0x507D6F`, `0x548F60`; docs/re/arts.md, "The kicks").
-pub(super) fn kicked(health: Option<&Health>, dying: bool) -> (bool, bool) {
+pub(crate) fn kicked(health: Option<&Health>, dying: bool) -> (bool, bool) {
     let lives = health.is_some_and(|health| health.current > 0);
     (health.is_some() || dying, lives)
 }
@@ -441,6 +500,7 @@ pub(super) fn kick(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         creatures,
         dying,
         hits,
+        blows,
         ranks,
         sparks,
         ..
@@ -475,6 +535,10 @@ pub(super) fn kick(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             });
         }
         if let Some((_, _, mind, _)) = living.filter(|_| strikes) {
+            blows.write(crate::sfx::Blow::Swing {
+                striker: hero,
+                air: None,
+            });
             hits.write(hit(playing.target, playing));
             let knocks = knocks_back(
                 &mut dice.0,

@@ -43,6 +43,7 @@ use bevy::ui_render::ui_material::UiMaterialKey;
 use crate::art_slots::{ArtSlots, HeldArt};
 use crate::arts::HeroArts;
 use crate::bar::{self, UiImages};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::Unpaused;
 use crate::game::{AppState, Data, FONT};
 use crate::inventory::{Page, Shown};
@@ -280,10 +281,17 @@ fn look(held: bool, kind: u32, night: bool, i: usize) -> Look {
     }
 }
 
-/// Whether a press refuses the art `art` at the hour `night`, or with the master's window shown
-/// as by night (`0x4D1D60`): a night art by day (`arts::night_art`).
+/// Whether a press or key refuses the art `art` at the hour `night` (`0x4D1D60`): a night art by
+/// day (`arts::night_art`).
 fn refused(art: u16, night: bool) -> bool {
     !night && opensacred_rules::arts::night_art(art)
+}
+
+/// Whether a mouse press on the page refuses the art `art`: the right press (`0x6C1AE0`) always
+/// refuses a night art by day, whereas the left press (`0x6C1930`) admits it while the combat
+/// master's window shows (`0x75A9D0`).
+fn refused_press(art: u16, night: bool, master: bool, left: bool) -> bool {
+    refused(art, night || (left && master))
 }
 
 /// The art held by the hero under the point `at` of the original's screen on the page of its type
@@ -322,8 +330,9 @@ pub(crate) fn hovered(
 }
 
 /// A press on the page (`0x6C1F30`): the left with an art on the cursor lets it go; with the
-/// cursor empty, the held art under it onto the cursor (`0x6C1930`); the right on a held art puts
-/// it into the bar's selected slot (`0x6C1AE0`, the taskbar's messages 3 and 4).
+/// cursor empty, the held art under it onto the cursor (`0x6C1930`, admitting night arts by day
+/// while the combat master's window shows); the right on a held art puts it into the bar's
+/// selected slot (`0x6C1AE0`, the taskbar's messages 3 and 4, refusing night arts by day).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources as arguments, grouped"
@@ -357,19 +366,19 @@ fn pick(
     if !on_page {
         return;
     }
-    if left && held.0.is_some() {
+    if left && held.0.is_some_and(|art| !crate::combos::is_combo(art)) {
         held.0 = None;
         return;
     }
     let night = forms.is_some_and(|forms| forms.by_night());
-    // The master's window lets the night arts be taken by day (#3113).
-    let free = night || master.is_some();
-    let Some(art) = held_under(&arts, night, at).filter(|&art| !refused(art, free)) else {
+    let Some(art) = held_under(&arts, night, at) else {
         return;
     };
-    if left && pack.held.is_none() {
+    let mastered = master.is_some();
+    if left && held.0.is_none() && pack.held.is_none() && !refused_press(art, night, mastered, true)
+    {
         held.0 = Some(art);
-    } else if right {
+    } else if right && !refused_press(art, night, mastered, false) {
         let slot = slots.selected;
         if slots.arts[slot] != Some(art) {
             slots.arts[slot] = Some(art);
@@ -383,18 +392,20 @@ const KEY_AT: Vec2 = Vec2::new(44.0, 42.0);
 const KEY_FONT: f32 = 19.5;
 
 /// The page's list of its arts' keys (`+0x2CC`, each entry's word `+0x0C`): the layout it was
-/// made for, the hero's type and its form by night, and the arts of a key with their keys' numbers.
+/// made for, the hero's type, its form by night, and whether the combat master's window showed,
+/// and the arts of a key with their keys' numbers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Keyed {
     kind: u32,
     night: bool,
+    mastered: bool,
     keys: Vec<(u16, u8)>,
 }
 
 impl Keyed {
     /// The list made for the hero's layout with the keys of its entries (`0x6C2500`, `0x580C80`):
     /// each art of the page that the hero holds with a shortcut's slot.
-    fn read(arts: &HeroArts, night: bool) -> Self {
+    fn read(arts: &HeroArts, night: bool, mastered: bool) -> Self {
         let keys = arts_of(arts.kind, night)
             .map(|(_, places)| {
                 places
@@ -409,6 +420,7 @@ impl Keyed {
         Self {
             kind: arts.kind,
             night,
+            mastered,
             keys,
         }
     }
@@ -467,6 +479,7 @@ fn press(
     (shown, page): (Res<Shown>, Res<Page>),
     (pointer, ui_scale, windows): (Res<crate::hud::Pointer>, Res<UiScale>, Query<&Window>),
     (arts, forms): (Option<ResMut<HeroArts>>, Option<Res<crate::forms::Forms>>),
+    master: Option<Res<crate::master::Master>>,
     (mut list, mut slots): (ResMut<ArtKeys>, ResMut<ArtSlots>),
 ) {
     // The keys F1 to F6 by their numbers (`0x65DD10`: the codes `0x10F` to `0x114`, less
@@ -490,7 +503,8 @@ fn press(
         .filter(|_| on)
         .and_then(|at| held_under(&arts, night, at));
     let keying = keyed(
-        list.0.get_or_insert_with(|| Keyed::read(&arts, night)),
+        list.0
+            .get_or_insert_with(|| Keyed::read(&arts, night, master.is_some())),
         key,
         over,
     );
@@ -654,17 +668,22 @@ fn show(
 ) {
     let on = shown.0 && page.0 == PAGE;
     let night = forms.is_some_and(|forms| forms.by_night());
+    let mastered = master.is_some();
     if on && let Some(arts) = arts.as_deref() {
-        let made = list.0.as_ref().map(|keyed| (keyed.kind, keyed.night));
+        let made = list
+            .0
+            .as_ref()
+            .map(|keyed| (keyed.kind, keyed.night, keyed.mastered));
         if was.is_none() {
             // The page's show makes its list and reads the keys (`0x6C1E60`).
-            list.0 = Some(Keyed::read(arts, night));
-        } else if made != Some((arts.kind, night)) {
+            list.0 = Some(Keyed::read(arts, night, mastered));
+        } else if made != Some((arts.kind, night, mastered)) {
             // Its draw makes the list anew for another layout, every key 0 (`0x6C2500`,
             // `0x6C2E60`).
             list.0 = Some(Keyed {
                 kind: arts.kind,
                 night,
+                mastered,
                 keys: Vec::new(),
             });
         }
@@ -800,7 +819,8 @@ fn show(
             commands.entity(root).add_child(child);
         }
         // The key's name over the art (`0x6C25A0`'s `F%d`), the first of its action's keys as
-        // `controls.toml` names them (#1980).
+        // `controls.toml` names them (docs/decisions/interface.md, "Tooltips name the keys in
+        // force").
         let name = keys
             .iter()
             .find(|&&(a, _)| a == art)
@@ -818,7 +838,7 @@ fn show(
                     },
                     Text::new(name),
                     TextFont {
-                        font: assets.load::<Font>(FONT).into(),
+                        font: assets.load_tracked::<Font>(FONT).into(),
                         font_size: FontSize::Px(KEY_FONT),
                         ..default()
                     },
@@ -914,10 +934,19 @@ mod tests {
     }
 
     #[test]
+    fn a_right_press_refuses_a_night_art_by_day_with_the_master_shown() {
+        assert!(refused_press(1030, false, true, false));
+        assert!(!refused_press(1030, false, true, true));
+        assert!(!refused_press(1030, true, false, false));
+        assert!(!refused_press(1073, false, true, false));
+    }
+
+    #[test]
     fn a_key_binds_moves_clears_and_selects_as_the_original_s() {
         let mut list = Keyed {
             kind: 1,
             night: false,
+            mastered: false,
             keys: vec![(1070, 2)],
         };
         // F1 over 1071 binds it; F2 over it moves F2 from 1070, its F1 going.
@@ -932,10 +961,295 @@ mod tests {
         assert!(list.keys.is_empty());
     }
 
+    /// The hero's entry of `art` at the level 1.
+    fn entry(art: u16) -> opensacred_rules::arts::Entry {
+        opensacred_rules::arts::Entry {
+            table: if art < 1000 {
+                opensacred_rules::arts::Table::Spells
+            } else {
+                opensacred_rules::arts::Table::WeaponArts
+            },
+            art,
+            level: 1,
+            bonus: 0,
+            flags: 0,
+            time: 10.0,
+            factor: 1.0,
+            remaining: 0.0,
+        }
+    }
+
+    /// The middle of the icon of `art` on the page of a hero of the type `kind` by day, on the
+    /// original's screen.
+    fn icon(kind: u32, art: u16) -> Vec2 {
+        let (_, places) = arts_of(kind, false).unwrap();
+        let (_, at) = places.into_iter().find(|&(a, _)| a == art).unwrap();
+        CORNER + at + Vec2::splat(ICON / 2.0)
+    }
+
+    /// The Vampiress by day holding `held`, her spells page shown, the cursor holding the art
+    /// `on_cursor`, and the button `button` pressed at the point `at` of the original's screen.
+    fn pressed(held: &[u16], on_cursor: Option<u16>, button: MouseButton, at: Vec2) -> World {
+        let mut world = World::new();
+        let window = Window::default();
+        let offset = (window.width() - bar::SCREEN.x) / 2.0;
+        world.spawn(window);
+        world.insert_resource(crate::hud::Pointer(Some(at + Vec2::new(offset, 0.0))));
+        world.init_resource::<UiScale>();
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(button);
+        world.insert_resource(buttons);
+        world.insert_resource(Shown(true));
+        world.insert_resource(Page(PAGE));
+        world.insert_resource(HeroArts {
+            kind: 6,
+            arts: opensacred_rules::arts::Arts {
+                entries: held.iter().map(|&art| entry(art)).collect(),
+            },
+            ..default()
+        });
+        world.init_resource::<crate::pickup::Pack>();
+        world.insert_resource(HeldArt(on_cursor));
+        world.init_resource::<ArtSlots>();
+        world
+    }
+
+    /// What the cursor and the bar's selected slot, the third, hold after a press of `button` on
+    /// `art`'s icon of the Vampiress holding 1022, 1030 and 1073 by day, the cursor holding
+    /// `on_cursor`, the combat master's window shown where `master`.
+    fn picked(
+        art: u16,
+        button: MouseButton,
+        on_cursor: Option<u16>,
+        master: bool,
+    ) -> (Option<u16>, Option<u16>) {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = pressed(&[1022, 1030, 1073], on_cursor, button, icon(6, art));
+        world.resource_mut::<ArtSlots>().selected = 2;
+        if master {
+            world.insert_resource(crate::master::Master::showing(Entity::PLACEHOLDER));
+        }
+        world.run_system_once(pick).unwrap();
+        (
+            world.resource::<HeldArt>().0,
+            world.resource::<ArtSlots>().arts[2],
+        )
+    }
+
+    #[test]
+    fn a_left_press_takes_a_held_art_onto_the_empty_cursor_and_lets_one_on_it_go() {
+        // docs/re/arts.md, "The spells page", its input.
+        use bevy::ecs::system::RunSystemOnce;
+        let left = MouseButton::Left;
+        assert_eq!(picked(1022, left, None, false), (Some(1022), None));
+        // An art of the page that the hero does not hold goes nowhere.
+        assert_eq!(picked(1024, left, None, false), (None, None));
+        // A spell or a weapon art on the cursor is let go, the press taken.
+        assert_eq!(picked(1073, left, Some(1022), false), (None, None));
+        assert_eq!(picked(1073, left, Some(5), false), (None, None));
+        // An item on the cursor: nothing taken.
+        let mut world = pressed(&[1022], None, left, icon(6, 1022));
+        world.resource_mut::<crate::pickup::Pack>().held = Some(crate::pickup::Held {
+            key: 1,
+            dropped: opensacred_rules::drops::Dropped {
+                kind: opensacred_rules::drops::Kind::Other,
+                item: 100,
+                level: 0,
+                key: 16,
+                quality: 0,
+                amount: 1,
+                values: None,
+                named: None,
+                socketed: Vec::new(),
+                name_key: 0,
+                script: None,
+            },
+            size: (1, 1),
+        });
+        world.run_system_once(pick).unwrap();
+        assert_eq!(world.resource::<HeldArt>().0, None);
+        // A press off the page leaves the cursor's art.
+        let mut world = pressed(&[1022], Some(1022), left, Vec2::new(700.0, 100.0));
+        world.run_system_once(pick).unwrap();
+        assert_eq!(world.resource::<HeldArt>().0, Some(1022));
+    }
+
+    #[test]
+    fn a_left_press_takes_a_night_art_by_day_only_while_the_masters_window_shows() {
+        // docs/re/arts.md, "The spells page", its input: 1030 by day left the cursor empty with
+        // the window shut and went onto it with the window shown (seen).
+        let left = MouseButton::Left;
+        assert_eq!(picked(1030, left, None, false), (None, None));
+        assert_eq!(picked(1030, left, None, true), (Some(1030), None));
+    }
+
+    #[test]
+    fn a_right_press_puts_a_held_art_into_the_bars_selected_slot_but_a_night_art_by_day() {
+        // docs/re/arts.md, "The spells page", its input.
+        let right = MouseButton::Right;
+        assert_eq!(picked(1022, right, None, false), (None, Some(1022)));
+        assert_eq!(picked(1073, right, None, true), (None, Some(1073)));
+        assert_eq!(picked(1030, right, None, false), (None, None));
+    }
+
+    /// An app that runs the page's `show` as the inventory shows it, the hero holding `held` of
+    /// the type `kind`.
+    fn shown_page(kind: u32, held: &[u16]) -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Font>()
+            .init_asset::<Flash>()
+            .init_resource::<UiImages>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ArtKeys>()
+            .insert_resource(Shown(true))
+            .insert_resource(Page(PAGE))
+            .insert_resource(HeroArts {
+                kind,
+                arts: opensacred_rules::arts::Arts {
+                    entries: held.iter().map(|&art| entry(art)).collect(),
+                },
+                ..default()
+            })
+            .add_systems(Update, show);
+        app
+    }
+
+    #[test]
+    fn the_page_reads_its_keys_as_it_shows_and_makes_its_list_anew_for_another_layout() {
+        // docs/re/arts.md, "The spells page": its show makes its list and reads the keys; its
+        // draw makes the list again, every key 0, where the hero's type differs.
+        let mut app = shown_page(6, &[1022, 1030]);
+        app.world_mut()
+            .resource_mut::<HeroArts>()
+            .arts
+            .bind(1022, 2);
+        let keyed = |app: &App| app.world().resource::<ArtKeys>().0.clone();
+        app.update();
+        let by_day = Keyed {
+            kind: 6,
+            night: false,
+            mastered: false,
+            keys: vec![(1022, 2)],
+        };
+        assert_eq!(keyed(&app), Some(by_day.clone()));
+        // Her type of the night while it shows: the list made for it, every key 0.
+        app.world_mut().resource_mut::<HeroArts>().kind = 7;
+        app.update();
+        let by_night = Keyed {
+            kind: 7,
+            night: false,
+            mastered: false,
+            keys: Vec::new(),
+        };
+        assert_eq!(keyed(&app), Some(by_night.clone()));
+        // Hidden, the list stays; its next show reads the keys from her entries again.
+        app.world_mut().resource_mut::<HeroArts>().kind = 6;
+        app.world_mut().insert_resource(Shown(false));
+        app.update();
+        assert_eq!(keyed(&app), Some(by_night));
+        app.world_mut().insert_resource(Shown(true));
+        app.update();
+        assert_eq!(keyed(&app), Some(by_day));
+    }
+
+    #[test]
+    fn opening_or_shutting_the_masters_window_rebuilds_the_list_with_no_keys() {
+        // docs/re/arts.md, "The spells page": its draw makes the list anew, every key 0, when
+        // the combat master's window opens or shuts while the page is shown.
+        let mut app = shown_page(6, &[1022, 1030]);
+        app.world_mut()
+            .resource_mut::<HeroArts>()
+            .arts
+            .bind(1022, 2);
+        let keyed = |app: &App| app.world().resource::<ArtKeys>().0.clone();
+        let labels = |app: &mut App| -> Vec<String> {
+            let world = app.world_mut();
+            world
+                .query::<&Text>()
+                .iter(world)
+                .map(|t| t.0.clone())
+                .collect()
+        };
+        app.update();
+        assert_eq!(
+            keyed(&app),
+            Some(Keyed {
+                kind: 6,
+                night: false,
+                mastered: false,
+                keys: vec![(1022, 2)],
+            })
+        );
+        assert_eq!(labels(&mut app), vec!["F2"]);
+        // Opening the master's window while shown empties the list and draws no F%d label.
+        app.world_mut()
+            .insert_resource(crate::master::Master::showing(Entity::PLACEHOLDER));
+        app.update();
+        assert_eq!(
+            keyed(&app),
+            Some(Keyed {
+                kind: 6,
+                night: false,
+                mastered: true,
+                keys: Vec::new(),
+            })
+        );
+        assert!(labels(&mut app).is_empty());
+        // Hiding and showing again reads the keys back while the master's window is open.
+        app.world_mut().insert_resource(Shown(false));
+        app.update();
+        app.world_mut().insert_resource(Shown(true));
+        app.update();
+        assert_eq!(
+            keyed(&app),
+            Some(Keyed {
+                kind: 6,
+                night: false,
+                mastered: true,
+                keys: vec![(1022, 2)],
+            })
+        );
+        assert_eq!(labels(&mut app), vec!["F2"]);
+        // Shutting the master's window while shown empties the list again.
+        app.world_mut().remove_resource::<crate::master::Master>();
+        app.update();
+        assert_eq!(
+            keyed(&app),
+            Some(Keyed {
+                kind: 6,
+                night: false,
+                mastered: false,
+                keys: Vec::new(),
+            })
+        );
+        assert!(labels(&mut app).is_empty());
+    }
+
     #[test]
     fn the_flash_steps_13_frames_a_second_round_its_16() {
         assert_eq!(flash_frame(0.0), (0, 0));
         assert_eq!(flash_frame(5.0 / 13.0 + 1e-3), (1, 1));
         assert_eq!(flash_frame(16.0 / 13.0 + 1e-3), (0, 0));
+    }
+
+    #[test]
+    fn a_left_press_lets_go_an_art_but_keeps_a_combo_on_the_cursor() {
+        // docs/re/arts.md, "The spells page" (#5354): a left press on the page drops a spell or
+        // weapon art on the cursor, leaving a combo untouched.
+        use bevy::ecs::system::RunSystemOnce;
+        let run = |on_cursor: Option<u16>, at: Vec2| {
+            let mut world = pressed(&[1022], on_cursor, MouseButton::Left, at);
+            world.run_system_once(pick).unwrap();
+            world.resource::<HeldArt>().0
+        };
+        let off = CORNER + Vec2::new(10.0, 10.0);
+        // Holding an art: left press drops it, on an icon or off one.
+        assert_eq!(run(Some(1022), icon(6, 1022)), None);
+        assert_eq!(run(Some(1022), off), None);
+        // Holding a combo: left press leaves it on the cursor, even on a held art's icon.
+        assert_eq!(run(Some(0x200), icon(6, 1022)), Some(0x200));
+        assert_eq!(run(Some(0x200), off), Some(0x200));
     }
 }

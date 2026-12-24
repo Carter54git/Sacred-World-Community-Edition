@@ -8,11 +8,13 @@
 //! open their choices of the hero (`choice`), Load Game the saves' window (`saves_window`, #1990)
 //! and Options the options window (`options`, #2340); a paused game's menu is the original's Esc
 //! menu (`esc_menu`, #1410). The mouse chooses by pointing and clicking, the keyboard with the
-//! arrows and Enter; Esc goes back a screen.
+//! arrows and Enter; Esc goes back a screen (docs/decisions/interface.md, "Menus' scale and
+//! keys").
 
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, FONT};
 use crate::hud;
 use crate::lines::Texts;
@@ -115,7 +117,6 @@ impl Item {
 
     /// Whether it does anything yet: multiplayer waits for M9.
     fn works(self) -> bool {
-        if cfg!(target_arch="wasm32") && matches!(self, Self::OpenInternet) {return true;}
         !matches!(
             self,
             Self::LocalNetwork | Self::ClosedInternet | Self::OpenInternet
@@ -365,8 +366,8 @@ fn main_screen(
         cave: false,
     };
     let water = ripples.spawn(&mut commands, (&mut targets, &assets), (screen, &pond));
-    let font: Handle<Font> = assets.load(MENU_FONT);
-    let small: Handle<Font> = assets.load(FONT);
+    let font: Handle<Font> = assets.load_tracked(MENU_FONT);
+    let small: Handle<Font> = assets.load_tracked(FONT);
     commands
         .spawn((
             DespawnOnExit(screen),
@@ -387,7 +388,7 @@ fn main_screen(
                     flex_shrink: 0.0,
                     ..default()
                 },
-                UiName::new("UI_MAINMENU"),
+                UiName::new(crate::ui_tree::MAIN_MENU),
             ))
             .with_children(|picture| {
                 self::water(picture, water);
@@ -528,7 +529,12 @@ pub fn water(picture: &mut ChildSpawnerCommands, texture: Handle<Image>) {
 
 /// Remembers that the main menu has shown another screen, once a screen not of the main menu
 /// shows.
-fn forget_first(screen: Res<State<Screen>>, mut first: ResMut<FirstShowing>) {
+fn forget_first(screen: Option<Res<State<Screen>>>, mut first: ResMut<FirstShowing>) {
+    // Tested here rather than as its condition, which a held frame of the fixed step, skipping
+    // the system, would spend (`fixed_step::Builds`); the screens' state is the menu's alone.
+    let Some(screen) = screen.filter(|screen| screen.is_changed()) else {
+        return;
+    };
     if !matches!(
         screen.get(),
         Screen::Main | Screen::Multiplayer | Screen::Extras | Screen::Credits
@@ -569,12 +575,9 @@ fn act(
             opensacred_data::archive::web::return_to_launcher();
             exit.write(AppExit::Success);
         }
-        Item::OpenInternet => {
-            #[cfg(target_arch="wasm32")]
-            opensacred_data::archive::web::party("open");
-        }
         Item::LocalNetwork
         | Item::ClosedInternet
+        | Item::OpenInternet
         | Item::Intro
         | Item::Extro
         | Item::UnderworldIntro
@@ -620,13 +623,13 @@ impl Default for Questions {
 /// #3421); OK quits, Cancel closes it.
 fn ask_to_quit(
     commands: &mut Commands,
-    (images, assets, texts): (&crate::choice::Images, &AssetServer, Option<&Texts>),
+    (ui, assets, texts): (&crate::bar::UiImages, &AssetServer, Option<&Texts>),
     roll: u32,
 ) {
     let line = format!("UI_BUSY_REALLY_QUIT{}", quit_question(roll));
     let buttons = crate::busy_dialog::spawn(
         commands,
-        (images, assets, texts),
+        (ui, assets, texts),
         (
             (Asking, DespawnOnExit(Screen::Main)),
             (line.as_str(), "Do you really want to quit?"),
@@ -668,8 +671,9 @@ fn ask_to_quit(
 
 /// The arrows move the choice among the items that do anything, Enter does it, Esc goes back from
 /// a submenu or the heroes to the main menu, from the import to the classes, from the credits to
-/// the Extras (`0x7125B0`, seen), and on the main menu asks whether to quit ([`ask_to_quit`]);
-/// while the question shows, the menu takes no key.
+/// the Extras (`0x7125B0`, seen; docs/decisions/interface.md, "Menus' scale and keys"), and on
+/// the main menu asks whether to quit ([`ask_to_quit`]); while the question shows, the menu takes
+/// no key.
 #[expect(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -683,8 +687,8 @@ fn keys(
     mut chosen: ResMut<Chosen>,
     items: Query<(&Item, &Place)>,
     asking: Query<(), With<Asking>>,
-    (images, assets, texts, mut questions): (
-        Option<Res<crate::choice::Images>>,
+    (ui, assets, texts, mut questions): (
+        Option<Res<crate::bar::UiImages>>,
         Res<AssetServer>,
         Option<Res<Texts>>,
         ResMut<Questions>,
@@ -698,9 +702,9 @@ fn keys(
             .as_deref()
             .is_some_and(|screen| *screen.get() == Screen::Main)
     {
-        if let Some(images) = images.as_deref() {
+        if let Some(ui) = ui.as_deref() {
             let roll = questions.0.below(32_768);
-            ask_to_quit(&mut commands, (images, &assets, texts.as_deref()), roll);
+            ask_to_quit(&mut commands, (ui, &assets, texts.as_deref()), roll);
         }
         return;
     }
@@ -808,7 +812,7 @@ impl Plugin for MenuPlugin {
             .add_systems(OnEnter(Screen::Extras), main_screen)
             .add_systems(OnEnter(Screen::Credits), main_screen)
             .add_systems(OnExit(AppState::Menu), forget_first_for_game)
-            .add_systems(Update, forget_first.run_if(state_changed::<Screen>))
+            .add_systems(Update, forget_first)
             .add_systems(
                 Update,
                 (keys.in_set(crate::frame::Menus), light)

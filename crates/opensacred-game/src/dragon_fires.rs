@@ -538,6 +538,7 @@ fn hit(caster: Entity, target: Entity, damages: [f32; 4]) -> crate::fight::Hit {
         word: crate::fight::Word::None,
         ward: false,
         object: true,
+        weapon: None,
     }
 }
 

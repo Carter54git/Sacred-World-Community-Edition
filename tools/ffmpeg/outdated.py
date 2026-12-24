@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The newest releases of the sources that tools/ffmpeg/versions.toml pins (#1499): FFmpeg's tags
 `nX.Y[.Z]` and libopus's `vX.Y[.Z]` on GitHub, SVT-AV1's releases on GitLab. The daily dependency
-update runs it (CLAUDE.md, "Work order"): a source with a newer release gets a `Deps` issue.
+update runs it (AGENTS.md, "Work order"): a source with a newer release gets a `Deps` issue.
 
 Example
   uv run --no-project python -I tools/ffmpeg/outdated.py

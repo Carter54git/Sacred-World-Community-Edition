@@ -207,6 +207,7 @@ fn spread(
                     word: fight::Word::None,
                     ward: false,
                     object: true,
+                    weapon: None,
                 });
             }
             if crate::making::knocks_back(

@@ -21,7 +21,7 @@ use crate::npcs::Dies;
 use crate::spawning::Rng;
 
 /// Whether the left button's press went to an attack: then it does not steer the hero while it
-/// is held (`hero::steer`).
+/// is held (`hero::steer_held`).
 #[derive(Resource, Default)]
 pub struct Aim(pub bool);
 
@@ -89,6 +89,12 @@ impl Attack {
         self.ends
     }
 
+    /// Whether it is the shot of a combat art ([`Self::shot`]), at whose end a running combo gives
+    /// its next step (`crate::making::Called`, `0x4FDAC8`).
+    pub(crate) fn art_shot(&self) -> bool {
+        self.special.is_some()
+    }
+
     /// Its target `from` handed to `to` (`spells`' changeling).
     pub(crate) fn hand_target(&mut self, from: Entity, to: Entity) {
         if self.target == Some(from) {
@@ -123,6 +129,38 @@ impl Attack {
             special: Some(special),
             ..Self::ordered(target)
         }
+    }
+
+    /// The hero's shot of the combat art `special` at `point`, of no creature, at once, as
+    /// [`Self::shot`]: an art whose launch test Ctrl skipped on the ground (`0x4FD462`).
+    pub fn shot_at(point: Vec3, special: crate::arrows::Special) -> Self {
+        Self {
+            target: None,
+            point,
+            ..Self::shot(Entity::PLACEHOLDER, special)
+        }
+    }
+
+    /// A Ctrl-click attack in the air at `point`, of no target creature (`0x52EEA1`).
+    #[cfg(test)]
+    pub(crate) fn in_air(point: Vec3) -> Self {
+        Self {
+            target: None,
+            point,
+            at_once: true,
+            ..Self::ordered(Entity::PLACEHOLDER)
+        }
+    }
+}
+
+/// Ends the hero's attack `attack` with its strike: a combat art's shot with the combos' runner's
+/// call ([`crate::making::Called`]), its order's sub-state 1 calling it at the shot's sub-state 2
+/// (`0x4FDAC8`).
+fn ended(commands: &mut Commands, hero: Entity, attack: &Attack) {
+    let mut ends = commands.entity(hero);
+    ends.remove::<Attack>();
+    if attack.art_shot() {
+        ends.insert(crate::making::Called);
     }
 }
 
@@ -375,8 +413,7 @@ pub(crate) fn aim(
         // Where the cursor's line of sight meets the hero's height: the air it strikes, Ctrl held
         // and no creature under the cursor, whatever it attacked before (docs/decisions/fight.md,
         // "Ctrl click on the ground strikes the air").
-        let along = (transform.translation.y - ray.origin.y) / ray.direction.y;
-        let point = ray.origin + ray.direction.as_vec3() * along;
+        let point = crate::pick::at_height(ray, transform.translation.y);
         aim.0 = picked.is_some() || at_once;
         // Holding `+0x200` bit `0x10`, it loses the click, the attack it orders and the walk
         // that would end its attack alike (`0x52FB88`, `0x52EE6B`; `hero::Deaf`).
@@ -463,6 +500,7 @@ fn gun_strike(
         word: fight::Word::None,
         ward: false,
         object: false,
+        weapon: None,
         attacker: hero,
         target,
         share,
@@ -550,7 +588,7 @@ fn engage(
         MessageWriter<crate::sfx::Blow>,
         MessageWriter<crate::sfx::Gunfire>,
     ),
-    (difficulty, arts, the_hero, under, nearest, arsenal, combo): (
+    (difficulty, arts, the_hero, under, nearest, arsenal, combo, rules): (
         Option<Res<crate::game::Difficulty>>,
         Option<Res<crate::arts::HeroArts>>,
         Option<Res<crate::hero::Hero>>,
@@ -558,6 +596,7 @@ fn engage(
         Res<crate::crowd::Nearest>,
         Option<Res<crate::arsenal::Arsenal>>,
         Option<Res<crate::combos::ComboRun>>,
+        Option<Res<fight::Rules>>,
     ),
     sight: GunSight,
 ) {
@@ -673,10 +712,10 @@ fn engage(
             continue;
         };
         // At its attack speed (`0x4E4CF0`): its strikes' `+0x210` stays 1, held or clicked (#704).
-        // Quickened by the Dwarf's frenzy (`0x584FE0`).
-        let attack_speed = combat.map_or(100.0, |combat| {
-            opensacred_rules::arts::quickened(combat.speed, frenzy.map_or(0.0, |frenzy| frenzy.0))
-        }) / 100.0;
+        // Quickened by the Dwarf's frenzy and braked by `Kampfdaemonbremse` (`0x584FE0`).
+        let kind = the_hero.as_deref().map_or(0, |hero| hero.creature);
+        let attack_speed =
+            fight::attack_speed(combat, frenzy, (kind, effects, rules.as_deref())) / 100.0;
         // A shot at its attack speed times its chain, a gun's at its type's factor in place of
         // the chain (`0x4DCB80`, `0x4DCD0F`; [`ShotChain`], #3568), the gun in its right hand.
         let gun = holding.is_some_and(|holding| holding.0.gun);
@@ -773,6 +812,12 @@ fn engage(
                 striking.struck = 1;
                 striking.after = ticked.then_some(0);
                 blows.write(crate::sfx::Blow::Shot { shooter: hero });
+                // Every bow or crossbow arrow release speaks `ATTACK` right after `SHOOT`
+                // (`0x4DF06C` in `0x4DCB80`); guns and bolts speak none.
+                lines.write(crate::voices::Speak {
+                    speaker: hero,
+                    group: crate::voices::ATTACK,
+                });
                 shots.write(crate::arrows::Loose {
                     shooter: hero,
                     target: attack.target.unwrap_or(Entity::PLACEHOLDER),
@@ -797,10 +842,14 @@ fn engage(
                             only: Some(only),
                         });
                     }
-                } else if let (Some(entity), Some(at)) = (attack.target, target)
+                } else if !ranged
+                    && levels_meet
+                    && let (Some(entity), Some(at)) = (attack.target, target)
                     && minds::hit_lands((at - here).with_y(0.0).length(), reach, true, false)
                 {
-                    // The swing at a hit within reach (`0x4EA6FD`, #712).
+                    // The swing at a hit within reach on the same floor (`0x4EA3F0`, `0x4EA6FD`,
+                    // #712); a gun's shot counts its hits alone, its strike struck as its clip
+                    // began, near or far.
                     blows.write(crate::sfx::Blow::Swing {
                         striker: hero,
                         air: None,
@@ -811,6 +860,7 @@ fn engage(
                         word: fight::Word::None,
                         ward: false,
                         object: false,
+                        weapon: None,
                         attacker: hero,
                         target: entity,
                         share,
@@ -915,6 +965,10 @@ fn engage(
                             &sight,
                         )
                     {
+                        blows.write(crate::sfx::Blow::Swing {
+                            striker: hero,
+                            air: None,
+                        });
                         hits.write(hit);
                     }
                 }
@@ -949,7 +1003,7 @@ fn engage(
                 striking.over = true;
                 debug!("attack: the hero's shot ends at {done:.3} of its clip");
                 if minds::attack_ends(attack.at_once, attack.ends, foe, attack.asked) {
-                    commands.entity(hero).remove::<Attack>();
+                    ended(&mut commands, hero, &attack);
                 } else {
                     attack.phase = Phase::Ordered;
                 }
@@ -964,7 +1018,7 @@ fn engage(
                     foe,
                     attack.held || attack.asked,
                 ) {
-                    commands.entity(hero).remove::<Attack>();
+                    ended(&mut commands, hero, &attack);
                     continue;
                 }
                 if !attack.asked {
@@ -1161,21 +1215,24 @@ fn engage(
         }
         attack.asked = false;
         attack.phase = Phase::Deciding;
-        // The attack's first strike speaks (`0x4E52D1`, the action's sub-state 0); the strikes it
-        // chains do not (#711). A strike in the air swings there, once, by its attack speed
-        // (`0x4E52B7`, #3346); a shot at a point sounds as its arrow leaves, as any shot's.
+        // A melee attack's first strike speaks (`0x4E52D1`, the action's sub-state 0); chained
+        // melee strikes do not (#711), while bows speak on every arrow release (`0x4DF06C`) and
+        // guns and bolts speak none. A melee strike in the air swings there, once, by its attack
+        // speed (`0x4E52B7`, #3346); a shot at a point sounds as its arrow leaves, as any shot's.
         if !attack.spoke {
             attack.spoke = true;
-            if attack.target.is_none() && !ranged {
-                blows.write(crate::sfx::Blow::Swing {
-                    striker: hero,
-                    air: Some(attack_speed * 100.0),
+            if !ranged {
+                if attack.target.is_none() {
+                    blows.write(crate::sfx::Blow::Swing {
+                        striker: hero,
+                        air: Some(attack_speed * 100.0),
+                    });
+                }
+                lines.write(crate::voices::Speak {
+                    speaker: hero,
+                    group: crate::voices::ATTACK,
                 });
             }
-            lines.write(crate::voices::Speak {
-                speaker: hero,
-                group: crate::voices::ATTACK,
-            });
         }
         // A shot's clip that starts fires a gun held (`0x4DD1FE`, `0x4DF442`; #1963), which
         // strikes at once (#3960).
@@ -1190,6 +1247,10 @@ fn engage(
                     &sight,
                 )
             {
+                blows.write(crate::sfx::Blow::Swing {
+                    striker: hero,
+                    air: None,
+                });
                 hits.write(hit);
             }
         }

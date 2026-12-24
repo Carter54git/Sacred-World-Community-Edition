@@ -15,6 +15,7 @@ use opensacred_rules::particles::{self, Spikes, SpikesKind};
 
 use crate::blended::Layer;
 use crate::bolt_looks::{models, world};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::{Playing, Unpaused};
 use crate::fx::texture_path;
 use crate::game::{AppState, Data};
@@ -77,7 +78,7 @@ impl Looks {
             .collect();
         self.texture = texture_path(&shared.assets, particles::SPIKE_TEXTURE);
         self.glows = particles::SPIKE_GLOWS
-            .map(|name| texture_path(&shared.assets, name).map(|path| assets.load(path)));
+            .map(|name| texture_path(&shared.assets, name).map(|path| assets.load_tracked(path)));
     }
 }
 

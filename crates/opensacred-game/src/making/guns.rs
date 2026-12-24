@@ -3,9 +3,9 @@
 
 use super::*;
 
-/// How far ahead of the cannon's clip's first hit point its flash comes, a share of the clip for
-/// each unit of the clips' rate (the double `0x890F08`, tested at `0x5172BB`–`0x5172CF`).
-const CANNON_FLASH_LEAD: f32 = 0.05;
+/// The Dwarf's back cannon's muzzle bone (46), whose `x` axis on the ground directs the
+/// flamethrower's flames (`0x44CDF0`, `0x516D45`).
+const FLAMER_BONE: [&str; 1] = ["canon_fx01"];
 
 /// What a run of the flamethrower does, `left` of its clip still to play (`0x516D45`): its flames
 /// burn while `left` lies below the first of [`arts::FLAMES`], and end below the second. Its runs
@@ -34,27 +34,6 @@ impl Flames {
     }
 }
 
-/// How far the cannon's shot from `from` along the unit `direction` on `level` reaches: by steps
-/// of [`arts::CANNON_STEP`], at most [`arts::CANNON_STEPS`], to the last before the first whose
-/// cell it may not pass, one that may be neither walked on nor flown over by an arrow
-/// ([`crate::terrain::Heights::passes`], `0x636A60`).
-pub(super) fn cannon_reach(
-    heights: &crate::terrain::Heights,
-    from: Vec2,
-    direction: Vec2,
-    level: crate::terrain::Level,
-) -> f32 {
-    let mut reach = 0.0;
-    for step in 1..=arts::CANNON_STEPS {
-        let at = from + direction * arts::CANNON_STEP * to_f32(step);
-        if !heights.passes(crate::paths::cell_of(at.x, at.y), level) {
-            break;
-        }
-        reach = arts::CANNON_STEP * to_f32(step);
-    }
-    reach
-}
-
 /// The Dwarf's flamethrower, mortar and cannon, their damages by his multipliers and his gun's
 /// (`0x514790`, `0x4D21C0`).
 pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
@@ -69,12 +48,18 @@ pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         rules,
         dice,
         creatures,
+        dying,
+        children,
+        bones,
+        worn,
         hits,
+        blows,
         ranks,
         sizes,
         ways,
         points,
         heights,
+        dungeons,
         impacts,
         ..
     } = around;
@@ -121,18 +106,47 @@ pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         .filter(|(.., health)| health.current > 0)
         .map(|(_, at, ..)| at.translation());
     let first = playing.points.first().copied().unwrap_or(0.5);
-    let hostile_near = |from: Vec2, to: Vec2| -> Vec<(Entity, &Mind)> {
+    let flat = |v: Vec2| opensacred_rules::minds::Spot::new(v.x, v.y);
+    // The flamer burns living hostiles alone (`0x516D45`); the cannon strikes every hostile near
+    // its line, living or dead (`0x5174E7`; docs/re/arts.md, "The Dwarf's").
+    let living_hostile_near = |from: Vec2, to: Vec2| -> Vec<Entity> {
         creatures
             .iter()
             .filter(|&(entity, at, mind, health)| {
                 let size = sizes.get(entity).map_or(crate::arrows::size(0), |s| s.0);
-                mind.hostile()
-                    && health.current > 0
-                    && segment_distance(at.translation().xz(), from, to)
-                        < crate::arrows::size(0) + size
+                arts::line_strikes(
+                    (flat(at.translation().xz()), size),
+                    mind.hostile() && health.current > 0,
+                    (flat(from), flat(to)),
+                )
             })
-            .map(|(entity, _, mind, _)| (entity, mind))
+            .map(|(entity, ..)| entity)
             .collect()
+    };
+    let cannon_hostile_near = |from: Vec2, to: Vec2| -> Vec<(Entity, Vec3, &Mind, bool)> {
+        let mut found: Vec<(Entity, Vec3, &Mind, bool)> = creatures
+            .iter()
+            .filter(|&(entity, at, mind, _)| {
+                let size = sizes.get(entity).map_or(crate::arrows::size(0), |s| s.0);
+                arts::line_strikes(
+                    (flat(at.translation().xz()), size),
+                    mind.hostile(),
+                    (flat(from), flat(to)),
+                )
+            })
+            .map(|(entity, at, mind, health)| (entity, at.translation(), mind, health.current > 0))
+            .collect();
+        found.extend(dying.iter().filter_map(|(entity, at, mind, stashed)| {
+            let mind = mind.or(stashed.map(|stashed| &stashed.mind))?;
+            let size = sizes.get(entity).map_or(crate::arrows::size(0), |s| s.0);
+            arts::line_strikes(
+                (flat(at.translation().xz()), size),
+                mind.hostile(),
+                (flat(from), flat(to)),
+            )
+            .then(|| (entity, at.translation(), mind, false))
+        }));
+        found
     };
     match playing.style {
         Style::Flamer => {
@@ -171,21 +185,33 @@ pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                         arts::gun_damage(record.value_58, playing.level, multipliers[1], gun);
                     let seconds = to_f32(arts::flame_seconds(&record, playing.level));
                     let from = here.xz();
-                    // On his layer and reached by a straight way from him (`0x5FFC70`,
-                    // `0x4FCC80`; #3143).
+                    // On his layer and reached by a straight way with the flyer's flag from him
+                    // (`0x517027`, `0x4FCC80` flag 1; #3143).
                     let level = body.level();
+                    let dungeon = dungeons
+                        .as_deref()
+                        .is_some_and(|dungeons| dungeons.holds(here.x, here.z));
                     let reached = |entity: Entity| {
                         ways.get(entity).is_ok_and(|way| way.level == level)
                             && creatures.get(entity).is_ok_and(|(_, at, ..)| {
                                 crate::paths::straight(from, at.translation().xz(), |cell| {
-                                    heights.walkable_on(cell, level)
+                                    heights
+                                        .straight_level(cell, level)
+                                        .is_some_and(|at| heights.flown_onto(cell, at, dungeon))
                                 })
                             })
                     };
+                    // Along the `x` axis of `canon_fx01` on the ground (`0x44CDF0`), falling back to
+                    // his facing where no such bone exists.
+                    let along = bone_entity(hero, &FLAMER_BONE, children, (bones, worn))
+                        .and_then(|bone| bones.get(bone).ok())
+                        .and_then(|(_, at)| {
+                            at.affine().transform_vector3(Vec3::X).xz().try_normalize()
+                        })
+                        .unwrap_or(facing);
                     let burned: Vec<Entity> =
-                        hostile_near(from, from + facing * arts::FLAMES_LENGTH)
+                        living_hostile_near(from, from + along * arts::FLAMES_LENGTH)
                             .into_iter()
-                            .map(|(entity, _)| entity)
                             .filter(|&entity| reached(entity))
                             .collect();
                     if !burned.is_empty() {
@@ -217,7 +243,13 @@ pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 return;
             }
             let aim = target.unwrap_or(playing.point);
+            // Takes the target's floor if alive, else the order point's (docs/re/arts.md, "The
+            // Dwarf's"), then resolves the impact's floor at the landing cell (`0x5FCCB0`, #5915).
+            let target_level = target
+                .and_then(|_| ways.get(playing.target).ok().map(|way| way.level))
+                .unwrap_or_else(|| body.level());
             let at = arts::mortar_point(here.xz().into(), aim.xz().into(), facing.into());
+            let landing = heights.impact_level(crate::paths::cell_of(at[0], at[1]), target_level);
             let damages = [
                 arts::gun_damage(record.factor, playing.level, multipliers[0], gun),
                 arts::gun_damage(record.value_58, playing.level, multipliers[1], gun),
@@ -239,7 +271,7 @@ pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             commands.spawn(crate::guns::Shell::thrown(
                 hero,
                 Vec2::from(at),
-                body.level(),
+                landing,
                 damages,
             ));
             arts.start(making.art);
@@ -247,50 +279,75 @@ pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
             playing.act();
         }
         _ => {
-            // While what is left of its clip lies above `0.5 − 0.0002·d` he turns to
-            // his target; then the shot along the line to it, to the first cell
-            // that stops it, strikes every hostile creature on it and may knock it
-            // back; its regeneration starts and it plays on to its end after the
-            // stance (`0x5174E7`, `0x517AF4`, #4264).
-            // Its flash 1017 once what is left of its clip falls below
-            // `1 − h₀ + CANNON_FLASH_LEAD·r` (`0x5172F0`).
-            if playing.struck == 0 && due(first - CANNON_FLASH_LEAD * rate, done) {
-                playing.struck = 1;
-                gun_sound(points, CANNON_SOUND, here);
-                // Its flash at his cannon's muzzle (1017, `dwarf_fires`).
-                crate::dwarf_fires::fire(
-                    commands,
-                    opensacred_rules::particles::DwarfFire::Shoot,
-                    hero,
-                    rate,
-                );
-            }
+            // Before the flash it only waits or flashes and returns (`0x518E44`, `0x5173AA`);
+            // from the next run it turns to its target while `left` is at least `0.5 − 0.0002·d`
+            // (`0x517B64`) and shoots below it (`0x5174E7`, `0x517AF4`, #4264).
             let aim = target.unwrap_or(playing.point);
             let line = (aim - here).xz();
-            if playing.struck > 1 || !due(1.0 - arts::cannon_left(line.length()), done) {
-                if runs && playing.struck < 2 && target.is_some() && line.length() > f32::EPSILON {
-                    transform.rotation = hero::facing(line.extend(0.0).xzy());
-                }
+            if !runs || playing.struck > 1 {
                 if finished {
                     end(commands);
                 }
                 return;
             }
+            let first_point = playing.points.first().copied().unwrap_or(0.0);
+            match arts::cannon_run(
+                1.0 - done,
+                first_point,
+                rate,
+                line.length(),
+                playing.struck > 0,
+            ) {
+                arts::CannonRun::Wait => {
+                    if finished {
+                        end(commands);
+                    }
+                    return;
+                }
+                arts::CannonRun::Flash => {
+                    playing.struck = 1;
+                    gun_sound(points, CANNON_SOUND, here);
+                    // Its flash at his cannon's muzzle (1017, `dwarf_fires`).
+                    crate::dwarf_fires::fire(
+                        commands,
+                        opensacred_rules::particles::DwarfFire::Shoot,
+                        hero,
+                        rate,
+                    );
+                    if finished {
+                        end(commands);
+                    }
+                    return;
+                }
+                arts::CannonRun::Turn => {
+                    if let Some(at) = target {
+                        playing.point = at;
+                        if line.length() > f32::EPSILON {
+                            transform.rotation = hero::facing(line.extend(0.0).xzy());
+                        }
+                    }
+                    if finished {
+                        end(commands);
+                    }
+                    return;
+                }
+                arts::CannonRun::Shoot => {}
+            }
             let direction = line.try_normalize().unwrap_or(facing);
             let from = here.xz();
-            let far = from + direction * cannon_reach(heights, from, direction, body.level());
-            // Each creature near the line once
+            let level = body.level();
+            let reach = arts::cannon_reach(flat(from), flat(direction), |at| {
+                heights.passes(crate::paths::cell_of(at.x, at.y), level)
+            });
+            let far = from + direction * reach;
+            // Each creature near the line once, living or dead
             // (docs/decisions/arts.md, "Cannon strikes each creature near its line once").
-            let struck = hostile_near(from, far);
+            let struck = cannon_hostile_near(from, far);
             info!("making: {} shoots {} creatures", making.art, struck.len());
-            for (entity, mind) in struck {
+            for (entity, at, mind, alive) in struck {
                 // Its impact at the creature along the line's far end less it
                 // (`0x517A10`, `gun_fires`).
-                let away = creatures
-                    .get(entity)
-                    .ok()
-                    .and_then(|(_, at, _, _)| (far - at.translation().xz()).try_normalize())
-                    .unwrap_or(direction);
+                let away = (far - at.xz()).try_normalize().unwrap_or(direction);
                 impacts.write(crate::gun_fires::Impact {
                     on: entity,
                     direction: Vec3::new(away.x, 0.0, away.y),
@@ -302,6 +359,12 @@ pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                     gun,
                     entity == playing.target,
                 );
+                if alive {
+                    blows.write(crate::sfx::Blow::Swing {
+                        striker: hero,
+                        air: None,
+                    });
+                }
                 hits.write(fight::Hit {
                     attacker: hero,
                     target: entity,
@@ -313,8 +376,10 @@ pub(super) fn guns(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                     word: fight::Word::None,
                     ward: false,
                     object: false,
+                    weapon: None,
                 });
-                if !mind.big
+                if alive
+                    && !mind.big
                     && knocks_back(&mut dice.0, playing.level, mind, is_boss(ranks, entity))
                 {
                     hit_clip(commands, entity, arts::CANNON_KNOCK);

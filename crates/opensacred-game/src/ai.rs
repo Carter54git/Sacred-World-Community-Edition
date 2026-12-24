@@ -27,7 +27,7 @@
 //! A caster decides its cast before its pursuit (`minds::Mind::cast`, #1852): `creature_casts`
 //! casts its spell, `creature_arts` makes its art, its leap, its daggers and its stare, and its
 //! blink moves it here.
-//! A struck creature raises its group's alarm ([`alarm`], #669), a creature that first sees the
+//! A struck creature raises its group's alarm ([`raise_alarms`], #669), a creature that first sees the
 //! hero runs its sight function ([`sight`], #2475), and one of a dialogue that stands turns to
 //! the hero ([`face`], #2543).
 //! The decisions are the rules' (`opensacred_rules::minds`); this module keeps the minds as
@@ -41,8 +41,9 @@ use bevy::prelude::*;
 pub use opensacred_rules::minds::of_type;
 use opensacred_rules::minds::{
     self, AT_THE_DOOR, AT_THE_DOOR_POINT, BEHAVES_WITHIN, Blocked, Child, Decision, DoorSeen,
-    Entry, Evening, Foe, Pursues, Pursuit, Senses, Spot, TakeUp, Walking, Why, activity, child,
-    daemon_fear, daemon_near, door_in_the_way, evening_way, follow, opens, runs_from, steps_off,
+    Entry, Evening, Foe, Onlooks, Pursues, Pursuit, Senses, Settled, Shade, Spot, TakeUp, Walking,
+    Why, activity, child, daemon_danger, daemon_near, door_in_the_way, evening_way, follow,
+    follow_clip, leaves_by_day, onlooks, opens, runs_from, runs_off, step_off_floor, steps_off,
     townsperson, trader_for,
 };
 use opensacred_rules::ways::DoorPoints;
@@ -76,6 +77,13 @@ const AT_THE_TRADER: f32 = 150.0;
 const PLAYMATES: f32 = 600.0;
 /// The cells' flag of a settlement's ground (`+0x1E` bit 1, docs/02 §5.2).
 const SETTLEMENT: u8 = 0x2;
+
+/// Whether the cell under the world point `(x, z)` is a settlement's ([`SETTLEMENT`]).
+pub(crate) fn settled(heights: &Heights, (x, z): (f32, f32)) -> bool {
+    heights
+        .flags(paths::cell_of(x, z))
+        .is_some_and(|flags| flags & SETTLEMENT != 0)
+}
 /// How near a hostile of the hero's puts a townsperson in danger (`0x4F0BDA`).
 const DANGER: f32 = 800.0;
 /// How far a townsperson takes the nearest door, on the evening's way, going in and going dormant
@@ -88,13 +96,17 @@ const OWN_SECTORS_DOOR: f32 = 300.0;
 const INDOORS: (i32, i32) = (2, 9);
 const OUTDOORS: (i32, i32) = (-4, 5);
 const DOOR_TRIES: usize = 15;
-/// The shade of the children's lines, green (**hypothesis**), and of the townsfolk's fear of the
-/// Daemon, red (`0xFFFF3030`).
+/// The shade of the children's lines, green (**hypothesis**).
 const CHILD_GREEN: Color = Color::srgb(0.19, 1.0, 0.19);
-const FEAR_RED: Color = Color::srgb(1.0, 0.19, 0.19);
+/// The shades of the townsfolk's lines before the Daemon, red, yellow and green (`0x4F0EA0`,
+/// `0x4F13C6`, `0x4F149B`).
+const ONLOOKERS_RED: Color = Color::srgb(1.0, 0.19, 0.19);
+const ONLOOKERS_YELLOW: Color = Color::srgb(1.0, 1.0, 0.19);
+const ONLOOKERS_GREEN: Color = Color::srgb(0.19, 1.0, 0.19);
 
-/// Whether the hero is the Daemon, its type 9, before whom the townsfolk are in danger and the
-/// children flee (docs/re/ai.md, "Danger and the Daemon").
+/// Whether the hero is the Daemon, its type 9, before whom the townsfolk look on, in danger while
+/// her count of quests' rewards is low, and the children flee (docs/re/ai.md, "Danger and the
+/// Daemon").
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct Daemon(pub bool);
 
@@ -260,6 +272,17 @@ impl Mind {
         self.foe.filter(|_| self.fighting())
     }
 
+    /// Whether it is currently going to open a door (AI state 1, `0x53A170`).
+    pub(crate) fn is_opening_door(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    /// Whether it is walking through a door into or out of a building (AI sub-states 2 and 3,
+    /// `0x4F3356` / `0x4F34B9`; docs/re/movement.md, "Searching again (`0x4F4770`)").
+    pub(crate) fn in_door_substate(&self) -> bool {
+        self.door.is_some() && self.entering.is_none()
+    }
+
     /// Its foe `from` handed to `to`, the same creature in another entity (`spells`'
     /// changeling).
     pub(crate) fn hand_foe(&mut self, from: Entity, to: Entity) {
@@ -317,6 +340,51 @@ impl Mind {
             self.foe = None;
         }
         goes
+    }
+
+    /// A queued entry done with more waiting clears AI states 1, 2, 4 and 8
+    /// ([`minds::Mind::queue_goes_on`]), dropping any door, house-entry, trader-visit or foe
+    /// target.
+    pub fn queue_goes_on(&mut self) {
+        self.thinks.queue_goes_on();
+        self.opening = None;
+        self.entering = None;
+        self.visiting = None;
+        self.foe = None;
+    }
+
+    /// Stops the creature where it stands (`0x54E6D0`, [`minds::Mind::stopped`]), dropping its
+    /// door, house-entry, trader-visit and foe targets.
+    pub fn stop(&mut self) {
+        self.thinks.stopped();
+        self.opening = None;
+        self.entering = None;
+        self.visiting = None;
+        self.foe = None;
+    }
+
+    /// Stops the creature and backs off its AI timer by 5 s when a hero starts walking to speak
+    /// to it (`0x529C60`, `0x54E6D0`, [`minds::Mind::awaited_for_talk`]).
+    pub fn stop_for_talk(&mut self) {
+        self.thinks.awaited_for_talk();
+        self.opening = None;
+        self.entering = None;
+        self.visiting = None;
+        self.foe = None;
+    }
+
+    /// A queued `Wait` sets or clears `deaf` and stops any non-zero AI state
+    /// ([`minds::Mind::waits`]), dropping its door, house-entry, trader-visit and foe targets when
+    /// it stops a busy state.
+    pub fn waits(&mut self, deaf: bool, walks: bool) {
+        let busy = !self.thinks.idle();
+        self.thinks.waits(deaf, walks);
+        if deaf && busy {
+            self.opening = None;
+            self.entering = None;
+            self.visiting = None;
+            self.foe = None;
+        }
     }
 }
 
@@ -437,13 +505,14 @@ fn take_pushes(
             &mut Transform,
             &InTheWay,
             Option<&Walk>,
+            Has<partners::Ran>,
             Option<&crate::creature_arts::Makes>,
         ),
         (Without<crate::npcs::Dies>, Without<Body>),
     >,
 ) {
     for push in pushes.read() {
-        let Ok((mut mind, mut transform, way, walk, makes)) = creatures.get_mut(push.creature)
+        let Ok((mut mind, mut transform, way, walk, ran, makes)) = creatures.get_mut(push.creature)
         else {
             debug!(
                 "ai: {} is not pushed: a player's hero, or gone",
@@ -465,7 +534,8 @@ fn take_pushes(
             "ai: {} is pushed and walks back to {}",
             push.creature, push.to
         );
-        let walk = if walk.is_some_and(Walk::runs) {
+        // Walks back at its current gait, or the gait its last walk left (`+0x1F8`, `Ran`).
+        let walk = if walk.map_or(ran, Walk::runs) {
             Walk::run(push.to, way.level, mind.run)
         } else {
             Walk::to(push.to, way.level, mind.speed)
@@ -499,6 +569,7 @@ fn run_off(
     mut hits: MessageReader<crate::fight::Hit>,
     mut rolls: ResMut<Minds>,
     heroes: Query<(), With<Body>>,
+    stabled: Query<&crate::stables::Stabled>,
     mut minds: Query<
         (
             &mut Mind,
@@ -506,10 +577,12 @@ fn run_off(
             &InTheWay,
             Option<&crate::followers::Follower>,
             Has<crate::riding::Horse>,
+            Option<&crate::npcs::ScriptName>,
             (
                 Option<&crate::making::Knocked>,
                 Has<crate::backbreaker::Flung>,
                 Has<crate::creature_casts::Casting>,
+                Option<&crate::creature_arts::Makes>,
             ),
         ),
         (
@@ -524,7 +597,7 @@ fn run_off(
         if hit.attacker == hit.target {
             continue;
         }
-        let Ok((mut mind, at, way, follower, horse, (knocked, flung, casting))) =
+        let Ok((mut mind, at, way, follower, horse, name, (knocked, flung, casting, makes))) =
             minds.get_mut(hit.target)
         else {
             continue;
@@ -532,15 +605,23 @@ fn run_off(
         if flung || knocked.is_some_and(|knock| knock.throw.is_some()) {
             continue;
         }
-        if casting || mind.thinks.deaf() {
+        if casting
+            || makes.is_some_and(crate::creature_arts::Makes::bars_walks)
+            || mind.thinks.deaf()
+        {
             continue;
         }
         let follows_hero = follower.is_some_and(|follower| heroes.contains(follower.master));
+        let owns_horse = name.is_some_and(|name| {
+            stabled
+                .iter()
+                .any(|horse| horse.trader.eq_ignore_ascii_case(&name.0))
+        });
         let foe = mind
             .foe()
             .and_then(|foe| foes.get(foe).ok())
             .filter(|(_, health)| health.current > 0);
-        if !mind.runs_off_struck(follows_hero, horse, foe.is_some()) {
+        if !mind.runs_off_struck(follows_hero, (horse, owns_horse), foe.is_some()) {
             continue;
         }
         let Some((from, _)) = foe else {
@@ -604,9 +685,10 @@ fn swoop_falls(
             blow.target
         );
         mind.falls_from_swoop();
+        // Stopped first (docs/re/ai.md, "The holds that stop").
         commands
             .entity(blow.target)
-            .remove::<(Walk, Strikes)>()
+            .queue(crate::making::stop)
             .insert((
                 crate::npcs::ScriptClip::fidget(SWOOP_FALL_SLOT),
                 crate::backbreaker::Flung::new(opensacred_rules::arts::Flight::new(
@@ -723,17 +805,38 @@ fn stand_in_id(home: Spot) -> u32 {
     u32::try_from((x + y).rem_euclid(1 << 16)).unwrap_or(0)
 }
 
-/// The game's generator for the creatures' chances.
+/// The game's generator for the creatures' chances, and the real time at the first run of the
+/// specials in a run of the game (`0xAB80B4`; `0x4D4EC0`–`0x4D4EF1`, docs/re/ai.md, "The casters'
+/// deadline").
 #[derive(Resource)]
-struct Minds {
+pub(crate) struct Minds {
     rng: Rng,
+    /// `Time<Real>` seconds at the first specials decision of the run, none before it.
+    specials_origin: Option<f64>,
 }
 
 impl Default for Minds {
     fn default() -> Self {
         Self {
             rng: crate::seed::dice(0),
+            specials_origin: None,
         }
+    }
+}
+
+impl Minds {
+    /// Seconds since the run's first specials decision (`0x4D4EC0`–`0x4D4EF1`), recording `real`
+    /// as the origin on the first call.
+    pub(crate) fn specials_clock(&mut self, real: f64) -> f64 {
+        let origin = *self.specials_origin.get_or_insert(real);
+        (real - origin).max(0.0)
+    }
+
+    /// Seconds since the run's first specials decision at `real`, or `0.0` before any specials
+    /// decision has run (`doings::Moment::of`).
+    pub(crate) fn specials_elapsed(&self, real: f64) -> f64 {
+        self.specials_origin
+            .map_or(0.0, |origin| (real - origin).max(0.0))
     }
 }
 
@@ -775,6 +878,8 @@ struct Doors<'w, 's> {
     npcs: Option<Res<'w, Npcs>>,
     /// The riders' seats, by which a rider goes for a gate alone (#2293).
     seats: Query<'w, 's, &'static crate::riding::Seat>,
+    /// Cached door points keyed by door entity, invalidated when [`Heights::generation`] changes.
+    cache: Local<'s, (u64, std::collections::HashMap<Entity, Option<DoorPoints>>)>,
 }
 
 impl Doors<'_, '_> {
@@ -789,23 +894,31 @@ impl Doors<'_, '_> {
     /// is open, a door turned this tick as it will stand (`npcs::swing` turns it later in the
     /// frame), whether its trigger is barred, the bit 15 that the scripts' `SetObjState` sets
     /// (`npcs::Npcs::locked`, #1369), and whether a hero marked it.
-    fn seen(&self, heights: &Heights) -> Vec<Seen> {
+    fn seen(&mut self, heights: &Heights) -> Vec<Seen> {
+        if self.cache.0 != heights.generation() {
+            self.cache.0 = heights.generation();
+            self.cache.1.clear();
+        }
+        let npcs = self.npcs.as_deref();
+        let cache = &mut self.cache.1;
         self.doors
             .iter()
             .map(|(entity, object, door, swing, layered)| DoorSeen {
                 door: (
                     entity,
                     object.at,
-                    self.npcs
-                        .as_ref()
-                        .and_then(|npcs| door_points(door, npcs.door_cell(door), heights)),
+                    npcs.and_then(|npcs| {
+                        *cache
+                            .entry(entity)
+                            .or_insert_with(|| door_points(door, npcs.door_cell(door), heights))
+                    }),
                     door.kind(),
                 ),
                 at: spot(object.at),
                 layer: layered.layer,
                 open: swing.map_or(door.open, |swing| swing.open),
-                barred: self.npcs.as_ref().is_some_and(|npcs| npcs.locked(door)),
-                marked: self.npcs.as_ref().is_some_and(|npcs| npcs.marked(door)),
+                barred: npcs.is_some_and(|npcs| npcs.locked(door)),
+                marked: npcs.is_some_and(|npcs| npcs.marked(door)),
             })
             .collect()
     }
@@ -944,17 +1057,117 @@ pub(crate) fn way_onto(
     (to, onto): (Spot, Option<Level>),
     heights: &Heights,
 ) -> bool {
+    way_onto_wide(here, level, (to, onto), 0, heights)
+}
+
+/// Order-time `0x4F7710` gates for an NPC (`id > 16`; docs/re/movement.md, "Searching again
+/// (`0x4F4770`)"): non-follower unowned NPCs whose own cell fails `0x4EBCA0` get no way, and
+/// non-follower townsfolk (`+0x1F4 & 0x408`) ordered beyond 1,300 get no way.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WayGate {
+    /// Whether the creature is exempt from the unwalkable-start refusal (local player's follower
+    /// or owned creature).
+    pub(crate) exempt_start: bool,
+    /// Whether the creature is a follower of the local player (exempt from the 1,300-unit
+    /// townsperson limit).
+    pub(crate) hero_follower: bool,
+    /// Creature flags word (`+0x1F4`).
+    pub(crate) flags: u32,
+}
+
+/// [`way_onto_wide`] with `0x4F7710`'s NPC unwalkable-start and 1,300-unit townsperson order
+/// gates applied via `gate`.
+pub(crate) fn way_onto_gated(
+    here: Vec3,
+    level: Level,
+    (to, onto): (Spot, Option<Level>),
+    radius: i32,
+    gate: WayGate,
+    heights: &Heights,
+) -> bool {
     let from = paths::cell_of(here.x, here.z);
-    let to = opensacred_rules::ways::nearer(from, paths::cell_of(to.x, to.y), |cell| {
-        heights.walkable_on(cell, level)
+    if !gate.exempt_start && !heights.walkable_on(from, level) {
+        return false;
+    }
+    let distance = (Vec2::new(to.x, to.y) - here.xz()).length();
+    if opensacred_rules::ways::townsperson_order_too_far(gate.flags, gate.hero_follower, distance) {
+        return false;
+    }
+    way_onto_wide(here, level, (to, onto), radius, heights)
+}
+
+/// [`way_onto`] for a walker of wide radius `radius` (`ways::radius`, `0x4FABE0`, `0x4F9410`):
+/// tests `ways::nearer` on the target's floor (`heights.on_floor(cell, floor)`) and applies
+/// wide-walker marks and corner checks when `radius > 0`.
+pub(crate) fn way_onto_wide(
+    here: Vec3,
+    level: Level,
+    (to, onto): (Spot, Option<Level>),
+    radius: i32,
+    heights: &Heights,
+) -> bool {
+    let from = paths::cell_of(here.x, here.z);
+    let target_cell = paths::cell_of(to.x, to.y);
+    if !opensacred_rules::ways::in_world(from) || !opensacred_rules::ways::in_world(target_cell) {
+        return false;
+    }
+    let floor = heights.floor_number(onto.unwrap_or(level));
+    let to = opensacred_rules::ways::nearer(from, target_cell, |cell| {
+        heights.walkable_on(cell, heights.on_floor(cell, floor))
     });
-    paths::path_onto(
-        (from, (level, false)),
-        to,
-        |(at, _)| onto.is_none_or(|onto| at == onto),
-        |place| heights.neighbours(place),
-    )
-    .is_some()
+    let start_floor = heights.floor_number(level);
+    let goal = heights.floor_number(heights.on_floor(to, floor));
+    let at_floor = |other, at: Level| {
+        if heights.floor(at).is_some() {
+            heights.on_floor(other, heights.floor_number(at))
+        } else {
+            at
+        }
+    };
+    let marks = (radius > 0).then(|| {
+        opensacred_rules::ways::wide_marks(
+            from,
+            to,
+            radius,
+            start_floor == goal,
+            |other| heights.walkable_on(other, at_floor(other, level)),
+            |other| heights.floor_change(other, start_floor).is_some(),
+        )
+    });
+    if let Some(marks) = &marks
+        && marks.is_empty()
+        && start_floor == goal
+        && onto.is_none_or(|onto| heights.on_floor(to, floor) == onto)
+    {
+        return true;
+    }
+    let end_level = heights.on_floor(to, floor);
+    let arrives = |(at, _): (Level, bool)| onto.is_none_or(|onto| at == onto);
+    let neighbours = |place| {
+        let mut next = heights.neighbours(place);
+        if let Some(marks) = &marks {
+            next.retain(|&(cell, (at, _))| {
+                marks.contains(&cell)
+                    || opensacred_rules::ways::wide_passes(cell, radius, |other| {
+                        heights.walkable_on(other, at_floor(other, at))
+                    })
+            });
+        }
+        next
+    };
+    // `0x4F8560`: a closed target cell paths beside it (`Goal::Around`) or succeeds immediately
+    // when already adjacent on the same floor (`Goal::Beside`).
+    match paths::goal(from, to, start_floor == goal, |cell| {
+        heights.walkable_on(cell, end_level)
+    }) {
+        paths::Goal::Cell(_) => {
+            paths::path_onto((from, (level, false)), to, arrives, neighbours).is_some()
+        }
+        paths::Goal::Around(_) => {
+            paths::path_beside((from, (level, false)), to, arrives, neighbours).is_some()
+        }
+        paths::Goal::Beside => arrives((level, false)),
+    }
 }
 
 /// A creature whose cast (`cast`) or weapon art the launch test refused: it stops and leaves its
@@ -1046,26 +1259,43 @@ fn open(
     }
 }
 
-/// The Dark Elf (the type 4).
-const DARK_ELF: u32 = 4;
+/// Summarizes what the hero is currently doing for `0x54A6D0` ([`unseen_hero`]): an attack or
+/// strike (including Ctrl-click attacks with no target), a spell cast ordered (`art < 1000`), a
+/// weapon art ordered (`art >= 1000`), a playing art/spell clip, and a dialogue (`Talking`).
+pub(crate) fn hero_activity(
+    striking: bool,
+    attack: Option<&crate::attack::Attack>,
+    making: Option<&crate::making::Making>,
+    playing: bool,
+    talking: Option<&crate::talk::Talking>,
+) -> opensacred_rules::ways::UnseenActivity {
+    opensacred_rules::ways::UnseenActivity {
+        attacking: striking || attack.is_some(),
+        casting: making.is_some_and(|making| making.art < 1000),
+        ordering_art: making.is_some_and(|making| making.art >= 1000),
+        playing,
+        talking: talking.and_then(crate::talk::Talking::listener).is_some(),
+    }
+}
 
 /// Whether the hero of the type `kind` goes unseen by the creatures and steps through them
-/// (`0x54A6D0`; docs/re/movement.md, "The unseen walker", #3084), `attacking` nothing (no attack
-/// ordered and no strike, cast or shot playing: the water form's AI's state not 4, 6 or 8 and its
-/// action not 3, 4 or 5, the Dark Elf's action 0, 1 or 2 and its AI's state not 4, 6, 8 or 11):
-/// in the water form (`spells::Unseen`), or the Dark Elf of seven pieces of set 26
-/// (`set_bonuses::Stats::unseen`, #1727's M9) that `holding` gives.
+/// (`0x54A6D0`; docs/re/movement.md, "The unseen walker", #3084): in the water form
+/// (`spells::Unseen`), or the Dark Elf of seven pieces of set 26 (`set_bonuses::Stats::unseen`,
+/// #1727's M9) that `holding` gives, gated by `activity` (`opensacred_rules::ways::unseen_hero`).
 pub(crate) fn unseen_hero(
     kind: Option<u32>,
     (unseen, holding): (
         Option<&crate::spells::Unseen>,
         Option<&crate::fight::Holding>,
     ),
-    attacking: bool,
+    activity: opensacred_rules::ways::UnseenActivity,
 ) -> bool {
-    !attacking
-        && (unseen.is_some_and(|unseen| unseen.holds())
-            || kind == Some(DARK_ELF) && holding.is_some_and(|holding| holding.0.sets.unseen()))
+    opensacred_rules::ways::unseen_hero(
+        unseen.is_some_and(|unseen| unseen.holds()),
+        kind,
+        holding.is_some_and(|holding| holding.0.sets.unseen()),
+        activity,
+    )
 }
 
 /// Runs the creatures' timers, the wakes of the hero's look (`crowd::look`), and the awake
@@ -1084,10 +1314,16 @@ fn think(
     tick: Res<crate::frame::WorldTick>,
     mut minds: ResMut<Minds>,
     nearest: Res<Nearest>,
-    (heights, dungeons): (Res<Heights>, Option<Res<crate::daynight::Dungeons>>),
+    (heights, dungeons, lists, crowd, owned_horse): (
+        Res<Heights>,
+        Option<Res<crate::daynight::Dungeons>>,
+        Option<Res<crate::groups::Lists>>,
+        Option<Res<Crowd>>,
+        Option<Res<crate::riding::Owned>>,
+    ),
     (balance, rules): (Res<FightRules>, Option<Res<crate::fight::Rules>>),
     experience: Res<crate::fight::Experience>,
-    doors: Doors,
+    mut doors: Doors,
     hero: Query<
         (
             &Transform,
@@ -1097,6 +1333,9 @@ fn think(
                 Has<crate::attack::Striking>,
                 Option<&crate::attack::Attack>,
                 Option<&crate::fight::Holding>,
+                Has<crate::making::Playing>,
+                Option<&crate::making::Making>,
+                Option<&crate::talk::Talking>,
             ),
             (
                 Has<crate::knock_down::KnockHeld>,
@@ -1151,18 +1390,26 @@ fn think(
         Query<&mut crate::npcs::ShotEnded>,
     ),
 ) {
-    let Some((hero, size, unseen, (striking, attack, holding), (knock_held, downed, fallen))) =
-        hero.iter().next()
+    let Some((
+        hero,
+        size,
+        unseen,
+        (striking, attack, holding, hero_playing, hero_making, hero_talking),
+        (knock_held, downed, fallen),
+    )) = hero.iter().next()
     else {
         return;
     };
     // The hero held, by a knock-back or lying knocked down (`+0x200` bit `0x40000`).
     let hero_held = knock_held || downed;
-    let attacking = striking || attack.and_then(crate::attack::Attack::target).is_some();
+    let activity = hero_activity(striking, attack, hero_making, hero_playing, hero_talking);
+    let hero_fights =
+        activity.attacking || activity.casting || activity.ordering_art || activity.playing;
+    let hero_creature = kind.as_deref().map_or(1, |hero| hero.creature);
     let unseen = unseen_hero(
         kind.as_deref().map(|hero| hero.creature),
         (unseen, holding),
-        attacking,
+        activity,
     );
     // The creatures that an idle hostile creature of their sector weighs for its foe
     // (`0x5433F2`–`0x54361A`).
@@ -1189,16 +1436,17 @@ fn think(
         side: other.side,
         fights: other.fighting || acting.contains(other.entity),
         marked: other.tagged || other.turned,
+        hero: false,
     };
-    // The members of a group that fight, with their groups: in the AI's state 4 or 8, or their
+    // The creatures that fight, with their current groups: in the AI's state 4 or 8, or their
     // strike or shot playing, but none dormant after its shot's end, which stands in the AI's
     // state 0 and its action 0 (`0x46B370`).
-    let fellows: Vec<(u32, Entity)> = creatures
+    let fighters: Vec<(Option<u32>, Entity)> = creatures
         .iter()
         .filter(|&(entity, _, _, mind, ..)| {
             mind.fighting() && !waits.get(entity).is_ok_and(crate::npcs::ShotEnded::dormant)
         })
-        .filter_map(|(entity, _, _, mind, ..)| Some((mind.group?, entity)))
+        .map(|(entity, _, _, mind, ..)| (mind.group, entity))
         .collect();
     // The hero's list of hostiles, nearest first, among which the Underworld's pairs look for
     // each other (`0xAD3CE0`, #2905).
@@ -1228,7 +1476,7 @@ fn think(
     let seen = doors.seen(&heights);
     // A creature's level on bronze's scale, which it weighs against its foe's (`0x5522D0`).
     let on_bronze = |level| rules.as_ref().map_or(level, |rules| rules.on_bronze(level));
-    for (entity, transform, way, mut mind, walking, layered, (knocked, flung, _), ranked) in
+    for (entity, transform, way, mut mind, walking, layered, (knocked, flung, follower), ranked) in
         &mut creatures
     {
         // Knocked, it slides; thrown by the Dwarf's 1083 or let go by the backbreaker, it is in a
@@ -1243,12 +1491,14 @@ fn think(
         // One whose script's queue runs or whose script's clip plays leaves its idle thought,
         // fighting still where it fights (`0x542B20` at `0x542D9E`, #1220); its timer runs on all
         // the same, as the creatures' update runs it, so that a hold ends while a clip plays
-        // (`0x53947B`, #3628). A wake that finds it in a fidget's clip is lost.
+        // (`0x53947B`, #3628). A wake that finds it in any script or fidget clip (the standing
+        // action's sub-state 100 or more, `0x542CAE`, `0x5445DF`) is lost; a script's walk keeps
+        // it.
         if let Ok(clip) = queued.get(entity)
             && !mind.fighting()
         {
             mind.run_timer(dt, (sliding, flight), &mut minds.rng);
-            if clip.is_some_and(crate::npcs::ScriptClip::fidgets) {
+            if clip.is_some() {
                 mind.loses_wake();
             }
             continue;
@@ -1271,10 +1521,31 @@ fn think(
         let takes_on = |other: &Other| {
             crate::fight::takes_on(on_bronze(mind.level), other.level, balance.experience)
         };
-        let foes: Vec<Foe> = candidates
+        let hero_takes_on =
+            crate::fight::takes_on(on_bronze(mind.level), experience.level, balance.experience);
+        let mut foes: Vec<Foe> = candidates
             .iter()
             .map(|other| looked(other, takes_on(other)))
             .collect();
+        // The hero is weighed as any creature of the sector (`0x5433F2`–`0x54361A`; docs/re/ai.md,
+        // "Foes among the creatures").
+        if (mind.hostile() || mind.turned)
+            && !mind.fighting()
+            && !fallen
+            && (sx, sy) == (x, y)
+            && (minds::hostile(mind.side, mind.creature, 1, hero_creature) != mind.turned)
+        {
+            foes.push(Foe {
+                at: spot(hero),
+                takes_on: hero_takes_on,
+                size: hero_size,
+                creature: hero_creature,
+                side: 1,
+                fights: hero_fights,
+                marked: false,
+                hero: true,
+            });
+        }
         // The hero's hostiles but itself, as foes and as the Underworld's pairs see them, and its
         // own distance from the hero, where it is in the list, else the first's.
         let hostiles: Vec<&Other> = if (mind.hostile() || mind.turned) && !mind.fighting() {
@@ -1315,11 +1586,7 @@ fn think(
             hero_held,
             looked_held: nearest.looked_held,
             hero_idle: nearest.hero_idle,
-            takes_on: crate::fight::takes_on(
-                on_bronze(mind.level),
-                experience.level,
-                balance.experience,
-            ),
+            takes_on: hero_takes_on,
             // Its strike or its shot playing, it stands not, as when it walks (the action not 0).
             walking: walking || shots.contains(entity),
             striking: shots.contains(entity),
@@ -1339,11 +1606,20 @@ fn think(
                 )
             }),
             fellow_fights: mind.group.is_some_and(|group| {
-                fellows
-                    .iter()
-                    .any(|&(fellows, fellow)| fellows == group && fellow != entity)
+                fighters.iter().any(|&(fellow_group, fellow)| {
+                    fellow != entity
+                        && (lists
+                            .as_deref()
+                            .is_some_and(|lists| lists.holds(group, fellow))
+                            || fellow_group == Some(group))
+                })
             }),
             followed,
+            settled: Settled {
+                here: settled(&heights, (here.x, here.z)),
+                home: settled(&heights, (mind.home.x, mind.home.y)),
+                hero: settled(&heights, (hero.x, hero.z)),
+            },
         };
         // A line of sight to its target, the straight way's test with the flyer's flag, over the
         // water and the fences (`0x4FCC80` from `0x544138`, #3358), on its floor of the building
@@ -1367,7 +1643,16 @@ fn think(
         };
         // A way to its target, round the cells that may not be walked on and through the doors
         // (`0x4F7710` at `0x544217`).
-        let reached = |to: Spot| way_to(here, way.level, to, &heights);
+        let radius = opensacred_rules::ways::radius(mind.creature);
+        let hero_follower = follower.is_some_and(|follower| heroes.contains(follower.master));
+        let owned = owned_horse.as_deref().and_then(|owned| owned.0) == Some(entity);
+        let gate = WayGate {
+            exempt_start: hero_follower || owned,
+            hero_follower,
+            flags: mind.flags,
+        };
+        let reached =
+            |to: Spot| way_onto_gated(here, way.level, (to, None), radius, gate, &heights);
         let thought = mind.think(&senses, clear, door, reached, &mut minds.rng);
         if let (true, Some(found)) = (thought.door, found) {
             go_for_door(
@@ -1378,15 +1663,26 @@ fn think(
                 &heights,
             );
         }
+        // Its walk home out of a settlement, or its stop near its home, is ordered into its moving
+        // action itself, not by the event 4, so that one deaf to steps takes it too
+        // (`0x543125`–`0x543272`; docs/re/ai.md, "Dormant and awake").
         if let Some(home) = thought.home {
-            steps.push((entity, point(home, here.y)));
+            debug!("ai: {entity} walks home, leaving the settlement");
+            commands
+                .entity(entity)
+                .insert(walk(point(home, here.y), mind.speed, way));
+        }
+        if thought.stops {
+            debug!("ai: {entity} stops near its home, leaving the settlement");
+            commands.entity(entity).remove::<Walk>();
         }
         if thought.attacks {
-            // A fighter, else one of the hero's hostiles, its index after the fighters'.
+            // A fighter, else one of the hero's hostiles, its index after the fighters' (and the
+            // hero entry in `foes`, which `picks_foe` returns as `None`).
             let picked = thought.foe.and_then(|index| {
                 candidates
                     .get(index)
-                    .or_else(|| hostiles.get(index.checked_sub(candidates.len())?))
+                    .or_else(|| hostiles.get(index.checked_sub(foes.len())?))
                     .copied()
             });
             mind.foe = picked.map(|other| other.entity);
@@ -1421,11 +1717,23 @@ fn think(
         if let Some(fidget) = thought.fidget {
             fidgets.push((entity, fidget));
         }
+        // `0x54EA30` tests a straight way (`0x4FCC80` at `0x54F261`, own id, flag 0) before
+        // ordering an idle stroll (preceding the group stroll `0x54F2AE`).
         if let Some(step) = thought.step {
-            let target = point(step, here.y);
-            match (mind.group, mind.enter) {
-                (Some(group), true) => grouped.push((group, target - here)),
-                _ => steps.push((entity, target)),
+            let clear_stroll = paths::straight(here.xz(), Vec2::new(step.x, step.y), |cell| {
+                line_passes(&heights, floor, cell, |cell, at| {
+                    heights.walkable_on(cell, at)
+                        && crowd
+                            .as_deref()
+                            .is_none_or(|crowd| !crowd.stops_object(cell, at))
+                })
+            });
+            if clear_stroll {
+                let target = point(step, here.y);
+                match (mind.group, mind.enter) {
+                    (Some(group), true) => grouped.push((group, target - here)),
+                    _ => steps.push((entity, target)),
+                }
             }
         }
     }
@@ -1433,7 +1741,7 @@ fn think(
     // its home within 50 of its target; a walking member is sent anew (`0x54F2AE` to `0x54F725`).
     for (group, step) in grouped {
         for (entity, transform, _, mut mind, ..) in &mut creatures {
-            if mind.group != Some(group) {
+            if !in_group(lists.as_deref(), group, entity, &mind) {
                 continue;
             }
             let here = transform.translation;
@@ -1444,7 +1752,9 @@ fn think(
                 continue;
             }
             // The event 4 takes it whatever it does (`0x52F13D`): one going for a door leaves it,
-            // and one held or knocked walks as its hold ends, its walk waiting (`npcs::walking`).
+            // and one held or knocked walks as its hold ends, its walk waiting (`npcs::walking`),
+            // without waiting for a first draw to load the model (docs/decisions/ai.md,
+            // "Off-screen creatures walk without waiting for a loaded model").
             mind.opening = None;
             mind.takes_order();
             steps.push((entity, point(target, here.y)));
@@ -1461,7 +1771,7 @@ fn think(
                 .insert(crate::npcs::ScriptClip::fidget(slot));
         }
     }
-    // A step or a walk home is the event 4, which a deaf one drops, its home moved all the same
+    // A step is the event 4, which a deaf one drops, its home moved all the same
     // (`0x52EE6B`, `0x54F772`–`0x54F7F4`; docs/re/ai.md, "The bit `0x10` of `+0x200`"); it walks
     // in this update (docs/decisions/ai.md, "A step from a creature's own idle handler walks in
     // that tick").
@@ -1485,15 +1795,16 @@ fn think(
     let the_hero = heroes.iter().next();
     for (raiser, group, foe) in alarms {
         for (entity, _, _, mut mind, ..) in &mut creatures {
-            if entity == raiser {
+            if entity == raiser || !in_group(lists.as_deref(), group, entity, &mind) {
                 continue;
             }
+            let member = mind.group.unwrap_or(group);
             let striking = shots.contains(entity);
             if let Ok(mut strikes) = shots.get_mut(entity)
                 && strikes.is_shot()
             {
                 if let Some(target) = foe.or(the_hero).filter(|&target| target != entity)
-                    && mind.called_mid_shot(group)
+                    && mind.called_mid_shot(member)
                 {
                     debug!(
                         "ai: {entity} is called in mid-shot at {target}, its chain {}",
@@ -1506,7 +1817,12 @@ fn think(
                 || waits.get(entity).is_ok_and(crate::npcs::ShotEnded::dormant))
                 // In the update of its raiser, before the tick's fight (#4300;
                 // docs/decisions/ai.md, "The creatures' updates in no order within a tick").
-                && sent_by_alarm(&mut mind, entity, (group, foe, striking), (Entry::Sent, true))
+                && sent_by_alarm(
+                    &mut mind,
+                    entity,
+                    (member, foe, striking),
+                    (Entry::Sent, true),
+                )
             {
                 commands.entity(entity).remove::<crate::npcs::ShotEnded>();
             }
@@ -1518,14 +1834,15 @@ fn think(
     for (raiser, group) in wakes {
         let mut woken = 0;
         for (entity, _, _, mut mind, ..) in &mut creatures {
-            if entity != raiser {
+            if entity != raiser && in_group(lists.as_deref(), group, entity, &mind) {
+                let member = mind.group.unwrap_or(group);
                 let wait = waits.get_mut(entity).ok();
                 woken += usize::from(woken_by_alarm(
                     &mut commands,
                     entity,
                     &mut mind,
                     wait,
-                    (group, shots.contains(entity)),
+                    (member, shots.contains(entity)),
                 ));
             }
         }
@@ -1617,36 +1934,22 @@ fn aside(
     }
 }
 
-/// How long the hero's stance's bit of a shoo holds, until its next look clears it (**estimate**:
-/// its look every 0.3 s; seen 0.08 to 0.33 s, #3517).
-const SHOO_HOLDS: f32 = 0.3;
-
 /// The hero's stance's bit of a shoo (`0x4F2C8C`; docs/re/ai.md, "Children and jugglers",
-/// #3150): it faces the child that it shooed last, `toward`, at once (`0x44DD90`), and its ring
-/// shows while the bit holds (`health_rings`), `left` seconds more.
+/// #3150): it faces the child that it shooed last, `toward`, at once (`0x44DD90`), and its stance
+/// and ring hold until the hero's next look clears it (`crowd::look`).
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Shoos {
     pub toward: Vec3,
-    pub left: f32,
 }
 
-/// Turns the hero to the child it shoos at once, no clip turning it, and lets the shoo's bit go
-/// as its time runs out.
-fn face_shooed(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut heroes: Query<(Entity, &mut Transform, &mut Shoos), With<Body>>,
-) {
-    for (hero, mut transform, mut shoos) in &mut heroes {
+/// Turns the hero to the child it shoos at once, no clip turning it.
+fn face_shooed(mut heroes: Query<(&mut Transform, Ref<Shoos>), With<Body>>) {
+    for (mut transform, shoos) in &mut heroes {
         if shoos.is_changed() {
             let to = (shoos.toward - transform.translation).with_y(0.0);
             if to.length_squared() > 0.0 {
                 transform.rotation = crate::hero::facing(to);
             }
-        }
-        shoos.left -= time.delta_secs();
-        if shoos.left <= 0.0 {
-            commands.entity(hero).remove::<Shoos>();
         }
     }
 }
@@ -1706,65 +2009,125 @@ fn woken_by_alarm(
     }
 }
 
-/// Raises the group's alarm of each creature in a group that a strike reaches, as the strike's
-/// event comes (`0x5337CE`, `0x46AE70`), whatever the strike resolves to: the group's other
-/// members that it reaches (`minds::Mind::joins`), a striker's among them, take its foe for
-/// theirs where it fights a creature, come at the hero where it fights the hero, and else wake,
-/// to decide at their next tick (#669); so the
-/// start's bears by the boss 689, hostile guards without the flags' bit 0 that the hero's look
-/// does not wake, wake as the boss strikes one of them and take their guards' behaviour. A
-/// member in mid-shot that the alarm of a member that fights reaches takes it in its shots' chain
-/// and aims its playing shot at that member's foe (docs/re/fight.md, "The shots' chain", #3313);
-/// one dormant after its shot ([`crate::npcs::ShotEnded`]) is sent as an idle one is, or woken
-/// as the hero's look wakes it (#4370). A member sent at a foe stands the ticks of the hit's
-/// entry ([`hit_entry`], `minds::Mind::enters`, #4300).
-#[expect(
-    clippy::type_complexity,
-    reason = "a Bevy system's queries carry their components"
-)]
-fn alarm(
-    mut commands: Commands,
-    mut hits: MessageReader<crate::fight::Hit>,
-    mut creatures: Query<(Entity, &mut Mind)>,
-    ridden: Query<&crate::riding::Ridden>,
-    (mut shots, heroes, mut waits): (
-        Query<&mut Strikes>,
-        Query<(Entity, Option<&crate::fight::Holding>), With<Body>>,
-        Query<&mut crate::npcs::ShotEnded>,
-    ),
-) {
-    let the_hero = heroes.iter().next().map(|(hero, _)| hero);
-    // The struck members, their groups, whom they fight (a creature, the hero, or no one) and
-    // where in the tick the hit sends the alarm's members.
-    let mut alarms: Vec<(Entity, u32, Option<Option<Entity>>, Entry)> = Vec::new();
-    // Not followed (#5553): in a group the event 5's tail raises the alarm again in one case of
-    // three after the turn, and a dead raiser sends the idle members at the local hero.
-    for hit in hits.read() {
-        if let Ok((_, mind)) = creatures.get(hit.target)
-            && let Some(group) = mind.group
-            && !alarms.iter().any(|&(struck, ..)| struck == hit.target)
-        {
-            let fights = mind.fighting().then(|| mind.foe());
-            let gun = heroes
-                .get(hit.attacker)
-                .is_ok_and(|(_, holding)| holding.is_some_and(|holding| holding.0.gun));
-            alarms.push((hit.target, group, fights, hit_entry(hit, gun)));
-        }
+/// A strike at a creature of a group, noted as its event comes ([`note_hits`]) and waiting for
+/// its resolution ([`raise_alarms`]).
+#[derive(Clone, Copy, Debug)]
+struct Alarming {
+    /// The struck creature.
+    struck: Entity,
+    /// Its group.
+    group: u32,
+    /// The strike's attacker.
+    attacker: Entity,
+    /// Where in the tick the hit sends the alarm's members ([`hit_entry`]).
+    entry: Entry,
+    /// Whom its death's alarm sends its members at ([`death_alarm_foe`]): a creature, or the hero
+    /// (none).
+    dying: Option<Entity>,
+    /// The frames it has waited.
+    frames: u8,
+}
+
+/// The strikes at creatures of groups that wait for their resolution ([`Alarming`]).
+#[derive(Resource, Default)]
+struct Alarmings(Vec<Alarming>);
+
+/// The frames that a strike at a creature of a group waits for its resolution, past which one
+/// that its target ignored raises no alarm.
+const ALARM_WAITS: u8 = 4;
+
+/// The roll of the event 5's tail by which a struck creature of a group that lives raises its
+/// group's alarm after its turn, and the draw that raises it: 2 of `rand() % 3` (`0x443B20(0, 2)`
+/// in `0x535DA6`–`0x535DD3`).
+const TAIL_ALARM: (u32, u32) = (3, 2);
+
+/// Whom the death of `mind`, its strike or shot playing where `striking`, sends its group's
+/// members at (`0x5337CE`, its raiser dead in the AI's state 9; docs/re/ai.md, "Groups"): the
+/// target of the strike or shot it was killed in, a creature or the hero (none), else the hero
+/// (`0x549080` finding its fight lost).
+fn death_alarm_foe(mind: &Mind, striking: bool) -> Option<Entity> {
+    if striking && mind.fighting() {
+        mind.foe()
+    } else {
+        None
     }
-    for (struck, group, fights, entry) in alarms {
+}
+
+/// A group's alarm: its raiser, the group, whom the raiser fights (a creature, the hero, or no
+/// one) and where in the tick the hit sends its members.
+#[derive(Clone, Copy, Debug)]
+struct Alarm {
+    /// The raiser.
+    struck: Entity,
+    /// Its group.
+    group: u32,
+    /// Whom it fights: a creature, the hero (none), or no one (none).
+    fights: Option<Option<Entity>>,
+    /// Where in the tick the hit sends the members.
+    entry: Entry,
+}
+
+/// Whether `entity` belongs to `group`'s list (`0xAB4490`, `0x4A9EF0`, `0x4629EF`), keeping a
+/// creature moved to another group in its old list, or falls back to `mind.group` where `Lists`
+/// is absent.
+fn in_group(lists: Option<&crate::groups::Lists>, group: u32, entity: Entity, mind: &Mind) -> bool {
+    lists.is_some_and(|lists| lists.holds(group, entity)) || mind.group == Some(group)
+}
+
+/// What a group's alarm reaches (`0x46AE70`): the creatures, the ridden horses, the strikes that
+/// play, the heroes, the archers that stand after their shots and the groups' lists.
+#[derive(SystemParam)]
+struct Members<'w, 's> {
+    /// The commands, for the members woken.
+    commands: Commands<'w, 's>,
+    /// The creatures and their minds.
+    creatures: Query<'w, 's, (Entity, &'static mut Mind)>,
+    /// The ridden horses' riders.
+    ridden: Query<'w, 's, &'static crate::riding::Ridden>,
+    /// The strikes and shots that play.
+    shots: Query<'w, 's, &'static mut Strikes>,
+    /// The heroes.
+    heroes: Query<'w, 's, Entity, With<Body>>,
+    /// The archers that stand after their shots.
+    waits: Query<'w, 's, &'static mut crate::npcs::ShotEnded>,
+    /// The groups' lists, which keep a member moved by `SetNPCState` in its old group's list.
+    lists: Option<Res<'w, crate::groups::Lists>>,
+}
+
+impl Members<'_, '_> {
+    /// Raises the group's alarm `alarm` (`0x46AE70`): the group's other members that it reaches
+    /// (`minds::Mind::joins`), a striker's among them, take the raiser's foe for theirs where it
+    /// fights a creature, come at the hero where it fights the hero, and else wake, to decide at
+    /// their next tick (#669); so the start's bears by the boss 689, hostile guards without the
+    /// flags' bit 0 that the hero's look does not wake, wake as the boss strikes one of them and
+    /// take their guards' behaviour. A member in mid-shot that the alarm of a member that fights
+    /// reaches takes it in its shots' chain and aims its playing shot at that member's foe
+    /// (docs/re/fight.md, "The shots' chain", #3313); one dormant after its shot
+    /// ([`crate::npcs::ShotEnded`]) is sent as an idle one is, or woken as the hero's look wakes
+    /// it (#4370). A member sent at a foe stands the ticks of the hit's entry ([`hit_entry`],
+    /// `minds::Mind::enters`, #4300). The members that answer.
+    fn raise(&mut self, alarm: Alarm) -> usize {
+        let Alarm {
+            struck,
+            group,
+            fights,
+            entry,
+        } = alarm;
+        let the_hero = self.heroes.iter().next();
         let mut woken = 0;
         // The riders that their horses send the event `0x100` on to, and whom at.
         let mut forwarded: Vec<(Entity, Option<Entity>)> = Vec::new();
-        for (entity, mut mind) in &mut creatures {
-            if entity == struck {
+        for (entity, mut mind) in &mut self.creatures {
+            if entity == struck || !in_group(self.lists.as_deref(), group, entity, &mind) {
                 continue;
             }
-            let striking = shots.contains(entity);
-            if let (Some(foe), Ok(mut strikes)) = (fights, shots.get_mut(entity))
+            let member = mind.group.unwrap_or(group);
+            let striking = self.shots.contains(entity);
+            if let (Some(foe), Ok(mut strikes)) = (fights, self.shots.get_mut(entity))
                 && strikes.is_shot()
             {
                 if let Some(target) = foe.or(the_hero).filter(|&target| target != entity)
-                    && mind.called_mid_shot(group)
+                    && mind.called_mid_shot(member)
                 {
                     debug!(
                         "ai: {entity} is called in mid-shot, its chain {}",
@@ -1779,8 +2142,7 @@ fn alarm(
             // player's hero (docs/decisions/ai.md, "A ridden horse's alarm passes the player's
             // hero by"), the raiser and the alarm's foe (docs/decisions/ai.md, "No alarm sends a
             // member, nor a ridden horse its rider, at itself").
-            if let (Some(foe), Ok(ridden)) = (fights, ridden.get(entity))
-                && mind.group == Some(group)
+            if let (Some(foe), Ok(ridden)) = (fights, self.ridden.get(entity))
                 && mind.idle()
             {
                 let hero = Some(ridden.rider) == the_hero;
@@ -1791,27 +2153,33 @@ fn alarm(
             }
             // One that its timer or the hero's look woke after its shot has taken its target up
             // again, in the AI's state 8, which the alarm passes by (`0x46B17F`).
-            let wait = waits.get_mut(entity).ok();
+            let wait = self.waits.get_mut(entity).ok();
             if wait.as_ref().is_some_and(|wait| !wait.dormant()) {
                 continue;
             }
             let heard = match (fights, wait) {
                 (Some(foe), wait) => {
                     let sent =
-                        sent_by_alarm(&mut mind, entity, (group, foe, striking), (entry, false));
+                        sent_by_alarm(&mut mind, entity, (member, foe, striking), (entry, false));
                     if sent && wait.is_some() {
-                        commands.entity(entity).remove::<crate::npcs::ShotEnded>();
+                        self.commands
+                            .entity(entity)
+                            .remove::<crate::npcs::ShotEnded>();
                     }
                     sent
                 }
-                (None, wait) => {
-                    woken_by_alarm(&mut commands, entity, &mut mind, wait, (group, striking))
-                }
+                (None, wait) => woken_by_alarm(
+                    &mut self.commands,
+                    entity,
+                    &mut mind,
+                    wait,
+                    (member, striking),
+                ),
             };
             woken += usize::from(heard);
         }
         for (rider, foe) in forwarded {
-            if let Ok((_, mut mind)) = creatures.get_mut(rider) {
+            if let Ok((_, mut mind)) = self.creatures.get_mut(rider) {
                 let goes = match foe {
                     Some(foe) => mind.send_at(foe),
                     None => mind.send_at_hero(),
@@ -1825,8 +2193,119 @@ fn alarm(
                 woken += usize::from(goes);
             }
         }
+        woken
+    }
+}
+
+/// Notes each strike at a creature of a group as its event comes, before the tail's turn, to
+/// wait for its resolution ([`raise_alarms`]): its attacker, its hit's entry and whom its death
+/// would send the members at, read from the struck one as the strike finds it.
+fn note_hits(
+    mut hits: MessageReader<crate::fight::Hit>,
+    creatures: Query<(&Mind, Has<Strikes>)>,
+    heroes: Query<Option<&crate::fight::Holding>, With<Body>>,
+    mut waiting: ResMut<Alarmings>,
+) {
+    for hit in hits.read() {
+        let Ok((mind, striking)) = creatures.get(hit.target) else {
+            continue;
+        };
+        let Some(group) = mind.group else {
+            continue;
+        };
+        let gun = heroes
+            .get(hit.attacker)
+            .is_ok_and(|holding| holding.is_some_and(|holding| holding.0.gun));
+        waiting.0.push(Alarming {
+            struck: hit.target,
+            group,
+            attacker: hit.attacker,
+            entry: hit_entry(hit, gun),
+            dying: death_alarm_foe(mind, striking),
+            frames: 0,
+        });
+    }
+}
+
+/// Raises the alarm of each noted strike at a creature of a group as its resolution comes, one
+/// a strike (docs/re/ai.md, "Groups", "The strikes' alarms"): where it killed, the death's alarm
+/// (`0x5337CE`), at whom its death sends the members ([`death_alarm_foe`]); where the struck one
+/// lives, a hit or a miss, the tail's in one roll of three ([`TAIL_ALARM`], `0x535DA6`–
+/// `0x535DD3`), after its turn ([`turn_on_attackers`]) and by whom it fights then, raised by one
+/// hostile to the hero or the hero's follower, no horse, deaf to none (`0x535A83`–`0x535AAD`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system's queries carry their components"
+)]
+fn raise_alarms(
+    mut struck: MessageReader<crate::fight::Struck>,
+    (mut waiting, mut rolls): (ResMut<Alarmings>, ResMut<Minds>),
+    tails: Query<
+        (
+            Option<&crate::followers::Follower>,
+            Has<crate::riding::Horse>,
+            Has<crate::creature_casts::Casting>,
+            Option<&crate::creature_arts::Makes>,
+        ),
+        Without<crate::npcs::Dies>,
+    >,
+    mut members: Members,
+) {
+    let mut alarms: Vec<Alarm> = Vec::new();
+    for resolved in struck.read() {
+        let Some(attacker) = resolved.attacker else {
+            continue;
+        };
+        let Some(at) = waiting
+            .0
+            .iter()
+            .position(|noted| noted.struck == resolved.target && noted.attacker == attacker)
+        else {
+            continue;
+        };
+        let noted = waiting.0.remove(at);
+        let fights = if resolved.health == 0 {
+            Some(noted.dying)
+        } else {
+            let Ok((_, mind)) = members.creatures.get(noted.struck) else {
+                continue;
+            };
+            let Ok((follower, horse, casting, makes)) = tails.get(noted.struck) else {
+                continue;
+            };
+            let follows_hero =
+                follower.is_some_and(|follower| members.heroes.contains(follower.master));
+            if horse
+                || casting
+                || makes.is_some_and(crate::creature_arts::Makes::bars_walks)
+                || mind.thinks.deaf()
+                || !(mind.hostile() || follows_hero)
+            {
+                continue;
+            }
+            if rolls.rng.below(TAIL_ALARM.0) != TAIL_ALARM.1 {
+                continue;
+            }
+            mind.fighting().then(|| mind.foe())
+        };
+        alarms.push(Alarm {
+            struck: noted.struck,
+            group: noted.group,
+            fights,
+            entry: noted.entry,
+        });
+    }
+    waiting.0.retain_mut(|noted| {
+        noted.frames += 1;
+        noted.frames <= ALARM_WAITS
+    });
+    for alarm in alarms {
+        let woken = members.raise(alarm);
         if woken > 0 {
-            debug!("ai: {struck} is struck and raises its group {group}'s alarm, {woken} answer");
+            debug!(
+                "ai: {} is struck and raises its group {}'s alarm, {woken} answer",
+                alarm.struck, alarm.group
+            );
         }
     }
 }
@@ -1878,6 +2357,7 @@ fn face(
             Without<Walk>,
             Without<Strikes>,
             Without<Talks>,
+            Without<crate::npcs::ScriptQueue>,
             Without<crate::npcs::Dies>,
             Without<crate::sectors::OffTimer>,
         ),
@@ -2072,23 +2552,32 @@ fn names(
 }
 
 /// The struck creatures' answers to the tick's hits, in the order of the original's handler of a
-/// strike's event: the group's alarm first (`0x5337CE`), which reads the struck one as it stood
-/// before the hit ([`alarm`]), then the tail's turn on the attacker
-/// ([`turn_on_attackers`], `0x535A72`–`0x535C45`), a swooping flyer's fall that the turn makes
-/// ([`swoop_falls`], `0x535C89`–`0x535D89`) and the run off ([`run_off`]).
+/// strike's event: the strikes at a group's members noted as they come ([`note_hits`]), the
+/// tail's turn on the attacker ([`turn_on_attackers`], `0x535A72`–`0x535C45`), a swooping flyer's
+/// fall that the turn makes ([`swoop_falls`], `0x535C89`–`0x535D89`), the groups' alarms of the
+/// strikes resolved, the death's or the tail's ([`raise_alarms`]), and the run off
+/// ([`run_off`]).
 fn struck_answers() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
-    (alarm, turn_on_attackers, swoop_falls, run_off).chain()
+    (
+        note_hits,
+        turn_on_attackers,
+        swoop_falls,
+        raise_alarms,
+        run_off,
+    )
+        .chain()
 }
 
 impl Plugin for AiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Minds>()
+            .init_resource::<Alarmings>()
             .init_resource::<Daemon>()
             .init_resource::<FightRules>()
             .add_systems(
                 Update,
                 (
-                    open, names, sight, think, aside, gaits, behave, pursue, face,
+                    open, names, sight, think, aside, gaits, behave, reaim, pursue, face,
                 )
                     .chain()
                     .in_set(Thinks)

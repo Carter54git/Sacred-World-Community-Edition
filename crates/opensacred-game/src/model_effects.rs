@@ -28,7 +28,7 @@
 //! every frame ([`shown`], #2943), the world's models and the interface's taking their plain
 //! materials again; the figures keep theirs.
 
-use bevy::asset::AssetId;
+use bevy::asset::{AssetEvent, AssetId};
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::GltfAssetLabel;
 use bevy::math::Affine2;
@@ -302,6 +302,16 @@ pub struct Making<'w> {
 }
 
 impl Making<'_> {
+    /// Upgrades a cached [`ApartMaterial`] id while any live entity still holds it (#6114).
+    pub fn get_strong(&mut self, id: AssetId<ApartMaterial>) -> Option<Handle<ApartMaterial>> {
+        self.materials.get_strong_handle(id)
+    }
+
+    /// Whether an [`ApartMaterial`] id is still live in [`Assets<ApartMaterial>`].
+    pub fn contains(&self, id: AssetId<ApartMaterial>) -> bool {
+        self.materials.contains(id)
+    }
+
     /// A material that draws a mesh of `base` over the effect `effect` apart from the world,
     /// opaque, each texel over the effect by its alpha, a figure's lit by the figures' two lights
     /// (`figure`, [`TwoLights`]); none while the effect's textures load, as a mesh of it would not
@@ -415,23 +425,32 @@ const ACROSS: f32 = 128.0;
 const SPEED_UP: f32 = 1.3;
 
 /// The materials of the effects: each model material's copy with an effect texture, by the
-/// material and the texture's file, and the textures loaded.
+/// material and the texture's file, and the textures loaded. Stores non-owning [`AssetId`]s so
+/// unloaded models and exited games release their materials and textures (#6114).
 #[derive(Resource, Default)]
 pub struct Materials {
-    running_bands: HashMap<(AssetId<StandardMaterial>, String), Handle<StandardMaterial>>,
-    textures: HashMap<String, Handle<Image>>,
+    running_bands: HashMap<(AssetId<StandardMaterial>, String), AssetId<StandardMaterial>>,
+    textures: HashMap<String, AssetId<Image>>,
 }
 
 impl Materials {
+    /// Loads `file` once while any live model uses it, upgrading the cached [`AssetId`] via
+    /// [`AssetServer::get_id_handle`].
+    fn texture(&mut self, file: &str, assets: &AssetServer) -> Handle<Image> {
+        if let Some(&id) = self.textures.get(file)
+            && let Some(handle) = assets.get_id_handle(id)
+        {
+            return handle;
+        }
+        let handle = crate::npcs::load_texture(assets, file);
+        self.textures.insert(file.to_owned(), handle.id());
+        handle
+    }
+
     /// The effect texture `effect` (a file, loaded repeated once) of the kind 5's pulse
     /// (`models::Pulse`).
     pub fn pulse(&mut self, effect: &str, assets: &AssetServer) -> crate::models::Pulse {
-        crate::models::Pulse(
-            self.textures
-                .entry(effect.to_owned())
-                .or_insert_with(|| crate::npcs::load_texture(assets, effect))
-                .clone(),
-        )
+        crate::models::Pulse(self.texture(effect, assets))
     }
 
     /// The effect of the kind `kind` (1 to 4, or 8) of the texture `effect`, and the glow `glow`
@@ -443,16 +462,14 @@ impl Materials {
         (effect, glow): (&str, Option<&str>),
         assets: &AssetServer,
     ) -> Effect {
-        let mut load = |file: &str| {
-            self.textures
-                .entry(file.to_owned())
-                .or_insert_with(|| crate::npcs::load_texture(assets, file))
-                .clone()
-        };
+        let effect_handle = self.texture(effect, assets);
+        let glow_handle = glow
+            .filter(|_| kind == MULTITEX)
+            .map(|file| self.texture(file, assets));
         Effect {
             kind,
-            effect: load(effect),
-            glow: glow.filter(|_| kind == MULTITEX).map(&mut load),
+            effect: effect_handle,
+            glow: glow_handle,
         }
     }
 
@@ -467,21 +484,19 @@ impl Materials {
         (assets, materials): (&AssetServer, &mut Assets<StandardMaterial>),
     ) -> Option<Handle<StandardMaterial>> {
         let key = (original.id(), texture.to_owned());
-        if let Some(handle) = self.running_bands.get(&key) {
-            return Some(handle.clone());
+        if let Some(&id) = self.running_bands.get(&key)
+            && let Some(handle) = materials.get_strong_handle(id)
+        {
+            return Some(handle);
         }
         let mut copy = materials.get(original)?.clone();
-        let image = self
-            .textures
-            .entry(texture.to_owned())
-            .or_insert_with(|| crate::npcs::load_texture(assets, texture))
-            .clone();
+        let image = self.texture(texture, assets);
         copy.base_color = Color::WHITE;
         copy.base_color_texture = Some(image);
         copy.unlit = true;
         copy.alpha_mode = AlphaMode::Add;
         let handle = materials.add(copy);
-        self.running_bands.insert(key, handle.clone());
+        self.running_bands.insert(key, handle.id());
         Some(handle)
     }
 }
@@ -543,10 +558,10 @@ pub fn offsets(kind: u8, t: u16) -> Vec4 {
 /// made.
 fn run(
     time: Res<Time<bevy::time::Real>>,
-    (effects, converted, under): (
-        Res<Materials>,
+    (mut effects, converted, mut under): (
+        ResMut<Materials>,
         Res<crate::models::Converted>,
-        Res<EffectMaterials>,
+        ResMut<EffectMaterials>,
     ),
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut models: ResMut<Assets<crate::models::ModelMaterial>>,
@@ -555,45 +570,88 @@ fn run(
         ResMut<Assets<ApartMaterial>>,
         Local<Option<crate::spawning::Rng>>,
     ),
+    (assets, mut image_events): (Res<AssetServer>, MessageReader<AssetEvent<Image>>),
 ) {
+    if image_events.read().any(|event| {
+        matches!(
+            event,
+            AssetEvent::Removed { .. } | AssetEvent::Unused { .. }
+        )
+    }) {
+        effects
+            .textures
+            .retain(|_, &mut id| assets.get_id_handle(id).is_some());
+    }
     let t = u16::try_from(time.elapsed().as_millis() & 0xFFFF).unwrap_or(0);
     let pulsed = pulse(t);
-    for (handle, kind) in &under.0 {
-        if let Some(mut material) = models.get_mut(handle) {
-            if *kind == PULSE {
-                // The frame's value in linear light, which the material's encoding gives back, so
-                // that the frame takes the texels' values times it, as the two passes add them
-                // (#2172).
-                material.base.base_color = Color::srgb(pulsed, pulsed, pulsed);
-            } else if *kind == HOLOGRAM {
-                let dice = dice.get_or_insert_with(|| crate::seed::dice(0x1850));
-                let mut roll = || u16::try_from(dice.below(32_768)).unwrap_or(0);
-                material.extension.offsets = hologram((roll(), roll()));
-            } else {
-                material.extension.offsets = offsets(*kind, t);
+    under.0.retain(|&(id, kind)| {
+        let Some(current) = models.get(id) else {
+            return false;
+        };
+        if kind == PULSE {
+            // The frame's value in linear light, which the material's encoding gives back, so
+            // that the frame takes the texels' values times it, as the two passes add them
+            // (#2172).
+            let next = Color::srgb(pulsed, pulsed, pulsed);
+            if current.base.base_color != next
+                && let Some(mut material) = models.get_mut(id)
+            {
+                material.base.base_color = next;
+            }
+        } else if kind == HOLOGRAM {
+            let dice = dice.get_or_insert_with(|| crate::seed::dice(0x1850));
+            let mut roll = || u16::try_from(dice.below(32_768)).unwrap_or(0);
+            let next = hologram((roll(), roll()));
+            if current.extension.offsets != next
+                && let Some(mut material) = models.get_mut(id)
+            {
+                material.extension.offsets = next;
+            }
+        } else {
+            let next = offsets(kind, t);
+            if current.extension.offsets != next
+                && let Some(mut material) = models.get_mut(id)
+            {
+                material.extension.offsets = next;
             }
         }
-    }
+        true
+    });
     apart.0.retain(|&(id, kind)| {
-        aparts.get_mut(id).is_some_and(|mut material| {
-            material.extension.offsets = offsets(kind, t);
-            true
-        })
+        let Some(current) = aparts.get(id) else {
+            return false;
+        };
+        let next = offsets(kind, t);
+        if current.extension.offsets != next
+            && let Some(mut material) = aparts.get_mut(id)
+        {
+            material.extension.offsets = next;
+        }
+        true
     });
     if effects.running_bands.is_empty() {
         return;
     }
     let offset = Affine2::from_translation(running_bands(t));
-    for handle in effects.running_bands.values() {
-        if let Some(mut material) = materials.get_mut(handle) {
+    effects.running_bands.retain(|_, &mut id| {
+        let Some(current) = materials.get(id) else {
+            return false;
+        };
+        if current.uv_transform != offset
+            && let Some(mut material) = materials.get_mut(id)
+        {
             material.uv_transform = offset;
         }
-        if let Some(model) = converted.mesh_of(handle.id())
+        if let Some(model) = converted.mesh_of(id)
+            && models
+                .get(model)
+                .is_some_and(|current| current.base.uv_transform != offset)
             && let Some(mut material) = models.get_mut(model)
         {
             material.base.uv_transform = offset;
         }
-    }
+        true
+    });
 }
 
 /// The models' effects.

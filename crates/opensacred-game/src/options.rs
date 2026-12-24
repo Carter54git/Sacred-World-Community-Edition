@@ -16,6 +16,7 @@ use bevy::prelude::*;
 use crate::bar::{self, UiImages};
 use crate::busy_dialog;
 use crate::choice::{self, Atlases};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::FONT;
 use crate::hud::Pointer;
 use crate::menu::{Screen, Words};
@@ -611,11 +612,11 @@ fn open_in(world: &mut World, mode: Mode) {
 /// the ticks, the round choices, the sliders and the buttons.
 fn spawn(
     mut commands: Commands,
-    (images, ui, choices): (Res<Images>, Res<UiImages>, Res<choice::Images>),
+    (images, ui): (Res<Images>, Res<UiImages>),
     (assets, words, draft): (Res<AssetServer>, Res<Words>, Res<Draft>),
 ) {
-    let atlases = Atlases::load(&choices, &assets);
-    let font: Handle<Font> = assets.load(FONT);
+    let atlases = Atlases::load(&ui, &assets);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let texts = &*words;
     let mut root = commands.spawn((
         Root,
@@ -790,7 +791,8 @@ fn slider_pieces(
                 if moved != position {
                     *slider.slot(&mut draft.settings) = moved;
                 }
-                // Heard at once, as a press moves it (docs/decisions/sound.md).
+                // Heard at once, as a press moves it (docs/decisions/sound.md, "Volumes' wheel
+                // heard at once").
                 if let (Some(kind), Some(mut levels)) = (slider.kind(), levels) {
                     levels.moved(kind, moved);
                 }
@@ -894,14 +896,14 @@ fn pick(
 }
 
 /// The pace of a held button's presses: the original's one a drawn frame, at its 60 frames a
-/// second.
+/// second (docs/decisions/interface.md, "Options' held sliders at 60 presses a second").
 const HELD_STEP: f32 = 1.0 / 60.0;
 
 /// The sliders under the cursor pressed at it: once by the press itself and once by its frame's
 /// draw, then, while the left button is held, by every drawn frame at the original's pace, so
 /// that a held "−" or "+" moves a position a frame and a held press on the bar drags the knob
-/// after the cursor (`0x752A60`, `0x716E00`; seen: a click of one frame moves two positions, and
-/// a held one a position every frame).
+/// after the cursor (`0x752A60`, `0x716E00`; docs/decisions/interface.md, "Options' held sliders
+/// at 60 presses a second").
 ///
 /// A volume's slider so pressed sets its volume at once, over 126 (`0x716E00`), which neither
 /// Cancel nor Esc sets back.

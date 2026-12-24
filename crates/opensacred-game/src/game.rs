@@ -18,6 +18,7 @@ use clap::{Args, ValueEnum};
 
 use crate::files;
 use crate::fixed_step::HoldsSteps;
+use crate::fixed_step::LoadTracked as _;
 use crate::tables::Tables;
 use crate::{
     ai, arsenal, arts, atmosphere, daynight, fight, forms, hero, iso, lines, making, motions,
@@ -51,6 +52,22 @@ pub enum Class {
     Daemon,
     Dwarf,
     Vampiress,
+}
+
+/// The colour of the creature type `kind` (`0x43C250`), as ARGB: the hero classes 1 to 9 (the
+/// Vampiress by day 6 and by night 7 sharing hers), opaque black for 0 and any other.
+pub(crate) fn class_colour(kind: u32) -> u32 {
+    match kind {
+        1 => 0xFF87_CEFA,
+        2 => 0xFFE3_8217,
+        3 => 0xFF6C_4CE5,
+        4 => 0xFFA0_20F0,
+        5 => 0xFF22_8B22,
+        6 | 7 => 0xFFB7_5555,
+        8 => 0xFF00_FFFF,
+        9 => 0xFFFF_6C00,
+        _ => 0xFF00_0000,
+    }
 }
 
 impl Class {
@@ -116,18 +133,9 @@ impl Class {
             .find(|class| class.creature() == creature)
     }
 
-    /// The class's colour (`0x43C250`), as ARGB: a saved hero's label's on its pedestal.
+    /// The class's colour ([`class_colour`]), as ARGB: a saved hero's label's on its pedestal.
     pub fn colour(self) -> u32 {
-        match self {
-            Class::Seraphim => 0xFF87_CEFA,
-            Class::Gladiator => 0xFFE3_8217,
-            Class::Mage => 0xFF6C_4CE5,
-            Class::DarkElf => 0xFFA0_20F0,
-            Class::WoodElf => 0xFF22_8B22,
-            Class::Vampiress => 0xFFB7_5555,
-            Class::Dwarf => 0xFF00_FFFF,
-            Class::Daemon => 0xFFFF_6C00,
-        }
+        class_colour(self.creature())
     }
 
     /// The item that the class has in a slot of its own whenever that slot is empty, and the slot
@@ -165,6 +173,8 @@ impl Class {
                 ["MAGE_IDLE_BH", "MAGE_WALK_BH", "MAGE_RUN_1H"],
                 MALE,
             ),
+            // Wood Elf uses female footsteps (docs/decisions/sound.md, "Wood Elf uses female
+            // footsteps").
             Class::WoodElf => (
                 "ELVE_SORCERESS.GRN",
                 ["ELFF_IDLE_BH", "ELFF_WALK_1H", "ELFF_RUN_1H"],
@@ -258,6 +268,11 @@ pub struct NewGame {
     /// gold and statistics, the hero of its class takes as it stands (#2552, #4193)
     #[arg(long)]
     pub chosen: Option<u8>,
+    /// A bare game, the stand's (`stage`, #5763): no script, no sector and no music, the hero at
+    /// a place of the grid that no sector stands near (`sectors::free_place`); the command
+    /// `stage` alone sets it
+    #[arg(skip)]
+    pub bare: bool,
 }
 
 /// The game's difficulty (`0x182EE44`, docs/re/fight.md, "The difficulty"), which its rules take
@@ -365,7 +380,8 @@ struct Zoom(f32);
 struct Loaded {
     tree: String,
     at: (u32, u32),
-    first: sectors::Built,
+    /// The first sector built, none in a bare game.
+    first: Option<sectors::Built>,
     heights: terrain::Heights,
     hero: hero::Hero,
     footsteps: sound::Footsteps,
@@ -431,7 +447,8 @@ fn template(assets: &Path, class: Class) -> Option<opensacred_data::heroes::Hero
 /// Loads the game `game` would start, of the seed `seed`: the hero at its start, the first sector
 /// built, the start script's NPCs and objects, the footsteps, the music; of a loaded save, its
 /// scripts and what their play placed in place of the start's (`resume`, #1958), and what its
-/// sectors kept of their creatures (#1959).
+/// sectors kept of their creatures (#1959); of a bare game ([`NewGame::bare`]), no script, no
+/// sector and no music, the hero at the middle cell of a place clear of the sectors.
 fn load(
     shared: &sectors::Shared,
     sound: &opensacred_data::sound::Sound,
@@ -451,16 +468,26 @@ fn load(
         .iter()
         .map(|entry| ((entry.x, entry.y), entry.area))
         .collect();
+    let ran = if game.bare {
+        scripts::bare(
+            assets,
+            (&tree, difficulty_index(game)),
+            creature_types(tables)?,
+            seed,
+        )
+    } else {
+        scripts::run(
+            assets,
+            (&tree, difficulty_index(game)),
+            |at| areas.get(&at).copied(),
+            creature_types(tables)?,
+            seed,
+        )?
+    };
     let scripts::Ran {
         tree: scripts,
         mut started,
-    } = scripts::run(
-        assets,
-        (&tree, difficulty_index(game)),
-        |at| areas.get(&at).copied(),
-        creature_types(tables)?,
-        seed,
-    )?;
+    } = ran;
     // A loaded save's start, of its seed, made the saved game's tree and placements again; its
     // scripts take the save's state, and its placements the play's changes (`Npcs::resume`) and
     // its sectors' creatures (`Npcs::remember`).
@@ -470,13 +497,20 @@ fn load(
         started.resume(saved);
     }
     let side = u32::try_from(opensacred_data::world::SIDE)?;
-    // The sector given, at its centre, or the start script's start cell.
-    let start = match game.sector {
-        Some(sector) => Err(sector),
-        None => match npcs::start_position(&scripts) {
-            Some((cell, _)) => Ok(cell),
-            None => Err((50, 39)),
-        },
+    // A bare game's middle cell of a place clear of the sectors, else the sector given, at its
+    // centre, or the start script's start cell.
+    let start = if game.bare {
+        let (x, y) = sectors::free_place(&shared.world)
+            .ok_or_else(|| anyhow!("no place of the grid stands clear of the sectors"))?;
+        Ok((x * side + side / 2, y * side + side / 2))
+    } else {
+        match game.sector {
+            Some(sector) => Err(sector),
+            None => match npcs::start_position(&scripts) {
+                Some((cell, _)) => Ok(cell),
+                None => Err((50, 39)),
+            },
+        }
     };
     // The start's floor, where the start script's `StartPosition` names one (#1017).
     let floor = game
@@ -488,15 +522,23 @@ fn load(
         Ok((x, y)) => (x / side, y / side),
         Err(sector) => sector,
     };
-    let first = sectors::build(
-        shared,
-        at,
-        crate::parallel::Spread::Wide,
-        &terrain::Decoded::default(),
-    )?
-    .ok_or_else(|| anyhow!("no sector at {},{}", at.0, at.1))?;
+    let first = if game.bare {
+        None
+    } else {
+        Some(
+            sectors::build(
+                shared,
+                at,
+                crate::parallel::Spread::Wide,
+                &terrain::Decoded::default(),
+            )?
+            .ok_or_else(|| anyhow!("no sector at {},{}", at.0, at.1))?,
+        )
+    };
     let mut heights = terrain::Heights::default();
-    heights.add(&first.sector);
+    if let Some(first) = &first {
+        heights.add(&first.sector);
+    }
     let center = match start {
         Ok((x, y)) => {
             let mut position = iso::ground(x as f32 + 0.5, y as f32 + 0.5);
@@ -505,7 +547,10 @@ fn load(
                 .unwrap_or(0.0);
             position
         }
-        Err(_) => terrain::start(&first.sector),
+        // A sector given, which a bare game never is, was built above.
+        Err(_) => first
+            .as_ref()
+            .map_or(Vec3::ZERO, |first| terrain::start(&first.sector)),
     };
     // The hero's template's items (#486): their values in its fight, the class of those in its
     // hands, by which it picks its clips, and their models (#488).
@@ -530,7 +575,7 @@ fn load(
     let difficulty = game.difficulty.unwrap_or_default();
     let mut npcs = npcs::Npcs::read(
         shared,
-        (&scripts, &started.loaded_places()),
+        (&scripts, &started.loaded_places(), started.index()),
         &items,
         (difficulty, seed),
     )?;
@@ -578,10 +623,10 @@ fn load(
     }
     let [idle, walk, run] = clips.moving.clone();
     let footsteps = sound::Footsteps::read(tables, [&walk, &run], &profile, sound)?;
-    // The balance's values of the fight, and the hero's own by its type's record and its
-    // template's items (#486).
+    // The balance's values of the fight under the hero's table, and the hero's own by its type's
+    // record and its template's items (#486).
     let balance = tables.balance().ok();
-    let rules = fight::Rules::at(balance, difficulty);
+    let rules = fight::Rules::at(balance, tables.hero()?, difficulty);
     let record = record(tables, game.creature.unwrap_or(class.creature()))?;
     // The Vampiress's other form, her night's (#758).
     let forms = (class == Class::Vampiress && game.hero.is_none())
@@ -711,7 +756,7 @@ fn load(
     hero.armed = npcs.hero_armed(&worn);
     hero.blade = npcs.hero_blade(&worn);
     hero.held = held;
-    let base = fight::Base::of(&record);
+    let base = fight::Base::hero(&record, rules.skills());
     let skills = fight::hero_skills(&base, fight::HERO_LEVEL, &holding.0);
     // Its template's combat arts not marked new to the spells page, with their records' times
     // shortened by its skills (#506, #507).
@@ -734,8 +779,13 @@ fn load(
         values.resistance,
         values.speed
     );
-    // Its walk and run, and their clips' rate, by its pace (`0x4F75F0`, #599).
-    hero.pace = values.pace_factor();
+    // Its walk and run, and their clips' rate, by its pace (`0x4F75F0`, #599; kept as floats,
+    // docs/decisions/movement.md, "Walk and run speeds kept as floats").
+    hero.set_speeds(
+        record.speed,
+        speed,
+        values.pace_factor_for(base.id, &[], &rules),
+    );
     hero.combat = Some(fight::Combat(values));
     // Full, with its items' bonuses to the attributes (#1365), as a new creature starts.
     let most = fight::hero_health_held(&base, fight::HERO_LEVEL, &holding.0, &skills, &rules);
@@ -761,14 +811,18 @@ fn load(
     hero.knocked = clips.knocked;
     hero.defend = clips.defend;
     hero.hit = clips.hit;
+    hero.talk = clips.talk;
     hero.soaring = clips.soaring;
-    hero.speeds = record.speed.map(|s| f32::from(s) * hero.pace * speed);
     if game.walking {
         hero.walking = true;
         hero.gait = hero::Gait::Walk;
     }
     hero.target = game.target.map(|(dx, dy)| center + iso::ground(dx, dy));
-    let music = music::Music::new(&shared.world, sound);
+    let music = if game.bare {
+        music::Music::silent()
+    } else {
+        music::Music::new(&shared.world, sound)
+    };
     Ok(Loaded {
         npcs,
         scripts: started,
@@ -925,6 +979,10 @@ pub fn clips_of(
         .as_ref()
         .and_then(|slots| slots.slot(opensacred_rules::arts::HIT_CLIP))
         .map(str::to_owned);
+    // The talk clip, slot 177 (`*_TALK_A`, `0x52AB70`).
+    let talk = slots
+        .as_ref()
+        .and_then(|slots| slots.talk().map(str::to_owned));
     // The Daemon's clips in the form of 1094, the hero's of the type 9, where the model has all
     // three (#3887).
     let soaring = slots
@@ -970,6 +1028,7 @@ pub fn clips_of(
         knocked,
         defend,
         hit,
+        talk,
         soaring,
     }
 }
@@ -1063,7 +1122,7 @@ fn begin(
         None => root.with_child((
             Text::new("Loading"),
             TextFont {
-                font: assets.load(FONT).into(),
+                font: assets.load_tracked(FONT).into(),
                 font_size: FontSize::Px(32.0),
                 ..default()
             },
@@ -1105,11 +1164,10 @@ fn finish(
         "{}: {npcs} NPCs and {objects} objects at the start, {closed} cells of closed triggers",
         loaded.tree
     );
-    commands.insert_resource(sectors::Streamer::new(
-        Arc::clone(&data.0),
-        loaded.at,
-        loaded.first,
-    ));
+    commands.insert_resource(match loaded.first {
+        Some(first) => sectors::Streamer::new(Arc::clone(&data.0), loaded.at, first),
+        None => sectors::Streamer::empty(Arc::clone(&data.0)),
+    });
     commands.insert_resource(loaded.heights);
     commands.insert_resource(loaded.hero);
     commands.insert_resource(loaded.footsteps);
@@ -1139,8 +1197,31 @@ fn finish(
     next.set(AppState::InGame);
 }
 
-/// The camera that every game and menu draws through, and the light.
-fn setup(mut commands: Commands) {
+/// The interface fonts kept alive for the run so Bevy's asset server never drops and re-parses
+/// them when the last text node holding a handle despawns.
+#[derive(Resource)]
+struct KeptFonts {
+    /// Strong handles to the converted interface fonts that exist in the assets.
+    _handles: Vec<Handle<Font>>,
+}
+
+/// Loads the interface fonts that `exists` finds so [`KeptFonts`] holds a strong handle to each
+/// for the process's run.
+fn keep_fonts(assets: &AssetServer, exists: impl Fn(&str) -> bool) -> KeptFonts {
+    KeptFonts {
+        _handles: [FONT, crate::menu::MENU_FONT]
+            .into_iter()
+            .filter(|path| exists(path))
+            .map(|path| assets.load_tracked::<Font>(path))
+            .collect(),
+    }
+}
+
+/// The camera that every game and menu draws through, the light, and the kept interface fonts.
+fn setup(mut commands: Commands, assets: Option<Res<AssetServer>>) {
+    if let Some(assets) = assets {
+        commands.insert_resource(keep_fonts(&assets, |path| files::exists(files::path(path))));
+    }
     commands
         .spawn((iso::camera(Vec3::ZERO, 1.0), daynight::Night::default()))
         .with_child(iso::untinted());
@@ -1226,7 +1307,12 @@ impl Plugin for GamePlugin {
             .init_resource::<Shows>()
             .add_systems(Startup, setup)
             .add_systems(OnEnter(AppState::Loading), (leftovers, begin))
-            .add_systems(Update, finish.run_if(in_state(AppState::Loading)))
+            .add_systems(
+                Update,
+                finish
+                    .run_if(in_state(AppState::Loading))
+                    .in_set(crate::fixed_step::Builds),
+            )
             .add_systems(OnEnter(AppState::InGame), place_camera)
             .add_systems(OnExit(AppState::InGame), leave)
             .add_systems(OnEnter(AppState::Menu), leftovers)
@@ -1362,5 +1448,24 @@ mod tests {
         app.update();
         app.update();
         assert_eq!(app.world().resource::<Runs>().0, 2);
+    }
+
+    #[test]
+    fn kept_fonts_hold_the_interface_font_alive_when_texts_despawn() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>();
+        let kept = keep_fonts(app.world().resource::<AssetServer>(), |path| path == FONT);
+        assert_eq!(kept._handles.len(), 1);
+        let id = kept._handles[0].id();
+        app.insert_resource(kept);
+        let floating = app
+            .world()
+            .resource::<AssetServer>()
+            .load_tracked::<Font>(FONT);
+        assert_eq!(floating.id(), id);
+        drop(floating);
+        // The resource's handle still keeps the font strong after the transient handle drops.
+        assert_eq!(app.world().resource::<KeptFonts>()._handles[0].id(), id);
     }
 }

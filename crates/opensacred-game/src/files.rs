@@ -18,12 +18,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::asset::io::file::FileAssetReader;
 use bevy::asset::io::{
     AssetReader, AssetReaderError, PathStream, Reader, ReaderNotSeekableError, STACK_FUTURE_SIZE,
     SeekableReader, StackFuture, VecReader,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use bevy::asset::io::file::FileAssetReader;
 use bevy::tasks::futures_lite::{AsyncRead, stream};
 use opensacred_data::archive::{self, Archive, OVERLAYS};
 
@@ -93,7 +93,10 @@ impl Layers {
                 let mut rest = name;
                 loop {
                     let (parent, leaf) = rest.rsplit_once('/').unwrap_or(("", rest));
-                    if !dirs.entry(parent.to_owned()).or_default().insert(leaf.to_owned())
+                    if !dirs
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .insert(leaf.to_owned())
                         || parent.is_empty()
                     {
                         break;
@@ -222,6 +225,21 @@ pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         Some(layers) => layers.read(path.as_ref()),
         None => fs::read(path),
     }
+}
+
+/// Whether [`read`] answers the file at `path` without waiting for the network, or fails at once;
+/// the page starts to load it where it does not.
+#[cfg(target_arch = "wasm32")]
+pub fn ready(path: impl AsRef<Path>) -> bool {
+    layers().is_none_or(|layers| {
+        layers.relative(path.as_ref()).is_none_or(|name| {
+            layers
+                .archives
+                .iter()
+                .find_map(|archive| archive.ready(&name))
+                .unwrap_or(true)
+        })
+    })
 }
 
 /// The text of the asset file at `path`.
@@ -380,16 +398,31 @@ impl Reader for Counted<'_> {
 #[cfg(target_arch = "wasm32")]
 impl AssetReader for AssetFiles {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<Box<dyn Reader + 'a>, AssetReaderError> {
-        let data = archived(path).ok_or_else(|| AssetReaderError::NotFound(path.to_owned()))?;
+        let missing = || AssetReaderError::NotFound(path.to_owned());
+        let (layers, name) = layers().zip(name_of(path)).ok_or_else(missing)?;
+        for archive in &layers.archives {
+            if let Some(loaded) = archive.load(&name).await {
+                loaded?;
+                break;
+            }
+        }
+        let data = archived(path).ok_or_else(missing)?;
         Ok(Counted::boxed(Box::new(VecReader::new(data))))
     }
 
-    async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<Box<dyn Reader + 'a>, AssetReaderError> {
+    async fn read_meta<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Result<Box<dyn Reader + 'a>, AssetReaderError> {
         Err(AssetReaderError::NotFound(path.to_owned()))
     }
 
-    async fn read_directory<'a>(&'a self, path: &'a Path) -> Result<Box<PathStream>, AssetReaderError> {
-        let names = layers().and_then(|l| l.names_in(&l.root.join(path)).ok())
+    async fn read_directory<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Result<Box<PathStream>, AssetReaderError> {
+        let names = layers()
+            .and_then(|l| l.names_in(&l.root.join(path)).ok())
             .ok_or_else(|| AssetReaderError::NotFound(path.to_owned()))?;
         let entries: Vec<_> = names.into_iter().map(|name| path.join(name)).collect();
         Ok(Box::new(stream::iter(entries)))

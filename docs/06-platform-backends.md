@@ -2,14 +2,14 @@
 
 ## Summary
 
-* **Platforms:** Windows 11 x64 is the main one; Linux and macOS on Apple silicon are second, with the same functionality (macOS since 2026-11-28, #3956); Android comes after version 1.0 (the maintainer's decision of 2026-12-06, #4331); the browser version was dropped on 2026-10-23.
+* **Platforms:** Windows 11 x64 is the main one; Linux and macOS on Apple silicon are second, with the same functionality (macOS since 2026-11-28, #3956); Android (the maintainer's decision of 2026-12-06, #4331) and the browser on WebAssembly and WebGPU (returned on 2026-12-21, reversing #718; #5893) come after version 1.0 in M8.
   Everything builds from one codebase on Bevy and wgpu.
 * **Sound:** Kira through `bevy_kira_audio`; the sound and the music as Opus in Ogg, decoded through libopus (#701).
   Sound events are taken from the original's 175 profiles, converted to RON.
 * **Input:** keyboard and mouse as in the original; a gamepad after version 1.0 (M8, #1097); key remapping through `controls.toml` beside the settings (#1553); touch controls only for Android.
 * **Video:** the 10 WMV movies are converted to AV1 + Opus; playback through rav1d; movies can be skipped.
   The conversion (`opensacred-convert video`, then `build`) and the playback where the original plays them (#1945, #1946) are done.
-* **Saves and settings:** settings are TOML through serde and `toml_edit`; the saves are our own versioned format, postcard through serde (#1095); both are done; the original saves are not supported.
+* **Saves and settings:** settings are TOML through serde and `toml_edit`; the saves are our own versioned format, a ZIP of RON parts through serde, read by their fields' names (PLAN.md ADR-08, #1095, #4095; §6); both are done; the original saves are not supported.
 * **Scripts:** the converter translates the NetScript bytecode into Luau, which the game runs through mlua (PLAN.md ADR-13, #720).
 * **Multiplayer after version 1.0** (PLAN.md ADR-09): until then no networking, no server, no lobby; no Steam or GOG Galaxy integration is needed.
 
@@ -21,6 +21,9 @@
 | Linux x86-64 | `x86_64-unknown-linux-gnu` | Vulkan; XDG directories; CI builds the workspace and runs its tests on Linux (docs/03 §5), and no release is made for it yet | M8, after version 1.0 |
 | macOS on Apple silicon | `aarch64-apple-darwin` | Metal; a player's build from source played natively on an Apple M1 Max on 2026-11-28 (#3937); the XDG directories under the home for now, the system's under `~/Library` to come (#3954), with the locator's places for a Mac's installation (#3953) and the first start's folder dialog (#3955); no CI job and no release yet; Intel Macs are not a target (PLAN.md §1.2) | M8, after version 1.0 |
 | Android | `aarch64-linux-android` through cargo-ndk and Gradle | touch controls, a smaller streaming radius, ASTC textures (#702), assets in app storage | M8, after version 1.0 |
+| Browser (WebAssembly + WebGPU) | `wasm32`, researched first in #5894 | WebGPU, local converted assets only (PLAN.md ADR-12), platform abstractions (#5895), incremental sector streaming (#5896), clean audio/video and a minimal browser host without brittle toolchain hacks (#5897) | M8, after version 1.0 |
+
+Game assets are never hosted online: the browser version reads only the player's own locally converted assets (PLAN.md §12, ADR-12).
 
 ## 2. Sound
 
@@ -87,7 +90,7 @@ Done with M5 (#1094).
   The saves' window loads, saves and deletes them (`saves_window`, #1990), F9 or Control+Z saves the quick save and F8 or Control+X loads it (#1988).
   The autosave as the original's: the scripts' `AutoSave` records as the main quests are done, where `[gameplay] autosave` allows it (docs/re/saves.md, #1961, #1989); the original has no timer.
   A hero exported from a game lies in `heroes/hero<slot>.ron` beside the saves: its character in RON, as a save's `character.ron` is (`exports`, #2551, #4192).
-* **Directories:** `%APPDATA%\OpenSacred` on Windows, `$XDG_CONFIG_HOME/OpenSacred` (`~/.config/OpenSacred`) on Linux, app storage on Android.
+* **Directories:** `%APPDATA%\OpenSacred` on Windows, `$XDG_CONFIG_HOME/OpenSacred` (`~/.config/OpenSacred`) on Linux, app storage on Android, and browser storage (IndexedDB / OPFS, decided in #5894) on the web (#5895).
   Since 2026-10-19 the game takes them from the environment (`APPDATA`, `XDG_CONFIG_HOME`, `HOME`), which needs no crate; `directories` stays the option when Android needs its app storage.
   The log goes to the state directory: `%LOCALAPPDATA%\OpenSacred\logs\` on Windows, `$XDG_STATE_HOME/OpenSacred` (`~/.local/state/OpenSacred`) on Linux (docs/10 §5).
   On macOS the game and the converter take the same XDG directories for now, until the system's under `~/Library` come (#3954, M8).
@@ -110,6 +113,7 @@ The saves came with M5 (#1095) and the options window with M6 (#1096, #2340).
 * The GOG release carries English, French and Russian, each in a language depot of its own (the store page and gogdb): English and Russian with text and voice, French with text alone, the store marking no French voices; the Steam release carries English alone.
   The project is verified on the English installation, whose `scripts/us/global.res` the converter reads; the French and Russian depots are not checked locally (docs/09-ecosystem.md, "Open questions", 3).
   Other languages can be added as Fluent files; third-party translations are for personal use only.
+* **Multilingual support (M7, maintainer's decision of 2026-12-21, #5887):** verifying and converting Russian and French GOG 2.28 depots (#5888, #5889), repairing localized TrueType font vertical metrics and glyph coverage in `opensacred-convert` (#5890), scoping English text repairs and added strings by locale (#5891), and runtime language selection (`[interface] language` in `settings.toml`), localized `own_texts` with `en-US` fallback, and translation mods through M7's mod patch layer (`patches/text/<locale>/*.ftl`, docs/13 §2.2; #5892).
 * Fonts: the original TTFs (the menus use the interface font).
   The debug overlay, the log, the console and the keys' help use Bevy's embedded Fira Mono (OFL).
 
@@ -140,11 +144,12 @@ The saves came with M5 (#1095) and the options window with M6 (#1096, #2340).
 | Compatibility with the original's saves and exported heroes | no |
 | The original's Miles, amstream, IJL, libxml2, unicows, CRT and STLport | replaced by the Rust ecosystem or not needed |
 | Steam and GOG Galaxy integration | not needed |
-| iOS; macOS on Intel Macs | out of scope; macOS on Apple silicon is M8's (§1, PLAN.md §1.2) |
+| iOS; macOS on Intel Macs | out of scope; macOS on Apple silicon, Android and the browser (WebAssembly + WebGPU) are M8's (§1, PLAN.md §1.2, #5893) |
 
 ## Open questions
 
 1. How the release's macOS build reaches the players, Apple's notarization needing the paid Apple Developer Program: PLAN.md §13.
+2. Clean browser WebAssembly and WebGPU architecture for M8 (#5894): PLAN.md §13.
 
 Closed on 2026-10-16: the container and codecs of `sound.pak` (docs/02, §10.2), the codecs of the WMV movies (docs/02, §10.3); on 2026-12-06, whether Android is needed: it is, in M8 after version 1.0, by the maintainer's decision (#4331).
 

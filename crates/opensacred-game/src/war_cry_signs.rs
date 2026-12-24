@@ -266,8 +266,7 @@ fn run(
     }
 }
 
-/// The Dwarf's war cry, whose effects' key the followers' renewal seeks.
-const WAR_CRY: u16 = 1089;
+use opensacred_rules::arts::WAR_CRY;
 
 /// The Dwarf's war cry's signs.
 pub struct WarCrySignsPlugin;

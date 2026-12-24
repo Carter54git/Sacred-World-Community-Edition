@@ -19,6 +19,7 @@ use crate::art_slots::{ArtSlots, HeldArt};
 use crate::arts::HeroArts;
 use crate::bar;
 use crate::combos::HeroCombos;
+use crate::fixed_step::LoadTracked as _;
 use crate::game::{AppState, Data, FONT};
 use crate::hud::Pointer;
 use crate::inventory::{Page, Shown};
@@ -55,7 +56,7 @@ const WHITE: u32 = 0xFFFF_FFFF;
 const TOOLTIP: &str = "UI_TOOLTIP_COMBOSYMBOL";
 /// The controls' own text, their tooltip while the combat master's window shows (the text 9937,
 /// which bids the player put the symbol in at the master; seen, #3113).
-const MASTER_TOOLTIP: u32 = 9937;
+const MASTER_TOOLTIP: &str = "9937";
 const TOOLTIP_FROM: Vec2 = Vec2::new(48.0, 80.0);
 
 /// The files of the backgrounds and the symbols, found once.
@@ -92,9 +93,9 @@ fn begin(mut commands: Commands, data: Option<Res<Data>>) {
     });
 }
 
-/// A press on the page (`0x6BF420`): with a combo or an art on the cursor, the left lets it go;
-/// with the cursor empty, the combo under it onto the cursor; the right puts the combo under it
-/// into the bar's selected slot.
+/// A press on the page (`0x6BF420`): a left press on a slot with the cursor empty takes its combo
+/// onto the cursor; a right press on a slot puts its combo into the bar's selected slot; any other
+/// press within the page lets go a combo on the cursor, leaving a spell or weapon art alone.
 fn pick(
     buttons: Res<ButtonInput<MouseButton>>,
     (shown, page): (Res<Shown>, Res<Page>),
@@ -115,20 +116,21 @@ fn pick(
     if !Rect::from_corners(CORNER, CORNER + SIZE).contains(at) {
         return;
     }
-    if left && held.0.is_some() {
-        held.0 = None;
-        return;
-    }
-    let Some(combo) = control_at(at).and_then(|index| combos.0.get(index)) else {
-        return;
-    };
-    if left && pack.held.is_none() {
-        held.0 = Some(combo.id);
-    } else if right {
-        let slot = slots.selected;
-        if slots.arts[slot] != Some(combo.id) {
-            slots.arts[slot] = Some(combo.id);
+    if let Some(combo) = control_at(at).and_then(|index| combos.0.get(index)) {
+        if left && held.0.is_none() && pack.held.is_none() {
+            held.0 = Some(combo.id);
+            return;
         }
+        if right {
+            let slot = slots.selected;
+            if slots.arts[slot] != Some(combo.id) {
+                slots.arts[slot] = Some(combo.id);
+            }
+            return;
+        }
+    }
+    if held.0.is_some_and(crate::combos::is_combo) {
+        held.0 = None;
     }
 }
 
@@ -195,7 +197,7 @@ fn show(
             commands.entity(root).add_child(child);
         }
     }
-    let font = assets.load(FONT);
+    let font = assets.load_tracked(FONT);
     for (index, control) in CONTROLS.iter().enumerate() {
         let at = CORNER + *control;
         let mut outer = bar::placed(at, Vec2::splat(SYMBOL));
@@ -281,11 +283,11 @@ fn tooltip(
         return;
     };
     let text = texts.as_deref().and_then(|texts| {
-        if master.is_some() {
-            texts.id(MASTER_TOOLTIP)
+        texts.named(if master.is_some() {
+            MASTER_TOOLTIP
         } else {
-            texts.named(TOOLTIP)
-        }
+            TOOLTIP
+        })
     });
     if let Some(text) = text {
         spawn_tip(
@@ -328,5 +330,149 @@ mod tests {
         assert_eq!(control_at(Vec2::new(383.0, 483.0)), Some(1));
         assert_eq!(control_at(Vec2::new(40.0, 530.0)), Some(2));
         assert_eq!(control_at(Vec2::new(100.0, 420.0)), None);
+    }
+
+    /// A window of the default size, the pointer at the point `at` of the original's screen.
+    fn pointed(world: &mut World, at: Vec2) {
+        let window = Window::default();
+        let offset = (window.width() - bar::SCREEN.x) / 2.0;
+        world.spawn(window);
+        world.insert_resource(Pointer(Some(at + Vec2::new(offset, 0.0))));
+        world.init_resource::<UiScale>();
+    }
+
+    /// The middle of the control `control`'s symbol on the original's screen.
+    fn symbol(control: usize) -> Vec2 {
+        CORNER + CONTROLS[control] + Vec2::splat(SYMBOL / 2.0)
+    }
+
+    /// What the cursor and the bar's selected slot, the second, hold after a press of `button` at
+    /// the point `at` of the page, a new hero's four combos on it and the cursor holding
+    /// `on_cursor`.
+    fn picked(button: MouseButton, at: Vec2, on_cursor: Option<u16>) -> (Option<u16>, Option<u16>) {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        pointed(&mut world, at);
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(button);
+        world.insert_resource(buttons);
+        world.insert_resource(Shown(true));
+        world.insert_resource(Page(PAGE));
+        world.init_resource::<HeroCombos>();
+        world.init_resource::<crate::pickup::Pack>();
+        world.insert_resource(HeldArt(on_cursor));
+        let mut slots = ArtSlots::default();
+        slots.selected = 1;
+        world.insert_resource(slots);
+        world.run_system_once(pick).unwrap();
+        (
+            world.resource::<HeldArt>().0,
+            world.resource::<ArtSlots>().arts[1],
+        )
+    }
+
+    #[test]
+    fn a_left_press_takes_a_slots_combo_onto_the_cursor_and_a_right_one_puts_it_into_the_bar() {
+        // docs/re/arts.md, "The combos page", its input.
+        let ids = HeroCombos::default().0.map(|combo| combo.id);
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        // The cursor empty, an empty combo too.
+        assert_eq!(picked(left, symbol(2), None), (Some(ids[2]), None));
+        assert_eq!(picked(right, symbol(3), None), (None, Some(ids[3])));
+        // A second left press lets go what the first took, on a slot or off one.
+        assert_eq!(picked(left, symbol(2), Some(ids[2])), (None, None));
+        let off = CORNER + Vec2::new(200.0, 200.0);
+        assert_eq!(picked(left, off, Some(ids[2])), (None, None));
+        // A right press off a slot lets go a combo on the cursor, while a spell or weapon art on
+        // the cursor stays on any press (#5354).
+        assert_eq!(picked(right, off, Some(ids[2])), (None, None));
+        assert_eq!(picked(left, symbol(2), Some(18)), (Some(18), None));
+        assert_eq!(picked(left, off, Some(18)), (Some(18), None));
+        assert_eq!(picked(right, off, Some(18)), (Some(18), None));
+        assert_eq!(picked(right, symbol(3), Some(18)), (Some(18), Some(ids[3])));
+    }
+
+    #[test]
+    fn a_symbol_rested_on_a_third_of_a_second_shows_its_tooltip_below_it() {
+        // docs/re/arts.md, "The combos page": `UI_TOOLTIP_COMBOSYMBOL`, centred 48 along and 80
+        // below the control's corner, the master's window shut.
+        use std::time::Duration;
+        let mut app = App::new();
+        app.add_plugins((bevy::app::TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<Font>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(Shown(true))
+            .insert_resource(Page(PAGE))
+            .insert_resource(Texts::of(&format!(
+                "{} = Its symbol\n",
+                opensacred_data::text::message(TOOLTIP)
+            )))
+            .add_systems(Update, tooltip);
+        pointed(app.world_mut(), symbol(1));
+        let rest = |app: &mut App, ms| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_duration(Duration::from_millis(ms));
+            app.update();
+        };
+        let tips = |app: &mut App| {
+            let world = app.world_mut();
+            let spans: String = world
+                .query::<&TextSpan>()
+                .iter(world)
+                .map(|span| span.0.clone())
+                .collect();
+            let places: Vec<(Val, Val)> = world
+                .query_filtered::<&Node, With<crate::tooltip::Tip>>()
+                .iter(world)
+                .map(|node| (node.left, node.top))
+                .collect();
+            (spans, places)
+        };
+        rest(&mut app, 0);
+        rest(&mut app, 200);
+        assert_eq!(tips(&mut app), (String::new(), vec![]));
+        rest(&mut app, 200);
+        let centre = CORNER + CONTROLS[1] + TOOLTIP_FROM;
+        assert_eq!(
+            tips(&mut app),
+            (
+                "Its symbol".to_owned(),
+                vec![(Val::Px(centre.x), Val::Px(centre.y))]
+            )
+        );
+    }
+
+    #[test]
+    fn a_symbol_rested_on_with_the_masters_window_open_shows_text_9937() {
+        // docs/re/arts.md, "The combos page": while the combat master's window shows, a control's
+        // tooltip is the text named `9937` (#5357).
+        use std::time::Duration;
+        let mut app = App::new();
+        app.add_plugins((bevy::app::TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<Font>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(Shown(true))
+            .insert_resource(Page(PAGE))
+            .insert_resource(crate::master::Master::showing(Entity::PLACEHOLDER))
+            .insert_resource(Texts::of(&format!(
+                "{} = Put symbol at master\n",
+                opensacred_data::text::message(MASTER_TOOLTIP)
+            )))
+            .add_systems(Update, tooltip);
+        pointed(app.world_mut(), symbol(0));
+        for ms in [0, 400] {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_duration(Duration::from_millis(ms));
+            app.update();
+        }
+        let world = app.world_mut();
+        let spans: String = world
+            .query::<&TextSpan>()
+            .iter(world)
+            .map(|span| span.0.clone())
+            .collect();
+        assert_eq!(spans, "Put symbol at master");
     }
 }

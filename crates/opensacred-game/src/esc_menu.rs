@@ -17,6 +17,7 @@ use bevy::prelude::*;
 use crate::bar::{self, UiImages};
 use crate::busy_dialog::{self, screen, word};
 use crate::choice::{self, Atlases};
+use crate::fixed_step::LoadTracked as _;
 use crate::game::AppState;
 use crate::hud::Pointer;
 use crate::lines::Texts;
@@ -92,7 +93,7 @@ struct Dialog;
 fn show(
     mut commands: Commands,
     (still, busy): (Option<Res<Still>>, Option<Res<Busy>>),
-    (images, assets, texts): (Res<choice::Images>, Res<AssetServer>, Option<Res<Texts>>),
+    (ui, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
     (mut lit, saves): (ResMut<Lit>, Option<Res<crate::saves_window::Asked>>),
     (options, mut sounds): (
         Option<Res<crate::options::Asked>>,
@@ -112,16 +113,13 @@ fn show(
     // The save's picture as the window opens (`0x6BB795`'s `(0x13, 5, 1)`), of this frame, which
     // the window shows only after (#1991).
     crate::save_picture::take(&mut commands);
-    spawn(&mut commands, (&images, &assets, texts.as_deref()));
+    spawn(&mut commands, (&ui, &assets, texts.as_deref()));
 }
 
 /// The window, hidden for its first frame ([`Unveils`]).
-fn spawn(
-    commands: &mut Commands,
-    (images, assets, texts): (&choice::Images, &AssetServer, Option<&Texts>),
-) {
-    let atlases = Atlases::load(images, assets);
-    let font: Handle<Font> = assets.load(menu::MENU_FONT);
+fn spawn(commands: &mut Commands, (ui, assets, texts): (&UiImages, &AssetServer, Option<&Texts>)) {
+    let atlases = Atlases::load(ui, assets);
+    let font: Handle<Font> = assets.load_tracked(menu::MENU_FONT);
     commands
         .spawn((
             Window,
@@ -229,7 +227,8 @@ fn light(
 }
 
 /// Does what the item `entry` does: Continue goes on, Quit asks first, the others open their
-/// windows or screens in its place.
+/// windows or screens in its place. All five `cUI_StaticText64` entries leave clicking silent
+/// (`0x6BBBD0`; docs/re/menus.md, "The menu over a game (Esc)").
 fn choose(
     In(entry): In<Entry>,
     mut commands: Commands,
@@ -238,19 +237,17 @@ fn choose(
         Option<ResMut<NextState<Exporting>>>,
     ),
     (dialogs, windows): (Query<(), With<Dialog>>, Query<Entity, With<Window>>),
-    (images, assets, texts): (Res<choice::Images>, Res<AssetServer>, Option<Res<Texts>>),
-    (refusing, mut sounds): (crate::saves::Refusing, MessageWriter<crate::sfx::Play>),
+    (ui, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
+    refusing: crate::saves::Refusing,
 ) {
     if !dialogs.is_empty() {
         return;
     }
     match entry {
         Entry::Continue => play.set(Play::Running),
-        Entry::Quit => ask(&mut commands, &images, &assets, texts.as_deref()),
-        // The saves' window in the menu's place, the game still paused, its click as the menu's
-        // item takes it (seen; `0x6BBBD0`).
+        Entry::Quit => ask(&mut commands, &ui, &assets, texts.as_deref()),
+        // The saves' window in the menu's place, the game still paused (`0x6BBBD0`).
         Entry::SaveGame if crate::saves::allowed(&refusing) => {
-            crate::inventory::play(&mut sounds, crate::inventory::CLICK);
             for window in &windows {
                 commands.entity(window).despawn();
             }
@@ -258,17 +255,14 @@ fn choose(
         }
         // The options window in the menu's place, the game still paused (`0x6BBBD0`).
         Entry::Options => {
-            crate::inventory::play(&mut sounds, crate::inventory::CLICK);
             for window in &windows {
                 commands.entity(window).despawn();
             }
             commands.queue(crate::options::open_in_game);
         }
         // The choice of the hero in its export mode in the menu's place, the menu hidden and the
-        // game's time running under it (`0x6BBBD0` posts `UI_CHARACTER`, `0x70E8A0`'s mode 5;
-        // seen).
+        // game's time running under it (`0x6BBBD0` posts `UI_CHARACTER`, `0x70E8A0`'s mode 5).
         Entry::Export => {
-            crate::inventory::play(&mut sounds, crate::inventory::CLICK);
             for window in &windows {
                 commands.entity(window).despawn();
             }
@@ -282,15 +276,10 @@ fn choose(
 }
 
 /// The dialog that asks whether to quit the game (`DEFAULT_BUSYDLG`, `UI_BUSY_2MAINMENU`).
-fn ask(
-    commands: &mut Commands,
-    images: &choice::Images,
-    assets: &AssetServer,
-    texts: Option<&Texts>,
-) {
+fn ask(commands: &mut Commands, ui: &UiImages, assets: &AssetServer, texts: Option<&Texts>) {
     let buttons = busy_dialog::spawn(
         commands,
-        (images, assets, texts),
+        (ui, assets, texts),
         (
             Dialog,
             ("UI_BUSY_2MAINMENU", "Do you want to quit the game?"),
@@ -492,5 +481,76 @@ mod tests {
             AppState::Menu
         );
         assert_eq!(play(&app), None);
+    }
+
+    #[test]
+    fn show_clicks_once_and_all_five_entries_stay_silent() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .insert_state(AppState::InGame)
+        .add_plugins((crate::pause::PausePlugin, EscMenuPlugin))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<choice::Images>()
+        .init_resource::<UiImages>()
+        .init_resource::<Pointer>()
+        .init_resource::<UiScale>()
+        .init_resource::<crate::saves_window::Asked>()
+        .init_resource::<crate::options::Asked>()
+        .add_message::<crate::sfx::Play>();
+        app.update();
+
+        let drain_ids = |app: &mut App| -> Vec<u32> {
+            app.world_mut()
+                .resource_mut::<Messages<crate::sfx::Play>>()
+                .drain()
+                .filter_map(|play| match play.sound {
+                    crate::sfx::Of::Id(id) => Some(id),
+                    crate::sfx::Of::Profile(..) => None,
+                })
+                .collect()
+        };
+
+        // Opening the menu emits CLICK once.
+        press(&mut app, KeyCode::Escape);
+        assert_eq!(drain_ids(&mut app), [crate::inventory::CLICK]);
+
+        // Options, SaveGame, Export, Quit, and Continue all stay silent.
+        app.world_mut()
+            .run_system_cached_with(choose, Entry::Options)
+            .unwrap();
+        assert!(app.world().resource::<crate::options::Asked>().0);
+        assert!(drain_ids(&mut app).is_empty());
+
+        app.world_mut()
+            .run_system_cached_with(choose, Entry::SaveGame)
+            .unwrap();
+        assert!(app.world().resource::<crate::saves_window::Asked>().0);
+        assert!(drain_ids(&mut app).is_empty());
+
+        app.world_mut()
+            .run_system_cached_with(choose, Entry::Export)
+            .unwrap();
+        assert!(drain_ids(&mut app).is_empty());
+
+        app.world_mut()
+            .run_system_cached_with(choose, Entry::Quit)
+            .unwrap();
+        assert!(drain_ids(&mut app).is_empty());
+
+        // Clear the quit dialog before testing Continue.
+        app.world_mut()
+            .run_system_cached_with(answered, Answer::Cancel)
+            .unwrap();
+        app.world_mut()
+            .run_system_cached_with(choose, Entry::Continue)
+            .unwrap();
+        assert!(drain_ids(&mut app).is_empty());
     }
 }

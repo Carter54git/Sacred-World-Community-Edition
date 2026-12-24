@@ -44,7 +44,8 @@ pub(crate) enum Morphed {
 
 /// The `Morph`s of `records` that act now ([`morph`]): those outside the anim mode, and those
 /// whose turn came in their creature's queue ([`QUEUED_MORPH`]); a `Morph` of no name, of the hero
-/// or of no type does nothing (`0x4A15A0`).
+/// or of no type does nothing (`0x4A15A0`; docs/decisions/netscript.md, "QUESTNPC and QUESTFELLOW
+/// dynamic-quest names omitted").
 pub(super) fn morphs(records: &[Record]) -> Vec<Morph> {
     let mut queued = false;
     let mut morphs = Vec::new();
@@ -163,6 +164,7 @@ pub(super) fn script_attacks(records: &[Record]) -> Vec<ScriptAttack> {
             <[Party; 2]>::try_from(parties).unwrap_or([Party::Hero, Party::Hero])
             && attacker != Party::Hero
             && !matches!(&attacker, Party::Named(name) if !attack_finds(name))
+            && !matches!(&target, Party::Named(name) if !attack_finds(name))
         {
             attacks.push(ScriptAttack { attacker, target });
         }
@@ -203,6 +205,71 @@ pub(super) fn morphed_placements(
     (placement, made, stated)
 }
 
+/// Throws any rider off a ridden horse `horse` at once without a dismount clip (`0x4A15A0`;
+/// docs/re/netscript.md, "`Morph`"): a hero via [`crate::riding::throw_off`], and an NPC rider
+/// by detaching its seat, restoring its own speeds and stepping it beside the horse.
+pub(super) fn dismount_ridden(world: &mut bevy::prelude::World, horse: Entity) {
+    let Some(ridden) = world.get::<crate::riding::Ridden>(horse).cloned() else {
+        return;
+    };
+    let rider = ridden.rider;
+    let way = ridden.way().copied();
+    if world.get::<hero::Body>(rider).is_some() {
+        if matches!(
+            world.get::<crate::riding::Seat>(rider),
+            Some(crate::riding::Seat::Riding { horse: mounted, .. }) if *mounted == horse
+        ) {
+            crate::riding::throw_off(world, rider);
+            return;
+        }
+        if let Ok(mut hero_entity) = world.get_entity_mut(rider) {
+            hero_entity.remove::<crate::riding::Seat>();
+        }
+    } else {
+        let horse_at = world.get::<Transform>(horse).copied();
+        let own_speeds = world
+            .get::<ai::Mind>(rider)
+            .map(|mind| mind.creature)
+            .zip(world.get_resource::<Npcs>())
+            .map(|(creature, npcs)| npcs.speeds_of(creature).map(f32::from));
+        let scale = world
+            .get::<Npc>(rider)
+            .map_or(1.0, |npc| npc.pace * npc.time);
+        if let Ok(mut rider_entity) = world.get_entity_mut(rider) {
+            rider_entity.remove::<crate::riding::Seat>();
+            if let Some(mut mind) = rider_entity.get_mut::<ai::Mind>() {
+                mind.thinks.rides = false;
+                if let Some(speeds) = own_speeds {
+                    if scale <= f32::EPSILON {
+                        mind.thinks.speed = 0.0;
+                        mind.thinks.run = 0.0;
+                    } else {
+                        mind.thinks.speed = speeds[0] * scale;
+                        mind.thinks.run = speeds[1] * scale;
+                    }
+                }
+            }
+            if let Some(speeds) = own_speeds
+                && scale <= f32::EPSILON
+                && let Some(mut npc) = rider_entity.get_mut::<Npc>()
+                && let Some((before, ref mut stilled)) = npc.stilled
+            {
+                *stilled = [speeds[0] * before, speeds[1] * before, stilled[2]];
+            }
+            if let (Some(at), Some(mut transform)) = (horse_at, rider_entity.get_mut::<Transform>())
+            {
+                transform.translation = at.translation + at.rotation * Vec3::Z * THROWN_BESIDE;
+            }
+        }
+    }
+    if let Ok(mut horse_entity) = world.get_entity_mut(horse) {
+        horse_entity.remove::<(crate::riding::Ridden, Steered)>();
+        if let Some(way) = way {
+            horse_entity.insert(way);
+        }
+    }
+}
+
 /// Carries out the scripts' `Morph`s (`0x464170`, #1829): each creature of the name in the world
 /// is made again of the new type where it stands, on its floor, with its placement's side (a
 /// `SetNPCState` of the same run already in it), its group, its dialogue, its death's functions
@@ -229,28 +296,26 @@ pub(super) fn morph(
         Res<drops::Survival>,
         Query<&fight::Holding, With<hero::Body>>,
     ),
-    creatures: Query<
+    creatures: Query<(
+        Entity,
+        (&ScriptName, &Transform, Option<&crowd::InTheWay>),
+        (&fight::Health, Option<&ai::Mind>),
+        (Option<&Dies>, Option<&Stashed>, Option<&Corpse>),
         (
-            Entity,
-            (&ScriptName, &Transform, &crowd::InTheWay),
-            (&fight::Health, &ai::Mind),
+            Option<&Placed>,
+            Option<&Remakes>,
+            Option<&OnDeath>,
+            Option<&Talk>,
             (
-                Option<&Placed>,
-                Option<&Remakes>,
-                Option<&OnDeath>,
-                Option<&Talk>,
-                (
-                    Option<&crate::followers::Hired>,
-                    Option<&crate::followers::Follower>,
-                ),
-                (
-                    Option<&crate::creature_casts::ScriptCast>,
-                    Option<&ScriptQueue>,
-                ),
+                Option<&crate::followers::Hired>,
+                Option<&crate::followers::Follower>,
+            ),
+            (
+                Option<&crate::creature_casts::ScriptCast>,
+                Option<&ScriptQueue>,
             ),
         ),
-        Without<Dies>,
-    >,
+    )>,
 ) {
     if morphs.0.is_empty() {
         return;
@@ -264,12 +329,23 @@ pub(super) fn morph(
             entity,
             (named, at, way),
             (health, mind),
+            (dies, stashed, corpse),
             (placed, remakes, on_death, talk, (hired, follower), (cast, queue)),
         ) in &creatures
         {
             if named.0 != morphed.name {
                 continue;
             }
+            let mind_ref = mind.or_else(|| stashed.map(|stashed| &stashed.mind));
+            let old_creature = mind_ref
+                .map(|mind| mind.creature)
+                .or_else(|| corpse.map(|corpse| corpse.creature))
+                .unwrap_or(0);
+            let floor_level = way
+                .map(|way| way.level)
+                .or_else(|| stashed.map(|stashed| stashed.way.level))
+                .or_else(|| corpse.map(|corpse| corpse.level))
+                .flatten();
             let placement = match (placed.map(|placed| &placed.source), remakes) {
                 (Some(Source::Kept(index)), _) => npcs.placements.get(*index).cloned(),
                 (Some(Source::Filled(placement)), _) => Some((**placement).clone()),
@@ -308,11 +384,11 @@ pub(super) fn morph(
             let mut there = made_of;
             there.cell = (x, y);
             there.layer = heights
-                .floor(way.level)
+                .floor(floor_level)
                 .map_or(0, |(_, floor)| i32::from(floor));
             there.walk = None;
             there.health_share = None;
-            there.group = mind.group;
+            there.group = mind_ref.and_then(|mind| mind.group);
             there.on_death = on_death
                 .map(|on_death| on_death.0.clone())
                 .unwrap_or_default();
@@ -332,7 +408,7 @@ pub(super) fn morph(
             bevy::log::info!(
                 "npcs: the scripts morph {}, a {}, into a {} of level {level}",
                 morphed.name,
-                mind.creature,
+                old_creature,
                 morphed.creature
             );
             let made = spawn(
@@ -341,12 +417,30 @@ pub(super) fn morph(
                 &heights,
                 &states,
                 &assets,
-                (level, &npcs.fight, &npcs.items),
+                (level, &npcs.fight, &npcs.items, &npcs.horses),
             );
             if morphed.level == Morphed::Kept {
                 commands
                     .entity(made)
                     .insert(health_kept(*health, &there, &npcs.fight));
+            }
+            // A dead creature morphed stays dead in slot 173 (`choice = 0`, `Dies::fallen()`,
+            // `0x464170`, #6021).
+            if let Some(dies) = dies {
+                commands.entity(made).insert(Dies {
+                    choice: 0,
+                    lain: dies.lain,
+                    ..Dies::fallen()
+                });
+                if morphed.level != Morphed::Kept {
+                    commands.entity(made).queue(
+                        |mut creature: bevy::ecs::world::EntityWorldMut| {
+                            if let Some(mut health) = creature.get_mut::<fight::Health>() {
+                                health.current = 0;
+                            }
+                        },
+                    );
+                }
             }
             // Its `SetNPCState`'s level after its making, its items as they are.
             if let Some(tag) = stated {
@@ -392,6 +486,9 @@ pub(super) fn morph(
                     commands.entity(made).insert(Remakes(Box::new(placement)));
                 }
             }
+            commands.queue(move |world: &mut bevy::prelude::World| {
+                dismount_ridden(world, entity);
+            });
             made_again(&mut commands, entity, made);
             streamer.disown(entity);
             streamer.adopt(&mut commands, sector, made);

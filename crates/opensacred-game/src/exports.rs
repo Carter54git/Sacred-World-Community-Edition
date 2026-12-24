@@ -13,16 +13,20 @@
 //! written again as its `.ron` where the slot holds none, as the folder is read, and is left in
 //! place until the slot's hero is erased.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::fs;
 #[cfg(target_arch = "wasm32")]
 use opensacred_data::archive::web as fs;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs;
 
 fn present(path: &Path) -> bool {
     #[cfg(target_arch = "wasm32")]
-    { fs::exists(path) }
+    {
+        fs::exists(path)
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    { path.exists() }
+    {
+        path.exists()
+    }
 }
 use std::path::{Path, PathBuf};
 
@@ -147,7 +151,7 @@ fn read_older(path: &Path) -> Result<Character> {
 /// (#4193); a folder that is there is left as it is, its heroes erased staying erased. The count
 /// of the heroes written.
 pub fn seed(dir: &Path, heroes: &[(u8, Character)]) -> Result<usize> {
-    if present(&dir) {
+    if present(dir) {
         return Ok(0);
     }
     fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;

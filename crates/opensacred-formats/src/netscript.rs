@@ -281,7 +281,7 @@ fn operands(file: &Reader<'_>, offset: usize, bytes: &[u8]) -> Result<Vec<Operan
             ));
         }
         match value(tag, &mut body) {
-            Ok(Value::Strs(_, second)) if second.is_empty() => {
+            Ok(Value::Strs(_, second)) if tag == 0x3A && second.is_empty() => {
                 // The 0x3A handler measures the second string from its second byte.
                 return Err(
                     file.error_at(at, field("second string length", 0, "at least 1".into()))

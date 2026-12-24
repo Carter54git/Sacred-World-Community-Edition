@@ -1,5 +1,5 @@
 //! The converter's text files are UTF-8 without a BOM with LF line ends, on every platform
-//! (CLAUDE.md, "Code conventions"; #835): [`pretty`] lays RON out with LF, as `ron`'s default
+//! (AGENTS.md, "Code conventions"; #835): [`pretty`] lays RON out with LF, as `ron`'s default
 //! writes `\r\n` on Windows, and [`normalized`] makes a text of the original's or of a master so.
 
 use anyhow::{Context, Result};

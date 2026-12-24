@@ -27,6 +27,7 @@ use bevy::prelude::*;
 use opensacred_rules::spawning::Rng;
 
 use crate::bar::{self, UiImages};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::HoldsControl;
 use crate::game::{AppState, FONT};
 use crate::hud::Pointer;
@@ -376,6 +377,11 @@ fn sort_picture(
     }
 }
 
+/// The page-select sound queued by [`toggle`] as the windows open, emitted after
+/// [`SHEET_SHOWS`] inside [`show`] (docs/re/sound.md, "The interface").
+#[derive(Resource, Default)]
+pub(crate) struct PendingPageSound(Option<u32>);
+
 /// `I` and the bar's inventory button show and hide the windows (`0x6C5A50`), and Esc hides
 /// them; F and C show them on the combat arts' and the combos' pages, the original's
 /// Quickstart's windows, or hide them from those pages (#1596); the keys taken from the game; not
@@ -388,7 +394,7 @@ pub(crate) fn toggle(
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     images: Res<UiImages>,
     (mut shown, map): (ResMut<Shown>, Res<crate::world_map::Map>),
-    (mut page, mut opening): (ResMut<Page>, ResMut<Opening>),
+    (mut page, mut opening, mut pending): (ResMut<Page>, ResMut<Opening>, ResMut<PendingPageSound>),
     mut sounds: MessageWriter<sfx::Play>,
 ) {
     if map.shown {
@@ -411,9 +417,7 @@ pub(crate) fn toggle(
         }
         shown.0 = !shown.0;
         opening.0 = Some(wanted);
-        if shown.0 {
-            play(&mut sounds, page_sound(wanted));
-        }
+        pending.0 = shown.0.then(|| page_sound(wanted));
         return;
     }
     let pressed = keys.take(crate::controls::Action::Inventory);
@@ -432,9 +436,7 @@ pub(crate) fn toggle(
         play(&mut sounds, CLICK);
     }
     shown.0 = !shown.0;
-    if shown.0 {
-        play(&mut sounds, ITEMS_PAGE);
-    }
+    pending.0 = shown.0.then_some(ITEMS_PAGE);
 }
 
 /// The pointer on the original's screen, centred along the window's width as the bar is.
@@ -456,7 +458,12 @@ pub(crate) fn screen_point(
 /// takes them away as they hide, in silence.
 fn show(
     mut commands: Commands,
-    (shown, mut page, mut opening): (Res<Shown>, ResMut<Page>, ResMut<Opening>),
+    (shown, mut page, mut opening, mut pending): (
+        Res<Shown>,
+        ResMut<Page>,
+        ResMut<Opening>,
+        ResMut<PendingPageSound>,
+    ),
     (screens, by_rows): (Query<Entity, With<Screen>>, Res<SortByRows>),
     (images, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
     mut dice: Local<Option<Rng>>,
@@ -469,6 +476,7 @@ fn show(
         commands.entity(screen).despawn();
     }
     let wanted = opening.0.take();
+    let select_sound = pending.0.take();
     if !shown.0 {
         return;
     }
@@ -476,11 +484,14 @@ fn show(
     for id in SHEET_SHOWS {
         play(&mut sounds, id);
     }
+    if let Some(id) = select_sound {
+        play(&mut sounds, id);
+    }
     let dice = dice.get_or_insert_with(|| crate::seed::dice(1267));
     let anchors = |index| images.anchors(index);
     let size = |index| images.size(index);
     let piece = |index: u32, at: Vec2| bar::piece(&images, &assets, index, at, Vec2::ZERO);
-    let font: Handle<Font> = assets.load(FONT);
+    let font: Handle<Font> = assets.load_tracked(FONT);
     let screen = commands
         .spawn((
             Screen,
@@ -500,13 +511,13 @@ fn show(
         .id();
     let window = |rect: Rect| (bar::placed(rect.min, rect.size()), Pickable::IGNORE);
     let inventory = commands
-        .spawn((window(INVENTORY), UiName::new("UI_WND_INVENTORY")))
+        .spawn((window(INVENTORY), UiName::new(crate::ui_tree::INVENTORY)))
         .id();
     let equipment = commands
         .spawn((
             window(EQUIPMENT),
             EquipmentWindow,
-            UiName::new("UI_WND_EQUIPMENT"),
+            UiName::new(crate::ui_tree::EQUIPMENT),
         ))
         .id();
     commands
@@ -774,8 +785,9 @@ fn over_windows(at: Vec2, close: Rect) -> bool {
 }
 
 /// The windows hidden at each game's start.
-fn hide(mut shown: ResMut<Shown>) {
+fn hide(mut shown: ResMut<Shown>, mut pending: ResMut<PendingPageSound>) {
     shown.0 = false;
+    pending.0 = None;
 }
 
 /// The inventory's windows.
@@ -787,6 +799,7 @@ impl Plugin for InventoryPlugin {
             .init_resource::<Page>()
             .init_resource::<SortByRows>()
             .init_resource::<Opening>()
+            .init_resource::<PendingPageSound>()
             .hold_clicks(off_the_windows)
             .add_systems(OnEnter(AppState::InGame), hide)
             .add_systems(
@@ -961,5 +974,92 @@ mod tests {
         assert_eq!(tab_colour(true, true), TAB_CHOSEN);
         assert_eq!(tab_colour(false, true), TAB_POINTED);
         assert_eq!(tab_colour(false, false), TAB_PLAIN);
+    }
+
+    #[test]
+    fn toggle_emits_page_select_sound_after_sheet_shows() {
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::prelude::MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_resource::<UiImages>()
+        .init_resource::<Shown>()
+        .init_resource::<Page>()
+        .init_resource::<SortByRows>()
+        .init_resource::<Opening>()
+        .init_resource::<PendingPageSound>()
+        .init_resource::<crate::world_map::Map>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<Pointer>()
+        .insert_resource(UiScale(1.0))
+        .add_message::<sfx::Play>();
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..Window::default()
+        });
+
+        let step = |app: &mut App| -> Vec<sfx::Of> {
+            app.world_mut().run_system_cached(toggle).unwrap();
+            app.world_mut().run_system_cached(show).unwrap();
+            app.world_mut()
+                .resource_mut::<Messages<sfx::Play>>()
+                .drain()
+                .map(|p| p.sound)
+                .collect()
+        };
+        let ids = |ids: &[u32]| ids.iter().copied().map(sfx::Of::Id).collect::<Vec<_>>();
+
+        // `I` opens items page: 4 SHEET_SHOWS followed by ITEMS_PAGE.
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyI);
+        app.world_mut().insert_resource(keys);
+        assert_eq!(step(&mut app), ids(&[7112, 7000, 7000, 7112, 7112]));
+        // Closing via `I` is silent.
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyI);
+        app.world_mut().insert_resource(keys);
+        assert!(step(&mut app).is_empty());
+
+        // `F` opens spells page: 4 SHEET_SHOWS followed by CLICK.
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyF);
+        app.world_mut().insert_resource(keys);
+        assert_eq!(step(&mut app), ids(&[7112, 7000, 7000, 7112, 7000]));
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyF);
+        app.world_mut().insert_resource(keys);
+        assert!(step(&mut app).is_empty());
+
+        // `C` opens combos page: 4 SHEET_SHOWS followed by CLICK.
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyC);
+        app.world_mut().insert_resource(keys);
+        assert_eq!(step(&mut app), ids(&[7112, 7000, 7000, 7112, 7000]));
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyC);
+        app.world_mut().insert_resource(keys);
+        assert!(step(&mut app).is_empty());
+
+        // Bar button click emits CLICK before SHEET_SHOWS, then ITEMS_PAGE after.
+        app.world_mut()
+            .insert_resource(ButtonInput::<KeyCode>::default());
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(MouseButton::Left);
+        app.world_mut().insert_resource(buttons);
+        app.world_mut()
+            .insert_resource(Pointer(Some(bar::INVENTORY_BUTTON.1)));
+        assert_eq!(step(&mut app), ids(&[7000, 7112, 7000, 7000, 7112, 7112]));
+        app.world_mut()
+            .insert_resource(ButtonInput::<MouseButton>::default());
+        app.world_mut().resource_mut::<Shown>().0 = false;
+        assert!(step(&mut app).is_empty());
+
+        // Opening directly (stash or merchant) emits only the 4 SHEET_SHOWS sounds.
+        app.world_mut().resource_mut::<Shown>().0 = true;
+        assert_eq!(step(&mut app), ids(&[7112, 7000, 7000, 7112]));
     }
 }

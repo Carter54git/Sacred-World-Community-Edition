@@ -78,7 +78,7 @@ pub(super) const EMERGING: u16 = 154;
 pub(super) const BIG_DEMON: u32 = 53;
 /// The operand that `scripts` adds to a `CreateNPC` of the play for each area whose
 /// `RegionChange` list turns its type as it runs (#1063): the area, the new type and the pair's
-/// flags (`quests::Turn`), as `I32x3`; past the scripts' last tag, `0xA0`.
+/// flags (`quests::Turn`), as `I32x3`; past the scripts' last tag, `0xA1`.
 pub(crate) const AREA_TURN: u8 = 0xF0;
 /// The tags of `CreateNPC` that set `+0x200` bit `0x200` (`0x482510`), which keeps a creature
 /// out of its first update's flags (`opensacred_rules::minds::Mind::first_update`).
@@ -110,6 +110,8 @@ pub(super) const STOCK: u8 = 0x63;
 /// (`0x482510`, `fight::tagged_level`).
 pub(super) const LEVEL: u8 = 0x1F;
 pub(super) const DEF_POS: u16 = 23;
+/// `FillRegion` (`0x47C610`, sharing its handler with [`FILL_SECTOR`]).
+pub(super) const FILL_REGION: u16 = 35;
 pub(super) const CREATE_TRIGGER: u16 = 48;
 pub(super) const TRIGGER_PATCH: u16 = 50;
 pub(super) const FILL_SECTOR: u16 = 51;
@@ -245,6 +247,22 @@ pub(super) fn ruled_spell(value: i32) -> Given {
     }
 }
 
+/// What a creature keeps of a `SetNPCState`'s [`ART`] of the reader's value `value`
+/// (`0x461F23`–`0x461F83`): [`NO_SPELL_VALUE`] clears `+0x25F` and `+0x2B6`, `0` writes nothing,
+/// and any other value writes its low byte to `+0x2B6` before the unconditional `val & 1` guard
+/// (`0x461F72`–`0x461F7C`) zeroes `+0x2B6` for odd values.
+pub(super) fn stated_spell(value: i32) -> Option<Given> {
+    if value == NO_SPELL_VALUE {
+        Some(Given::Unmarked)
+    } else if value == 0 {
+        None
+    } else if value & 1 != 0 {
+        Some(Given::Spell(0))
+    } else {
+        Some(Given::Spell(low_byte(value)))
+    }
+}
+
 /// The low byte of a reader's value.
 fn low_byte(value: i32) -> u8 {
     value.to_le_bytes()[0]
@@ -332,6 +350,28 @@ pub(super) fn drawn_at(ops: &[opensacred_data::netscript::Operand]) -> Option<Ve
     })
 }
 
+/// Converts raw tag `0x20` world coordinates `(x, y, layer)` into `(cell_x, cell_y, layer)` by
+/// the `Teleport`/`Attack` formula `__ftol(coord / 53.66563 + 0.5)` (`0x491E3B`, `0x4A2D1A`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "world coordinate divided by CELL fits easily in i32"
+)]
+pub(crate) fn world_to_cell(x: i32, y: i32, layer: i32) -> (i32, i32, i32) {
+    let cell = |coord: i32| ((f64::from(coord) / f64::from(iso::CELL)) + 0.5).trunc() as i32;
+    (cell(x), cell(y), layer)
+}
+
+/// The destination cell of a record's raw world-coordinate tag `0x20` ([`WORLD_POSITION`]),
+/// converted via [`world_to_cell`] (`0x491E3B`, `0x4A2D1A`, `0x49E2EE`).
+pub(super) fn world_whither(ops: &[opensacred_data::netscript::Operand]) -> Option<Whither> {
+    ops.iter().find_map(|o| match (o.tag, &o.value) {
+        (WORLD_POSITION, Value::I32x3([x, y, layer])) => {
+            Some(Whither::Cell(world_to_cell(*x, *y, *layer)))
+        }
+        _ => None,
+    })
+}
+
 /// The cell of a `CreateObj` that gives its world position `0x20` and no cell `0x04`: the cell
 /// under the point, on the layer of the position's third number. The client makes such an object
 /// at the point itself (`0x485C10`: the tag `0x20` marks that no cell was given, and the object is
@@ -381,6 +421,15 @@ pub fn start_position(tree: &Tree) -> Option<((u32, u32), Option<u8>)> {
         })
 }
 
+/// All records of `tree`'s start and every function in file order (`StartCode` then `FunkCode`,
+/// `0x46F9B0`), for load-time preloading when no `Index` preload is supplied.
+pub(super) fn all_records(tree: &Tree) -> Vec<&Record> {
+    tree.start
+        .iter()
+        .chain(tree.functions.iter().flat_map(|f| &f.records))
+        .collect()
+}
+
 /// The records that place the world's NPCs and objects: the start script's as it ran, with
 /// those of the sections of the quests that its `SetUpQuest`s and `TriggerQuest`s ran in their
 /// middle, the givers of `OnSetUp` and the entered quests' `OnEnter` among them (`scripts`,
@@ -394,6 +443,17 @@ pub(super) fn start_records(tree: &Tree) -> Vec<&Record> {
         records.extend(&sector.records);
     }
     records
+}
+
+/// A `FillRegion` (35, `0x47C610`) record clipped to a cell rectangle: its inclusive origin
+/// `(x0, y0)`, dimensions `(width, height)`, optional `0x33` level range `(lowest, highest)`, and
+/// its [`spawning::Fill`].
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RegionFill {
+    pub(super) origin: (i32, i32),
+    pub(super) size: (u32, u32),
+    pub(super) levels: Option<(u32, u32)>,
+    pub(super) fill: spawning::Fill,
 }
 
 /// What the sectors' `Enter` functions hold for their creatures ([`sectors()`]).
@@ -480,6 +540,10 @@ pub(crate) fn sector_function(name: &str) -> Option<(u32, u32)> {
     Some((x.parse().ok()?, y.parse().ok()?))
 }
 
+/// The sentinel `0x01` name (`0x94E228`) that `CreateNPC` (`0x482D9D`), `CreateObj` (`0x4869F3`)
+/// and `sdk_RESOLVE_CONTENT` (`0x4650BD`) treat as unnamed (`res_key = -1`).
+pub(super) const NON_UNIQUE: &str = "non_unique";
+
 /// A record's name (`0x01`), lower case: an NPC's, which `CreateNPC` gives it and `NPC_Goto`
 /// names it by.
 pub(super) fn name_of(ops: &[opensacred_data::netscript::Operand]) -> Option<String> {
@@ -489,11 +553,17 @@ pub(super) fn name_of(ops: &[opensacred_data::netscript::Operand]) -> Option<Str
     })
 }
 
+/// A `CreateNPC` or `CreateObj` record's unique script name (`0x01`), lower case: `None` when
+/// absent, empty, [`NON_UNIQUE`], or [`HERO`], matching `sdk_RESOLVE_CONTENT` (`0x4650A7`,
+/// `0x4650BD`), `CreateNPC` (`0x482D9D`) and `CreateObj` (`0x4869F3`).
+pub(super) fn unique_name_of(ops: &[opensacred_data::netscript::Operand]) -> Option<String> {
+    name_of(ops).filter(|name| !name.is_empty() && name != NON_UNIQUE && name != HERO)
+}
+
 /// The name that a `DelNPC` of the operands `ops` removes ([`name_of`]), and whether its tag
 /// [`REMOVES`] bursts its creature rather than removing it plainly (`0x497FC7`; docs/re/fight.md,
-/// "The senders of the event 9"). The original bursts the names after the tag; a script's call
-/// keeps no order between its markers and its names (`opensacred_data::luau::MARKS`), and the
-/// scripts' one such record has its tag before its one name.
+/// "The senders of the event 9"; docs/decisions/netscript.md, "DelNPC bursts regardless of tag
+/// 0x51's position").
 pub(super) fn deleted(ops: &[opensacred_data::netscript::Operand]) -> Option<(String, bool)> {
     let bursts = ops
         .iter()
@@ -516,8 +586,8 @@ pub(super) fn script_group(ops: &[opensacred_data::netscript::Operand]) -> Optio
 }
 
 /// The trader of a stable's horse named by `name` (`0x63`, `SetOwner:`; `0x4624FC`): none for
-/// an empty name, nor for `hero`, whose case of the original's no record takes
-/// (docs/re/horses.md, "The stables and the horse traders").
+/// an empty name, nor for `hero` (docs/re/horses.md, "The stables and the horse traders";
+/// docs/decisions/netscript.md, "SetNPCState 0x84, 0x8C and 0x63 hero branches omitted").
 pub(super) fn trader_of(name: &str) -> Option<String> {
     (!name.is_empty() && !name.eq_ignore_ascii_case("hero")).then(|| name.to_owned())
 }

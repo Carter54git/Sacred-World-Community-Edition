@@ -7,9 +7,9 @@
 //! the Underworld's start yellow, its pixels (255, 255, 16) to (255, 255, 221) as the pulse adds
 //! its grey to the yellow's blue).
 //!
-//! While Alt is held (`labels::held`), a townsperson, a guard, a juggler or one that stands
-//! that shows no such icon shows its doing's (`opensacred_rules::minds::activity_icon`,
-//! `cCreature_render` at `0x599F4D`; #2234), drawn alike.
+//! While Alt is held (`labels::held`), a townsperson, guard, juggler, stander, or farm animal
+//! (`Creature.pak` class != 6 with `BEHAVIOURS_BITS`) that shows no such icon shows its doing's
+//! (`opensacred_rules::minds::activity_icon`, `cCreature_render` at `0x599F4D`), drawn alike.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,6 +19,7 @@ use bevy::prelude::*;
 use opensacred_rules::quests;
 
 use crate::blended::{self, Layer, Sorted};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::Step;
 use crate::game::AppState;
 use crate::npcs::{Npcs, Talk, Trades};
@@ -141,16 +142,22 @@ impl Files {
     }
 }
 
-/// The icon a creature of the dialogue `talk` and the trades `trades` shows, none without
-/// either (`cCreature_render`'s test of `+0x14` bit `0x80000`, which the dialogues' and the
-/// trades' records set and `DelDlg` clears): its talk the trader's stamp where the tag `0x64`
-/// made it a trader, its entry's icon where the table holds its dialogue.
-fn icon_of(talk: Option<&Talk>, trades: Option<&Trades>, npcs: Option<&Npcs>) -> Option<i32> {
+/// The icon a creature of the dialogue `talk`, the trades `trades` and whether it is `stabled`
+/// shows, none without any (`cCreature_render`'s test of `+0x14` bit `0x80000`, which the
+/// dialogues', the trades' and the stables' `0x63` records set and `DelDlg` clears): its talk the
+/// trader's stamp where `stabled` or the tag `0x64` made it a trader, its entry's icon where the
+/// table holds its dialogue.
+fn icon_of(
+    talk: Option<&Talk>,
+    trades: Option<&Trades>,
+    stabled: bool,
+    npcs: Option<&Npcs>,
+) -> Option<i32> {
     let trades = trades.map_or(0, |trades| trades.0);
-    if talk.is_none() && trades == 0 {
+    if talk.is_none() && trades == 0 && !stabled {
         return None;
     }
-    let stamp = if trades & quests::TRADER != 0 {
+    let stamp = if stabled || trades & quests::TRADER != 0 {
         quests::TRADER_TALK
     } else {
         0
@@ -201,7 +208,7 @@ impl Looks {
                 materials.add(blended::sorted(
                     StandardMaterial {
                         base_color,
-                        base_color_texture: Some(assets.load(file.to_owned())),
+                        base_color_texture: Some(assets.load_tracked(file.to_owned())),
                         unlit: true,
                         cull_mode: None,
                         alpha_mode,
@@ -229,19 +236,6 @@ pub(crate) struct Icon {
     squares: [Entity; 2],
     step: u8,
     head: Option<Entity>,
-}
-
-impl Icon {
-    /// Its value (`quests::icon`): a dialogue's "!" and "?" below 50, a townsperson's activity
-    /// from it.
-    pub(crate) fn value(&self) -> i32 {
-        self.icon
-    }
-
-    /// Whether it is a dialogue's or a trade's, not a doing's.
-    pub(crate) fn of_talk(&self) -> bool {
-        !self.doing
-    }
 }
 
 fn make_square(mut commands: Commands, meshes: Option<ResMut<Assets<Mesh>>>) {
@@ -280,19 +274,27 @@ fn show(
             Entity,
             Option<&Talk>,
             Option<&Trades>,
+            Has<crate::stables::Stabled>,
             Option<&Icon>,
             Option<&crate::ai::Mind>,
         ),
-        Or<(With<Talk>, With<Trades>, With<Icon>, With<crate::ai::Mind>)>,
+        Or<(
+            With<Talk>,
+            With<Trades>,
+            With<crate::stables::Stabled>,
+            With<Icon>,
+            With<crate::ai::Mind>,
+        )>,
     >,
 ) {
     let (Some(files), Some(square), Some(mut materials)) = (files, square, materials) else {
         return;
     };
     let alt = crate::labels::held(&keys);
-    for (creature, talk, trades, shown, mind) in &creatures {
-        // A dialogue's or a trade's icon, else while Alt is held its doing's (`0x599F4D`).
-        let talks = icon_of(talk, trades, npcs.as_deref());
+    for (creature, talk, trades, stabled, shown, mind) in &creatures {
+        // A dialogue's, a trade's or a stabled horse's icon, else while Alt is held its doing's
+        // (`0x599F4D`, `0x4626FC`).
+        let talks = icon_of(talk, trades, stabled, npcs.as_deref());
         let doing = talks.is_none();
         let wanted = talks
             .or_else(|| {
@@ -457,17 +459,18 @@ mod tests {
     #[test]
     fn a_creature_shows_an_icon_by_its_dialogue_or_its_trades() {
         let talk = Talk("auftrag10".into());
-        assert_eq!(icon_of(None, None, None), None);
+        assert_eq!(icon_of(None, None, false, None), None);
         // A dialogue that the table does not hold shows its entry's default.
-        assert_eq!(icon_of(Some(&talk), None, None), Some(0));
+        assert_eq!(icon_of(Some(&talk), None, false, None), Some(0));
         assert_eq!(
-            icon_of(None, Some(&Trades(quests::MERCHANT)), None),
+            icon_of(None, Some(&Trades(quests::MERCHANT)), false, None),
             Some(0x21)
         );
-        // The trader of the tag `0x64` shows its stamp's.
+        // The trader of the tag `0x64` and a stabled horse (`0x63`) show icon 4.
         assert_eq!(
-            icon_of(Some(&talk), Some(&Trades(quests::TRADER)), None),
+            icon_of(Some(&talk), Some(&Trades(quests::TRADER)), false, None),
             Some(4)
         );
+        assert_eq!(icon_of(None, None, true, None), Some(4));
     }
 }

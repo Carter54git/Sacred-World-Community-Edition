@@ -27,6 +27,7 @@ fluent-syntax.workspace = true
 jiff.workspace = true
 kira.workspace = true
 opensacred-data.workspace = true
+opensacred-locate.workspace = true
 opensacred-rules.workspace = true
 # The scripts in Luau (#726): Luau built from mlua's vendored sources, so the game needs a C++
 # compiler too.
@@ -59,7 +60,6 @@ js-sys = "0.3.107"
 bevy = { workspace = true, features = ["web", "webgpu"] }
 
 [dev-dependencies]
-opensacred-locate.workspace = true
 serde-reflection.workspace = true
 
 [lints]

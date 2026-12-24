@@ -52,7 +52,7 @@ impl Spot {
     }
 
     /// Its direction, of length 1, or the origin for a point too near it.
-    fn unit(self) -> Self {
+    pub(crate) fn unit(self) -> Self {
         let recip = self.length().recip();
         if recip.is_finite() && recip > 0.0 {
             self * recip
@@ -113,8 +113,20 @@ const WAKES_MOVING: f32 = 400.0;
 /// (`0x542B20`).
 const FAR_X: f32 = 1_500.0;
 const FAR_Y: f32 = 1_000.0;
-/// How far from home along an axis sends a hostile creature home, in one case of six.
+/// How far from its home along an axis a hostile creature that leaves a settlement walks home,
+/// in one case of six, and within which it stops instead (`0x543217`; docs/re/ai.md, "Dormant and
+/// awake").
 const AWAY: f32 = 200.0;
+/// The sides of a creature that `0x4D4DA0` holds in a settlement, on a settlement's cell where its
+/// home's cell is none ([`in_settlement`]; docs/re/ai.md, "Dormant and awake").
+pub const AWAY_IN_SETTLEMENTS: [u8; 9] = [2, 5, 6, 8, 9, 10, 11, 14, 15];
+
+/// Whether `0x4D4DA0` holds a creature of the side `side` in a settlement, not a player's hero: on
+/// a settlement's cell (`here`), its side one of [`AWAY_IN_SETTLEMENTS`], and its home's cell
+/// (`home`) no settlement's; a player's hero is so on any settlement's cell.
+pub fn in_settlement(side: u8, (here, home): (bool, bool)) -> bool {
+    here && !home && AWAY_IN_SETTLEMENTS.contains(&side)
+}
 /// A step of the idle action: within 150 along each axis (`rand() % 301 − 150`).
 const STEP: i32 = 150;
 /// How far a group's member's step strays from its fellow's (`±50`).
@@ -127,7 +139,13 @@ const PERIOD: f32 = 5.0;
 const COUNT_LEAST: f32 = -150.0;
 const PERIOD_MOST: f32 = 150.0;
 const PERIOD_HOSTILE: f32 = 2.5;
+/// How many seconds a talk started from beyond `1.5 * reach` backs off the target's AI timer
+/// (`+0x208`, `0x529C60`).
+pub const TALK_BACKOFF: f32 = 5.0;
 const JITTER: f32 = 1.5;
+/// The timer's count set by the idle handler's far branch (`0x544426`; docs/re/ai.md, "Dormant
+/// and awake").
+const FAR_CLOCK: f32 = -3.0;
 /// The flags whose creatures their own timers' firings wake: the hostile ones and the townsfolk
 /// (`0x53949A`, `0x5394EE`).
 const TIMED: u32 = 0x3 | 0x408;
@@ -505,6 +523,8 @@ pub enum Torch {
 /// `0x4FC490`).
 const FOLLOWS_WITHIN: f32 = 900.0;
 const MEETS: (f32, f32) = (80.0, 200.0);
+/// Nearer than which a townsperson tries its step-off points first (`0x4EF565`).
+const STEP_OFF_BELOW: f32 = 150.0;
 const CATCHES_UP: f32 = 240.0;
 const STEPS_OFF: f32 = 220.0;
 const STEP_OFF_TRIES: usize = 10;
@@ -547,9 +567,33 @@ const DOOR_FAR: f32 = 1_000.0;
 const DOOR_STAGE: f32 = 700.0;
 const DOOR_STAGE_ASTRAY: i32 = 150;
 const WANDERS: i32 = 400;
-/// How near the Daemon puts the townsfolk in danger, while the hero has fewer than 25 quests'
-/// rewards (`0x4F0BDA`, the hero's `+0x2CF`, the count that `Gewinn` raises).
+/// How near the Daemon is near a townsperson (`0x4F0C2E`).
 const DAEMON_NEAR: f32 = 500.0;
+/// The hero's count of its quests' rewards (`+0x2CF`, the count that `Gewinn` raises) below which
+/// the Daemon near puts the townsfolk in danger and their line is red (`0x4F0C65`).
+pub const FEARED_BELOW: u16 = 25;
+/// The count from which the onlookers' line is green, and they walk up to her (`0x4F0DEE`).
+const CHEERED_FROM: u16 = 50;
+/// The roll of the onlookers' line before the Daemon, and of its colour from [`FEARED_BELOW`]
+/// on: of its values 0 shows a line, or the colour's 0 none (`rand() % 3`, `0x4F0DAC`,
+/// `0x4F13B1`, `0x4F1486`).
+const ONLOOKS_ROLL: u32 = 3;
+/// The roll of the line's key among its colour's six (`0x4F0EA0`, `0x4F13C6`, `0x4F149B`).
+const ONLOOKS_KEYS: u32 = 6;
+/// How far off the Daemon along each axis a townsperson walks up to: the nearest, and the roll
+/// added to it (`50 + rand() % 101`, `0x4F1556`–`0x4F1627`).
+const WALKS_UP_NEAREST: u16 = 50;
+const WALKS_UP_ROLL: u32 = 101;
+/// The townsfolk's roll of the evening's way outdoors out of danger, and of the day's way's
+/// leaving indoors: of its values those below [`EVENING_OUT`] go for a door or leave, the rest
+/// take the way indoors or roll standing (`rand() % 7`, `0x4F0F83`–`0x4F0F93`, `0x4F1AB9`).
+pub const EVENING_ROLL: u32 = 7;
+/// The values of [`EVENING_ROLL`] that go for a door or leave.
+pub const EVENING_OUT: u32 = 5;
+/// The roll of the way indoors (`0x4F1883`): of its values those below [`INDOORS_WALKS`] walk.
+pub const INDOORS_ROLL: u32 = 101;
+/// The values of [`INDOORS_ROLL`] that walk among the cells under a building.
+pub const INDOORS_WALKS: u32 = 46;
 /// How far a child runs from the Daemon (`0x539F60`).
 const FLEES_DAEMON: f32 = 700.0;
 /// The children's lines, of which one near the hero says one at random (`0x4F2AD7`).
@@ -614,10 +658,10 @@ const SPARED_BY_AGAINST_ALL: [u32; 4] = [AGAINST_ALL, 55, 99, 109];
 const GUARD_ATTACKS: f32 = 500.0;
 /// The size of a creature of a type without one of its own, of which the reach of two creatures
 /// is the mean ([`size`], [`reach`], `0x4DBC60`), the band about the reach a creature keeps
-/// (`0x4E0300`), and in how many cases of 11 it comes on at a run.
+/// (`0x4E0300`), and the face of `rand() % 11` above which it comes on at a run (`0x4E13CD`).
 pub const SIZE: u32 = 130;
 const BAND: f32 = 15.0;
-const RUNS_IN: u32 = 7;
+const RUNS_ABOVE: u32 = 3;
 /// How near the hero a wounded creature flees, and in how many ticks of one it does
 /// (`0x4E0300`); the leash's distances from home, the nearer for a creature more than
 /// [`LEASH_LEVELS`] above its target, and how far its target stands for it to hold
@@ -792,7 +836,8 @@ pub const PASS_CAGES: u32 = 10;
 pub const DASHER: u32 = 56;
 /// Its dash's decision: one tick in [`DASH_ONE_IN`] (`rand() % 11` of 0, `0x4D5B77`), its target
 /// farther than [`DASH_FROM`] and nearer than [`DASH_TO`] (`0x5370B0`), with a straight way to it
-/// that the creatures on it block ([`Pursuit::way`]).
+/// tested against terrain and triggers with own id (skipping creatures, `0x4D5B20`,
+/// [`Pursuit::way`]).
 const DASH_ONE_IN: u32 = 11;
 pub const DASH_FROM: f32 = 150.0;
 pub const DASH_TO: f32 = 700.0;
@@ -990,11 +1035,15 @@ const GOBLIN_WARRIOR: u32 = 76;
 pub const BLACK_HORSE: u32 = 261;
 /// How far from the hero a creature of a behaviour goes dormant again (`0x5370B0`, the distance).
 pub const BEHAVES_WITHIN: f32 = 1_500.0;
-/// The distance from the hero by whose whole parts a guard's timer is set back a second each as
-/// its behaviour leaves it dormant far ([`Mind::guards_far`], `0x4EF998`–`0x4EFA26`).
+/// The distance from the hero by whose whole parts a creature's timer is set back a second each
+/// as its behaviour leaves it dormant far (`0x4EF3BC`–`0x4EF448`, `0x4EF998`–`0x4EFA26`,
+/// `0x4F065A`–`0x4F06F0`, `0x4F0B49`–`0x4F0BCF`; docs/re/ai.md, "A behaviour's far dormancy"):
+/// 250 for followers of the flag 4, guards, farm animals and townsfolk, and 150 for wild animals
+/// (`0x4F0035`, [`FAR_WILD_PER_SECOND`]).
 const FAR_PER_SECOND: f32 = 250.0;
-/// The share of its roll from 1 to 10 that a guard's timer gains as its behaviour leaves it
-/// dormant far ([`Mind::guards_far`], the float at `0x890910`).
+const FAR_WILD_PER_SECOND: f32 = 150.0;
+/// The share of its roll from 1 to 10 that a creature's timer gains as its behaviour leaves it
+/// dormant far (the float at `0x890910`; docs/re/ai.md, "A behaviour's far dormancy").
 const FAR_ROLL_SHARE: f32 = 0.333_333_34;
 /// One that an animal may fear ([`Mind::fears`]): where it stands, whether it is an animal (the
 /// types that `0x426A30` and `0x4266F0` test, of the classes 4 and 6), its flags word (`+0x1F4`),
@@ -1211,6 +1260,11 @@ pub struct Mind {
     /// [`Self::pursue`] then makes not.
     #[serde(skip)]
     asked_first: bool,
+    /// Whether its specials stopped it out of its fight to take the idle action, which its next
+    /// thought takes ([`Self::think`], `0x4D9C20`; docs/decisions/ai.md, "A Fetzer's idle action
+    /// at its next thought").
+    #[serde(skip)]
+    idle_asked: bool,
     /// Whether a hero's bonus 846 split it, or it was made of a split (`+0x1FC` bit 2,
     /// [`Mind::split_off`]), which splits it no more.
     #[serde(default)]
@@ -1345,16 +1399,21 @@ pub struct Mind {
     /// ([`Self::woken_after_shot`]) and a save keeps not.
     #[serde(skip)]
     shot_woken: bool,
+    /// Whether a guard's check or a group alarm sent event `0x100` while a melee strike was
+    /// playing, putting it into AI state `4.0` in mid-strike (`0x4E0300`, #5909); a save keeps it
+    /// not.
+    #[serde(skip)]
+    mid_strike_4: bool,
 }
 
 impl Mind {
-    /// Its clock of the real time moved by `by` seconds: a caster's deadline (`+0x24D`), kept by
-    /// a save as the seconds from the save's time and put on the load's, where the original's
-    /// load takes it back raw, so that it has passed after a load (docs/re/saves.md, "What a
-    /// load gives back of the doings"; docs/decisions/ai.md, "A caster's deadline put on the load's
-    /// clock").
+    /// Its clock of the real time moved by the whole seconds of `by`, so that a caster's deadline
+    /// (`+0x24D`) stays whole ([`casts::deadline_passed`]): kept by a save as the seconds from the
+    /// save's time and put on the load's, where the original's load takes it back raw against a
+    /// clock of the run (docs/re/saves.md, "What a load gives back of the doings";
+    /// docs/decisions/ai.md, "A caster's deadline put on the load's clock").
     pub fn rebase(&mut self, by: f64) {
-        self.cast_deadline += by;
+        self.cast_deadline += by.trunc();
     }
 
     /// Its size, of which and another's the reach of two creatures is the mean ([`size`]).
@@ -1389,11 +1448,10 @@ impl Mind {
         // ([`Self::first_update`]). A fill's critter is never without: its constructor's bit.
         let first =
             enter && flags == 0 && class != crate::horses::CLASS && creature != crate::horses::BOAT;
-        let flags = match (first, class) {
-            (true, 6) => FARM_LOOSE,
-            (true, _) if JUGGLERS.contains(&creature) => JUGGLER,
-            (true, _) => TOWNSFOLK,
-            (false, _) => flags,
+        let flags = if first {
+            Self::first_flags(class, creature)
+        } else {
+            flags
         };
         Self {
             home,
@@ -1434,8 +1492,9 @@ impl Mind {
             sixth: false,
             stood: false,
             asked_first: false,
+            idle_asked: false,
             split: false,
-            cast_deadline: 0.0,
+            cast_deadline: casts::NO_DEADLINE,
             stands: 0,
             banding: false,
             band_waits: 0,
@@ -1471,7 +1530,47 @@ impl Mind {
             waits_turned: false,
             decided: false,
             shot_woken: false,
+            mid_strike_4: false,
         }
+    }
+
+    /// The flags that a creature of an `Enter` function, of the class `class` and the type
+    /// `creature`, takes where its word is 0 and it is no foe of the hero's (`0x542B20`,
+    /// `0x5445D9`): the loose farm animals' for the class 6, the jugglers' for theirs, the
+    /// townsfolk's for the others.
+    fn first_flags(class: u8, creature: u32) -> u32 {
+        if class == 6 {
+            FARM_LOOSE
+        } else if JUGGLERS.contains(&creature) {
+            JUGGLER
+        } else {
+            TOWNSFOLK
+        }
+    }
+
+    /// The rule of the word 0 (`0x5444B5`–`0x5445D9`): a creature that an `Enter` function made,
+    /// of no dialogue, trade or hold ([`Self::first_update`]), neither of the horses' class nor
+    /// the boat, whose flags word is 0 takes the hostile creatures' bit 0 where the hero lives
+    /// and it is hostile to him, else its first flags ([`Self::first_flags`]). A creature turned
+    /// or confused holds its effect's bit there, `0x40000` or `0x20000`, and takes nothing.
+    fn word_zero(&mut self, hero_down: bool) {
+        if self.flags != 0
+            || self.turned
+            || self.confused
+            || !self.enter
+            || self.dialogue
+            || self.trader
+            || self.kept
+            || self.class == crate::horses::CLASS
+            || self.creature == crate::horses::BOAT
+        {
+            return;
+        }
+        self.flags = if !hero_down && self.hostile() {
+            crate::ways::HOSTILE
+        } else {
+            Self::first_flags(self.class, self.creature)
+        };
     }
 
     /// Its first update (`0x542B20`), given its side, its dialogue, whether it is a trader and
@@ -1525,6 +1624,12 @@ impl Mind {
         self.fighting
     }
 
+    /// Whether it is in melee sub-state 2 (stepped back) or 3 (fleeing) (`+0xFE`,
+    /// `0x4F5CFF`–`0x4F5E62`; docs/re/movement.md, "Searching again (`0x4F4770`)").
+    pub fn melee_substate_2_or_3(&self) -> bool {
+        self.fighting && (self.stepped || self.in_flight)
+    }
+
     /// Whether it is hostile to `other` by their sides and types (`0x549000`, [`hostile`]).
     pub fn hostile_to(&self, other: &Self) -> bool {
         hostile(self.side, self.creature, other.side, other.creature)
@@ -1539,13 +1644,15 @@ impl Mind {
     /// It waits in its queue on a `Wait` of the conditions `0x58` to `0x5C`, `deaf`, or no more
     /// (`0x59CAA5`, docs/re/netscript.md, "`Wait`"): under `+0x200` bit `0x10` a creature takes no
     /// event `0x100` (`0x52FA63`), the guards' and the alarms' call to fight, and does not part;
-    /// the wait's tick sets the bit and stops one that fights or `walks` (`0x59CCB8`), which
-    /// leaves its fight, the stop clearing the bit again (`0x54E788`), so that it holds the bit
-    /// only from a tick that found it idle (#3253; docs/re/ai.md, "The bit `0x10` of `+0x200`").
+    /// the wait's tick sets the bit and stops one whose AI state is not 0 or that `walks`
+    /// (`0x59CCB8`, `0x54E6D0`), clearing states 1, 2, 4 and 8, the stop clearing the bit again
+    /// (`0x54E788`), so that it holds the bit only from a tick that found it idle (#3253;
+    /// docs/re/ai.md, "The bit `0x10` of `+0x200`").
     pub fn waits(&mut self, deaf: bool, walks: bool) {
-        let stopped = deaf && (self.fighting || walks);
-        if deaf && self.fighting {
-            self.leaves_fight();
+        let busy = !self.idle();
+        let stopped = deaf && (busy || walks);
+        if deaf && busy {
+            self.queue_goes_on();
         }
         self.deaf = deaf && !stopped;
     }
@@ -1580,17 +1687,15 @@ impl Mind {
 
     /// Whether a guard awake attacks the nearest creature hostile to it, standing at `foe`
     /// (`0x4EF150`, `0x4EEE40`): within 500 of it, it sends itself the event `0x100` with the
-    /// creature, which takes the AI's state 4 with it for its target (`0x52FA63`), unless it fights
-    /// already; the state 8 with a ranged weapon, in which it fights at range ([`Self::at_range`],
-    /// #670). Its behaviour waits while it fights.
+    /// creature, which takes the AI's state 4 with it for its target (`0x52FA63`), including when
+    /// woken in mid-strike (docs/re/ai.md, "The guards' mode on a hostile creature", #5909); the
+    /// state 8 with a ranged weapon, in which it fights at range ([`Self::at_range`], #670).
     pub fn guards(&mut self, here: Spot, foe: Spot) -> bool {
-        if !self.active
-            || !self.is_guard()
-            || self.fighting
-            || self.deaf
-            || (foe - here).length() >= GUARD_ATTACKS
-        {
+        if !self.active || !self.is_guard() || self.deaf || (foe - here).length() >= GUARD_ATTACKS {
             return false;
+        }
+        if self.fighting {
+            self.mid_strike_4 = true;
         }
         self.fighting = true;
         self.deciding = true;
@@ -1601,15 +1706,21 @@ impl Mind {
     /// Whether, struck, it runs off from its target ([`runs_off`]) rather than turning on its
     /// attacker (the event 5's tail, `0x535A72`–`0x535AAD` and `0x535DDA`–`0x535DE8`): neither
     /// hostile to the local hero nor her follower (`follows_hero`), with no horse of its own
-    /// ([`Self::rides`], the link `+0x570`), at every blow, a hit or a miss, whatever it does; and
-    /// fighting a living target (`fights_living`), for the melee state stops at once, before it
-    /// takes a step, a horse (`horse`), a creature of the animals' side ([`ANIMALS`],
-    /// `0x4E043D`) and one with no living target (`0x4E0300` at `0x4E4C6D`), so that those stand
-    /// (docs/re/ai.md, "Foes among the creatures", "What the order comes to", #3591).
-    pub fn runs_off_struck(&self, follows_hero: bool, horse: bool, fights_living: bool) -> bool {
+    /// (`owns_horse` or [`Self::rides`], the link `+0x570`), at every blow, a hit or a miss,
+    /// whatever it does; and fighting a living target (`fights_living`), for the melee state stops
+    /// at once, before it takes a step, a horse (`horse`), a creature of the animals' side
+    /// ([`ANIMALS`], `0x4E043D`) and one with no living target (`0x4E0300` at `0x4E4C6D`), so that
+    /// those stand (docs/re/ai.md, "Foes among the creatures", "What the order comes to", #3591).
+    pub fn runs_off_struck(
+        &self,
+        follows_hero: bool,
+        (horse, owns_horse): (bool, bool),
+        fights_living: bool,
+    ) -> bool {
         !self.hostile()
             && !follows_hero
             && !self.rides
+            && !owns_horse
             && !horse
             && self.side != ANIMALS
             && self.fighting
@@ -1697,7 +1808,7 @@ impl Mind {
         }
         target?;
         match second {
-            Some((foe, at)) if (at - master).length() < HELPS_WITHIN => Some(foe),
+            Some((foe, at)) if (at - master).length().round() < HELPS_WITHIN => Some(foe),
             _ => target,
         }
     }
@@ -1716,7 +1827,9 @@ impl Mind {
     /// (`foes`, which the caller finds), and admits each nearer than 800, the distances rounded:
     /// one of the bits [`TAGGED`] or turned ([`Foe::marked`]); one of another side that fights,
     /// no farther than the hero; and any other its own case admits ([`Self::admits_in_look`]).
-    /// It takes each admitted in two cases of three, the last it takes counting; one with a
+    /// It takes each admitted in two cases of three, the last it takes counting; the hero is
+    /// weighed in her place in `foes` (`Foe::hero`), where taking her makes her the target again
+    /// (`None`) in the place of any creature taken before her (`0x5433F2`–`0x54361A`). One with a
     /// ranged weapon too, which fights it at range (#670). Its index in `foes`, or `None` for the
     /// hero.
     fn picks_foe(
@@ -1730,8 +1843,6 @@ impl Mind {
         if !rolled && !self.looks_always() {
             return None;
         }
-        // Not followed (#5677): the hero is weighed as any creature of the sector, in her place
-        // in its list, taken again in the place of one taken before her.
         let to_hero = (hero - here).length().round();
         let mut picked = None;
         for (index, foe) in foes.iter().enumerate() {
@@ -1740,7 +1851,7 @@ impl Mind {
                 || (foe.side != self.side && foe.fights && d <= to_hero)
                 || self.admits_in_look(foe);
             if d < ATTACKS_WITHIN && admitted && rng.below(TAKES_FOE) != 0 {
-                picked = Some(index);
+                picked = (!foe.hero).then_some(index);
             }
         }
         picked
@@ -1764,19 +1875,36 @@ impl Mind {
     }
 
     /// As its strike in melee ends, whether the next one chains (`0x4E4CF0`, the attack action's
-    /// sub-state 2, #466): one of class 1 never chains (`0x426650`), one whose mark (`+0x25F`,
-    /// [`Self::mark`]) is set chains on a `roll` of 0 of `0..4`, any other always, one whose
-    /// raising cleared its mark among them ([`Self::raised`]). One that does not chain
-    /// and fights takes the sub-state 6 in that tick, decides at its next and strikes, comes on or
-    /// steps back at the one after (`0x4E81EB`–`0x4E81FA`, `0x4E09D7`; docs/re/fight.md, "The
-    /// decision's tick", #4308): it stands through [`Self::takes_up`] for the two ticks, the
-    /// strike's end coming before this tick's. Whether it chains.
-    pub fn ends_strike(&mut self, roll: u32) -> bool {
+    /// sub-state 2, #466): one of class 1 never chains (`0x426650`), nor does one whose straight
+    /// way to the target or the target's group (`0x4DB8A0`, `straight_way`) fails; otherwise one
+    /// whose mark (`+0x25F`, [`Self::mark`]) is set chains in one case of four (`rand() % 4 == 0`),
+    /// and an unmarked NPC (`+0x25F == 0`, including one whose raising cleared its mark,
+    /// [`Self::raised`]) chains in four cases of five (`rand() % 5 != 0`, `0x4E7494`–`0x4E775A`,
+    /// #5910). Every non-chaining exit unconditionally overwrites `+0xFC`/`+0xFE`, clearing any
+    /// mid-strike state 2.0 (`self.active`, #5909); when fighting, a marked NPC (or class 1) with
+    /// `straight_way` takes sub-state 6 (`0x4E81EB`–`0x4E81FA`), while an unmarked NPC or any NPC
+    /// whose `straight_way` fails takes sub-state 0 (`0x4E7B36`–`0x4E7B9F`, `0x4E8505`–`0x4E8513`,
+    /// #5910), standing through [`Self::takes_up`] for the two ticks (`0x4E09D7`; docs/re/fight.md,
+    /// "The decision's tick", #4308). A chaining exit leaves `self.active` and `self.deciding`
+    /// untouched across chained strikes. Whether it chains.
+    pub fn ends_strike(&mut self, straight_way: bool, rng: &mut impl Dice) -> bool {
         self.shots.reset();
-        let chains = self.class != HEROES && (self.mark() == 0 || roll == 0);
-        if !chains && self.fighting {
-            self.taking_up = DECIDES_IN;
-            self.sixth = true;
+        let unmarked_npc = self.class != HEROES && self.mark() == 0;
+        let chains = if !straight_way || self.class == HEROES {
+            false
+        } else if unmarked_npc {
+            rng.below(5) != 0
+        } else {
+            rng.below(4) == 0
+        };
+        if !chains {
+            self.active = false;
+            self.mid_strike_4 = false;
+            if self.fighting {
+                self.taking_up = DECIDES_IN;
+                self.sixth = straight_way && !unmarked_npc;
+                self.deciding = !straight_way || unmarked_npc;
+            }
         }
         chains
     }
@@ -1813,10 +1941,24 @@ impl Mind {
     /// held target, give-up, dash, swoop, bow taken again, charge or step's counters.
     pub fn decides_first(&mut self, sight: &Pursuit, rng: &mut impl Dice) -> Option<Pursues> {
         self.asked_first = false;
-        if !self.fighting || self.ranged || sight.striking {
+        if !self.fighting || self.ranged {
             return None;
         }
         let d = (sight.hero - sight.here).length();
+        if sight.striking {
+            // In mid-strike, only AI state 4.0 (`self.mid_strike_4`, reached from a guard's or
+            // group alarm's event `0x100`) runs its checks (`0x4E0300`, #5909): clearing step
+            // counters and shot chain (`0x4E070F`–`0x4E072A`, `0x4E14EF`) and testing wounded
+            // flight (`0x4E0EF9`–`0x4E1180`), skipping dodge, band and specials.
+            if !self.mid_strike_4 {
+                return None;
+            }
+            self.comes = 0;
+            self.mirrors = 0;
+            self.shots.reset();
+            self.asked_first = true;
+            return self.flight(sight, d, rng);
+        }
         let reach = reach_f32(self.size(), sight.hero_size);
         let earlier = self.stands > 0
             || sight.held.is_some()
@@ -1840,7 +1982,7 @@ impl Mind {
             self.dodge_bit = !self.dodge_bit;
             if dodges(self, (d, sight.target_level, sight.target_makes), rng) {
                 self.decides_in_melee(sight);
-                return Some(self.dodging((sight.here, sight.hero), sight.outdoors, rng));
+                return Some(self.dodging((sight.here, sight.hero), sight.takes_wing(), rng));
             }
         }
         self.flight(sight, d, rng)
@@ -1850,11 +1992,14 @@ impl Mind {
     /// [`FLEES_ONE_IN`] drawn at each decision that comes so far, where [`flees`] lets it: the
     /// hero of set 58 strikes it down instead, and it has not fled (`0x4E1052`); else it runs off
     /// along the line from its target, or about itself on its target's place ([`runs_off`],
-    /// `0x4E115F`–`0x4E126E`), a crow on the ground outside a dungeon taking off (`0x4E1336`).
+    /// `0x4E115F`–`0x4E126E`), a non-ghost creature with slot 179 on the ground outside a dungeon
+    /// taking wing (`0x4E1336`).
     fn flight(&mut self, sight: &Pursuit, d: f32, rng: &mut impl Dice) -> Option<Pursues> {
         let roll = rng.below(FLEES_ONE_IN);
         let health = sight.health?;
-        if sight.striking || !flees(health, d, self, (sight.target_makes, sight.boss), roll) {
+        if (sight.striking && !self.mid_strike_4)
+            || !flees(health, d, self, (sight.target_makes, sight.boss), roll)
+        {
             return None;
         }
         self.decides_in_melee(sight);
@@ -1862,8 +2007,9 @@ impl Mind {
             return Some(Pursues::StruckDown);
         }
         self.fled = true;
-        // Its type no ghost (`Creature.pak` flags `0x20`, #2291).
-        if sight.outdoors && FLY_LOOP.contains(&self.creature) {
+        // On the ground outside a dungeon, a non-ghost whose model has slot 179 takes wing
+        // (`0x4E1336`).
+        if sight.takes_wing() {
             self.flying = true;
         }
         self.in_flight = true;
@@ -1876,10 +2022,8 @@ impl Mind {
     /// hornets taking it again at once (#2577), coming down from where it is. The decision takes
     /// it out of its sub-state 0 ([`Self::sent_at`]), to a walk, a strike or a flight.
     fn decides_in_melee(&mut self, sight: &Pursuit) {
-        // Not followed (#5669): a decision of the sub-state 0 whose special answers 1 keeps that
-        // sub-state, deciding again at its next update (docs/re/fight.md, "The stand under the
-        // special mode").
         self.deciding = false;
+        self.mid_strike_4 = false;
         self.shots.reset();
         self.walks_on = false;
         if self.flying
@@ -1894,16 +2038,16 @@ impl Mind {
 
     /// Its dodge from its target at `hero`, standing at `here` (`0x4E0DC2`–`0x4E0E58`): off along
     /// its line from the target by 1 to [`DODGES_FOR`] times its distance along each axis, at a
-    /// run but for the class 5; a crow on the ground outside a dungeon takes off as it dodges
-    /// (`0x4E0E83`).
+    /// run but for the class 5; a non-ghost creature with slot 179 on the ground outside a dungeon
+    /// takes wing as it dodges (`0x4E0E83`).
     fn dodging(
         &mut self,
         (here, hero): (Spot, Spot),
-        outdoors: bool,
+        takes_wing: bool,
         rng: &mut impl Dice,
     ) -> Pursues {
         self.in_flight = true;
-        if outdoors && FLY_LOOP.contains(&self.creature) {
+        if takes_wing {
             self.flying = true;
         }
         // Its factor along x, then along y.
@@ -1984,6 +2128,11 @@ impl Mind {
         self.flags & GUARD != 0
     }
 
+    /// Whether it is a wild animal by its behaviour (`0x40`, `0x80`).
+    pub fn is_wild_animal(&self) -> bool {
+        self.flags & WILDS != 0
+    }
+
     /// Whether it is a farm or a wild animal by its behaviour.
     pub fn is_animal(&self) -> bool {
         self.flags & (WILD | WILD_TOO | FARM | FARM_LOOSE) != 0
@@ -2048,20 +2197,64 @@ impl Mind {
         }
     }
 
+    /// Sets the creature dormant from its behaviour with its timer's count set back by the whole
+    /// parts of `per_second` in `distance` plus [`FAR_ROLL_SHARE`] of a roll from 1 to 10
+    /// (docs/re/ai.md, "A behaviour's far dormancy").
+    fn set_far_dormant(&mut self, distance: f32, per_second: f32, rng: &mut impl Dice) {
+        self.active = false;
+        let roll = f32::from(u16::try_from(rng.below(10)).unwrap_or(0)) + 1.0;
+        self.clock = self.period - (distance / per_second).floor() + roll * FAR_ROLL_SHARE;
+    }
+
     /// Whether a guard awake by its behaviour, walking or standing, the hero `distance` off, goes
     /// dormant there: farther than [`BEHAVES_WITHIN`], the distance rounded, it leaves its
-    /// behaviour, a walk of its going on to its point, and its timer's count is set to its period
-    /// less the whole parts of [`FAR_PER_SECOND`] in that distance plus [`FAR_ROLL_SHARE`] of a
-    /// roll from 1 to 10 (`0x4EF97D`–`0x4EFA26`; docs/re/ai.md, "A behaviour's far dormancy").
+    /// behaviour, a walk of its going on to its point, and its timer's count is set by
+    /// [`FAR_PER_SECOND`] (`0x4EF97D`–`0x4EFA26`; docs/re/ai.md, "A behaviour's far dormancy").
     pub fn guards_far(&mut self, distance: f32, rng: &mut impl Dice) -> bool {
         let distance = distance.round();
         if !(self.active && self.is_guard() && distance > BEHAVES_WITHIN) {
             return false;
         }
-        self.active = false;
-        let roll = f32::from(u16::try_from(rng.below(10)).unwrap_or(0)) + 1.0;
-        self.clock = self.period - (distance / FAR_PER_SECOND).floor() + roll * FAR_ROLL_SHARE;
+        self.set_far_dormant(distance, FAR_PER_SECOND, rng);
         true
+    }
+
+    /// Whether a follower of the flag 4 (a partner or a child escort), the hero `distance` off,
+    /// goes dormant there: farther than [`BEHAVES_WITHIN`], the distance rounded, it leaves its
+    /// behaviour and its timer's count is set by [`FAR_PER_SECOND`] (`0x4EF2B2`,
+    /// `0x4EF3BC`–`0x4EF448`; docs/re/ai.md, "A behaviour's far dormancy").
+    pub fn partner_far(&mut self, distance: f32, rng: &mut impl Dice) -> bool {
+        let distance = distance.round();
+        if distance <= BEHAVES_WITHIN {
+            return false;
+        }
+        self.set_far_dormant(distance, FAR_PER_SECOND, rng);
+        true
+    }
+
+    /// Whether an awake non-guard creature of a behaviour, the hero `distance` off, stands beyond
+    /// its far-dormancy range (`0x4EFFCE`, `0x4F0645`, `0x4F0A87`; docs/re/ai.md, "A behaviour's
+    /// far dormancy"): `distance` rounded above [`Self::range`], a townsperson with a dialogue
+    /// spared.
+    pub fn is_far(&self, distance: f32, zoom: f32) -> bool {
+        self.active
+            && !self.is_guard()
+            && !(self.is_townsperson() && self.dialogue)
+            && distance.round() > self.range(zoom)
+    }
+
+    /// Leaves a non-guard creature of a behaviour dormant from `distance` to the hero (for a
+    /// townsperson put into a house, measured again from there, `0x4F0BA0`), setting its timer's
+    /// count by [`FAR_WILD_PER_SECOND`] for wild animals (`0x4EFFE3`–`0x4F0079`) and
+    /// [`FAR_PER_SECOND`] for farm animals and townsfolk (`0x4F065A`–`0x4F06F0`,
+    /// `0x4F0B49`–`0x4F0BCF`; docs/re/ai.md, "A behaviour's far dormancy").
+    pub fn dormant_far(&mut self, distance: f32, rng: &mut impl Dice) {
+        let per_second = if self.is_wild_animal() {
+            FAR_WILD_PER_SECOND
+        } else {
+            FAR_PER_SECOND
+        };
+        self.set_far_dormant(distance.round(), per_second, rng);
     }
 
     /// How far from the hero it goes dormant again while it stands awake by its behaviour: a
@@ -2087,6 +2280,19 @@ impl Mind {
     /// [`Self::think`] runs it first, and a creature that thinks not, a script's clip or queue
     /// running, still runs it (#3628).
     pub fn run_timer(&mut self, dt: f32, (sliding, flight): (bool, bool), rng: &mut impl Dice) {
+        self.run_timer_with(dt, (sliding, flight), false, rng);
+    }
+
+    /// Runs its timer `dt` seconds on (`0x53947B`–`0x53954A`), waking a timed dormant creature
+    /// including a melee fighter in mid-strike (`striking`, `docs/re/ai.md`, "Dormant and awake",
+    /// #5909).
+    fn run_timer_with(
+        &mut self,
+        dt: f32,
+        (sliding, flight): (bool, bool),
+        striking: bool,
+        rng: &mut impl Dice,
+    ) {
         if !flight {
             if self.clock < COUNT_LEAST {
                 self.clock = 0.0;
@@ -2097,7 +2303,7 @@ impl Mind {
             self.clock += dt;
         }
         if fires(&mut self.clock, self.period) {
-            if self.flags & TIMED != 0 && self.dormant() {
+            if self.flags & TIMED != 0 && self.dormant(striking) {
                 let jitter = f32::from(u16::try_from(rng.below(31)).unwrap_or(15)) * 0.1;
                 self.clock -= jitter - JITTER;
                 self.awake = true;
@@ -2109,25 +2315,41 @@ impl Mind {
     }
 
     /// Whether it is dormant, the AI's state 0 in its sub-state 0, which its timer and
-    /// `sdk_WAKE` wake (`0x53949A`, `0x59F580`): idle ([`Self::idle`]) or standing after its shot
-    /// ([`Self::after_shot`]), with no wake pending.
-    fn dormant(&self) -> bool {
-        !self.awake && (self.idle() || self.after_shot())
+    /// `sdk_WAKE` wake (`0x53949A`, `0x59F580`): idle ([`Self::idle`]), standing after its shot
+    /// ([`Self::after_shot`]), or playing a melee strike before taking state 2 or 4
+    /// (`striking && !self.ranged && !self.mid_strike_4`, #5909), with no wake pending.
+    fn dormant(&self, striking: bool) -> bool {
+        !self.awake
+            && !self.to_door
+            && !self.active
+            && (self.idle()
+                || self.after_shot()
+                || (striking && !self.ranged && !self.mid_strike_4))
     }
 
     /// Woken by `sdk_WAKE` as a foe strikes its master, a follower of the flag 4
     /// ([`escort_woken`]): as [`Self::called`].
     pub fn wake(&mut self) {
-        self.called();
+        self.called(false);
     }
 
     /// Woken by `sdk_WAKE` (`0x59F580`) where it is dormant ([`Self::dormant`]), its timer's
     /// count set to its period (`0x59F5AC`–`0x59F5CF`), so that its timer's next firing wakes
     /// nothing and starts its period again (#4561).
-    fn called(&mut self) {
-        if self.dormant() {
+    fn called(&mut self, striking: bool) {
+        if self.dormant(striking) {
             self.awake = true;
             self.clock = self.period;
+        }
+    }
+
+    /// Woken by its standing action where it stands crowded and does not part, one of the
+    /// behaviours' bits ([`BEHAVIOURS_BITS`]) idle in the AI's state 0 (`0x54646C`–`0x5464BF`):
+    /// it takes its behaviour at its next tick as at any wake, its timer's count kept, which
+    /// `sdk_WAKE` sets ([`Self::called`]).
+    pub fn wakes_crowded(&mut self) {
+        if self.flags & BEHAVIOURS_BITS != 0 && self.idle() {
+            self.awake = true;
         }
     }
 
@@ -2140,8 +2362,10 @@ impl Mind {
     /// dormant, jittered by ±1.5 s ([`Self::run_timer`]).
     /// Awake, it goes dormant again farther than 1,500 or 1,000 from the hero along the grid's
     /// axes; one standing dormant after its shot ([`Self::after_shot`]) takes its target up in
-    /// its fight ([`Self::woken_after_shot`]); a hostile creature not fighting walks home in one
-    /// case of six from farther than 200, else takes for its target the hero or a creature of its
+    /// its fight ([`Self::woken_after_shot`]); a hostile creature of bit 0 not fighting, it and the hero in
+    /// a settlement that its home is not ([`in_settlement`], `Senses::settled`), in one case of six
+    /// walks home from farther than 200 or stops within it, else takes for its target the hero or
+    /// a creature of its
     /// sector that its look takes ([`Self::picks_foe`], `Senses::foes`, [`Thought::foe`]), and
     /// comes at it from
     /// within 800 when it takes it on, has it within its reach, is a boss or a champion of no
@@ -2162,7 +2386,9 @@ impl Mind {
     /// A peaceful creature of a behaviour takes its behaviour while it stands. Woken while its
     /// strike or its shot plays, a creature takes its behaviour, one of no behaviour doing nothing;
     /// and a creature of bit 0 and of a behaviour loses its bit 0 at a wake before a hero dead or
-    /// to whom it is no foe ([`Senses::hero_down`]). While it goes for a door it thinks nothing.
+    /// to whom it is no foe ([`Senses::hero_down`]). A hostile creature of neither bit 0 nor a
+    /// behaviour does nothing awake, and one not fighting whose word is 0 takes its flags again at
+    /// the end ([`Self::word_zero`]). While it goes for a door it thinks nothing.
     pub fn think(
         &mut self,
         senses: &Senses,
@@ -2196,32 +2422,37 @@ impl Mind {
             ranked,
             fellow_fights,
             followed,
+            settled,
         } = *senses;
         let mut thought = Thought::default();
         let distance = (here - hero).length();
-        let mut idle = false;
+        // Its idle action, asked by the look below, or by its specials as they stopped it.
+        let mut idle = std::mem::take(&mut self.idle_asked);
         // The hero's look, of the hero's update before the creature's (`0x53918C`), which reaches
         // no hostile one on guard (the AI's state 2, which the look, the idle action and its
-        // group's alarm, all of the state 0, do not reach; #3073), nor one whose strike or shot
-        // plays (`0x54782F`); its wake, which skips a held creature (`0x59F580`'s test of
-        // `+0x200` bit `0x40000`), restarts the timer's period, whose firing below wakes nothing
-        // (#4561), and its idle action reaches a held one too (`0x54EA30`). One not hostile it
-        // passes over, waking it not and giving it nothing, while the hero's AI's state is not 0
-        // (`0x547905`).
-        if seen && distance < RANGE && !self.on_guard() && !striking {
+        // group's alarm, all of the state 0, do not reach; #3073); its hostile branch skips one
+        // whose strike or shot plays (`0x54782F`), while its peaceful branch (`0x547944`,
+        // `0x547B3F`) tests `+0xFC == 0 && +0xFE == 0` alone and wakes a peaceful fighter in
+        // mid-strike (#5909). Its wake, which skips a held creature (`0x59F580`'s test of `+0x200`
+        // bit `0x40000`), restarts the timer's period, whose firing below wakes nothing (#4561),
+        // and its idle action reaches a held one too (`0x54EA30`). One not hostile it passes over,
+        // waking it not and giving it nothing, while the hero's AI's state is not 0 (`0x547905`).
+        if seen && distance < RANGE && !self.on_guard() {
             if !self.hostile() {
                 if hero_idle && !self.held {
-                    self.called();
+                    self.called(striking);
                 }
-            } else if self.flags & 0x1 != 0 && passes_gate(distance, hero_moves, looked_held) {
-                if !self.held {
-                    self.called();
+            } else if !striking {
+                if self.flags & 0x1 != 0 && passes_gate(distance, hero_moves, looked_held) {
+                    if !self.held {
+                        self.called(striking);
+                    }
+                } else {
+                    idle = true;
                 }
-            } else {
-                idle = true;
             }
         }
-        self.run_timer(dt, (sliding, flight), rng);
+        self.run_timer_with(dt, (sliding, flight), striking, rng);
         if !self.turned {
             self.waits_turned = false;
         }
@@ -2259,29 +2490,33 @@ impl Mind {
                 self.flags &= !0x1;
             }
             if far {
-                self.clock = -JITTER;
-            } else if self.after_shot() {
+                self.clock = FAR_CLOCK;
+            } else if self.after_shot() && !striking {
                 // Dormant after its shot, the AI's state 0, it takes its target up in its fight's
                 // update, which has the shot's end (`0x542B20`; docs/re/fight.md, "At range: the
                 // AI's state 8").
                 self.shot_woken = true;
-            } else if striking && !self.fighting {
+            } else if striking {
                 // Woken while its strike or its shot plays, it takes its behaviour whatever its
-                // bit 0, and a creature of no behaviour does nothing (`0x543076`–`0x54308B`,
-                // `0x54440F`).
+                // bit 0 and whether it fights or not, and a creature of no behaviour does nothing
+                // (`0x543076`–`0x54308B`, `0x544401`–`0x544418`, #5909).
                 if self.flags & BEHAVIOURS != 0 {
                     self.active = true;
                 }
-            } else if self.hostile()
-                && !self.fighting
-                // Not followed (#5674): one of no bit 0 takes its behaviour whatever its flags, a
-                // creature of none doing nothing (`0x542B20`, `0x4EE030`).
-                && (self.flags & 0x1 != 0 || self.flags & BEHAVIOURS == 0)
-            {
-                let from_home = (here - self.home).abs();
-                if rng.below(6) == 0 && (from_home.x > AWAY || from_home.y > AWAY) {
-                    if !walking {
+            } else if self.hostile() && !self.fighting && self.flags & 0x1 != 0 {
+                // It and the hero in a settlement, its home none, it leaves it in one case of
+                // six, standing or walking (its strike and its shot taken above): it walks home,
+                // its walk overwritten, or within 200 of its home it stops, and takes no target
+                // (`0x543125`–`0x543272`).
+                let leaves = in_settlement(self.side, (settled.here, settled.home))
+                    && settled.hero
+                    && rng.below(6) == 1;
+                if leaves {
+                    let from_home = (here - self.home).abs();
+                    if from_home.x > AWAY || from_home.y > AWAY {
                         thought.home = Some(self.home);
+                    } else {
+                        thought.stops = true;
                     }
                 } else {
                     // Its target: the hero, or a creature its look takes (`0x5433F2`); else
@@ -2365,6 +2600,12 @@ impl Mind {
                 // A guard that fights takes its behaviour again once its fight is over.
                 self.active = true;
             }
+            // A hostile one of no bit 0 and of no behaviour does nothing awake: its word holds
+            // none of the awake part's bits (`0x542CAE`–`0x542CD4`, `0x544418`).
+        }
+        // The idle state's end: its word 0 takes its flags again (`0x54443E`).
+        if !self.fighting {
+            self.word_zero(hero_down);
         }
         if idle {
             self.idle_acts(&mut thought, (here, hero), (walking, fellow_fights), rng);
@@ -2468,6 +2709,7 @@ impl Mind {
             self.taking_up = self.taking_up.max(ticks);
             // The end of a flight or a dodge leaves it in the sub-state 0 (`0x4E14FE`–`0x4E151D`).
             self.sixth = !flight;
+            self.deciding = flight;
         }
     }
 
@@ -2490,7 +2732,7 @@ impl Mind {
     /// alone"); whether it sends this one, which leaves any other as it is.
     pub fn hears_alarm(&mut self, group: u32, striking: bool) -> bool {
         if self.reached_by_alarm(group, striking) && self.hostile() && !self.deaf {
-            self.answers_alarm();
+            self.answers_alarm(striking);
             true
         } else {
             false
@@ -2521,7 +2763,10 @@ impl Mind {
     /// Sent to its fight by its group's alarm (the event `0x100`, `0x52FA63`), to decide at range
     /// or in melee by what it holds; after its shot ([`Self::after_shot`]) with no test of the idle
     /// take-up that follows a shot, its shots' chain as it was.
-    fn answers_alarm(&mut self) {
+    fn answers_alarm(&mut self, striking: bool) {
+        if striking && !self.ranged {
+            self.mid_strike_4 = true;
+        }
         self.fighting = true;
         self.deciding = true;
         self.shot = false;
@@ -2557,10 +2802,14 @@ impl Mind {
 
     /// Whether its group `group`'s alarm reaches it, in the AI's state 0 whatever its action
     /// (`0x46B17F`): idle ([`Self::idle`]), after its shot or in mid-shot ([`Self::after_shot`]),
-    /// or its strike playing (`striking`), as a strike's order sets the AI's state 0 (`0x4E4CF0`);
-    /// so not one on guard ([`Self::on_guard`], the state 2) nor one going for a door (1).
+    /// or its strike playing in state 0 (`striking && !self.mid_strike_4`), as a strike's order
+    /// sets the AI's state 0 (`0x4E4CF0`); so not one on guard or awake in a behaviour
+    /// (`self.active`, the state 2) nor one going for a door (1).
     fn reached_by_alarm(&self, group: u32, striking: bool) -> bool {
-        self.group == Some(group) && !self.to_door && (self.idle() || self.after_shot() || striking)
+        self.group == Some(group)
+            && !self.to_door
+            && !self.active
+            && (self.idle() || self.after_shot() || (striking && !self.mid_strike_4))
     }
 
     /// The alarm of its group `group` raised by a member that was struck and fights a creature
@@ -2572,7 +2821,7 @@ impl Mind {
         if !self.reached_by_alarm(group, striking) || self.deaf {
             return false;
         }
-        self.answers_alarm();
+        self.answers_alarm(striking);
         true
     }
 
@@ -2584,7 +2833,7 @@ impl Mind {
         if !self.reached_by_alarm(group, striking) {
             return false;
         }
-        self.called();
+        self.called(striking);
         true
     }
 
@@ -2632,17 +2881,29 @@ impl Mind {
     /// the action 0), and is held (`+0x200` bit `0x40000`), its timer set to fire in [`HELD`]
     /// seconds, or in `held` where that is longer (the roar's, `0x4FF0B0` at `0x4FFDCA`); held,
     /// it thinks nothing but the hero's look's idle action ([`Self::think`]), and the first
-    /// firing of its timer that finds its slide over lets it go and wakes it (`0x5375C0`).
+    /// firing of its timer that finds its slide over lets it go and wakes it (`0x5375C0`). Its
+    /// slide's count takes a caster's deadline and leaves [`casts::NO_DEADLINE`] there at its end
+    /// (`0x531AFC`, `0x594F02`), so that it casts as if its deadline had passed once it fights
+    /// again.
     pub fn knocked(&mut self, held: f32) {
         self.held_for(HELD.max(held));
+        self.cast_deadline = casts::NO_DEADLINE;
     }
 
     /// Knocked back by the Dwarf's cannon 1087, which clears the event's hold at once (`+0x200`
     /// bit `0x40000`, `+0x204` 0, `0x51798E`; docs/re/arts.md, "The Dwarf's", #3430): it leaves
     /// its fight and stands as a knocked creature does, but is not held, and thinks again as its
-    /// slide ends.
+    /// slide ends, its deadline passed as a knocked one's ([`Self::knocked`]).
     pub fn knocked_unheld(&mut self) {
         self.stopped();
+        self.cast_deadline = casts::NO_DEADLINE;
+    }
+
+    /// Reached by the Gladiator's roar 1014, which writes its slide's count `slide` where a
+    /// caster keeps its deadline (`+0x24D`, `0x4FFCC5`–`0x4FFD22`), knocked or not: a caster it
+    /// does not knock waits until the real clock's whole seconds pass `slide` itself.
+    pub fn roared(&mut self, slide: u32) {
+        self.cast_deadline = f64::from(slide);
     }
 
     /// Stopped where it stands (`0x54E6D0`), unheld: it leaves its fight and stands, and thinks
@@ -2650,6 +2911,13 @@ impl Mind {
     pub fn stopped(&mut self) {
         self.stops();
         self.to_door = false;
+    }
+
+    /// Stopped where it stands and its AI timer (`+0x208`) backed off by [`TALK_BACKOFF`] seconds
+    /// when a hero starts approaching it from beyond `1.5 * reach` (`0x529C60`, `0x54E6D0`).
+    pub fn awaited_for_talk(&mut self) {
+        self.stopped();
+        self.clock -= TALK_BACKOFF;
     }
 
     /// Held by the Gladiator's bare-handed `Attacke` (the slot 210, `0x502711`–`0x502772`;
@@ -2692,12 +2960,13 @@ impl Mind {
     /// The keep-back of a boss or a champion of a mark of [`casts::KEEPS_BACK`] that misses less
     /// than a twelfth of its most health, before any mark's special (`0x4D4EF6`–`0x4D51AC`,
     /// #2563): none where it does not keep back; the melee's decision (`Some(None)`) where it is
-    /// the first of the hero's list, the list holds fewer than two or the hero attacks it, and
-    /// else as it comes on, by the band's entry ([`casts::leaves_band`]); else standing, in one
-    /// case of three it walks to [`casts::KEEP_BACK`] from the hero at a random angle and stands;
-    /// else in one case of six the melee decides; else it turns to the hero where the list holds
-    /// more than three, and otherwise by a roll of 2 of 6, the melee deciding at the others. Each
-    /// keep-back stands [`casts::KEEP_PAUSE`] decisions after.
+    /// the first of the hero's list, the list holds fewer than two or the hero attacks it; else by
+    /// the band's entry ([`casts::leaves_band`]) it walks into its band, to [`casts::BAND_POINT`]
+    /// from the hero; else standing, in one case of three it walks to [`casts::KEEP_BACK`] from
+    /// the hero at a random angle and stands; else in one case of six the melee decides; else it
+    /// turns to the hero where the list holds more than three, and otherwise by a roll of 2 of 6,
+    /// the melee deciding at the others. Its band's walk and its turn stand [`casts::KEEP_PAUSE`]
+    /// decisions after, the melee's decisions none.
     fn keeps_back(
         &mut self,
         sight: &Pursuit,
@@ -2716,9 +2985,10 @@ impl Mind {
         }
         self.stands = casts::KEEP_PAUSE;
         self.comes = self.comes.saturating_add(1);
-        let d = (sight.hero - sight.here).length();
+        let d = (sight.hero - sight.here).length().round();
         if casts::leaves_band(d, self.cast_ordered(), self.comes, sight.time) {
-            return Some(None);
+            let to = sight.hero + (sight.here - sight.hero).unit() * casts::BAND_POINT;
+            return Some(Some(self.walks_into_band(to)));
         }
         if sight.walk.is_none() && rng.below(3) == 2 {
             self.stands = casts::KEEP_STANDS;
@@ -2727,12 +2997,12 @@ impl Mind {
             let to = sight.hero + Spot::new(cos, sin) * casts::KEEP_BACK;
             return Some(Some(Pursues::Strolls(to, false)));
         }
-        if rng.below(6) == 4 {
-            return Some(None);
-        }
-        if cast.listed > 3 || rng.below(6) >= 4 {
+        if rng.below(6) != 4 && (cast.listed > 3 || rng.below(6) >= 4) {
             return Some(Some(Pursues::Faces));
         }
+        // It leaves its mode, its count stored under none, and so stands nothing (`0x4D506E`,
+        // `0x4D51A1`).
+        self.stands = 0;
         Some(None)
     }
 
@@ -2883,8 +3153,9 @@ impl Mind {
         self.held_for(SHOCKED);
     }
 
-    /// It leaves its fight and is held, its timer set to fire in `seconds`.
-    fn held_for(&mut self, seconds: f32) {
+    /// It leaves its fight and is held, its timer set to fire in `seconds` without clamping to
+    /// [`STUNNED`] (`debug::hold`).
+    pub fn held_for(&mut self, seconds: f32) {
         self.stops();
         self.to_door = false;
         self.held = true;
@@ -2898,10 +3169,14 @@ impl Mind {
     }
 
     /// A script's queued entry done with more of them waiting sets its AI's state to 0
-    /// (`0x59F368`; #1874): it leaves its fight, which an entry that waits for no fight (a sound,
-    /// a call, a teleport) may end. A caster's (the states 6 and 11) the caller leaves alone.
+    /// (`0x59F368`; #1874): it clears states 1 (`to_door`), 2 (`active`, `waits_turned`), 4 and 8
+    /// (`fighting`), which an entry that waits for no fight (a sound, a call, a teleport) may end.
+    /// A caster's (the states 6 and 11) the caller leaves alone.
     pub fn queue_goes_on(&mut self) {
         self.leaves_fight();
+        self.to_door = false;
+        self.active = false;
+        self.waits_turned = false;
     }
 
     /// It rises from its death (`0x53E460`, #2459): its action and its state back to 0, out of
@@ -2950,6 +3225,7 @@ impl Mind {
     /// cleared.
     fn leaves_fight(&mut self) {
         self.fighting = false;
+        self.mid_strike_4 = false;
         self.taking_up = 0;
         self.sixth = false;
         self.walks_on = false;
@@ -2980,6 +3256,7 @@ impl Mind {
     /// A caster takes its melee up again from its start after its cast (the sub-state 0, which
     /// clears `+0x128` to `+0x12B`, `0x4E070F`–`0x4E0726`; #1852), the step's counters too.
     pub fn cast_ends(&mut self) {
+        self.deciding = true;
         self.stands = 0;
         self.banding = false;
         self.band_waits = 0;
@@ -3031,10 +3308,10 @@ impl Mind {
     }
 
     /// Moved by a minimummy's blink ([`Pursues::BlinksTo`]): its deadline [`casts::MUMMY_DEADLINE`]
-    /// on from `now`, the real clock's seconds; a blink that the teleport refuses leaves it
-    /// (`0x4D907D`–`0x4D9374`).
+    /// on from the whole seconds of `now`, the real clock's; a blink that the teleport refuses
+    /// leaves it (`0x4D907D`–`0x4D9374`).
     pub fn mummy_blinked(&mut self, now: f64) {
-        self.cast_deadline = now + casts::MUMMY_DEADLINE;
+        self.cast_deadline = now.floor() + casts::MUMMY_DEADLINE;
     }
 
     /// Moved by the dryad druid's blink ([`Pursues::DruidBlinks`]): its deadline the whole seconds
@@ -3084,7 +3361,40 @@ impl Mind {
     /// champion of a mark of [`casts::KEEPS_BACK`], of a type of no cast too, may keep back
     /// (#2563). A shot or a spit of the mark 4 at a decision is none where the creature takes its
     /// place about the hero instead ([`Self::placed`]).
+    /// A special's answer that keeps its sub-state leaves [`Self::deciding`] as it was, so that a
+    /// decision of the sub-state 0 refuses an event `0x100` ([`Self::sent_at`]) until a decision
+    /// writes another sub-state (docs/re/fight.md, "The stand under the special mode";
+    /// docs/re/ai.md, "Foes among the creatures").
     pub fn cast(
+        &mut self,
+        sight: &Pursuit,
+        cast: &CastSight,
+        clear: impl FnMut() -> bool,
+        rng: &mut impl Dice,
+    ) -> Option<Pursues> {
+        let decided = self.decide_cast(sight, cast, clear, rng);
+        match decided {
+            Some(
+                Pursues::Casts { .. }
+                | Pursues::Aids { .. }
+                | Pursues::HoldsTurned { .. }
+                | Pursues::MakesArt { .. }
+                | Pursues::Leaps(_)
+                | Pursues::ThrowsDaggers { .. }
+                | Pursues::KeepsBand(_)
+                | Pursues::Hops { .. }
+                | Pursues::Flees(_)
+                | Pursues::Strikes(_)
+                | Pursues::GivesUp
+                | Pursues::Idles,
+            ) => self.deciding = false,
+            Some(Pursues::Refused) => self.deciding = true,
+            _ => {}
+        }
+        decided
+    }
+
+    fn decide_cast(
         &mut self,
         sight: &Pursuit,
         cast: &CastSight,
@@ -3110,6 +3420,10 @@ impl Mind {
         // A mark set to 0 takes the default, the keep-back aside (`0x4D51D8`–`0x4D51E0`).
         let caster = self.phase != Some(0)
             && (mark_1.is_some() || dragon || demon || mage || own.is_some() || shot.is_some());
+        // Its casts, shots and spits as it comes on and at its decisions ask its own mark word of
+        // 4, whatever its type (`0x4E1F5C`, `0x4D5B95`).
+        let mark_4 = self.mark() == casts::MARK_4;
+        let shot = shot.filter(|_| mark_4);
         let goblin = self.mark() == casts::GOBLINS_MARK;
         // A boss or a champion that casts nothing may keep back ([`Self::keeps_back`], #2563).
         if !caster && !goblin && !cast.elite {
@@ -3121,11 +3435,11 @@ impl Mind {
         if !self.fighting || ranged || sight.striking {
             return None;
         }
-        let d = (sight.hero - sight.here).length();
+        let d = (sight.hero - sight.here).length().round();
         // A big demon casts as it comes on too (`0x4E1F73`), the spider shoots so alone, and a
         // dragon breathes its fire so.
         let comes_on = sight.walk.is_some_and(|walk| walk.comes_on);
-        if demon && comes_on {
+        if demon && mark_4 && comes_on {
             let roll = rng.below(101);
             let spell = casts::big_demon_approaches(d, roll, rng.below(5))?;
             // Its order sets the step's counters as a special's (`0x4E1FD2`, `0x4E203C`).
@@ -3138,15 +3452,15 @@ impl Mind {
                 return Some(Pursues::Casts { spell, variant: 0 });
             }
             // The medium spider shoots at each decision of its melee where it has no group, else
-            // in one of three, and strikes hand to hand at the others (`0x4D4E50`'s mark 4, its
-            // branch `0x4D5BD9`; docs/re/ai.md, "Its melee is its shot", #3697).
-            // Not followed (#5558): a medium spider of a group that misses the roll turns its
-            // mark from 4 to `0x400`, and the goblins' case turns it back.
-            if !comes_on
-                && self.creature == crate::undead::MEDIUM_SPIDER
-                && (self.group.is_none() || rng.below(3) == casts::SPIDER_SHOOTS_ON)
-            {
-                return (!self.placed(sight)).then_some(Pursues::Casts { spell, variant: 0 });
+            // in one of three; in a group, missing the roll turns its mark from 4 to `0x400` and
+            // fights hand to hand (`0x4D4E50`'s mark 4, its branch `0x4D5BD9`; docs/re/ai.md,
+            // "Its melee is its shot").
+            if !comes_on && self.creature == crate::undead::MEDIUM_SPIDER {
+                if self.group.is_none() || rng.below(3) == casts::SPIDER_SHOOTS_ON {
+                    return (!self.placed(sight)).then_some(Pursues::Casts { spell, variant: 0 });
+                }
+                self.phase = Some(casts::GOBLINS_MARK);
+                return None;
             }
             // The giant spider and the crab queen spit at each decision of their melee by a roll
             // `rand() % 3` of 2 whatever the distance, else within their special's band as a dragon
@@ -3196,8 +3510,15 @@ impl Mind {
             return decided;
         }
         // A goblin of the mark `0x400` runs round the second other member of its group that
-        // strikes, at a random angle, else fights hand to hand (`0x4DB4B7`–`0x4DB65A`, #4666).
+        // strikes, at a random angle, else fights hand to hand (`0x4DB4B7`–`0x4DB65A`, #4666); a
+        // medium spider reaching this case turns its mark back to 4 at a member not striking or
+        // without a group (`0x4DB55C`, `0x4DB65F`).
         if goblin {
+            if self.creature == crate::undead::MEDIUM_SPIDER
+                && (self.group.is_none() || cast.group_non_striker)
+            {
+                self.phase = Some(casts::MARK_4);
+            }
             let (at, size) = cast.striker?;
             let round = (casts::GOBLINS_ROUND * reach_f32(self.size(), size)).floor();
             let degrees = f32::from(u16::try_from(rng.below(361)).unwrap_or(0)).to_radians();
@@ -3244,7 +3565,7 @@ impl Mind {
             });
         }
         let (spell, variant) = mark_1?;
-        let passed = cast.now >= self.cast_deadline;
+        let passed = casts::deadline_passed(self.cast_deadline, cast.now);
         let renew = |mind: &mut Self, rng: &mut dyn FnMut(u32) -> u32| {
             let roll = rng(3);
             mind.cast_deadline = cast.now.floor()
@@ -3284,10 +3605,11 @@ impl Mind {
         Some(Pursues::Faces)
     }
 
-    /// A caster's run to a point [`casts::STROLL`] about its target at `target`, at a whole degree
-    /// of a roll.
+    /// The run of a caster of the mark 1 to a point [`casts::STROLL`] about its target at
+    /// `target`, at a whole degree of a roll, at a walk whatever its type (the gait 1,
+    /// `0x4D58B4`, `0x4D58DB`).
     fn runs_about(&self, target: Spot, rng: &mut impl Dice) -> Pursues {
-        Self::runs(target, (casts::STROLL, true), rng)
+        Self::runs(target, (casts::STROLL, false), rng)
     }
 
     /// A walk to a point `radius` about `target` at a whole degree of a roll, at a run where
@@ -3322,7 +3644,7 @@ impl Mind {
     ) -> Option<Pursues> {
         use casts::OwnMark;
         let (here, target) = (sight.here, sight.hero);
-        let d = (target - here).length();
+        let d = (target - here).length().round();
         let reach = reach_f32(self.size(), sight.hero_size);
         match own {
             // While another hornet of its mark is in the hero's list, it flanks the hero, at once
@@ -3334,14 +3656,15 @@ impl Mind {
                 }
                 return Some(Pursues::Strolls(flank(here, target, cast.id), true));
             }
-            // It keeps its walk 100 or more from its point; else, while another hornet lives in
-            // the hero's list, it circles the hero (`0x4DAB44`). Either deciding again at its next
-            // tick, its count set under no mode (`0x4DABBC`, `0x4DAD36`; docs/decisions/ai.md, "The
-            // specials' walks run their counts whatever the sub-state").
+            // It keeps its walk while its rounded distance to its way's next point is 100 or more;
+            // else, while another hornet lives in the hero's list, it circles the hero
+            // (`0x4DAB44`). Either deciding again at its next tick, its count set under no mode
+            // (`0x4DABBC`, `0x4DAD36`; docs/decisions/ai.md, "The specials' walks run their counts
+            // whatever the sub-state").
             OwnMark::Queen => {
                 if sight
                     .walk
-                    .is_some_and(|walk| (walk.target - here).length() >= casts::QUEEN_KEEPS)
+                    .is_some_and(|walk| (walk.next - here).length().round() >= casts::QUEEN_KEEPS)
                 {
                     return Some(Pursues::Faces);
                 }
@@ -3377,17 +3700,23 @@ impl Mind {
                 return Some(self.ordered_art(art));
             }
             // A Fetzer chooses its phase once (`0x4D9A62`): `0x217` where no other Fetzer
-            // fights the hero; where one does that the hero attacks, `0x21B` in one case of three,
-            // else `0x217`; else it waits; it stands this decision whichever, and decides anew at
-            // the next, its count of 1 reaching no stand (`0x4D9B4B`, `0x4D9C0B`). Then the Dark
-            // Elf's `Attacke` by its phase's roll (`0x4DA90D`, `0x4DA9EC`).
+            // fights the hero; where one does and its own target fights it, `0x21B` in one case of
+            // three, else `0x217`, standing this decision and deciding anew at the next, its count
+            // of 1 reaching no stand (`0x4D9B4B`, `0x4D9C0B`); where its own target fights another,
+            // it stops, out of its fight, and takes the idle action, its mark kept (`0x4D9C19`,
+            // `0x4D9C20`). Then the Dark Elf's `Attacke` by its phase's roll (`0x4DA90D`,
+            // `0x4DA9EC`).
             OwnMark::Fetzer => {
                 let b = match self.mark() {
                     casts::FETZER_CHOOSES => {
-                        match cast.fetzer {
-                            None => self.phase = Some(casts::FETZER_PHASE),
-                            Some(true) => self.fetzer_struck(rng.below(3)),
-                            Some(false) => {}
+                        if !cast.fetzer {
+                            self.phase = Some(casts::FETZER_PHASE);
+                        } else if sight.targeted {
+                            self.fetzer_struck(rng.below(3));
+                        } else {
+                            self.stops();
+                            self.idle_asked = true;
+                            return Some(Pursues::Idles);
                         }
                         return Some(Pursues::Faces);
                     }
@@ -3407,7 +3736,7 @@ impl Mind {
                 if !casts::special_passes(casts::STARE_B, cast.difficulty, rng.below(100) + 1)
                     || self.cast_deadline > cast.now + casts::STARE_AHEAD
                     || !clear()
-                    || cast.now < self.cast_deadline
+                    || !casts::deadline_passed(self.cast_deadline, cast.now)
                 {
                     return None;
                 }
@@ -3442,10 +3771,11 @@ impl Mind {
                         let to = about(&mut || rng.below(361), casts::MUMMY_FAR * reach);
                         return Some(Pursues::BlinksTo(to));
                     }
-                    if (self.cast_deadline < cast.now || self.creature == casts::TUKTUK)
+                    if (casts::deadline_passed(self.cast_deadline, cast.now)
+                        || self.creature == casts::TUKTUK)
                         && rng.below(2) == 0
                     {
-                        self.cast_deadline = cast.now + casts::MUMMY_DEADLINE;
+                        self.cast_deadline = cast.now.floor() + casts::MUMMY_DEADLINE;
                         if !cast.armed {
                             return Some(Pursues::TakesDagger);
                         }
@@ -3455,6 +3785,7 @@ impl Mind {
                             more: casts::daggers_more(rng),
                         });
                     }
+                    self.deciding = false;
                     self.stands = casts::MUMMY_STANDS;
                     let to = about(&mut || rng.below(361), casts::MUMMY_FAR * reach);
                     return Some(Pursues::Strolls(to, true));
@@ -3468,7 +3799,7 @@ impl Mind {
                 if !casts::special_passes(casts::MUMMIES_B, cast.difficulty, rng.below(100) + 1) {
                     return None;
                 }
-                self.cast_deadline = cast.now + casts::MUMMY_DEADLINE;
+                self.cast_deadline = cast.now.floor() + casts::MUMMY_DEADLINE;
                 return Some(self.ordered_art(casts::GLADIATORS_ATTACKE));
             }
             // A dryad of `0x20E` near its target, in one decision of three, leaps to the point
@@ -3502,11 +3833,13 @@ impl Mind {
                 return dryads_far_art(rng).map(|art| self.ordered_art(art));
             }
             // A lich or an animated conjurer, by a roll of three of 1 and its deadline below the
-            // clock, throws its trap at the hero's place wherever it stands, its deadline renewed
-            // as the casters' (`0x4D4670(1)`), its melee taken up again from its start at the
-            // cast's end ([`Self::cast_ends`]); else it fights in melee (`0x4DB689`…`0x4DB7B1`, #2731). The trap a pseudo-spell of its casts.
+            // clock, throws its trap, its deadline renewed as the casters' (`0x4D4670(1)`), its
+            // melee taken up again from its start at the cast's end ([`Self::cast_ends`]); else it
+            // fights in melee (`0x4DB689`…`0x4DB7B1`, #2731). The trap is a pseudo-spell of its
+            // casts, aimed at its own target (docs/decisions/fight.md, "The dark elves' and 701's
+            // arts at their own target").
             OwnMark::Trapper => {
-                if rng.below(3) != 1 || self.cast_deadline >= cast.now {
+                if rng.below(3) != 1 || !casts::deadline_passed(self.cast_deadline, cast.now) {
                     return None;
                 }
                 let roll = rng.below(3);
@@ -3528,7 +3861,7 @@ impl Mind {
             OwnMark::DarkElves => {
                 if d > reach + casts::SPECIAL_ARTS_REACH
                     || rng.below(3) != 0
-                    || self.cast_deadline >= cast.now
+                    || !casts::deadline_passed(self.cast_deadline, cast.now)
                 {
                     return None;
                 }
@@ -3567,12 +3900,13 @@ impl Mind {
             }
             // It walks on or stands in one decision of three, leaves its fight where it has no
             // straight line to the hero, and within twice its reach hides by a coin or while the
-            // hero attacks it (`0x4D9789`). Each decides again at its next tick, its count set under
+            // hero attacks it (`0x4D9789`), its melee deciding at once where it finds nowhere to
+            // hide ([`Pursues::Hides`]). Each decides again at its next tick, its count set under
             // no mode (`0x4D9A40`, `0x4D9A54`; docs/decisions/ai.md, "The specials' walks run their
             // counts whatever the sub-state").
             OwnMark::Larva => {
                 if sight.walk.is_some() || rng.below(3) == 0 {
-                    return Some(Pursues::Faces);
+                    return (!self.placed(sight)).then_some(Pursues::Stays);
                 }
                 // Without a straight way to the hero it stops, out of its fight until its idle
                 // handler takes it up again (`0x54E6D0(1, 0)`, `0x4D9A4F`).
@@ -3592,7 +3926,7 @@ impl Mind {
             }
             _ => {}
         }
-        let passed = cast.now >= self.cast_deadline;
+        let passed = casts::deadline_passed(self.cast_deadline, cast.now);
         let casts = |spell: u16| Some(Pursues::Casts { spell, variant: 0 });
         let renew = |mind: &mut Self, roll: u32| {
             mind.cast_deadline = cast.now.floor()
@@ -3653,6 +3987,7 @@ impl Mind {
                 let unslowed = casts::unslowed(sight.time);
                 if d > casts::BLINKER_FAR && self.comes < casts::BAND_MOVES && unslowed {
                     if sight.walk.is_some() {
+                        self.deciding = false;
                         return Some(Pursues::Faces);
                     }
                     if casts::band_walks(d, self.creature) {
@@ -3666,7 +4001,7 @@ impl Mind {
                 if d < casts::BLINKER_NEAR && unslowed {
                     return Some(Pursues::Blinks);
                 }
-                if rng.below(2) == 0 {
+                if rng.below(2) == 1 {
                     return casts(casts::SPLINTERS);
                 }
                 Some(Pursues::Faces)
@@ -3688,6 +4023,7 @@ impl Mind {
                     return Some(band);
                 }
                 if !casts::ice_druid_orders(d, reach, || rng.below(3)) {
+                    self.deciding = false;
                     self.stands = casts::ICE_DRUID_STROLL_STANDS;
                     return Some(Self::runs(target, (casts::STROLL, self.tail_runs()), rng));
                 }
@@ -3723,7 +4059,7 @@ impl Mind {
         rng: &mut impl Dice,
     ) -> Option<Pursues> {
         let (here, target) = (sight.here, sight.hero);
-        let d = (target - here).length();
+        let d = (target - here).length().round();
         let reach = reach_f32(self.size(), sight.hero_size);
         if self.group.is_some() {
             self.call = Some(Call::Members);
@@ -3736,11 +4072,12 @@ impl Mind {
                     variant: 0,
                 });
             }
-            return counted.then_some(Pursues::Faces);
+            return (counted && !self.placed(sight)).then_some(Pursues::Stays);
         }
         if !counted {
             return None;
         }
+        self.deciding = false;
         self.stands = casts::PRINCE_RUN_STANDS;
         Some(Self::runs(
             target,
@@ -3766,8 +4103,8 @@ impl Mind {
         rng: &mut impl Dice,
     ) -> Option<Pursues> {
         let (here, target) = (sight.here, sight.hero);
-        let d = (target - here).length();
-        let passed = cast.now >= self.cast_deadline;
+        let d = (target - here).length().round();
+        let passed = casts::deadline_passed(self.cast_deadline, cast.now);
         let renew = |mind: &mut Self, roll: u32| {
             mind.cast_deadline = cast.now.floor()
                 + f64::from(casts::deadline(mind.level, cast.elite, cast.hostiles, roll));
@@ -3796,6 +4133,7 @@ impl Mind {
                 break 'decided self.band_answer(sight);
             }
             if sight.walk.is_some() {
+                self.deciding = false;
                 break 'decided Pursues::Faces;
             }
             // Its moves go back to 0, and a deadline more than 100 s ahead to 0
@@ -3825,7 +4163,7 @@ impl Mind {
             let degrees = casts::guard_run_degrees(cast.group.index, rng.below(360));
             let angle = f32::from(u16::try_from(degrees % 360).unwrap_or(0)).to_radians();
             let point = target + Spot::new(angle.cos(), angle.sin()) * casts::GUARD_RUN;
-            if (point - here).length() <= casts::GUARD_RUN_NEAR {
+            if (point - here).length().round() <= casts::GUARD_RUN_NEAR {
                 break 'decided Pursues::Faces;
             }
             break 'decided Pursues::Strolls(point, self.class != 5);
@@ -3835,20 +4173,22 @@ impl Mind {
         // [`casts::GUARD_RUN_NEAR`] it stands, under no sub-state (docs/decisions/ai.md, "The
         // specials' walks run their counts whatever the sub-state").
         let run = matches!(decided, Pursues::Strolls(..));
+        if run {
+            self.deciding = false;
+        }
         if rng.below(casts::GUARD_ANSWERS) != 0 {
             self.walks_on |= run;
             return Some(decided);
         }
         self.walks_on |= run && d <= casts::BAND_FAR;
         Some(match decided {
-            // The fire's order dropped: it stands its state 6 out, a tick within its band and two
-            // beyond, and then fights again (`0x51CFD0`).
+            // The fire's order dropped: it stands its state 6 out, a tick within its melee's band
+            // on its layer and two outside it, and then fights again (`0x51CFD0`).
             Pursues::Casts { .. } => {
-                self.band_waits = if casts::band_walks(d, self.creature) {
-                    2
-                } else {
-                    1
-                };
+                self.deciding = false;
+                let reach = reach_f32(self.size(), sight.hero_size);
+                let in_melee = sight.levels_meet && d >= reach - BAND && d <= reach + BAND;
+                self.band_waits = if in_melee { 1 } else { 2 };
                 Pursues::Faces
             }
             // Its run's walk goes on nearer than the band's far bound (`0x4E1CC6`–`0x4E1DC2`).
@@ -3862,9 +4202,11 @@ impl Mind {
     /// group of more than one whose first member is another, it walks to its place by that member
     /// ([`casts::princes_guard_place`]) at that member's gait, or nearer than
     /// [`casts::PLACE_NEAR`] to it turns as that member faces; else it fights hand to hand.
+    /// Either of the walk and the turn decides again at its next tick, its count set under no mode
+    /// (`0x4DA7EC`, `0x4DA89D`; docs/re/ai.md, "The stand count's stores").
     fn princes_guard(&mut self, sight: &Pursuit, cast: &CastSight) -> Option<Pursues> {
         let (here, target) = (sight.here, sight.hero);
-        let d = (target - here).length();
+        let d = (target - here).length().round();
         let reach = reach_f32(self.size(), sight.hero_size);
         let whole = sight
             .health
@@ -3880,10 +4222,8 @@ impl Mind {
         let (first, index) = (group.first?, group.index?);
         let place = casts::princes_guard_place(first.at, first.facing, index, self.size());
         if (place - here).length().round() < casts::PLACE_NEAR {
-            self.stands = casts::PLACE_TURN_STANDS;
             return Some(Pursues::TurnsAs(first.facing));
         }
-        self.stands = casts::PLACE_WALK_STANDS;
         Some(Pursues::Strolls(place, first.runs))
     }
 
@@ -3892,8 +4232,9 @@ impl Mind {
     /// it walks to [`casts::BAND_POINT`] from its target; else it stands [`casts::BAND_WAITS`]
     /// ticks more before its next decision.
     fn band_answer(&mut self, sight: &Pursuit) -> Pursues {
+        self.deciding = false;
         let (here, target) = (sight.here, sight.hero);
-        let d = (target - here).length();
+        let d = (target - here).length().round();
         if sight.walk.is_some() {
             return Pursues::Faces;
         }
@@ -3912,7 +4253,7 @@ impl Mind {
     /// 2, `0x4E1DC7`, `0x4E436F`); none where it decides on.
     fn keeps_mages_band(&mut self, sight: &Pursuit) -> Option<Pursues> {
         let (here, target) = (sight.here, sight.hero);
-        let d = (target - here).length();
+        let d = (target - here).length().round();
         if !casts::mage_leaves_band(d, self.cast_ordered(), self.comes, sight.time) {
             return None;
         }
@@ -3930,12 +4271,13 @@ impl Mind {
         rng: &mut impl Dice,
     ) -> Option<Pursues> {
         let (here, target) = (sight.here, sight.hero);
-        let d = (target - here).length();
+        let d = (target - here).length().round();
         let creature = self.creature;
-        let passed = casts::mage_has_no_deadline(creature) || cast.now >= self.cast_deadline;
-        let renew = |mind: &mut Self, roll: u32| {
-            mind.cast_deadline = cast.now.floor()
+        let passed = casts::deadline_passed(self.cast_deadline, cast.now);
+        let renew = |mind: &mut Self, roll: u32, divisor: f64| {
+            let sum = cast.now.floor()
                 + f64::from(casts::deadline(mind.level, cast.elite, cast.hostiles, roll));
+            mind.cast_deadline = (sum / divisor).floor();
         };
         // It counts a move first, its cage's decision too (`0x4D5F79`–`0x4D5F90`).
         self.comes = self.comes.saturating_add(1);
@@ -3949,7 +4291,7 @@ impl Mind {
                 (self.level, cast.target_level),
                 (cast.held, clear()),
             ) {
-                renew(self, rng.below(3));
+                renew(self, rng.below(3), 1.0);
                 return Some(hold(casts::CAGE, cast.uncaged, rng));
             }
         }
@@ -3960,6 +4302,9 @@ impl Mind {
         // own), its walk going on: it casts nothing until its walk ends (`0x4D6234`,
         // `0x4D6C82`–`0x4D6C9C`, `0x4D6D0A`).
         if sight.walk.is_some() {
+            if !matches!(creature, casts::ANDUCAR | casts::ANDUCARS_DEMON) {
+                self.deciding = false;
+            }
             return Some(Pursues::Faces);
         }
         // Its moves go back to 0 (`0x4D625C`).
@@ -3978,34 +4323,31 @@ impl Mind {
         }
         let roll = rng.below(3);
         if casts::mage_casts(roll, clear(), passed, sight.targeted, || rng.below(3)) {
-            renew(self, rng.below(3));
+            renew(self, rng.below(3), casts::mage_deadline_divisor(creature));
             let spell = casts::mage_spell(
                 creature,
                 cast.scripted,
                 (cast.hero_low, cast.followers),
                 rng,
             );
-            // Its friend's heal or shield by its chance (#1854).
-            let aid = casts::aid_chance(creature).and_then(|chance| {
+            // Its friend's heal or shield by its chance (#1854), its roll drawn also where its
+            // type's choice is a heal or a shield, which gives the aid up and goes to a friend or
+            // to itself, always cast (`0x4D36CD`–`0x4D36D5`).
+            let aid = casts::aid_chance(creature, cast.scripted).and_then(|chance| {
                 let roll = rng.below(101);
                 casts::aid(roll, chance, cast.friends, rng.below(3))
             });
-            // On a friend, it needs one of its kind; none, it stops. Sharifa's heal of the hero
-            // goes to her friend of the least share of health, herself where none is below her,
-            // so that it always has one (#1883).
-            let spell = aid.or(spell).filter(|&spell| {
-                !casts::on_a_friend(spell)
-                    || if spell == casts::HEAL {
-                        cast.friends.0 || (creature == casts::SHARIFA && cast.hero_low)
-                    } else {
-                        cast.friends.1
-                    }
-            });
+            let decided = match (spell, aid) {
+                (Some(spell), _) if casts::on_a_friend(spell) => {
+                    Pursues::Casts { spell, variant: 0 }
+                }
+                (_, Some(spell)) => Pursues::Aids { spell },
+                (Some(spell), None) => Pursues::Casts { spell, variant: 0 },
+                (None, None) => return Some(Pursues::Faces),
+            };
             // Its order's mark comes with an order alone (`0x4D6A70`).
-            return Some(spell.map_or(Pursues::Faces, |spell| {
-                self.mirrors = ORDER_GIVEN;
-                Pursues::Casts { spell, variant: 0 }
-            }));
+            self.mirrors = ORDER_GIVEN;
+            return Some(decided);
         }
         // It turns to its target, and the god and Anducar's copy may fight hand to hand after the
         // turn (`0x4D6C22`–`0x4D6C7D`, `0x4D6B17`, `0x4D7152`–`0x4D71A0`).
@@ -4026,6 +4368,7 @@ impl Mind {
         if creature == casts::ANDUCARS_DEMON && d > 400.0 && rng.below(3) < 2 {
             return Some(Pursues::Stays);
         }
+        self.deciding = false;
         self.stands = casts::MAGE_RUN_STANDS;
         Some(Self::runs(
             target,
@@ -4095,6 +4438,27 @@ impl Mind {
         let sixth = std::mem::take(&mut self.sixth);
         if self.ranged {
             return self.at_range(sight, clear, rng);
+        }
+        if sight.striking && self.mid_strike_4 {
+            // Mid-strike AI state 4.0 (`0x4E0300`, #5909): clears step counters and shot chain,
+            // checks give-up, bow switch (`0x4E0C63`) and wounded flight (`0x4E0EF9`–`0x4E1180`),
+            // and otherwise stays in 4.0 leaving the strike playing.
+            let d = (sight.hero - sight.here).length();
+            let reach = reach_f32(self.size(), sight.hero_size);
+            self.comes = 0;
+            self.mirrors = 0;
+            self.shots.reset();
+            if d > GIVES_UP {
+                self.leaves_fight();
+                return Some(Pursues::GivesUp);
+            }
+            if self.takes_bow && d > reach + TAKES_BOW_BEYOND {
+                return Some(self.takes_a_bow(rng));
+            }
+            if !asked && let Some(fled) = self.flight(sight, d, rng) {
+                return Some(fled);
+            }
+            return None;
         }
         self.decides_in_melee(sight);
         let Pursuit {
@@ -4204,6 +4568,7 @@ impl Mind {
                     self.comes = 0;
                     self.mirrors = 0;
                     if !striking && (!levels_meet || (!heroes && d.round() < lo)) {
+                        self.deciding = true;
                         return Some(Pursues::Refused);
                     }
                     return Some(Pursues::Strikes((!striking).then(|| rng.below(5))));
@@ -4241,6 +4606,7 @@ impl Mind {
         // band's lower bound or farther (`0x4E51E3`–`0x4E51FB`).
         if stepped && walk.is_none() && d <= hi {
             if !striking && !levels_meet && d.round() >= lo {
+                self.deciding = true;
                 return Some(Pursues::Refused);
             }
             return Some(Pursues::Strikes((!striking).then(|| rng.below(5))));
@@ -4251,7 +4617,7 @@ impl Mind {
             if sixth && !striking && self.flips_dodge() {
                 self.dodge_bit = !self.dodge_bit;
                 if dodges(self, (d, sight.target_level, target_makes), rng) {
-                    return Some(self.dodging((here, hero), outdoors, rng));
+                    return Some(self.dodging((here, hero), sight.takes_wing(), rng));
                 }
             }
             if let Some(fled) = self.flight(sight, d, rng) {
@@ -4340,11 +4706,11 @@ impl Mind {
         Pursues::StepsBack(here + (here - hero))
     }
 
-    /// Whether it comes on at a run (#2489): in [`RUNS_IN`] cases of 11 as it decides
-    /// (`0x4E13C4`–`0x4E13E3`), and a type not of class 5 in two cases of three more as it sets out
-    /// (`0x4E2102`–`0x4E215B`), a walk in some 4 of 33.
+    /// Whether it comes on at a run (#2489): where `rand() % 11` is above [`RUNS_ABOVE`] as it
+    /// decides (`0x4E13C4`–`0x4E13E3`), and a type not of class 5 in two cases of three more as it
+    /// sets out (`0x4E2102`–`0x4E215B`), a walk in some 4 of 33.
     pub fn comes_on_runs(&self, rng: &mut impl Dice) -> bool {
-        rng.below(11) < RUNS_IN || (self.class != 5 && rng.below(3) != 0)
+        rng.below(11) > RUNS_ABOVE || (self.class != 5 && rng.below(3) != 0)
     }
 
     /// Whether a caster walks to its band at a run, its target `d` from it (`0x4E1C80`–`0x4E1CB3`,
@@ -4746,6 +5112,7 @@ impl Mind {
         self.ranged = true;
         self.armed = true;
         self.deciding = true;
+        self.mid_strike_4 = false;
         self.placing = None;
         self.stepped = false;
         Pursues::TakesBow(bow(&mut |n| rng.below(n)))
@@ -4756,28 +5123,36 @@ impl Mind {
         self.takes_bow
     }
 
-    /// Where it parts to at this tick of the world, standing at `here`, `crowded` by another in its
-    /// cell (`0x544890`): unless it stays (`CreateNPC`'s tag `0x74`), has a dialogue, is a trader
-    /// or fights, in one tick of 6, to a point by [`parting`]. A type that flies takes its flight
-    /// to part where it stands `on_ground`, on no building's floor (`0x545D36`, #2569). A script's
-    /// hold keeps none from parting (docs/decisions/ai.md, "Parting and stepping aside by a
-    /// creature's own cell").
-    pub fn parts(
-        &mut self,
-        here: Spot,
-        (crowded, on_ground): (bool, bool),
-        rng: &mut impl Dice,
-    ) -> Option<Spot> {
-        let to = (crowded
+    /// Where it parts to at this tick of the world, standing at `here`, given [`Parting`]
+    /// (`0x544890`, `0x54FCB0`, `0x5454E5`–`0x545B2A`): unless it stays (`CreateNPC`'s tag `0x74`),
+    /// has a dialogue, is a trader, fights, holds `+0x200` bit `0x10` (deaf or casting/making), is
+    /// ridden, is the black horse ([`BLACK_HORSE`]), is one of the prince's guards
+    /// ([`casts::PRINCES_GUARDS_MARK`]), or the local hero is in the AI's state 1 or 10 (going to a
+    /// target or talking), in one tick of 6, to a point by [`parting`]. The parting wakes it: the
+    /// AI's sub-state 1 written with its walk (`0x545CD2`–`0x545D0D`), it takes its awake part at
+    /// its next tick as at any wake, its timer's count kept. A type that flies takes its flight to
+    /// part where it stands `on_ground`, on no building's floor (`0x545D36`, #2569). A script's
+    /// hold keeps none from parting (docs/decisions/ai.md, "A script's hold keeps none from
+    /// parting").
+    pub fn parts(&mut self, here: Spot, around: Parting, rng: &mut impl Dice) -> Option<Spot> {
+        let to = (around.crowded
             && self.flags & STAYS == 0
             && !self.dialogue
             && !self.trader
             && !self.fighting
             && !self.deaf
+            && !around.busy
+            && !around.ridden
+            && self.creature != BLACK_HORSE
+            && self.mark() != casts::PRINCES_GUARDS_MARK
+            && !around.hero_busy
             && rng.below(PARTS) == 0)
             .then(|| parting(self.home, here, rng));
-        if to.is_some() && self.flies && on_ground {
-            self.flying = true;
+        if to.is_some() {
+            self.awake = true;
+            if self.flies && around.on_ground {
+                self.flying = true;
+            }
         }
         to
     }
@@ -4912,7 +5287,7 @@ impl Mind {
         rng: &mut impl Dice,
         mut reaches: impl FnMut(Spot) -> bool,
     ) -> Option<Spot> {
-        if self.hostile() || (here - hero).length() >= ASIDE_WITHIN {
+        if self.hostile() || (here - hero).length().round() >= ASIDE_WITHIN {
             return None;
         }
         (0..ASIDE_TRIES)
@@ -5064,7 +5439,7 @@ pub struct Senses<'a> {
     pub hero_idle: bool,
     pub takes_on: bool,
     /// Whether it walks or its strike or its shot plays, its action not 0: it takes no idle
-    /// action then (`0x54EAA3`–`0x54EAC5`), nor a walk home.
+    /// action then (`0x54EAA3`–`0x54EAC5`).
     pub walking: bool,
     /// Whether its strike or its shot plays (the action 3 or 5): the hero's look wakes it not
     /// (`0x54782F`), and woken so it takes its behaviour or does nothing ([`Mind::think`]).
@@ -5098,6 +5473,21 @@ pub struct Senses<'a> {
     /// look ([`stops_looks`]), which only those that look always take then
     /// ([`Mind::think`]).
     pub followed: bool,
+    /// Whether its cell, its home's and the hero's are a settlement's, by which it leaves one
+    /// ([`in_settlement`]).
+    pub settled: Settled,
+}
+
+/// Whether the cells under a creature, under its home (`+0x2B9`) and under the hero bear the
+/// settlement's flag (`+0x1E` bit 1, docs/02 §5.2), which `0x4D4DA0` reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Settled {
+    /// Its own cell's.
+    pub here: bool,
+    /// Its home's cell's.
+    pub home: bool,
+    /// The hero's cell's.
+    pub hero: bool,
 }
 
 /// A creature that an idle hostile creature may take for its foe ([`Senses::foes`]): where it
@@ -5120,6 +5510,9 @@ pub struct Foe {
     /// `0x50000`, `0x54349E`), which admit it to every look whatever its side, its fight and its
     /// distance against the hero's.
     pub marked: bool,
+    /// Whether this entry is the hero herself, weighed in her place in the sector's list
+    /// (`0x5433F2`–`0x54361A`; docs/re/ai.md, "Foes among the creatures").
+    pub hero: bool,
 }
 
 /// What a creature's thought makes it do this tick ([`Mind::think`]).
@@ -5127,6 +5520,8 @@ pub struct Foe {
 pub struct Thought {
     /// It walks home, to this point.
     pub home: Option<Spot>,
+    /// It stops where it stands, its walk ended (`0x54E6D0(1, 0)`).
+    pub stops: bool,
     /// It comes at its target (the AI's state 4).
     pub attacks: bool,
     /// It raises its group's alarm (`0x46AE70`): at its target where it attacks, else standing
@@ -5241,9 +5636,14 @@ pub struct Pursuit {
     /// The hero's size ([`size`]), of which and the creature's the reach is the mean.
     pub hero_size: u32,
     /// Whether it stands on the ground outside a dungeon (`+0x24` 0, not a sector of
-    /// `0x63D180`), where a crow fleeing wounded takes off and a flyer of the mark 2 takes its
-    /// swoop by its roll (`0x63D260`).
+    /// `0x63D180`), where a non-ghost creature with slot 179 takes wing on a wounded flight or a
+    /// dodge and a flyer of the mark 2 takes its swoop by its roll (`0x63D260`).
     pub outdoors: bool,
+    /// Whether its model has the flyer's slot 179 (`*_FLY_LOOP`, `0x426250`, `0x4117B0`).
+    pub fly_slot: bool,
+    /// Whether its `Creature.pak` flags hold the ghost bit `0x20` (`undead::GHOST_FLAG`,
+    /// `0x43AD80`): a ghost never takes wing on a wounded flight or a dodge (`0x4E1336`).
+    pub ghost: bool,
     /// Whether it stands on the ground (`+0x24` 0), a dungeon's too, where alone the fight's
     /// specials swoop (`0x4D74F9`–`0x4D74FE`).
     pub ground: bool,
@@ -5254,8 +5654,9 @@ pub struct Pursuit {
     /// the melee's decision strikes it only so, and else comes on, its way through the door
     /// (docs/re/fight.md, "Across a building's levels", #3852).
     pub levels_meet: bool,
-    /// Whether a straight way leads to its target that the creatures on it block but the target
-    /// (`0x4FCC80`, its flag 0), which the dash's type alone asks ([`DASHER`], #4133).
+    /// Whether a straight way leads to its target tested with own id and flag 0 (terrain and
+    /// triggers only, skipping creatures, `0x4D5B20`, `0x4FCC80`), which the dash's type alone
+    /// asks ([`DASHER`], #4133).
     pub way: bool,
     /// Where its target is a player's hero held by a knock-back (`+0x200` bit `0x40000`), the
     /// chance in 1,000 at a tick that it stands off from it (`SleepIdleSetIdleChance`,
@@ -5275,9 +5676,13 @@ pub struct Pursuit {
     pub time: f32,
 }
 
-/// The types whose models have the slot 179 (`*_FLY_LOOP`), of the flying types the crows alone
-/// (docs/re/ai.md, "The flyers"), which take off as they flee wounded (`0x4E1336`).
-const FLY_LOOP: [u32; 3] = [513, 589, 590];
+impl Pursuit {
+    /// Whether this creature takes wing on a wounded flight or a dodge (`0x4E1336`, `0x4E0E83`):
+    /// on the ground outside a dungeon, its model has slot 179, and its type is no ghost.
+    fn takes_wing(&self) -> bool {
+        self.outdoors && self.fly_slot && !self.ghost
+    }
+}
 
 /// The order of a hold at the hero, the stone or the plant cage: turned where its set 52 turns
 /// it ([`casts::turned_hold`], #3437), else cast at the hero.
@@ -5356,7 +5761,7 @@ pub struct CastSight {
     /// The living creatures that its summons made (its list `+0x39C`; **hypothesis**: those that
     /// a creature's summon makes, which it does not hire), by which a summon becomes another.
     pub followers: u32,
-    /// A magician's friends within [`casts::FRIENDS_WITHIN`]: whether one is wounded
+    /// A magician's friends, near enough ([`casts::friend_near`]): whether one is wounded
     /// ([`casts::wounded`]), and whether one fights.
     pub friends: (bool, bool),
     /// Its id, of which a hornet's flank and the queen's circle take its parity and its low bits
@@ -5377,9 +5782,10 @@ pub struct CastSight {
     pub listed: u32,
     /// The game's difficulty, which the specials' rolls take ([`casts::special_passes`]).
     pub difficulty: Difficulty,
-    /// Another Fetzer (202, 344) of the hero's list that fights the hero, and whether the hero
-    /// attacks it, which a Fetzer's choice of its phase weighs (`0x4D9A62`, #2568).
-    pub fetzer: Option<bool>,
+    /// Whether another Fetzer (202, 344) of the hero's list fights the hero, which a Fetzer's
+    /// choice of its phase weighs with whether its own target fights it ([`Pursuit::targeted`],
+    /// `0x4D9A62`, #2568).
+    pub fetzer: bool,
     /// A brain-footer's strength against the hero by the levels ([`casts::stare_strength`]),
     /// none where it is too weak to stare (#2567).
     pub stare: Option<f32>,
@@ -5389,6 +5795,9 @@ pub struct CastSight {
     /// The place and the size of the second of the other members of its group whose action is
     /// the strike (3), none where fewer strike (`0x4DB4B7`–`0x4DB65A`, #4666).
     pub striker: Option<(Spot, u32)>,
+    /// Whether the walk of its group's list for `0x400` (`0x4DB4B7`) meets a member not striking
+    /// (action other than 3), at which a medium spider turns its mark back to 4 (`0x4DB55C`).
+    pub group_non_striker: bool,
     /// Whether its right hand holds an item (slot 13, `0x4EB870(13)`), which a minimummy throws
     /// (#2575).
     pub armed: bool,
@@ -5401,6 +5810,21 @@ pub struct CastSight {
     pub target_led: bool,
     /// Whether its target fights nothing (`0x4EB890` of 0).
     pub target_idle: bool,
+}
+
+/// What the world tells [`Mind::parts`] about a standing creature (`0x5454E5`–`0x545B2A`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Parting {
+    /// Whether its cell is crowded (`0x54FCB0`).
+    pub crowded: bool,
+    /// Whether it stands on the ground, on no building's floor (`0x545D36`).
+    pub on_ground: bool,
+    /// Whether another creature rides it (`+0x1EC` not 0).
+    pub ridden: bool,
+    /// Whether it holds `+0x200` bit `0x10` in the world (casting or making an art that bars walks).
+    pub busy: bool,
+    /// Whether the local hero is in the AI's state 1 (going to a target) or 10 (talking).
+    pub hero_busy: bool,
 }
 
 /// A hornet's flank (`0x4D89F2`, #2562): the point `50·((id & 3) + 8)` from the hero at `hero`
@@ -5540,12 +5964,13 @@ fn units(value: u32) -> f32 {
     f32::from(u16::try_from(value).unwrap_or(u16::MAX))
 }
 
-/// A creature's walk: its target, whether it comes on at the hero (a walk of
-/// [`Pursues::ComesOn`], which follows the hero as it moves) rather than fleeing, stepping back
-/// or going about, and whether it runs.
+/// A creature's walk: its target, its way's next point (point 1 after the place it searched from,
+/// `0x4DAB44`), whether it comes on at the hero (a walk of [`Pursues::ComesOn`], which follows the
+/// hero as it moves) rather than fleeing, stepping back or going about, and whether it runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Walking {
     pub target: Spot,
+    pub next: Spot,
     pub comes_on: bool,
     pub runs: bool,
 }
@@ -5556,6 +5981,9 @@ pub enum Pursues {
     /// Too far from the hero, a larva with no straight way to it, or a prince's guard far from
     /// its target that fights nothing, it leaves the fight.
     GivesUp,
+    /// A Fetzer choosing its phase while its own target fights another stops, out of its fight,
+    /// and takes the idle action at its next thought (`0x4D9C19`, `0x4D9C20`).
+    Idles,
     /// Wounded, it runs to the point.
     Flees(Spot),
     /// It dodges from a target two levels or more above it to the point, at a run or a walk
@@ -5598,8 +6026,13 @@ pub enum Pursues {
     /// In the band, turned to the hero, it strikes by the choice of its attack's clip (one of
     /// five), unless it strikes already.
     Strikes(Option<u32>),
-    /// A caster casts its spell of the variant at its target (#1852, [`Mind::cast`]).
+    /// A caster casts its spell of the variant at its target (#1852, [`Mind::cast`]); a heal or a
+    /// shield ([`casts::on_a_friend`]) of a magician's type's choice on the friend of the least
+    /// share of health or of the greatest ([`casts::by_share`]).
     Casts { spell: u16, variant: u8 },
+    /// A magician's aid of its chance ([`casts::aid`]), its heal on the first friend wounded or its
+    /// shield on the last that fights (`0x4D36D5`–`0x4D37F7`).
+    Aids { spell: u16 },
     /// A caster's hold at the hero, the stone or the plant cage, that the hero's set 52 turns
     /// onto another ([`casts::turned_hold`], #3437): cast toward the hero still, it holds `onto`.
     HoldsTurned { spell: u16, onto: casts::Turned },
@@ -5655,7 +6088,8 @@ pub enum Pursues {
     /// A larva hides from its target (#2562): it runs to the first of [`casts::HIDE_TRIES`] points
     /// [`casts::HIDES_AT`] from it, from the angle `from` in degrees by [`casts::HIDE_STEP`], that
     /// it may stand on, with no straight line from its target and a path to it; with none it
-    /// decides again at its next tick.
+    /// answers as no special does, and its melee decides at once (docs/re/ai.md, "The hornets and
+    /// the larvae").
     Hides { from: u32 },
     /// The dryad druid blinks to the point about its target and sets thorns about the target
     /// ([`casts::druid_thorns`] of its level), its deadline renewed ([`Mind::druid_blinked`]),
@@ -5909,8 +6343,8 @@ fn about(at: Spot, within: i32, rng: &mut impl Dice) -> Spot {
 /// strolls, parts from another in its cell, or steps out of the hero's way; a townsperson visits
 /// an animal, goes home, takes a partner, follows it, steps off from it, meets it, stands by it in
 /// danger or forgets it, trades,
-/// plays, gathers about another at play, goes in or out by a door, wanders, is put into a house
-/// or juggles; a hostile creature attacks the hero or gives up.
+/// plays, gathers about another at play, goes in or out by a door, wanders, is put into a house,
+/// juggles or walks up to the Daemon; a hostile creature attacks the hero or gives up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     Flees,
@@ -5924,6 +6358,10 @@ pub enum Why {
     TakesPartner,
     Follows,
     StepsOff,
+    /// Nearer than [`STEP_OFF_BELOW`] and farther than [`MEETS`].0: tries its step-off points
+    /// first (`0x4EF565`–`0x4EF6AD`), meeting its partner if a point is reached and standing
+    /// (or fleeing for a player partner in danger) if none is (`0x4F00B4`).
+    StepsOffThenMeets,
     Meets,
     Stands,
     Forgets,
@@ -5935,6 +6373,7 @@ pub enum Why {
     Wanders,
     PutIn,
     Juggles,
+    WalksUp,
     Attacks,
     GivesUp,
 }
@@ -5972,6 +6411,9 @@ pub enum Decision<T> {
     House,
     /// A juggler plays its instrument.
     Juggle,
+    /// A field's roll that found no field (`0x4F22F0`): it returns without stopping, so it walks
+    /// off no door's point.
+    Again,
     Stop,
 }
 
@@ -5994,11 +6436,11 @@ pub mod activity {
     pub const GUARDS: u16 = 5;
     /// A creature that stands (the flags `0x800` and `0x1000`, `0x4F46C9`).
     pub const STANDS: u16 = 6;
-    /// The evening's way taken, 1 more before the Daemon (`0x4F0F72`).
+    /// The evening's way taken, 1 more in danger (`0x4F0F72`).
     pub const SLEEPS: u16 = 7;
-    /// Outdoors, on its way to a door, 1 more before the Daemon (`0x4F1037`).
+    /// Outdoors, on its way to a door, 1 more in danger (`0x4F1037`).
     pub const TO_DOOR: u16 = 9;
-    /// A walk about: within 400 of itself, and 1 more away from a danger (`0x4F2FEB`,
+    /// A walk without a door: within 400 of itself, and 1 more in danger (`0x4F2FEB`,
     /// `0x4F1875`).
     pub const WALKS: u16 = 11;
     /// Indoors by the evening's way (`0x4F1AAB`).
@@ -6036,16 +6478,18 @@ const ACTIVITY_ICONS: [u8; 38] = [
     0x43, 0x44, 0x45, 0x46, 0x47, 0x21,
 ];
 
-/// The flags of the creatures that show their doings' icons (`0x1006DCF8` of `+0x1F4`): the
-/// townsfolk, the jugglers, the guards and those that stand.
-const SHOWS_DOINGS: u32 = 0x1006_DCF8;
+/// The behaviours' bits of `+0x1F4` (`0x1006DCF8`): the animals, the townsfolk, the jugglers,
+/// the guards and those that stand, by which a creature shows its doings' icons (`0x599F5A`) and
+/// is woken standing crowded (`0x54646C`, [`Mind::wakes_crowded`]).
+const BEHAVIOURS_BITS: u32 = 0x1006_DCF8;
 /// The flags of the creatures that stand (`CreateNPC`'s tags `0x43` and `0x44`).
 const STANDING: u32 = 0x800 | 0x1000;
 /// The icon over a creature of `mind` while Alt is held (`cCreature_render`, `0x599F4D`): its
-/// doing's of [`ACTIVITY_ICONS`], where its flags are of [`SHOWS_DOINGS`], it is no animal and
-/// the icon lies from 1 to `0x5A`; none else, and none where it shows a dialogue's or a trade's.
+/// doing's of [`ACTIVITY_ICONS`], where its flags are of [`BEHAVIOURS_BITS`], its `Creature.pak`
+/// class is not [`ANIMAL_CLASS`] (6, so class 4/5 farm horses and cows with farm flags still show),
+/// and the icon lies from 1 to `0x5A`; none else, and none where it shows a dialogue's or trade's.
 pub fn activity_icon(mind: &Mind) -> Option<i32> {
-    if mind.flags & SHOWS_DOINGS == 0 || mind.class == ANIMAL_CLASS {
+    if mind.flags & BEHAVIOURS_BITS == 0 || mind.class == ANIMAL_CLASS {
         return None;
     }
     let icon = *ACTIVITY_ICONS.get(usize::from(mind.activity))?;
@@ -6061,9 +6505,9 @@ pub fn walks_off(here: Spot, rng: &mut impl Dice) -> Spot {
 /// What a townsperson standing does when it decides by day, by its roll (`0x4F22F0`): 0 takes
 /// the nearest human, `human`, for its partner, 2 too and walks home, 1 walks to the nearest
 /// animal, `animal`, 3 walks home, 5 and 8 visit the trader `trader`, one of the flag 8 in one
-/// case of three only (in the other two its field's branch finds no field, `0x4F2643`); 4, 6 and
-/// 7 go into a house (#248), 9 plays an instrument (#253) and a child's 20 its play (#252); the
-/// rest stop.
+/// case of three only (in the other two its field's branch finds no field and returns without
+/// stopping, [`Decision::Again`], `0x4F2643`); 4, 6 and 7 go into a house (#248), 9 plays an
+/// instrument (#253) and a child's 20 its play (#252); the rest stop.
 pub fn townsperson<T>(
     mind: &Mind,
     human: Option<T>,
@@ -6081,10 +6525,11 @@ pub fn townsperson<T>(
         // An adult's 20 stops (`0x4F231D`).
         (20, ..) if mind.is_child() => Decision::Child,
         (5 | 8, ..) => {
-            let eight = mind.flags & (TOWNSFOLK | TOWNSFOLK_TOO) != 0;
-            match trader {
-                Some(trader) if !eight || rng.below(3) == 0 => Decision::Trade(trader),
-                _ => Decision::Stop,
+            if (mind.flags & TOWNSFOLK != 0 || mind.flags & TOWNSFOLK_TOO != 0) && rng.below(3) != 0
+            {
+                Decision::Again
+            } else {
+                trader.map_or(Decision::Stop, Decision::Trade)
             }
         }
         _ => Decision::Stop,
@@ -6103,31 +6548,71 @@ pub fn trader_for<T: Copy>(here: Spot, mut traders: Vec<(T, Spot)>) -> Option<T>
     }
 }
 
-/// What a townsperson standing at `here` does about its partner at `partner`, the hero or not,
-/// in danger or not ([`in_danger`]) (`0x4EF150` with the flag 4, `0x4FC490`): in danger it stands
-/// farther than 500 from it (`0x4F363D`); else farther than 900 it goes back to its own behaviour,
-/// its last partner kept (`0x4EF6AF`–`0x4EF6DF`), but never from the hero, a player, which it
-/// follows; between 80 and 200 it meets it and forgets it; farther than 240 it walks up to it
-/// ([`forgets_on_its_way`]); within 80 it steps off to 220 from it ([`steps_off`]); else it
-/// forgets it, as its last partner (`0x4EF949`–`0x4EF967`). The original steps off within 150
-/// (`0x4EF565`), and then has a creature of the townsfolk's flags (`0x8408`; a child alone where
-/// its partner is a player) meet its partner from 80 to 200 (`0x4EF72B`–`0x4EF774`), which stops
-/// the step-off it ordered (`0x4FC490`), so that only within 80 a townsperson steps off; every
-/// partner here is a townsperson's (#3234).
+/// What a townsperson standing at `here` does about its partner at `partner`, whether that
+/// partner is a player (`hero`) and whether it stands in danger (`danger`; [`in_danger`],
+/// `0x4EF150` with the flag 4, `0x4FC490`; docs/re/ai.md, "Partners"):
+/// - in danger farther than 500 it stands (`0x4F363D`);
+/// - within 500 in danger, a follower of a creature partner stands except at meeting distance
+///   (docs/decisions/ai.md, "A follower of a creature partner in danger stands");
+/// - within 500 in danger, a follower of a player partner is ordered off first (`0x539F60(0)` at
+///   `0x4EF479`), which stands from 200 to 240 (`Why::Flees`) and where no step-off point is
+///   found within 150;
+/// - from 80 to 150 it tries its step-off points first and meets only if one is reached
+///   (`Why::StepsOffThenMeets`, `0x4EF565`–`0x4EF6AD`, `0x4F00B4`);
+/// - from 150 to 200 it meets its partner (`0x4EF72B`–`0x4EF774`);
+/// - farther than 900 it goes back to its own behaviour unless following a player (`0x4EF6AF`);
+/// - farther than 240 it walks up to it (`Why::Follows`; [`forgets_on_its_way`]);
+/// - within 80 it steps off to 220 from it (`Why::StepsOff`, [`steps_off`]);
+/// - else (from 200 to 240 out of danger) it forgets it (`0x4EF949`–`0x4EF967`).
 pub fn follow(here: Spot, partner: Spot, (hero, danger): (bool, bool)) -> Why {
     let d = (partner - here).length();
     if danger && d > STANDS_IN_DANGER {
         Why::Stands
+    } else if d > MEETS.0 && d < STEP_OFF_BELOW {
+        Why::StepsOffThenMeets
+    } else if d >= STEP_OFF_BELOW && d < MEETS.1 {
+        Why::Meets
+    } else if danger && !hero {
+        Why::Stands
     } else if d > FOLLOWS_WITHIN {
         if hero { Why::Follows } else { Why::GoesBack }
-    } else if d > MEETS.0 && d < MEETS.1 {
-        Why::Meets
     } else if d > CATCHES_UP {
         Why::Follows
     } else if d <= MEETS.0 {
         Why::StepsOff
+    } else if danger {
+        Why::Flees
     } else {
         Why::Forgets
+    }
+}
+
+/// What a townsperson standing at `here` while playing a clip once (`+0x152 >= 100`) does about
+/// its partner at `partner` (`0x4EF4BD`; docs/re/ai.md, "Partners"): step 7 (the follow) is
+/// skipped, while step 5 (danger) and step 8 (the meeting's test) still run — meeting from 80 to
+/// 200, standing beyond 500 in danger, fleeing a player partner within 500 in danger, standing
+/// for a creature partner within 500 in danger (docs/decisions/ai.md, "A follower of a creature
+/// partner in danger stands"), and forgetting out of danger outside meeting distance.
+pub fn follow_clip(here: Spot, partner: Spot, (hero, danger): (bool, bool)) -> Why {
+    let d = (partner - here).length();
+    if danger && d > STANDS_IN_DANGER {
+        Why::Stands
+    } else if d > MEETS.0 && d < MEETS.1 {
+        Why::Meets
+    } else if danger {
+        if hero { Why::Flees } else { Why::Stands }
+    } else {
+        Why::Forgets
+    }
+}
+
+/// The floor number a follower stepping off on its own floor `floor` takes after a step-off point
+/// is reached (`0x4EF63C`–`0x4EF681`; docs/re/ai.md, "Partners", "The step-off"): 0 on the
+/// ground, else `rand() % (floor + 1)`.
+pub fn step_off_floor(floor: u8, rng: &mut impl Dice) -> u8 {
+    match floor {
+        0 => 0,
+        f => u8::try_from(rng.below(u32::from(f) + 1)).unwrap_or(f),
     }
 }
 
@@ -6142,6 +6627,15 @@ pub fn in_danger(hero_nearest: Option<f32>, partner_fights: bool) -> bool {
 /// or more (`0x4EF933`): so only the hero, a partner that [`follow`] does not forget beyond 900.
 pub fn forgets_on_its_way(d: f32) -> bool {
     d >= FORGETS_FROM
+}
+
+/// Whether a townsperson walking at `here` after its partner at `partner` is re-aimed at the
+/// partner's place, to stop within [`FOLLOWER_STOPS`] of it (`0x4F4C57`–`0x4F4F60`): the partner
+/// farther than 270, the distance rounded to the nearest (`0x5370B0`, `0x4F4F09`), and a `player`
+/// partner not while the hero's nearest hostile, at `nearest`, lies below 300
+/// ([`escort_reaimed`]).
+pub fn partner_reaimed(here: Spot, partner: Spot, player: bool, nearest: Option<f32>) -> bool {
+    (partner - here).length().round() > HEADS_AGAIN && (!player || escort_reaimed(nearest))
 }
 
 /// Where a creature steps off to from its partner at `partner` (`0x4EF565`–`0x4EF6AD`): the first
@@ -6288,15 +6782,19 @@ const STEPS_TO: f32 = 195.0;
 const OTHER_WAY: f32 = 3.1415;
 const ASIDE_TURN: f32 = 1.51;
 /// On its way to its master: how far from it a follower heads for its place again, and how near
-/// it stops (`0x4F4770`).
+/// it stops (`0x4F4770`, `0x5987E8`).
 const HEADS_AGAIN: f32 = 270.0;
-const ARRIVES: f32 = 170.0;
-/// How near its master a creature that comes at the master sends a follower at it, at range
-/// farther (`0x4E0010`), and how near the master the second of the hero's hostiles takes a
-/// follower's help (`0x4F4044`).
+pub const ARRIVES: f32 = 170.0;
+/// How near its master a creature that comes at the master sends a follower at it, from afar
+/// farther ([`alerts_from_afar`], `0x4E0010`), and how near the master the second of the hero's
+/// hostiles takes a follower's help (`0x4F4044`).
 const DEFENDS: f32 = 350.0;
 const DEFENDS_AT_RANGE: f32 = 600.0;
 const HELPS_WITHIN: f32 = 350.0;
+/// The bits of a mark (`+0x25F`) by which a creature coming at a follower's master alerts it from
+/// [`DEFENDS_AT_RANGE`] ([`alerts_from_afar`]): the shamans' holds 1, the big demons' 4 and the
+/// spiders' `0x20`.
+const DEFENDS_MARKS: u16 = 0x25;
 /// How near a struck master the second of the hero's hostiles takes the followers that the
 /// strike sends (`0x535E8F`).
 const ANSWERS_WITHIN: f32 = 300.0;
@@ -6312,7 +6810,7 @@ pub enum Keeps {
     /// Farther than 1,500, it is put near the master ([`put_near`]).
     PutNear,
     /// Farther than 240, it walks or runs to the master as the master goes, stopping within
-    /// [`FOLLOWER_STOPS`].
+    /// [`ARRIVES`] on the master's floor.
     Walks,
     /// From 150 to 240, it stands.
     Stands,
@@ -6408,7 +6906,7 @@ pub const HEALS_WITHIN: f32 = 350.0;
 /// that leaves its master as wounded is cast again as its clip ends, with no wait of its own.
 pub fn heals_master(spell: u8, here: Spot, master: Spot, (current, most): (u32, u32)) -> bool {
     u16::from(spell) == casts::HEAL
-        && (master - here).length() < HEALS_WITHIN
+        && (master - here).length().round() < HEALS_WITHIN
         && keeps(here, master) != Keeps::Stands
         && current <= most.saturating_mul(2) / 3
 }
@@ -6423,7 +6921,7 @@ const ESCORT_WOKEN_SPELLS: std::ops::RangeInclusive<u8> = 1..=72;
 /// hero (`0x535FAD`; docs/re/ai.md, "Dormant and awake"): a spell of 1 to 72, within 350 of
 /// the master. Its sight then runs, a healer's heal among it ([`heals_master`]).
 pub fn escort_woken(spell: u8, here: Spot, master: Spot) -> bool {
-    ESCORT_WOKEN_SPELLS.contains(&spell) && (master - here).length() < ESCORT_WOKEN_WITHIN
+    ESCORT_WOKEN_SPELLS.contains(&spell) && (master - here).length().round() < ESCORT_WOKEN_WITHIN
 }
 
 /// Whether the hero is in danger for its followers of the flag 4 (`0x4EF150` with the flag 4):
@@ -6465,15 +6963,22 @@ pub enum OnTheWay {
 }
 
 /// What a follower walking at `here` does about its master at `master`, unless it steps off
-/// from it (the walk's mode 3, `0x4F4770`): it heads again only where it `reaims`
-/// ([`escort_reaimed`]).
-pub fn on_the_way(here: Spot, master: Spot, stepping_off: bool, reaims: bool) -> Option<OnTheWay> {
+/// from it (the walk's mode 3, `0x4F4770`): it stops within [`ARRIVES`] only on the master's
+/// floor (`same_floor`, `+0x160 == +0x24`, `0x5987E8`; docs/re/movement.md, "Searching again"),
+/// and heads again only where it `reaims` ([`escort_reaimed`]).
+pub fn on_the_way(
+    here: Spot,
+    master: Spot,
+    same_floor: bool,
+    stepping_off: bool,
+    reaims: bool,
+) -> Option<OnTheWay> {
     let d = (master - here).length();
     if d > PUT_NEAR {
         Some(OnTheWay::PutNear)
     } else if stepping_off {
         None
-    } else if d < ARRIVES {
+    } else if same_floor && d < ARRIVES {
         Some(OnTheWay::Stops)
     } else if d > HEADS_AGAIN && reaims {
         Some(OnTheWay::HeadsAgain)
@@ -6482,13 +6987,22 @@ pub fn on_the_way(here: Spot, master: Spot, stepping_off: bool, reaims: bool) ->
     }
 }
 
-/// The points about its master at `master`, of the heading `heading`, that a follower far from
-/// it is put at, in the order tried, the first it may stand on with a way to the master taken
-/// (`0x4EBF20`): `1024/zoom` from the master, from straight behind its heading in the world round
+/// The radius about its master at which a follower is put (`0x4EBF20`): [`PUT_AT`] over the
+/// camera's `zoom`, or, for one that its master's teleport carries, its own `size` over 1
+/// (`0x4EBFD7`–`0x4EC001`, `+0x2B8` bit 2).
+pub fn put_radius(zoom: f32, carried: Option<u32>) -> f32 {
+    match carried {
+        Some(size) => f32::from(u16::try_from(size).unwrap_or(u16::MAX)),
+        None => PUT_AT / zoom.max(f32::EPSILON),
+    }
+}
+
+/// The points about its master at `master`, of the heading `heading`, that a follower is put at,
+/// in the order tried, the first it may stand on with a way to the master taken (`0x4EBF20`):
+/// `radius` ([`put_radius`]) from the master, from straight behind its heading in the world round
 /// by 0.1 radians, 63 of them (docs/decisions/ai.md, "A follower or a horse put from behind its
 /// master").
-pub fn put_near(master: Spot, heading: f32, zoom: f32) -> impl Iterator<Item = Spot> {
-    let radius = PUT_AT / zoom.max(f32::EPSILON);
+pub fn put_near(master: Spot, heading: f32, radius: f32) -> impl Iterator<Item = Spot> {
     (0..PUT_TRIES).map(move |i| {
         let angle = heading + std::f32::consts::PI + PUT_STEP * f32::from(i);
         master + Spot::new(angle.cos(), angle.sin()) * radius
@@ -6503,10 +7017,18 @@ pub fn pulled(here: Spot, master: Spot, stands: bool) -> bool {
 }
 
 /// Whether a creature at `foe` that comes at a follower's master at `master` sends the follower
-/// at it (`0x4E0010`): within 350 of the master, 600 for one at range.
-pub fn defends(master: Spot, foe: Spot, ranged: bool) -> bool {
-    let within = if ranged { DEFENDS_AT_RANGE } else { DEFENDS };
-    (foe - master).length() < within
+/// at it (`0x4E0010`): within [`DEFENDS`] of the master, [`DEFENDS_AT_RANGE`] for one that alerts
+/// from afar (`afar`, [`alerts_from_afar`]).
+pub fn defends(master: Spot, foe: Spot, afar: bool) -> bool {
+    let within = if afar { DEFENDS_AT_RANGE } else { DEFENDS };
+    (foe - master).length().round() < within
+}
+
+/// Whether a creature coming at a follower's master alerts the follower from afar ([`defends`],
+/// `0x4E0084`–`0x4E00B5`): one with a ranged weapon in a hand (`ranged`, `0x54A2A0`), of a mark
+/// with any bit of [`DEFENDS_MARKS`] (`mark`) or of a scripts' spell (`spell`, `+0x2B6` not 0).
+pub fn alerts_from_afar(ranged: bool, mark: u16, spell: u8) -> bool {
+    ranged || mark & DEFENDS_MARKS != 0 || spell != 0
 }
 
 /// The foe that a strike by `attacker` at a follower's master at `master` sends each of its
@@ -6515,7 +7037,7 @@ pub fn defends(master: Spot, foe: Spot, ranged: bool) -> bool {
 /// of the master, else the attacker.
 pub fn answers_strike<T>(master: Spot, attacker: T, second: Option<(T, Spot)>) -> T {
     match second {
-        Some((foe, at)) if (at - master).length() < ANSWERS_WITHIN => foe,
+        Some((foe, at)) if (at - master).length().round() < ANSWERS_WITHIN => foe,
         _ => attacker,
     }
 }
@@ -6602,23 +7124,91 @@ pub fn runs_from(here: Spot, threat: Spot, rng: &mut impl Dice) -> Spot {
     about(here + away * RUNS_FROM, RUNS_ASTRAY, rng)
 }
 
-/// Whether the hero at `hero`, the Daemon or not, puts a townsperson at `here` in danger: within
-/// 500 of it (`0x4F0BDA`).
+/// Whether the hero at `hero`, the Daemon or not, is the Daemon near a townsperson at `here`:
+/// within [`DAEMON_NEAR`] of it (`0x4F0C2E`), whatever its count ([`daemon_danger`]).
 pub fn daemon_near(daemon: bool, here: Spot, hero: Spot) -> bool {
     daemon && (hero - here).length() < DAEMON_NEAR
 }
 
-/// The line of a townsperson's fear before the Daemon, in one case of three of its looks: one of
-/// `DaeAh1` to `6` (`0x4F0DAC`).
-pub fn daemon_fear(rng: &mut impl Dice) -> Option<String> {
-    (rng.below(3) == 0).then(|| format!("DaeAh{}", 1 + rng.below(6)))
+/// Whether the Daemon near puts a townsperson in danger: while the hero's count of its quests'
+/// rewards is below [`FEARED_BELOW`] (`0x4F0C65`).
+pub fn daemon_danger(near: bool, quests: u16) -> bool {
+    near && quests < FEARED_BELOW
+}
+
+/// The colour of an onlooker's line before the Daemon, by the hero's count of its quests' rewards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shade {
+    /// Its fear, below [`FEARED_BELOW`].
+    Red,
+    /// From [`FEARED_BELOW`] to below [`CHEERED_FROM`].
+    Yellow,
+    /// From [`CHEERED_FROM`] on.
+    Green,
+}
+
+/// What a townsperson deciding before the Daemon does besides its evening's way.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Onlooks {
+    /// The line it shows over itself, the key of one of the game's texts, and its colour.
+    pub line: Option<(String, Shade)>,
+    /// Where it walks up to the Daemon in place of its evening's way.
+    pub walks_up: Option<Spot>,
+}
+
+/// What a townsperson on a free cell before the Daemon at `daemon` does as it decides, by the
+/// hero's count of its quests' rewards (`0x4F0DAC`–`0x4F1627`): in one case of
+/// [`ONLOOKS_ROLL`] it shows a line, `DaeAh1` to `DaeAh6` red below [`FEARED_BELOW`]; above, in
+/// two cases of three, `DaeAh1a` to `DaeAh6a` yellow, or from [`CHEERED_FROM`] `DaeAh1b` to
+/// `DaeAh6b` green, and then it walks up to within 50 to 150 of her along each axis, a sign drawn
+/// after each axis's distance.
+pub fn onlooks(quests: u16, daemon: Spot, rng: &mut impl Dice) -> Onlooks {
+    if rng.below(ONLOOKS_ROLL) != 0 {
+        return Onlooks::default();
+    }
+    let shade = if quests < FEARED_BELOW {
+        Shade::Red
+    } else if rng.below(ONLOOKS_ROLL) == 0 {
+        return Onlooks::default();
+    } else if quests < CHEERED_FROM {
+        Shade::Yellow
+    } else {
+        Shade::Green
+    };
+    let suffix = match shade {
+        Shade::Red => "",
+        Shade::Yellow => "a",
+        Shade::Green => "b",
+    };
+    let line = format!("DaeAh{}{suffix}", 1 + rng.below(ONLOOKS_KEYS));
+    let mut off = || {
+        let size = u16::try_from(rng.below(WALKS_UP_ROLL))
+            .map_or(WALKS_UP_NEAREST, |roll| WALKS_UP_NEAREST + roll);
+        // An odd roll turns it toward the axis's lower side.
+        let sign = if rng.below(2) == 1 { -1.0 } else { 1.0 };
+        sign * f32::from(size)
+    };
+    let walks_up = (shade == Shade::Green).then(|| {
+        let x = off();
+        daemon + Spot::new(x, off())
+    });
+    Onlooks {
+        line: Some((line, shade)),
+        walks_up,
+    }
+}
+
+/// Whether a townsperson indoors on a free cell leaves on the day's way, in [`EVENING_OUT`]
+/// ticks of [`EVENING_ROLL`], or stands and rolls (`0x4F1AB9`).
+pub fn leaves_by_day(rng: &mut impl Dice) -> bool {
+    rng.below(EVENING_ROLL) < EVENING_OUT
 }
 
 /// The evening's way of a townsperson on a free cell ([`evening_way`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Evening {
-    /// Indoors, it walks among the building's cells.
-    Indoors,
+    /// The way indoors: it walks among the cells under a building where it holds, or stands.
+    Indoors(bool),
     /// It goes into the house of its door.
     GoesIn,
     /// It walks toward its door, to the point.
@@ -6628,17 +7218,22 @@ pub enum Evening {
 }
 
 /// The evening's way of a townsperson at `here`, `inside` a building or not, the nearest door
-/// at `door` (`0x4F0F5E`), which it takes at dusk and by night, or with the Daemon near:
-/// indoors it walks among the building's cells; outdoors it goes into the house of the door, by
-/// stages of 700 toward it, within 150 more, from farther than 1,000, and without a door it
-/// wanders within 400 of itself.
-pub fn evening_way(here: Spot, inside: bool, door: Option<Spot>, rng: &mut impl Dice) -> Evening {
-    // Not followed (#5551): out of danger the evening's way goes for a door in 5 ticks of 7, else
-    // puts away its left hand's item (not at night outdoors) and walks under a building in 46 of
-    // 101; indoors on a free cell it leaves in 5 of 7, by its own door or the nearest, else rolls
-    // standing.
+/// at `door`, `danger` or not (`0x4F0F5E`), which it takes at dusk and by night, in danger or with
+/// the Daemon near. Outdoors, in danger or in [`EVENING_OUT`] ticks of [`EVENING_ROLL`], it goes
+/// into the house of the door, by stages of 700 toward it, within 150 more, from farther than
+/// 1,000, and without a door it wanders within 400 of itself (`0x4F0F83`–`0x4F0F93`). Indoors, or
+/// else, it takes the way indoors (`0x4F1883`): in [`INDOORS_WALKS`] ticks of [`INDOORS_ROLL`] it
+/// walks among the cells under a building, else it stands.
+pub fn evening_way(
+    here: Spot,
+    (inside, danger): (bool, bool),
+    door: Option<Spot>,
+    rng: &mut impl Dice,
+) -> Evening {
+    if inside || (!danger && rng.below(EVENING_ROLL) >= EVENING_OUT) {
+        return Evening::Indoors(rng.below(INDOORS_ROLL) < INDOORS_WALKS);
+    }
     match door {
-        _ if inside => Evening::Indoors,
         Some(door) if (door - here).length() > DOOR_FAR => {
             let toward = (door - here).unit();
             Evening::Toward(about(here + toward * DOOR_STAGE, DOOR_STAGE_ASTRAY, rng))
@@ -6664,42 +7259,52 @@ pub fn parting(home: Spot, here: Spot, rng: &mut impl Dice) -> Spot {
     }
 }
 
-/// A number between `low` and `high`, at random.
-fn between(low: f32, high: f32, rng: &mut impl Dice) -> f32 {
-    let part = f32::from(u16::try_from(rng.below(10_001)).unwrap_or(0)) / 10_000.0;
-    low + (high - low) * part
+/// Truncates a world coordinate offset to whole units (`0x84A1F4`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "world offsets in units fit in i64"
+)]
+fn whole_units(value: f32) -> i64 {
+    value.trunc() as i64
 }
 
-/// Where a wild animal at `here` runs from `fear` (`0x4EF150`): along each axis of the grid away
-/// from it by half to twice its distance along that axis, and across by up to half its distance
-/// along the other either way.
+/// Converts a whole world offset back to float units.
+fn units_f32(value: i64) -> f32 {
+    narrow(f64::from(i32::try_from(value).unwrap_or(0)))
+}
+
+/// Where a wild animal at `here` runs from `fear` (`0x4F02A4`–`0x4F0339`): whole draws (`0x443B20`,
+/// `crate::drops::between`) in order (x's along, x's across, y's along, y's across), with no draw
+/// where both bounds are 0.
 fn flight<D: Dice>(here: Spot, fear: Spot, rng: &mut D) -> Spot {
-    let d = here - fear;
-    let (x, y) = (d.x.abs(), d.y.abs());
-    let along = |offset: f32, rng: &mut D| {
-        let away = between(offset.abs() / 2.0, offset.abs() * 2.0, rng);
-        if offset < 0.0 { -away } else { away }
-    };
-    let dx = along(d.x, rng) + between(-y / 2.0, y / 2.0, rng);
-    let dy = along(d.y, rng) + between(-x / 2.0, x / 2.0, rng);
-    here + Spot::new(dx, dy)
+    let (dx, dy) = (whole_units(here.x - fear.x), whole_units(here.y - fear.y));
+    let (ax, ay) = (dx.abs(), dy.abs());
+    let along_x = dx.signum() * crate::drops::between(ax / 2, ax * 2, rng);
+    let across_x = crate::drops::between(0, ay, rng) - ay / 2;
+    let along_y = dy.signum() * crate::drops::between(ay / 2, ay * 2, rng);
+    let across_y = crate::drops::between(0, ax, rng) - ax / 2;
+    here + Spot::new(units_f32(along_x + across_x), units_f32(along_y + across_y))
 }
 
 /// Where a wild flyer at `here` takes off to from `fear` nearer than 200 (`0x4F03CA`–`0x4F0451`):
-/// along each axis away from it by five times a number at random between half and twice its
-/// distance along that axis, and 400 times that distance over the whole (at least 1), whatever
-/// the side it lies on; the run's draw across is not made.
+/// along each axis away from it by five times a whole number at random between half and twice its
+/// distance along that axis (`0x443B20`), and 400 times that axis's distance over the whole
+/// distance (at least 1), truncated toward 0 (`0x84A1F4`); the run's draw across is not made.
 pub fn take_off<D: Dice>(here: Spot, fear: Spot, rng: &mut D) -> Spot {
-    let d = here - fear;
-    let whole = d.length().max(1.0);
-    let mut along = |offset: f32| {
-        let away = between(offset.abs() / 2.0, offset.abs() * 2.0, rng) * TAKE_OFF_RUNS;
-        let away = if offset < 0.0 { -away } else { away };
-        away + TAKE_OFF_LINE * offset.abs() / whole
+    let (dx, dy) = (whole_units(here.x - fear.x), whole_units(here.y - fear.y));
+    let whole = Spot::new(units_f32(dx), units_f32(dy))
+        .length()
+        .round()
+        .max(1.0);
+    let mut along = |offset: i64| {
+        let abs = offset.abs();
+        let away = units_f32(offset.signum() * crate::drops::between(abs / 2, abs * 2, rng))
+            * TAKE_OFF_RUNS;
+        away + TAKE_OFF_LINE * units_f32(abs) / whole
     };
-    let dx = along(d.x);
-    let dy = along(d.y);
-    here + Spot::new(dx, dy)
+    let rx = along(dx);
+    let ry = along(dy);
+    Spot::new((here.x + rx).trunc(), (here.y + ry).trunc())
 }
 
 /// A walk's gait ([`Mind::gait`]).

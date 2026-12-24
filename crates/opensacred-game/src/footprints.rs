@@ -24,7 +24,9 @@ use opensacred_rules::particles::{
 
 use crate::blended::Layer;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, layered, particle_material, particle_texture};
+use crate::fx::{
+    Effect, InOrder, Orders, Quads, empty, layered, particle_material, particle_texture,
+};
 use crate::game::{AppState, Data};
 
 /// A step that may lay a footprint: where its creature stands and the way it faces, on the ground.
@@ -46,15 +48,13 @@ struct Looks {
 #[derive(Resource, Default)]
 struct Lying(VecDeque<((i32, i32), Entity)>);
 
-/// A footprint: its look, how long it has lain, its square's corners about its middle, and its
-/// square's child with its mesh.
+/// A footprint: its look, how long it has lain, and its square's child whose transform tracks
+/// the view-dependent list-0 depth offset without rebuilding the mesh each frame.
 #[derive(Component)]
 struct Footprint {
     print: Print,
     age: f32,
-    corners: [Vec3; 4],
     part: Entity,
-    mesh: Handle<Mesh>,
 }
 
 /// Finds the materials at the first footprint (`0x6392AE`).
@@ -103,6 +103,7 @@ fn lay(
     mut commands: Commands,
     mut steps: MessageReader<Step>,
     heights: Res<crate::terrain::Heights>,
+    orders: Orders,
     (mut lying, mut looks, data, server): (
         ResMut<Lying>,
         ResMut<Looks>,
@@ -112,6 +113,8 @@ fn lay(
     (mut effects, mut meshes): (ResMut<Assets<Effect>>, ResMut<Assets<Mesh>>),
 ) {
     for step in steps.read() {
+        // Bridges over water read as `BRIDGE` and lay no ripples (docs/decisions/sound.md,
+        // "No water ripples on bridges over water").
         let Some(print) = heights
             .step_nature(step.at.x, step.at.z)
             .and_then(Print::of)
@@ -145,7 +148,7 @@ fn lay(
             commands.entity(oldest).try_despawn();
         }
         // Its square about its middle ahead of the creature, the texture's top its far edge and
-        // its `u` from the creature's left.
+        // its `u` from the creature's left, built once in local list-0 order.
         let forward = Vec3::new(forward[0], 0.0, forward[1]);
         let right = Vec3::new(right[0], 0.0, right[1]);
         let middle = step.at + forward * FOOTPRINT_AHEAD;
@@ -156,12 +159,18 @@ fn lay(
             (right - forward) * half,
             (-forward - right) * half,
         ];
-        let mesh = meshes.add(empty());
+        let mut quads = Quads::default();
+        quads.push_corners(corners, [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y], [1.0; 4]);
+        quads.at_order(Some(InOrder::in_list_0_local(middle)), middle);
+        let mut built = empty();
+        quads.into_mesh(&mut built);
+        let mesh = meshes.add(built);
+        let shift = orders.list_0_shift(middle).unwrap_or(Vec3::ZERO);
         let part = commands
             .spawn((
-                Mesh3d(mesh.clone()),
+                Mesh3d(mesh),
                 MeshMaterial3d(material),
-                Transform::IDENTITY,
+                Transform::from_translation(shift),
                 NoFrustumCulling,
             ))
             .id();
@@ -170,9 +179,7 @@ fn lay(
                 Footprint {
                     print,
                     age: 0.0,
-                    corners,
                     part,
-                    mesh,
                 },
                 Transform::from_translation(middle),
                 Visibility::default(),
@@ -186,18 +193,13 @@ fn lay(
 
 /// Ages each footprint (`0x41EC49`): a print goes after its 8.3 s, the ripples turn their frames
 /// at 7 a second and go after the last; each lies in list 0 at its cell's place
-/// (`fx::Orders::in_list_0`).
+/// (`fx::Orders::list_0_shift`), updating only its child transform when the camera pans.
 fn age(
     mut commands: Commands,
     time: Res<Time>,
-    mut footprints: Query<(Entity, &mut Footprint, &GlobalTransform)>,
-    mut parts: Query<&mut MeshMaterial3d<Effect>>,
-    (mut lying, looks, orders, mut assets): (
-        ResMut<Lying>,
-        Res<Looks>,
-        Orders,
-        ResMut<Assets<Mesh>>,
-    ),
+    mut footprints: Query<(Entity, &mut Footprint, &Transform)>,
+    mut parts: Query<(&mut MeshMaterial3d<Effect>, &mut Transform), Without<Footprint>>,
+    (mut lying, looks, orders): (ResMut<Lying>, Res<Looks>, Orders),
 ) {
     let dt = time.delta_secs().min(0.1);
     for (entity, mut footprint, at) in &mut footprints {
@@ -207,9 +209,10 @@ fn age(
             lying.0.retain(|&(_, lies)| lies != entity);
             continue;
         }
-        if footprint.print == Print::Ripple
-            && let Ok(mut material) = parts.get_mut(footprint.part)
-        {
+        let Ok((mut material, mut part_transform)) = parts.get_mut(footprint.part) else {
+            continue;
+        };
+        if footprint.print == Print::Ripple {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -223,18 +226,17 @@ fn age(
                 material.0 = next.clone();
             }
         }
-        if let Some(mut mesh) = assets.get_mut(&footprint.mesh) {
-            let origin = at.translation();
-            let mut quads = Quads::default();
-            quads.push_corners(
-                footprint.corners,
-                [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y],
-                [1.0; 4],
-            );
-            quads.at_order(orders.in_list_0(origin), origin);
-            quads.into_mesh(&mut mesh);
+        if let Some(shift) = orders.list_0_shift(at.translation)
+            && part_transform.translation != shift
+        {
+            part_transform.translation = shift;
         }
     }
+}
+
+/// Clears tracked footprint cells on leaving a game as `DespawnOnExit` despawns their entities.
+fn clear_lying(mut lying: ResMut<Lying>) {
+    lying.0.clear();
 }
 
 /// The footprints.
@@ -245,6 +247,7 @@ impl Plugin for FootprintsPlugin {
         app.add_message::<Step>()
             .init_resource::<Looks>()
             .init_resource::<Lying>()
+            .add_systems(OnExit(AppState::InGame), clear_lying)
             .add_systems(
                 Update,
                 (hero_steps, lay, age)
@@ -253,5 +256,42 @@ impl Plugin for FootprintsPlugin {
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_lying_drops_tracked_footprints_on_exit() {
+        let mut app = App::new();
+        app.init_resource::<Lying>()
+            .add_systems(Update, clear_lying);
+        app.world_mut()
+            .resource_mut::<Lying>()
+            .0
+            .push_back(((10, 20), Entity::PLACEHOLDER));
+        app.update();
+        assert!(app.world().resource::<Lying>().0.is_empty());
+    }
+
+    #[test]
+    fn static_list_0_mesh_plus_shift_matches_per_frame_order() {
+        let origin = Vec3::new(12_345.0, 20.0, 9_876.0);
+        let looked = Vec3::new(11_900.0, 0.0, 10_250.0);
+        let local = InOrder::in_list_0_local(origin);
+        let shift = InOrder::list_0_shift(origin, looked);
+        let dynamic = InOrder::in_list_0(origin, looked);
+        for corner in [
+            Vec3::new(13.0, 0.0, -13.0),
+            Vec3::new(13.0, 0.0, 13.0),
+            Vec3::new(-13.0, 0.0, 13.0),
+            Vec3::new(-13.0, 0.0, -13.0),
+        ] {
+            let a = local.on(corner, origin) + shift;
+            let b = dynamic.on(corner, origin);
+            assert!((a - b).length() < 1e-3, "a={a:?}, b={b:?}");
+        }
     }
 }

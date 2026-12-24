@@ -1,7 +1,7 @@
 //! The scripts' `Partikel`s (99, `0x4A8BB0`; #1828; docs/re/netscript.md, "The other kinds, the
 //! waits and the cinema"): each makes the generic system 856 and starts it with the FX event
 //! `0x50` in the record's colour and of its variant, at the creature that its first name names
-//! (`hero` the hero), else at the centre of its cell on the ground, else nowhere ([`Variant`]): the
+//! (`hero` the hero), else at the centre of its cell on its floor, else nowhere ([`Variant`]): the
 //! variants 1 and 4, a ring of sparks rising about the place, the variant 4 with `SOUND_FX_SPAWN`
 //! (`opensacred_rules::particles::generic_ring`); 10 to 12, puffs of smoke that the night darkens
 //! (`particles::generic_smoke`); 3, a gold arrow that marks the place for good (`beacons`); 7 and
@@ -43,22 +43,19 @@ impl Default for Dice {
 }
 
 /// Where a `Partikel` makes its system: at the hero for `hero`, at the creature of its name, the
-/// first in the world, else at its cell's centre on the ground, else nowhere (`0x4A9091`); each
-/// place as `hero`, `creature` and `ground` give it.
+/// first in the world, else at its cell's centre on its floor (`n4`, `0x4A9351`), else nowhere
+/// (`0x4A9091`); each place as `hero`, `creature` and `ground` give it.
 fn place<T>(
     partikel: &Partikel,
     hero: Option<T>,
     creature: impl Fn(&str) -> Option<T>,
-    ground: impl Fn(Vec3) -> T,
+    ground: impl Fn((i32, i32), u8) -> T,
 ) -> Option<T> {
     let named = partikel.at.as_deref().and_then(|name| match name {
         "hero" => hero,
         name => creature(name),
     });
-    named.or_else(|| {
-        let (x, y) = partikel.cell?;
-        Some(ground(crate::iso::ground(x as f32 + 0.5, y as f32 + 0.5)))
-    })
+    named.or_else(|| Some(ground(partikel.cell?, partikel.floor)))
 }
 
 /// What a `Partikel` of the variant `variant` makes (`0x796E10`'s cases), at a creature's figure
@@ -128,7 +125,7 @@ fn at_place(variant: u8, colour: u32, count: usize, dice: &mut Rng) -> Option<pa
     }
 }
 
-/// The creatures that a `Partikel` names, with their floors, and the creatures' sizes.
+/// The creatures and objects that a `Partikel` names, with their floors, and the creatures' sizes.
 type Named<'w, 's> = (
     Query<
         'w,
@@ -136,6 +133,17 @@ type Named<'w, 's> = (
         (
             Entity,
             &'static ScriptName,
+            &'static Transform,
+            Option<&'static Layered>,
+        ),
+        Without<Body>,
+    >,
+    Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static crate::npcs::ObjectName,
             &'static Transform,
             Option<&'static Layered>,
         ),
@@ -151,11 +159,12 @@ fn make(
     (heights, mut dice): (Res<Heights>, ResMut<Dice>),
     heroes: Query<(Entity, &Transform, Option<&Layered>), With<Body>>,
     (shapes, meshes): (crate::vertices::ModelPoints, Res<Assets<Mesh>>),
-    (creatures, sizes): Named,
+    (creatures, objects, sizes): Named,
     mut sounds: MessageWriter<Play>,
 ) {
     for partikel in made.read() {
-        // On the floor of the hero or the creature it is made at, or on the ground at a cell.
+        // On the floor of the hero or the creature it is made at, or on the record's floor at a
+        // cell.
         let hero = heroes.iter().next().map(|(hero, at, layered)| {
             (
                 at.translation,
@@ -178,19 +187,38 @@ fn make(
             continue;
         }
         let creature = |name: &str| {
-            creatures.iter().find(|(_, named, ..)| named.0 == name).map(
-                |(creature, _, at, layered)| {
+            creatures
+                .iter()
+                .find(|(_, named, ..)| named.0 == name)
+                .map(|(creature, _, at, layered)| {
                     (
                         at.translation,
                         On::LayerOf(creature),
                         Some((creature, layered.copied())),
                     )
-                },
-            )
+                })
+                .or_else(|| {
+                    objects.iter().find(|(_, named, ..)| named.0 == name).map(
+                        |(object, _, at, layered)| {
+                            (
+                                at.translation,
+                                On::LayerOf(object),
+                                Some((object, layered.copied())),
+                            )
+                        },
+                    )
+                })
         };
-        let ground = |at: Vec3| {
-            let y = heights.standing(at.x, at.z, None).unwrap_or(at.y);
-            (Vec3::new(at.x, y, at.z), On::Level(None), None)
+        let ground = |(x, y): (i32, i32), floor: u8| {
+            let at = crate::iso::ground(x as f32 + 0.5, y as f32 + 0.5);
+            let level = (floor > 0)
+                .then(|| {
+                    let building = heights.building_on_floor((x, y), usize::from(floor))?;
+                    heights.floor_level(building, usize::from(floor))
+                })
+                .flatten();
+            let y = heights.standing(at.x, at.z, level).unwrap_or(at.y);
+            (Vec3::new(at.x, y, at.z), On::Level(level), None)
         };
         let Some((at, on, figure)) = place(partikel, hero, creature, ground) else {
             debug!("script_particles: {partikel:?} finds no place");
@@ -203,12 +231,15 @@ fn make(
                 continue;
             }
             Variant::Flames => {
-                crate::fx::last_burning(
-                    &mut commands,
-                    variant,
-                    at,
-                    figure.and_then(|(_, layered)| layered),
-                );
+                let layered = figure
+                    .and_then(|(_, layered)| layered)
+                    .or_else(|| match on {
+                        On::Level(level @ Some(_)) => {
+                            Some(Layered::at(&heights, at.x, at.z, level))
+                        }
+                        _ => None,
+                    });
+                crate::fx::last_burning(&mut commands, variant, at, layered);
                 continue;
             }
             Variant::Figure(most) => {
@@ -268,8 +299,9 @@ const POWER_UP: u32 = 33;
 
 /// A statue's power-up on the hero `hero` of the whole value `whole` for `seconds` seconds: its
 /// effect 33 of the adder's half (whose whole values 0 to 3 add it to a damage kind's factor,
-/// 4 and 5 the potions' bits, docs/re/inventory.md), its health whole, its arts ready (the
-/// adder's `0x562470` of −1000 s for both kinds), its pick-up's clip and the jingle. The adder's
+/// 4 and 5 the potions' bits, docs/re/inventory.md), its health whole, its arts ready (or every
+/// combo filled while a combo runs or its mark holds: `0x562470` of −1000 s for both kinds,
+/// `arts::refresh`), its pick-up's clip and the jingle. The adder's
 /// effect 30 of a second, a cure of 0 per cent, cures nothing (docs/re/inventory.md, "7. The
 /// potions and the belt").
 fn power_up(
@@ -296,9 +328,7 @@ fn power_up(
         if let Some(mut health) = world.get_mut::<crate::fight::Health>(hero) {
             health.current = health.most;
         }
-        if let Some(mut arts) = world.get_resource_mut::<crate::arts::HeroArts>() {
-            arts.ready();
-        }
+        crate::arts::refresh(world);
     });
     sounds.write(Play {
         sound: Of::Id(POWER_UP_SOUND),
@@ -324,39 +354,41 @@ mod tests {
 
     #[test]
     fn a_partikel_stands_at_its_creature_else_at_its_cell() {
-        let partikel = |at: Option<&str>, cell| Partikel {
+        let partikel = |at: Option<&str>, cell, floor| Partikel {
             power_up: None,
             at: at.map(str::to_owned),
             cell,
+            floor,
             colour: 0xFFFF_0000,
             variant: 1,
         };
-        let hero = Some(Vec3::new(1.0, 2.0, 3.0));
-        let creature = |name: &str| (name == "res:d1dorf_01").then_some(Vec3::X);
-        let ground = |at: Vec3| at + Vec3::Y;
+        let hero = Some((Vec3::new(1.0, 2.0, 3.0), 0u8));
+        let creature = |name: &str| (name == "res:d1dorf_01").then_some((Vec3::X, 0u8));
+        let ground = |(x, y): (i32, i32), floor: u8| {
+            (
+                crate::iso::ground(x as f32 + 0.5, y as f32 + 0.5) + Vec3::Y,
+                floor,
+            )
+        };
         // A villager of `OMO-1D1Change`, the hero, a cell of `EffektTimer`; a name that names
-        // nothing falls back to the cell, and with neither nothing.
+        // nothing falls back to the cell with its floor, and with neither nothing.
         assert_eq!(
             place(
-                &partikel(Some("res:d1dorf_01"), None),
+                &partikel(Some("res:d1dorf_01"), None, 2),
                 hero,
                 creature,
                 ground
             ),
-            Some(Vec3::X)
+            Some((Vec3::X, 0))
         );
         assert_eq!(
-            place(&partikel(Some("hero"), None), hero, creature, ground),
+            place(&partikel(Some("hero"), None, 2), hero, creature, ground),
             hero
         );
-        let cell = Some(crate::iso::ground(6287.5, 1437.5) + Vec3::Y);
-        assert_eq!(
-            place(&partikel(None, Some((6287, 1437))), hero, creature, ground),
-            cell
-        );
+        let cell = Some((crate::iso::ground(6287.5, 1437.5) + Vec3::Y, 2));
         assert_eq!(
             place(
-                &partikel(Some("res:gone"), Some((6287, 1437))),
+                &partikel(None, Some((6287, 1437)), 2),
                 hero,
                 creature,
                 ground
@@ -364,7 +396,16 @@ mod tests {
             cell
         );
         assert_eq!(
-            place(&partikel(Some("res:gone"), None), hero, creature, ground),
+            place(
+                &partikel(Some("res:gone"), Some((6287, 1437)), 2),
+                hero,
+                creature,
+                ground
+            ),
+            cell
+        );
+        assert_eq!(
+            place(&partikel(Some("res:gone"), None, 0), hero, creature, ground),
             None
         );
     }
@@ -413,6 +454,19 @@ mod tests {
             Some(Partikel {
                 at: None,
                 cell: Some((3940, 1706)),
+                floor: 0,
+                colour: 0xFF00_ACFF,
+                variant: 1,
+                power_up: None,
+            })
+        );
+        // Fifth `0x0B` (`n4`, `0x4A8CEE`–`0x4A8D5E`, `0x4A9351`) is truncated to `u8` floor.
+        assert_eq!(
+            Partikel::of(&[""], &[3940, 1706, 44287, 1, 2]),
+            Some(Partikel {
+                at: None,
+                cell: Some((3940, 1706)),
+                floor: 2,
                 colour: 0xFF00_ACFF,
                 variant: 1,
                 power_up: None,
@@ -421,8 +475,8 @@ mod tests {
         // A creature's, of no cell; the colour −1 white.
         let at = Partikel::of(&["Res:17246"], &[-1, -1, -1]).unwrap();
         assert_eq!(
-            (at.at.as_deref(), at.cell, at.colour, at.variant),
-            (Some("res:17246"), None, 0xFFFF_FFFF, 0)
+            (at.at.as_deref(), at.cell, at.floor, at.colour, at.variant),
+            (Some("res:17246"), None, 0, 0xFFFF_FFFF, 0)
         );
         // The statues' two numbers and no name: the power-up on the hero.
         let statue = Partikel::of(&[], &[3, 60]).unwrap();
@@ -432,5 +486,53 @@ mod tests {
         );
         // Two numbers and a name do nothing.
         assert_eq!(Partikel::of(&["res:1"], &[3, 60]), None);
+    }
+
+    #[test]
+    fn a_cell_partikel_with_floor_places_on_the_buildings_floor_level() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+            .insert_resource(Heights::built_house())
+            .init_resource::<Dice>()
+            .add_message::<Partikel>()
+            .add_message::<Play>()
+            .add_systems(Update, make);
+
+        // `Heights::house()` puts floor 1 over cell (5, 5).
+        let floor_level = app
+            .world()
+            .resource::<Heights>()
+            .building_on_floor((5, 5), 1)
+            .and_then(|b| app.world().resource::<Heights>().floor_level(b, 1))
+            .expect("house has floor 1 at (5, 5)");
+        let expected_y = app
+            .world()
+            .resource::<Heights>()
+            .standing(
+                crate::iso::ground(5.5, 5.5).x,
+                crate::iso::ground(5.5, 5.5).z,
+                Some(floor_level),
+            )
+            .unwrap();
+
+        app.world_mut()
+            .resource_mut::<Messages<Partikel>>()
+            .write(Partikel {
+                at: None,
+                cell: Some((5, 5)),
+                floor: 1,
+                colour: 0xFFFF_0000,
+                variant: 1,
+                power_up: None,
+            });
+        app.update();
+
+        let mut puffs = app.world_mut().query::<(&Transform, &Layered)>();
+        let spawned: Vec<_> = puffs.iter(app.world()).collect();
+        assert_eq!(spawned.len(), 1);
+        assert!((spawned[0].0.translation.y - expected_y).abs() < 1e-3);
+        assert_eq!(spawned[0].1.layer, 1);
     }
 }

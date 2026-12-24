@@ -23,11 +23,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::ui_render::prelude::MaterialNode;
 use opensacred_data::tables::{UI_IMAGES, UiImage};
 use opensacred_data::texture;
 use opensacred_rules::spawning::Rng;
@@ -37,6 +38,7 @@ use crate::arts::HeroArts;
 use crate::daynight::Clock;
 use crate::fight::{Experience, Health};
 use crate::files;
+use crate::fixed_step::LoadTracked as _;
 use crate::followers::Follower;
 use crate::frame::HoldsControl;
 use crate::game::AppState;
@@ -75,6 +77,7 @@ pub(crate) const OPTIONS_BUTTON: (u32, Vec2) = (89, Vec2::new(434.0, 729.0));
 pub(crate) const MAP_BUTTON: (u32, Vec2) = (91, Vec2::new(558.0, 729.0));
 /// The book's button (`UI_TB_BOOK`, `quest_book`).
 pub(crate) const BOOK_BUTTON: (u32, Vec2) = (93, Vec2::new(594.0, 705.0));
+// Not followed (#6300): in a network game UI_TB_NETINFO (images 140/141, tooltip 9917) replaces UI_TB_COLLECT (0x6E4DF0).
 pub(crate) const BUTTONS: [(u32, Vec2); 5] = [
     INVENTORY_BUTTON,
     OPTIONS_BUTTON,
@@ -255,8 +258,15 @@ const ART_NIGHT: u32 = 569;
 const RING_SELECTED: u32 = 103;
 const RING: u32 = 102;
 /// The rings' layer among the bar's pieces: over a weapon set's halves' glow (`sets`, at 1) and
-/// under its items' models (at 3), as `0x6E29E0` draws them in turn.
+/// under its items' models ([`MODELS_Z`]), as `0x6E29E0` draws them in turn.
 pub(crate) const RING_Z: i32 = 2;
+/// The weapon sets' 3D item models layer (`sets::show`), above [`RING_Z`].
+pub(crate) const MODELS_Z: i32 = RING_Z + 1;
+/// The weapon sets' damage icons draw over slot rings and weapon models (`0x6E29E0`, `0x6E3D10`).
+const DAMAGE_ICON_Z: i32 = MODELS_Z + 1;
+/// The potions' belt draws over the compass (step 8 after step 7's needle/pins at 2 and sonars at
+/// 3, `0x6E3D10`).
+const BELT_Z: i32 = 4;
 /// The column's pieces: the health's ring, red and grey, the clasp's rows always grey, the
 /// portrait, the bonuses' "+", and the experience's frame and fill.
 const HEALTH_RED: u32 = 41;
@@ -285,7 +295,7 @@ const MOST_FOLLOWERS: usize = 4;
 /// draws its textures (one level): the disc's rings keep their runes as the ellipse shrinks them.
 fn crisp(assets: &AssetServer, path: String) -> Handle<Image> {
     assets
-        .load_builder()
+        .load_tracked_builder()
         .with_settings(|settings: &mut ImageLoaderSettings| {
             settings.is_srgb = false;
             settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -307,17 +317,13 @@ pub struct UiImages {
 }
 
 impl UiImages {
-    /// Reads `tables/ui_images.ron` of `assets` and finds its textures; none without the table
-    /// (assets converted before it).
-    pub fn read(assets: &Path) -> Result<Self> {
-        let path = assets.join("tables").join(UI_IMAGES);
-        if !files::exists(&path) {
+    /// Reads `tables/ui_images.ron` through `tables` and finds its textures in `assets`; none
+    /// without the table (assets converted before it).
+    pub fn read(tables: &crate::tables::Tables, assets: &Path) -> Result<Self> {
+        if !files::exists(tables.path(UI_IMAGES)) {
             return Ok(Self::default());
         }
-        let text =
-            files::read_to_string(&path).map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
-        let images: Vec<UiImage> =
-            ron::from_str(&text).map_err(|e| anyhow!("parsing {}: {e}", path.display()))?;
+        let images = tables.ui_images()?.to_vec();
         let tiles = crate::world_map::tiles();
         let mut names: Vec<&str> = images
             .iter()
@@ -357,6 +363,59 @@ impl UiImages {
             files,
             rail_texels,
         })
+    }
+
+    /// A minimal table for tests with a single image at `index` of pixel `size` (`[w, h]`).
+    #[cfg(test)]
+    pub(crate) fn for_test_entry(index: usize, size: [u16; 2]) -> Self {
+        Self::for_test_entries(&[(index, [0, 0, size[0], size[1]], [false, false])])
+    }
+
+    /// A minimal table for tests with `(index, [x, y, w, h], turned)` entries on `"gui"`.
+    #[cfg(test)]
+    pub(crate) fn for_test_entries(entries: &[(usize, [u16; 4], [bool; 2])]) -> Self {
+        let len = entries.iter().map(|&(i, ..)| i + 1).max().unwrap_or(0);
+        let mut images = vec![
+            UiImage {
+                texture: String::new(),
+                rect: [0; 4],
+                turned: [false; 2],
+                anchors: [0; 4],
+            };
+            len
+        ];
+        for &(index, rect, turned) in entries {
+            images[index] = UiImage {
+                texture: "gui".to_owned(),
+                rect,
+                turned,
+                anchors: [0; 4],
+            };
+        }
+        Self {
+            images,
+            files: HashMap::from([("gui".to_owned(), "gui.png".to_owned())]),
+            rail_texels: None,
+        }
+    }
+
+    /// A minimal table for tests that spawns the bar and the compass sonar rings without game
+    /// files on disk.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_sonar() -> Self {
+        Self {
+            images: vec![UiImage {
+                texture: "gui".to_owned(),
+                rect: [0, 0, 16, 16],
+                turned: [false; 2],
+                anchors: [0; 4],
+            }],
+            files: HashMap::from([
+                ("gui".to_owned(), "gui.png".to_owned()),
+                (crate::low_health::SONAR.to_owned(), "sonar.png".to_owned()),
+            ]),
+            rail_texels: None,
+        }
     }
 
     /// The file of the texture `name`, one of those found beside the images'.
@@ -413,6 +472,37 @@ struct DiscPicture;
 /// The parts of the slots and the rail, made again as the slots' count changes.
 #[derive(Component)]
 struct SlotPiece;
+
+/// Experience bar flash state (`cUI_Mercenary`, message `(5, 0x29, 2)`, docs/re/interface.md,
+/// "The portraits' column (`cUI_Mercenary`)"): intensity fades from 1 to 0 over 1 s using the
+/// standard 49-copy additive glow (`0x732220`).
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub(crate) struct ExperienceFlash {
+    /// Remaining flash intensity (`1.0` -> `0.0` over `1.0` s).
+    remaining: f32,
+    /// Last seen hero experience points so gaining experience triggers the flash without firing on
+    /// initial spawn/load.
+    last_points: Option<u64>,
+}
+
+impl ExperienceFlash {
+    /// Starts the 1-second experience bar flash (`(5, 0x29, 2)`).
+    pub(crate) fn trigger(&mut self) {
+        self.remaining = 1.0;
+    }
+
+    /// Glow per-copy alpha at `remaining` (`⌊12.75·a⌋/255`, `0x732220`), none once finished.
+    fn alpha(remaining: f32) -> Option<f32> {
+        let clamped = remaining.clamp(0.0, 1.0);
+        (clamped > 0.0).then(|| (12.75 * clamped).floor() / 255.0)
+    }
+}
+
+/// The hero's experience bar's frame and its flash glow child (`0x732220`).
+#[derive(Component)]
+struct ExperienceFrame;
+#[derive(Component)]
+struct ExperienceGlow;
 
 /// The health's ring's grey part above and red part below.
 #[derive(Component)]
@@ -566,7 +656,9 @@ pub(crate) fn spawn(
     assets: Res<AssetServer>,
     portraits: Res<Portraits>,
     arts: Option<Res<HeroArts>>,
+    mut glows: Option<ResMut<Assets<crate::low_health::Glow>>>,
 ) {
+    commands.insert_resource(ExperienceFlash::default());
     if images.images.is_empty() {
         return;
     }
@@ -575,7 +667,7 @@ pub(crate) fn spawn(
     let bar = commands
         .spawn((
             BarRoot,
-            UiName::new("UI_WND_TASKBAR"),
+            UiName::new(crate::ui_tree::TASKBAR),
             crate::cinema::Interface,
             Node {
                 position_type: PositionType::Absolute,
@@ -651,7 +743,7 @@ pub(crate) fn spawn(
             let child = commands
                 .spawn((
                     image(index, Vec2::ZERO, BAR.min),
-                    ZIndex(2),
+                    ZIndex(DAMAGE_ICON_Z),
                     Visibility::Hidden,
                     DamageIcon { set, kind },
                 ))
@@ -659,12 +751,13 @@ pub(crate) fn spawn(
             commands.entity(bar).add_child(child);
         }
     }
+    // The potions' belt, always shown (docs/decisions/interface.md, "Potions' belt always shown").
     for (kind, at) in (1..).zip(BELT) {
         let child = commands
             .spawn((
                 crate::belt::Flask::new(kind),
                 image(EMPTY_FLASK, at, BAR.min),
-                ZIndex(2),
+                ZIndex(BELT_Z),
                 crate::control_glow::Glows,
             ))
             .id();
@@ -674,7 +767,7 @@ pub(crate) fn spawn(
     let column = commands
         .spawn((
             ColumnRoot,
-            UiName::new("UI_WND_MERC"),
+            UiName::new(crate::ui_tree::PORTRAITS),
             crate::cinema::Interface,
             Node {
                 position_type: PositionType::Absolute,
@@ -712,9 +805,24 @@ pub(crate) fn spawn(
                 crate::control_glow::Glows,
             ))
             .id(),
-        commands
-            .spawn(image(EXPERIENCE_FRAME.0, EXPERIENCE_FRAME.1, COLUMN.min))
-            .id(),
+        {
+            let mut frame = commands.spawn((
+                ExperienceFrame,
+                image(EXPERIENCE_FRAME.0, EXPERIENCE_FRAME.1, COLUMN.min),
+            ));
+            if let Some(glows) = glows.as_deref_mut() {
+                let size = images.size(EXPERIENCE_FRAME.0);
+                let reach = crate::low_health::GLOW_REACH;
+                frame.with_child((
+                    ExperienceGlow,
+                    MaterialNode(glows.add(crate::low_health::Glow::empty())),
+                    placed(Vec2::splat(-reach), size + Vec2::splat(2.0 * reach)),
+                    Visibility::Hidden,
+                    Pickable::IGNORE,
+                ));
+            }
+            frame.id()
+        },
         commands
             .spawn((
                 ExperienceFill,
@@ -1074,9 +1182,63 @@ pub(crate) fn fill(
     if let (Some((_, f)), Ok((mut image, mut node))) =
         (images.part(EXPERIENCE_FILL.0), fills.single_mut())
     {
-        let cut = Rect::new(f.min.x, f.min.y, f.min.x + width, f.max.y);
-        image.rect = Some(cut);
-        node.width = Val::Px(width);
+        let cut = Some(Rect::new(f.min.x, f.min.y, f.min.x + width, f.max.y));
+        if image.rect != cut {
+            image.rect = cut;
+        }
+        let w = Val::Px(width);
+        if node.width != w {
+            node.width = w;
+        }
+    }
+}
+
+/// Advances the experience bar's 1-second glow flash (`(5, 0x29, 2)`, `0x732220`) whenever the
+/// hero gains experience points or [`ExperienceFlash::trigger`] is called.
+fn experience_flash(
+    time: Res<Time<Real>>,
+    experience: Res<Experience>,
+    mut flash: ResMut<ExperienceFlash>,
+    frames: Query<&ImageNode, With<ExperienceFrame>>,
+    mut glow_nodes: Query<
+        (&MaterialNode<crate::low_health::Glow>, &mut Visibility),
+        With<ExperienceGlow>,
+    >,
+    mut glows: Option<ResMut<Assets<crate::low_health::Glow>>>,
+) {
+    match flash.last_points {
+        Some(prev) if experience.0.points > prev => flash.trigger(),
+        _ => {}
+    }
+    flash.last_points = Some(experience.0.points);
+    let alpha = ExperienceFlash::alpha(flash.remaining);
+    if flash.remaining > 0.0 {
+        flash.remaining = (flash.remaining - time.delta_secs()).max(0.0);
+    }
+    let Some(glows) = glows.as_deref_mut() else {
+        return;
+    };
+    let frame = frames.iter().next();
+    for (material, mut visibility) in &mut glow_nodes {
+        let Some(alpha) = alpha.filter(|&a| a > 0.0) else {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let Some(part) = frame.and_then(|image| image.rect) else {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let Some(picture) = frame.map(|image| &image.image) else {
+            continue;
+        };
+        visibility.set_if_neq(Visibility::Inherited);
+        if glows
+            .get(&material.0)
+            .is_none_or(|glow| !glow.matches(picture, part, alpha))
+            && let Some(mut glow) = glows.get_mut(&material.0)
+        {
+            glow.of(picture, part, alpha);
+        }
     }
 }
 
@@ -1107,9 +1269,14 @@ fn mount_pieces(
         (images.part(MOUNT_FILL.0), fills.single_mut())
     {
         visibility.set_if_neq(shown);
-        let cut = Rect::new(f.min.x, f.min.y, f.min.x + width, f.max.y);
-        image.rect = Some(cut);
-        node.width = Val::Px(width);
+        let cut = Some(Rect::new(f.min.x, f.min.y, f.min.x + width, f.max.y));
+        if image.rect != cut {
+            image.rect = cut;
+        }
+        let w = Val::Px(width);
+        if node.width != w {
+            node.width = w;
+        }
     }
 }
 
@@ -1133,30 +1300,43 @@ fn cut_ring(
     images: &UiImages,
     (red, top): (bool, f32),
     grey: f32,
-    image: &mut ImageNode,
-    node: &mut Node,
+    image: &mut Mut<ImageNode>,
+    node: &mut Mut<Node>,
 ) {
     let index = if red { HEALTH_RED } else { HEALTH_GREY };
     let Some((_, rect)) = images.part(index) else {
         return;
     };
     if red {
-        image.rect = Some(Rect::new(
+        let cut = Some(Rect::new(
             rect.min.x,
             rect.min.y + grey,
             rect.max.x,
             rect.max.y,
         ));
-        node.top = Val::Px(top + grey);
-        node.height = Val::Px(RING_SIZE.y - grey);
+        if image.rect != cut {
+            image.rect = cut;
+        }
+        let wanted_top = Val::Px(top + grey);
+        let wanted_height = Val::Px(RING_SIZE.y - grey);
+        if node.top != wanted_top || node.height != wanted_height {
+            node.top = wanted_top;
+            node.height = wanted_height;
+        }
     } else {
-        image.rect = Some(Rect::new(
+        let cut = Some(Rect::new(
             rect.min.x,
             rect.min.y,
             rect.max.x,
             rect.min.y + grey,
         ));
-        node.height = Val::Px(grey);
+        if image.rect != cut {
+            image.rect = cut;
+        }
+        let wanted_height = Val::Px(grey);
+        if node.height != wanted_height {
+            node.height = wanted_height;
+        }
     }
 }
 
@@ -1238,8 +1418,8 @@ fn entry_rings(
 /// (`GUI_spell10` (128, 192), (64, 192), (0, 192); `0x6E359D`).
 const HORSE_SPRITES: [u32; 3] = [630, 631, 632];
 
-/// Each art slot's icon (`0x6E3430`): its art ready, the vivid picture whole; else the top
-/// `⌊(1 − s)·64⌋` rows of its grey picture over the rest of its pale one, `s` the share
+/// Each art slot's icon (`0x6E3430`): its art ready and selected, the vivid picture whole; ready
+/// and not selected, the pale picture whole; else the top `⌊(1 − s)·64⌋` rows of its grey picture over the rest of its pale one, `s` the share
 /// regenerated, a combo's of its three (`combos::sprites`) by its own share (`0x581A20`);
 /// without an art, the empty slot's orb, the selected one's 479, the others' 635, and the green
 /// 533 while the cursor holds a spell, or a weapon art in the edit mode, never a combo, the
@@ -1292,7 +1472,7 @@ fn art_icon(
     let takes = held.and_then(|held| held.0).is_some_and(|art| {
         !crate::combos::is_combo(art) && (crate::art_slots::is_spell(art) || editing)
     });
-    let mut set = |image: &mut ImageNode, index: u32, rows: Option<(f32, f32)>| {
+    let mut set = |image: &mut Mut<ImageNode>, index: u32, rows: Option<(f32, f32)>| {
         if let Some((file, rect)) = images.part(index) {
             let rect = match rows {
                 Some((from, to)) => {
@@ -1307,7 +1487,9 @@ fn art_icon(
             if image.image != handle {
                 image.image = handle;
             }
-            image.rect = Some(rect);
+            if image.rect != Some(rect) {
+                image.rect = Some(rect);
+            }
         }
     };
     for (ring, mut image) in &mut rings {
@@ -1344,9 +1526,16 @@ fn art_icon(
             (&mut top, &mut bottom),
             &mut set,
         );
-        top_node.height = Val::Px(grey_rows);
-        bottom_node.top = Val::Px(SLOT_Y - BAR.min.y + grey_rows);
-        bottom_node.height = Val::Px(SLOT_SIDE - grey_rows);
+        let top_h = Val::Px(grey_rows);
+        if top_node.height != top_h {
+            top_node.height = top_h;
+        }
+        let bottom_top = Val::Px(SLOT_Y - BAR.min.y + grey_rows);
+        let bottom_h = Val::Px(SLOT_SIDE - grey_rows);
+        if bottom_node.top != bottom_top || bottom_node.height != bottom_h {
+            bottom_node.top = bottom_top;
+            bottom_node.height = bottom_h;
+        }
     }
 }
 
@@ -1356,7 +1545,7 @@ fn art_icon(
 /// Riding (`horse`, with a bow or a crossbow in hand or not, and the share of the trample's
 /// timer), a combo and an art that may not be made on horseback show the horse's pictures
 /// ([`HORSE_SPRITES`]) by that share (`0x6E3584`, `0x6E369B`).
-fn slot_icon(
+fn slot_icon<I>(
     art: Option<u16>,
     (arts, combos, horse): (
         Option<&HeroArts>,
@@ -1364,8 +1553,8 @@ fn slot_icon(
         Option<(bool, f32)>,
     ),
     (empty, selected): (u32, bool),
-    (top, bottom): (&mut ImageNode, &mut ImageNode),
-    set: &mut impl FnMut(&mut ImageNode, u32, Option<(f32, f32)>),
+    (top, bottom): (&mut I, &mut I),
+    set: &mut impl FnMut(&mut I, u32, Option<(f32, f32)>),
 ) -> f32 {
     let combo = art.zip(combos).and_then(|(art, combos)| {
         let combo = combos.get(art)?;
@@ -1462,8 +1651,9 @@ pub(crate) fn column_point(
 }
 
 /// The entry of the portraits' column under the point `at` of its frame ([`column_point`]), of
-/// `entries` shown (the hero's first): its ring or its picture (`0x6D65D0`, each entry's control
-/// `+0x158`; **hypothesis** that the control spans both).
+/// `entries` shown (the hero's first): its 96 × 108 ring (`+0x250`/`+0x254`) or its 64 × 74
+/// portrait (`+0x158`), both tested by `0x6D7B80` (docs/re/interface.md, "The portraits' column
+/// (`cUI_Mercenary`)").
 pub(crate) fn entry_under(at: Vec2, entries: usize) -> Option<usize> {
     (0..entries).find(|&k| {
         let step = Vec2::new(0.0, ENTRY_STEP * f32::from(u8::try_from(k).unwrap_or(0)));
@@ -1522,6 +1712,7 @@ impl Plugin for BarPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<UiImages>()
             .init_resource::<CollectDown>()
+            .init_resource::<ExperienceFlash>()
             .hold_clicks(off_the_bar)
             .add_systems(OnEnter(AppState::InGame), spawn)
             .add_systems(
@@ -1531,6 +1722,7 @@ impl Plugin for BarPlugin {
                     set_orbs,
                     turn,
                     fill,
+                    experience_flash,
                     mount_pieces,
                     art_icon,
                     entries.after(crate::followers::keep_list),
@@ -1854,5 +2046,93 @@ mod tests {
         assert!((ratio(1, 4) - 0.25).abs() < 1e-6);
         assert!((ratio(5, 4) - 1.0).abs() < 1e-6);
         assert!((ratio(1_000_000, 4_000_000) - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn weapon_set_damage_icons_draw_over_slot_rings_and_weapon_models() {
+        let mut experience = Experience::default();
+        experience.0.level = 2;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .insert_resource(UiImages::for_test_with_sonar())
+            .init_resource::<Portraits>()
+            .insert_resource(experience)
+            .insert_resource(Shown(0))
+            .init_resource::<crate::sets::WeaponSets>()
+            .add_systems(Startup, (spawn, rebuild).chain());
+        app.update();
+
+        let world = app.world_mut();
+        let icons: Vec<i32> = world
+            .query_filtered::<&ZIndex, With<DamageIcon>>()
+            .iter(world)
+            .map(|z| z.0)
+            .collect();
+        let rings: Vec<i32> = world
+            .query_filtered::<&ZIndex, With<SetRing>>()
+            .iter(world)
+            .map(|z| z.0)
+            .collect();
+        assert!(!icons.is_empty());
+        assert!(!rings.is_empty());
+        let max_ring = rings.into_iter().max().unwrap();
+        for z in icons {
+            assert!(
+                z > max_ring && z > MODELS_Z,
+                "DamageIcon ZIndex({z}) must sit above SetRing ({max_ring}) and MODELS_Z ({MODELS_Z})"
+            );
+        }
+    }
+
+    #[test]
+    fn experience_gain_flashes_bar_glow_fading_from_1_over_1_second() {
+        assert_eq!(ExperienceFlash::alpha(1.0), Some(12.0 / 255.0));
+        assert_eq!(ExperienceFlash::alpha(0.5), Some(6.0 / 255.0));
+        assert_eq!(ExperienceFlash::alpha(0.0), None);
+
+        let mut experience = Experience::default();
+        experience.0.points = 100;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<crate::low_health::Glow>()
+            .insert_resource(UiImages::for_test_entry(
+                usize::try_from(EXPERIENCE_FRAME.0).unwrap(),
+                [73, 10],
+            ))
+            .init_resource::<Portraits>()
+            .insert_resource(experience)
+            .init_resource::<ExperienceFlash>()
+            .add_systems(Startup, spawn)
+            .add_systems(Update, experience_flash);
+
+        // Initial spawn with existing points does not flash.
+        app.update();
+        let glow_vis = |app: &mut App| -> Visibility {
+            *app.world_mut()
+                .query_filtered::<&Visibility, With<ExperienceGlow>>()
+                .single(app.world())
+                .unwrap()
+        };
+        assert_eq!(glow_vis(&mut app), Visibility::Hidden);
+
+        // Gaining experience triggers the glow, fading over 1 second.
+        app.world_mut().resource_mut::<Experience>().0.points = 150;
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f32(0.4),
+        ));
+        app.update();
+        assert_eq!(glow_vis(&mut app), Visibility::Inherited);
+        assert!((app.world().resource::<ExperienceFlash>().remaining - 0.6).abs() < 1e-4);
+
+        // Past 1 second total, the glow hides again.
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f32(0.7),
+        ));
+        app.update();
+        assert_eq!(app.world().resource::<ExperienceFlash>().remaining, 0.0);
+        app.update();
+        assert_eq!(glow_vis(&mut app), Visibility::Hidden);
     }
 }

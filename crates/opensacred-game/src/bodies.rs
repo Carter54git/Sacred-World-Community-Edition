@@ -96,20 +96,25 @@ fn release(
         (
             Entity,
             &mut Corpse,
+            Option<&mut crate::npcs::Stashed>,
             Option<&mut Lies>,
             Option<&mut Destroyed>,
         ),
         With<Released>,
     >,
 ) {
-    for (entity, mut corpse, lies, destroyed) in &mut released {
+    for (entity, mut corpse, stashed, lies, destroyed) in &mut released {
         corpse.flags &= !LIES_ON;
+        if let Some(mut stashed) = stashed {
+            stashed.mind.flags &= !LIES_ON;
+        }
         let Some(mut lies) = lies else {
             continue;
         };
+        lies.body.flags &= !LIES_ON;
         lies.time = lies.lain + RELEASED_VANISHES;
         if let Some(mut destroyed) = destroyed {
-            destroyed.0 = destroyed.0.min(RELEASED_DESTROYED);
+            destroyed.0 = RELEASED_DESTROYED;
         }
         debug!("bodies: {entity}'s body is let go, to vanish in a second");
         commands.entity(entity).remove::<Released>();
@@ -507,6 +512,7 @@ mod tests {
             level: None,
             hostile: true,
             flags,
+            spell: 0,
         }
     }
 
@@ -868,7 +874,7 @@ mod tests {
         let mut stone = Effects::default();
         stone.add(
             opensacred_rules::fight::Effect {
-                id: opensacred_rules::spells::HELD,
+                id: opensacred_rules::fight::TIME,
                 whole: 0,
                 value: 0.0,
                 art: u32::from(opensacred_rules::spells::STONE),
@@ -904,5 +910,109 @@ mod tests {
         assert!(wanted.iter().all(|end| made.contains(end)), "{made:?}");
         let mut sparks = app.world_mut().query::<&crate::soul_sparks::Sparks>();
         assert_eq!(sparks.iter(app.world()).count(), 0);
+    }
+
+    #[test]
+    fn releasing_a_0x45_corpse_clears_stashed_lies_on_and_resets_destroyed_to_six_seconds() {
+        use bevy::time::TimeUpdateStrategy;
+        use std::time::Duration;
+        let streamer =
+            crate::sectors::Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
+                assets: std::path::PathBuf::new(),
+                world: opensacred_data::world::World {
+                    sectors: Vec::new(),
+                    sheets: Vec::new(),
+                    atlases: Vec::new(),
+                    assembled_from: Vec::new(),
+                },
+                sprites: opensacred_data::world::Sprites {
+                    sprites: Vec::new(),
+                },
+                tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
+                shadows: None,
+            }));
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                250,
+            )))
+            .insert_resource(streamer)
+            .add_message::<crate::souls::Vanished>()
+            .add_systems(Update, (release, vanish, crate::undead::destroy).chain());
+        let mind = crate::ai::Mind::new(
+            Vec3::ZERO,
+            LIES_ON,
+            (false, false),
+            None,
+            [70.0, 140.0],
+            (76, 2),
+        );
+        let stashed = crate::npcs::Stashed {
+            mind,
+            way: crate::crowd::InTheWay::of(0, 0, None),
+            lain: 10.0,
+        };
+        let body_entity = app
+            .world_mut()
+            .spawn((
+                Corpse {
+                    creature: 76,
+                    ..corpse(LIES_ON)
+                },
+                stashed,
+                Dies::default(),
+                GlobalTransform::default(),
+                Lies {
+                    lain: 10.0,
+                    time: 20.0,
+                    body: Lying {
+                        creature: 76,
+                        flags: LIES_ON,
+                        table: 0,
+                        vision: false,
+                        falls: true,
+                        nature: None,
+                        kept: false,
+                        stoned: false,
+                    },
+                    spider: false,
+                    puddle: false,
+                    demon: false,
+                },
+                Destroyed(0.0),
+                Released,
+            ))
+            .id();
+        // First update (dt = 0): `release` clears `LIES_ON` on both `Corpse` and `Stashed` and
+        // resets `Destroyed` to 6.0 s instead of clamping to 0.0.
+        app.update();
+        assert_eq!(
+            app.world().get::<Corpse>(body_entity).unwrap().flags & LIES_ON,
+            0
+        );
+        assert_eq!(
+            app.world()
+                .get::<crate::npcs::Stashed>(body_entity)
+                .unwrap()
+                .mind
+                .flags
+                & LIES_ON,
+            0
+        );
+        assert!((app.world().get::<Destroyed>(body_entity).unwrap().0 - 6.0).abs() < 1e-4);
+        // +1.0 s (4 updates of 0.25 s): vanishes (`Corpse` removed) but is NOT despawned yet
+        // (`Destroyed` still has ~5.0 s left).
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(app.world().get_entity(body_entity).is_ok());
+        assert!(app.world().get::<Corpse>(body_entity).is_none());
+        assert!(app.world().get::<Destroyed>(body_entity).unwrap().0 > 4.5);
+        // +5.0 s more (20 updates of 0.25 s -> total +6.0 s): `undead::destroy` despawns it
+        // because `Stashed.mind.flags & LIES_ON` was cleared.
+        for _ in 0..20 {
+            app.update();
+        }
+        assert!(app.world().get_entity(body_entity).is_err());
     }
 }

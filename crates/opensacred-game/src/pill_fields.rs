@@ -111,7 +111,7 @@ impl Default for Dice {
 
 /// Whether the world's point `at` lies on a cell of the ground that may be walked on (`0x636890`).
 fn walkable(heights: &Heights, at: [f32; 2]) -> bool {
-    heights.walkable_at(cell_of(at[0], at[1]), None)
+    heights.walkable_on(cell_of(at[0], at[1]), None)
 }
 
 /// The heights of the ground under each pill of `field`, by its pieces' indices.

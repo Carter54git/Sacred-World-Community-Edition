@@ -62,6 +62,7 @@ use opensacred_rules::particles::{
 use opensacred_rules::spawning::Rng;
 
 use crate::bolt_looks::world;
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::{Playing, Unpaused};
 use crate::game::{AppState, Data};
 use crate::{daynight, iso};
@@ -396,7 +397,7 @@ pub(crate) fn particle_texture(
     let path = texture_path(assets, name)?;
     Some(
         server
-            .load_builder()
+            .load_tracked_builder()
             .with_settings(|settings: &mut ImageLoaderSettings| {
                 settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                     lod_max_clamp: 0.0,
@@ -417,7 +418,7 @@ pub(crate) fn repeated_texture(
     let path = texture_path(assets, name)?;
     Some(
         server
-            .load_builder()
+            .load_tracked_builder()
             .with_settings(|settings: &mut ImageLoaderSettings| {
                 settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                     lod_max_clamp: 0.0,
@@ -439,7 +440,7 @@ pub(crate) fn wrapped_texture(
     let path = texture_path(assets, name)?;
     Some(
         server
-            .load_builder()
+            .load_tracked_builder()
             .with_settings(|settings: &mut ImageLoaderSettings| {
                 settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                     lod_max_clamp: 0.0,
@@ -1295,6 +1296,12 @@ impl Orders<'_, '_> {
         Some(InOrder::in_list_0(position, self.looked()?))
     }
 
+    /// Translation along the line of sight that adjusts a stationary list-0 mesh built with
+    /// [`InOrder::in_list_0_local`] at `origin` for the current camera position.
+    pub(crate) fn list_0_shift(&self, origin: Vec3) -> Option<Vec3> {
+        Some(InOrder::list_0_shift(origin, self.looked()?))
+    }
+
     /// [`Self::after_statics`] for a system of an object `layered` in a building: on an upper
     /// storey's floor, no further back than the floor's plane where each of its vertices shows,
     /// in its order among the quads standing on the floor, as a model standing there
@@ -1369,7 +1376,7 @@ const _: () = assert!(CHAIN * LAST_PLACE < ACROSS * iso::CELL * std::f32::consts
 impl InOrder {
     /// The order of an FX object of list 0 on the ground at `position`, the camera looking at
     /// `looked` ([`Orders::in_list_0`]).
-    fn in_list_0(position: Vec3, looked: Vec3) -> Self {
+    pub(crate) fn in_list_0(position: Vec3, looked: Vec3) -> Self {
         let place = crate::models::place_of(position);
         let anchor = Vec4::new(place.x, 0.0, place.z, LAST_PLACE);
         Self::of(
@@ -1379,6 +1386,18 @@ impl InOrder {
             looked,
             0.0,
         )
+    }
+
+    /// Static list-0 order anchored at `position` with `looked = position`, paired with
+    /// [`Self::list_0_shift`] so stationary list-0 meshes (such as footprints) are built once.
+    pub(crate) fn in_list_0_local(position: Vec3) -> Self {
+        Self::in_list_0(position, position)
+    }
+
+    /// View-dependent shift along the line of sight matching [`Self::in_list_0`] at `looked`
+    /// when added to vertices built with [`Self::in_list_0_local`] at `origin`.
+    pub(crate) fn list_0_shift(origin: Vec3, looked: Vec3) -> Vec3 {
+        iso::forward() * (ACROSS * (looked - origin).dot(iso::right()))
     }
 
     /// How far `vertex`, from a mesh's origin `origin`, lies behind the order's depth along the
@@ -2070,6 +2089,7 @@ fn scorch(
                 word: crate::fight::Word::None,
                 ward: false,
                 object: true,
+                weapon: None,
             });
             struck = true;
         }
@@ -2257,15 +2277,24 @@ fn volume_of(burning: Option<&Burning>) -> Option<f32> {
     }
 }
 
-/// The fires' loops that play, each at its fire.
-#[derive(Resource, Default)]
-struct Crackles(Vec<(Entity, Handle<bevy_kira_audio::AudioInstance>)>);
+/// One active fire loop: its source entity, audio handle, and last applied `(volume, pan)`.
+type CrackleLoop = (
+    Entity,
+    Handle<bevy_kira_audio::AudioInstance>,
+    Option<(f32, f32)>,
+);
 
-/// The fires' loop near the hero (`0x690420`): at each frame, while fewer than four play, one
-/// more starts at the nearest fire within 300 pixels, looping at the sample's rate, without
-/// asking whether that fire has one already, so that four play at one fire as the original's do;
-/// each plays at its fire's place by its factor ([`volume_of`]), and stops when its fire goes or is
-/// further than 300.
+/// The fires' loops that play, each at its fire with its last applied `(volume, pan)`.
+#[derive(Resource, Default)]
+struct Crackles(Vec<CrackleLoop>);
+
+/// The fires' loop near the hero (`0x690420`, `0x678E40`): at each frame, while fewer than four
+/// play, one more starts at the nearest untracked fire within 300 pixels (at most one loop per
+/// fire), looping at the sample's rate; each plays at its fire's place by its factor
+/// ([`volume_of`]), and stops when its fire goes or is further than 300.
+/// Places the fire loops at every frame (docs/decisions/sound.md, "Placed sounds placed again at
+/// every frame"), picking the nearest qualifying fire within [`NEAR`] (docs/decisions/sound.md,
+/// "Fire loops pick the nearest fire within 300").
 #[expect(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -2278,11 +2307,12 @@ fn crackle(
     mut sfx: ResMut<crate::sfx::Sfx>,
     heard: Res<crate::sfx::Listener>,
     assets: Res<AssetServer>,
-    audio: Res<bevy_kira_audio::Audio>,
+    (audio, played): (Res<bevy_kira_audio::Audio>, Res<crate::events::Played>),
     mut instances: ResMut<Assets<bevy_kira_audio::AudioInstance>>,
     settings: Option<Res<crate::settings::Settings>>,
 ) {
-    use bevy_kira_audio::prelude::{AudioControl, AudioTween, PlaybackState};
+    use crate::events::PlayNoted;
+    use bevy_kira_audio::prelude::{AudioTween, PlaybackState};
     let Some(hero) = heroes.iter().next().map(GlobalTransform::translation) else {
         return;
     };
@@ -2291,8 +2321,12 @@ fn crackle(
     let near = |at: &GlobalTransform| {
         !quiet && crate::sfx::screen_distance(at.translation(), hero) <= NEAR
     };
-    crackles.0.retain(|(fire, handle)| {
+    crackles.0.retain(|(fire, handle, _)| {
         // A loop whose instance is not made yet is starting.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a loop's own sound, which steers nothing of the play"
+        )]
         let playing = instances.get(handle).is_none_or(|instance| {
             matches!(
                 instance.state(),
@@ -2305,17 +2339,23 @@ fn crackle(
         }
         keep
     });
+    // At most one loop per fire (`0x690420`, `0x678E40`), picking the nearest untracked fire
+    // within `NEAR` (docs/decisions/sound.md, "Fire loops pick the nearest fire within 300").
     if crackles.0.len() < LOOPS
         && let Some((fire, _)) = fires
             .iter()
-            .filter(|(_, burning, at)| volume_of(*burning).is_some() && near(at))
+            .filter(|(fire, burning, at)| {
+                !crackles.0.iter().any(|(playing, ..)| playing == fire)
+                    && volume_of(*burning).is_some()
+                    && near(at)
+            })
             .map(|(fire, _, at)| (fire, crate::sfx::screen_distance(at.translation(), hero)))
             .min_by_key(|&(_, d)| d)
         && let Some((id, file)) = sfx.with_id(FIRE_LOOP)
     {
         let sample = sfx.sample(id, file, &assets);
         let handle = audio
-            .play(sample)
+            .play_noted(sample, &played)
             .looped()
             .with_volume(crate::sfx::decibels(0.0))
             .handle();
@@ -2323,17 +2363,15 @@ fn crackle(
             "fx: the fires' loop starts at {fire}, {} playing",
             crackles.0.len() + 1
         );
-        crackles.0.push((fire, handle));
+        crackles.0.push((fire, handle, None));
     }
-    for (fire, handle) in &crackles.0 {
-        let (Ok((_, burning, at)), Some(mut instance)) =
-            (fires.get(*fire), instances.get_mut(handle))
-        else {
+    for (fire, handle, applied) in &mut crackles.0 {
+        let Ok((_, burning, at)) = fires.get(*fire) else {
             continue;
         };
         let factor = volume_of(burning).unwrap_or(0.0);
         let (volume, pan) = crate::sfx::placed_at_by(at.translation(), Some(hero), *heard, factor);
-        crate::sfx::set_miles(&mut instance, volume, pan);
+        crate::sfx::update_miles(&mut instances, handle, applied, volume, pan);
     }
 }
 
@@ -2345,7 +2383,7 @@ fn end(
     commands.remove_resource::<Fires>();
     commands.remove_resource::<StepFires>();
     commands.remove_resource::<DeathFires>();
-    for (_, handle) in crackles.iter().flat_map(|crackles| &crackles.0) {
+    for (_, handle, _) in crackles.iter().flat_map(|crackles| &crackles.0) {
         if let Some(mut instance) = instances.get_mut(handle) {
             instance.stop(bevy_kira_audio::prelude::AudioTween::default());
         }
@@ -2358,6 +2396,7 @@ pub struct FxPlugin;
 
 impl Plugin for FxPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         bevy::asset::embedded_asset!(app, "effects.wesl");
         crate::shaders::embed_standard(app);
         app.add_plugins(MaterialPlugin::<Effect>::default())

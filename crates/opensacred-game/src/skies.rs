@@ -33,6 +33,8 @@ use opensacred_rules::spawning::Rng;
 use opensacred_rules::weather::QUAKE;
 
 use crate::daynight::{self, Clock, Dungeons};
+use crate::events::{PlayNoted, Played};
+use crate::fixed_step::LoadTracked as _;
 use crate::frame::{Step, Unpaused};
 use crate::game::{AppState, Data};
 use crate::sfx::{self, Sfx};
@@ -127,9 +129,23 @@ impl UiMaterial for Skies {
     }
 }
 
+/// Initial high-water capacities for [`Skies::flakes`] and [`Skies::cells`] storage buffers so
+/// changing flake counts while snowing never reallocates the GPU buffer on every frame (#6113).
+const MIN_FLAKES_BUFFER: usize = 4_096;
+const MIN_CELLS_BUFFER: usize = 2_048;
+
+/// Pins `buffer`'s GPU byte capacity to `slots * stride` bytes so changing entry counts while
+/// snowing never reallocates the GPU buffer or invalidates the `Skies` bind group (#6113).
+fn reserve_buffer(mut buffer: ShaderBuffer, slots: usize, stride: usize) -> ShaderBuffer {
+    let bytes = u64::try_from(slots.max(1).saturating_mul(stride)).unwrap_or(u64::MAX);
+    buffer.resize_buffer(bytes);
+    buffer
+}
+
 /// The weather's layer of a game, its material, the fog's drift, the flash's time left, the
 /// steps drawn ([`fixed_step::on_step`](crate::fixed_step::on_step)), whose count seeds the rain,
-/// and the time before the earthquake's sound may play again.
+/// the time before the earthquake's sound may play again, and the monotonic capacities of its
+/// snow storage buffers.
 #[derive(Component)]
 struct Layer {
     material: Handle<Skies>,
@@ -137,6 +153,8 @@ struct Layer {
     flash: f32,
     frames: u32,
     rumble: f32,
+    flakes_cap: usize,
+    cells_cap: usize,
 }
 
 /// The snow's flakes, as the original keeps them (`+0x4B4`): a place on the screen in its pixels
@@ -230,9 +248,12 @@ fn flake(dice: &mut Rng, screen: Vec2) -> Vec3 {
 #[derive(Resource)]
 pub(crate) struct RainLoop;
 
-/// Whether the rain's loop plays.
+/// Whether the rain's loop plays and its last applied volume.
 #[derive(Resource, Default)]
-struct Raining(bool);
+struct Raining {
+    playing: bool,
+    volume: Option<f32>,
+}
 
 /// The weather's layer of a game played, over the world and under the interface, and the snow's
 /// flakes.
@@ -254,7 +275,7 @@ fn spawn(
     .map(|(i, address)| {
         found.get(i).cloned().flatten().map(|path| {
             assets
-                .load_builder()
+                .load_tracked_builder()
                 .with_settings(move |settings: &mut ImageLoaderSettings| {
                     settings.is_srgb = false;
                     settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -270,13 +291,15 @@ fn spawn(
         params: Params::default(),
         fog,
         spark,
-        flakes: buffers.add(ShaderBuffer::new(
-            vec![Vec4::ZERO],
-            RenderAssetUsages::default(),
+        flakes: buffers.add(reserve_buffer(
+            ShaderBuffer::new(vec![Vec4::ZERO], RenderAssetUsages::default()),
+            MIN_FLAKES_BUFFER,
+            size_of::<Vec4>(),
         )),
-        cells: buffers.add(ShaderBuffer::new(
-            vec![UVec2::ZERO],
-            RenderAssetUsages::default(),
+        cells: buffers.add(reserve_buffer(
+            ShaderBuffer::new(vec![UVec2::ZERO], RenderAssetUsages::default()),
+            MIN_CELLS_BUFFER,
+            size_of::<UVec2>(),
         )),
         night: daynight::Night::default(),
     });
@@ -289,6 +312,8 @@ fn spawn(
             flash: 0.0,
             frames: 0,
             rumble: 0.0,
+            flakes_cap: MIN_FLAKES_BUFFER,
+            cells_cap: MIN_CELLS_BUFFER,
         },
         MaterialNode(material),
         Node {
@@ -297,10 +322,14 @@ fn spawn(
             height: Val::Percent(100.0),
             ..default()
         },
-        GlobalZIndex(-1),
+        GlobalZIndex(LAYER_Z),
         Pickable::IGNORE,
     ));
 }
+
+/// The weather layer's global z-index: below Alt overhead labels (`-2`, `labels`) and every
+/// interface window (`-1` and up).
+pub(crate) const LAYER_Z: i32 = -3;
 
 /// The slant of the rain's drops across per pixel down at the minute `minutes` of the day:
 /// `(2·|t/1439 − 0.5| + 0.2) · cos(2π·t/1440)` (`[+0x74] · [+0x68]`), by which the snow drifts at
@@ -341,7 +370,7 @@ fn draw(
     (mut layers, mut flakes): (Query<&mut Layer>, Option<ResMut<Flakes>>),
     (mut materials, mut buffers): (ResMut<Assets<Skies>>, ResMut<Assets<ShaderBuffer>>),
     (mut sfx, audio, assets): (ResMut<Sfx>, Res<bevy_kira_audio::Audio>, Res<AssetServer>),
-    settings: Option<Res<crate::settings::Settings>>,
+    (settings, played): (Option<Res<crate::settings::Settings>>, Res<Played>),
 ) {
     let (Some(mut weather), Ok(mut layer)) = (weather, layers.single_mut()) else {
         return;
@@ -364,7 +393,7 @@ fn draw(
     let play = |id: u32, sfx: &mut Sfx| {
         if let Some((id, file)) = sfx.with_id(id) {
             let sample = sfx.sample(id, file, &assets);
-            audio.play(sample).miles(1.0, 0.0);
+            audio.play_noted(sample, &played).miles(1.0, 0.0);
         }
     };
     // A lightning: a flash and one of the thunders, but in a dungeon.
@@ -438,16 +467,30 @@ fn draw(
     {
         flakes.fall(count, dt, slant(minutes) * FRAMES * dt, screen);
         let (entries, cells, cols, rows) = flakes.grid(count, zoom, screen);
+        if entries.len() > layer.flakes_cap {
+            layer.flakes_cap = entries.len().next_power_of_two().max(MIN_FLAKES_BUFFER);
+        }
+        if cells.len() > layer.cells_cap {
+            layer.cells_cap = cells.len().next_power_of_two().max(MIN_CELLS_BUFFER);
+        }
         grid = Vec4::new(to_f32(cols), to_f32(rows), SNOW_CELL, 1.0);
         if let Some(material) = materials.get(&layer.material) {
             for (handle, data) in [
                 (
                     &material.flakes,
-                    ShaderBuffer::new(entries, RenderAssetUsages::default()),
+                    reserve_buffer(
+                        ShaderBuffer::new(entries, RenderAssetUsages::default()),
+                        layer.flakes_cap,
+                        size_of::<Vec4>(),
+                    ),
                 ),
                 (
                     &material.cells,
-                    ShaderBuffer::new(cells, RenderAssetUsages::default()),
+                    reserve_buffer(
+                        ShaderBuffer::new(cells, RenderAssetUsages::default()),
+                        layer.cells_cap,
+                        size_of::<UVec2>(),
+                    ),
                 ),
             ] {
                 if let Some(mut buffer) = buffers.get_mut(handle) {
@@ -524,23 +567,31 @@ fn rain_loop(
     weather: Option<Res<Weather>>,
     channel: Res<AudioChannel<RainLoop>>,
     mut raining: ResMut<Raining>,
-    (mut sfx, assets): (ResMut<Sfx>, Res<AssetServer>),
+    (mut sfx, assets, played): (ResMut<Sfx>, Res<AssetServer>, Res<Played>),
 ) {
     let drops = weather.map_or(0, |weather| weather.state.rain.now);
     if drops == 0 {
-        if raining.0 {
+        if raining.playing {
             channel.stop();
-            raining.0 = false;
+            raining.playing = false;
+            raining.volume = None;
         }
         return;
     }
-    channel.set_volume(sfx::miles((to_f32(drops) / FULL_RAIN).min(1.0), 0.0).0);
-    if !raining.0
+    let volume = (to_f32(drops) / FULL_RAIN).min(1.0);
+    if raining
+        .volume
+        .is_none_or(|prev| (prev - volume).abs() > 1e-4)
+    {
+        channel.set_volume(sfx::miles(volume, 0.0).0);
+        raining.volume = Some(volume);
+    }
+    if !raining.playing
         && let Some((id, file)) = sfx.with_id(RAIN_SOUND)
     {
         let sample = sfx.sample(id, file, &assets);
-        channel.play(sample).looped();
-        raining.0 = true;
+        channel.play_noted(sample, &played).looped();
+        raining.playing = true;
     }
 }
 
@@ -551,7 +602,8 @@ fn hush(
     mut raining: ResMut<Raining>,
 ) {
     channel.stop();
-    raining.0 = false;
+    raining.playing = false;
+    raining.volume = None;
     commands.remove_resource::<Flakes>();
 }
 
@@ -584,6 +636,7 @@ pub struct SkiesPlugin;
 
 impl Plugin for SkiesPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<crate::events::Played>();
         embedded_asset!(app, "skies.wesl");
         app.add_plugins(crate::ui_layers::NativeMaterialPlugin::<Skies>::default())
             .add_audio_channel::<RainLoop>()

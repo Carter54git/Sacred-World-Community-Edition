@@ -1,0 +1,65 @@
+# A hostile goblin warrior's strikes at the hero, both of one level, over 40 s of the game's time: their pace, the
+# share that lands and the damage a hit, against the original's (conformance.py, `strikes`, #5775).
+
+[scenario]
+name = "strikes"
+about = "A hostile goblin warrior's strikes at the Seraphim, both of one level, over 40 s"
+
+[run]
+game = "--class seraphim"
+seed = 5474
+step = 16
+size = [1920, 1080]
+events = ["fight"]
+
+[matrix]
+# The bands of the factor of the attacker's level (#615): 0.65, 0.667 and 0.95.
+level = [1, 10, 21]
+
+[script]
+steps = [
+  "level {level}",
+  "god off",
+  "heal",
+  { run = "spawn 76 --at +1,+0 --level {level} --hostile", as = "goblin" },
+  # 625 steps of 16 ms: 10 s, the hero healed after each.
+  "wait steps 625", "heal",
+  "wait steps 625", "heal",
+  "wait steps 625", "heal",
+  "wait steps 625", "heal",
+  { run = "god on", as = "end" },
+]
+
+[select.blows]
+event = "fight strike"
+where = { attacker = "$goblin.made.0" }
+after = "goblin"
+before = "end"
+
+[[expect]]
+name = "strikes"
+of = "blows"
+count = { min = 3 }
+
+[[expect]]
+name = "s between strikes"
+of = "blows"
+measure = "gap"
+against = "original"
+within = { percent = 5 }
+
+[[expect]]
+name = "landed"
+of = "blows"
+measure = { share = { missed = false } }
+against = "original"
+within = { sigmas = 4 }
+
+[[expect]]
+name = "damage a hit"
+of = "blows"
+where = { missed = false }
+measure = { mean = "damage" }
+least = 2
+against = "original"
+within = { sigmas = 4, abs = 1 }

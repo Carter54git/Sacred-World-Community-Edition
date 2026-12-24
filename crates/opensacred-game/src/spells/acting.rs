@@ -3,6 +3,54 @@
 
 use super::*;
 
+/// The living hostile creatures on `floor` about `here` that the Wood Elf's changeling (36) may
+/// change (`0x525C8C`; docs/re/arts.md, "The Wood Elf's spells").
+#[expect(
+    clippy::type_complexity,
+    reason = "borrows the same Bevy queries as `act`"
+)]
+pub(super) fn changeling_candidates(
+    here: Vec3,
+    floor: crate::terrain::Level,
+    hearers: &Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &ai::Mind,
+            Option<&Effects>,
+            Option<&arrows::Size>,
+        ),
+        (Without<Body>, Without<Dies>),
+    >,
+    sent: &Query<(&GlobalTransform, &crate::crowd::InTheWay, Option<&Combat>)>,
+    targets: &Query<(&mut Health, Option<&ai::Mind>, Option<&fight::Ranked>)>,
+    animals: &Query<(), With<Changeling>>,
+) -> Vec<spells::Changeable<Entity>> {
+    hearers
+        .iter()
+        .filter(|(entity, _, mind, ..)| {
+            mind.hostile()
+                && !animals.contains(*entity)
+                && targets
+                    .get(*entity)
+                    .is_ok_and(|(health, ..)| health.current > 0)
+                && sent.get(*entity).ok().and_then(|(_, way, _)| way.level) == floor
+        })
+        .map(|(entity, at, mind, ..)| spells::Changeable {
+            id: entity,
+            distance: (at.translation() - here).xz().length(),
+            class: mind.class,
+            big: mind.big,
+            level: mind.level,
+            rank: targets
+                .get(entity)
+                .ok()
+                .and_then(|(.., rank)| rank)
+                .map_or(fight::Rank::Common, |rank| rank.0),
+        })
+        .collect()
+}
+
 /// Carries out each spell that acts.
 #[expect(
     clippy::too_many_arguments,
@@ -23,10 +71,11 @@ pub(super) fn act(
     places: Query<&GlobalTransform>,
     sent: Query<(&GlobalTransform, &crate::crowd::InTheWay, Option<&Combat>)>,
     mut targets: Query<(&mut Health, Option<&ai::Mind>, Option<&fight::Ranked>)>,
-    (mut launches, mut sounds, mut points): (
+    (mut launches, mut sounds, mut points, mut cell_triggers): (
         MessageWriter<crate::bolts::Launch>,
         MessageWriter<crate::sfx::Play>,
         MessageWriter<crate::sfx::PlayAt>,
+        Option<MessageWriter<crate::scripts::CellTrigger>>,
     ),
     (mut hits, mut dice, heights, animals): (
         MessageWriter<fight::Hit>,
@@ -146,10 +195,10 @@ pub(super) fn act(
             ),
             // The Wood Elf's summoning at the order's point, which makes her creature of
             // `0x426F60`, her unicorn, of the level `v₀` for her follower (`0x523413`).
-            spells::SUMMON => crate::followers::summon(
+            opensacred_rules::casts::SUMMON => crate::followers::summon(
                 &mut commands,
                 act.caster,
-                spells::summoned(arts.kind),
+                opensacred_rules::casts::summoned(arts.kind, 0),
                 spells::value(record, 0, act.level),
                 act.point,
             ),
@@ -236,7 +285,7 @@ pub(super) fn act(
                     let cell = crate::paths::cell_of(place.x, place.z);
                     let Some(ground) = heights
                         .standing(place.x, place.z, body.level())
-                        .filter(|_| heights.walkable_at(cell, body.level()))
+                        .filter(|_| heights.walkable_on(cell, body.level()))
                     else {
                         continue;
                     };
@@ -287,10 +336,10 @@ pub(super) fn act(
                 if sends
                     && act.target != act.caster
                     && let Ok((_, Some(mind), ranked)) = targets.get(act.target)
-                    && !mind.big
-                    && !ranked.is_some_and(|ranked| {
-                        matches!(ranked.0, fight::Rank::Boss | fight::Rank::Champion)
-                    })
+                    && opensacred_rules::set_bonuses::sends_away(
+                        mind.big,
+                        ranked.map_or(fight::Rank::Common, |ranked| ranked.0),
+                    )
                     && let Ok((place, way, its)) = sent.get(act.target)
                 {
                     let points = spells::value(
@@ -314,18 +363,31 @@ pub(super) fn act(
                     continue;
                 }
                 // Along the line to the point, the last point where he may stand, some 3.35 s
-                // over the cast's rate later (`0x522742`).
-                // Not followed (#5416): for the local hero each point sends `0x45`, running its
-                // cell's triggers.
+                // over the cast's rate later (`0x522742`); for the local hero each point tested
+                // runs its cell's base triggers (`0x45`).
                 let level = body.level();
+                let layer = heights.floor(level).map_or(0, |(_, floor)| floor);
                 let (passes, stands) = crate::script_attacks::teleport_tests(&heights, level);
+                let visited = std::cell::RefCell::new(Vec::new());
                 let [x, z] = spells::teleport(
                     [here.x, here.z],
                     [act.point.x, act.point.z],
                     spells::value(record, 0, act.level),
                     passes,
-                    stands,
+                    |point| {
+                        let cell = crate::paths::cell_of(point[0], point[1]);
+                        let mut cells = visited.borrow_mut();
+                        if cells.last() != Some(&cell) {
+                            cells.push(cell);
+                        }
+                        stands(point)
+                    },
                 );
+                if let Some(triggers) = cell_triggers.as_mut() {
+                    for cell in visited.into_inner() {
+                        triggers.write(crate::scripts::CellTrigger { cell, layer });
+                    }
+                }
                 let rate = opensacred_rules::arts::cast_rate(
                     combat.map_or(opensacred_rules::fight::CAST_SPEED, |c| c.cast),
                 );
@@ -333,6 +395,7 @@ pub(super) fn act(
                 commands.entity(act.caster).insert(Teleporting {
                     to: Vec3::new(x, here.y, z),
                     left: spells::TELEPORT_TIME / rate.max(f32::EPSILON),
+                    level,
                 });
                 // Its sights at his feet and at the arrival on the ground (774, 775, `teleports`).
                 crate::teleports::spawn(&mut commands, act.caster, (here, to), rate);
@@ -374,7 +437,7 @@ pub(super) fn act(
                 let seconds = fight_seconds(spells::value(record, 0, held_at));
                 if act.spell == spells::STONE {
                     let effect = Effect {
-                        id: spells::HELD,
+                        id: opensacred_rules::fight::TIME,
                         whole: 0,
                         value: 0.0,
                         art: u32::from(act.spell),
@@ -392,40 +455,16 @@ pub(super) fn act(
                 }
             }
             spells::CHANGELING => {
-                // The nearest 20 hostile creatures within about 179 of her that it may change,
-                // where the original takes the first 20 of its gathering (`0x525C8C`;
+                // The nearest 20 hostile creatures on her floor within about 179 of her that it
+                // may change, where the original takes the first 20 of its gathering (`0x525C8C`;
                 // docs/decisions/arts.md, "The changeling takes the nearest 20"), each into an
                 // animal at random (`0x795E20`); not an animal that stands in for one changed,
                 // which holds the effect.
-                let mut changed: Vec<(Entity, f32, fight::Rank)> = hearers
-                    .iter()
-                    .filter(|(entity, _, mind, ..)| mind.hostile() && !animals.contains(*entity))
-                    .filter_map(|(entity, at, mind, ..)| {
-                        let d = (at.translation() - here).xz().length();
-                        let rank = targets
-                            .get(entity)
-                            .ok()
-                            .and_then(|(.., rank)| rank)
-                            .map_or(fight::Rank::Common, |rank| rank.0);
-                        (d < spells::CHANGES_WITHIN
-                            && spells::changes(
-                                mind.class,
-                                mind.big,
-                                mind.level,
-                                rank,
-                                experience.level,
-                                act.level,
-                            ))
-                        .then_some((entity, d, rank))
-                    })
-                    .collect();
-                changed.sort_by(|a, b| a.1.total_cmp(&b.1));
-                changed.truncate(spells::CHANGES_MOST);
-                for (entity, _, rank) in changed {
-                    let roll = dice
-                        .0
-                        .below(u32::try_from(spells::ANIMALS.len()).unwrap_or(1));
-                    let animal = spells::ANIMALS[usize::try_from(roll).unwrap_or(0)];
+                let hostiles =
+                    changeling_candidates(here, body.level(), &hearers, &sent, &targets, &animals);
+                let levels = (experience.level, act.level);
+                for (changed, animal) in spells::changed(hostiles, levels, &mut dice.0) {
+                    let (entity, rank) = (changed.id, changed.rank);
                     let seconds = spells::changed_seconds(record, act.level, rank);
                     commands.queue(move |world: &mut World| change(world, entity, animal, seconds));
                 }
@@ -490,7 +529,7 @@ pub(super) fn act(
                     let cell = crate::paths::cell_of(at.x, at.z);
                     let Some(ground) = heights
                         .standing(at.x, at.z, body.level())
-                        .filter(|_| heights.walkable_at(cell, body.level()))
+                        .filter(|_| heights.walkable_on(cell, body.level()))
                     else {
                         continue;
                     };
@@ -632,7 +671,7 @@ pub(super) fn act(
                     Aura {
                         caster: act.caster,
                         follows: None,
-                        reach: spells::HELLFIRE_NEAR,
+                        reach: 0.0,
                         classes: &[],
                         damages: Some(bolt_damages(record, level, multipliers)),
                         gives: Vec::new(),
@@ -657,27 +696,38 @@ pub(super) fn act(
                 ));
             }
             spells::CHOIR => {
-                // The first 20 creatures hostile to the hero, alive, within its reach, of no
+                // The nearest 20 creatures hostile to the hero, alive, within its reach, of no
                 // big type and without its effect: each with a choir following it, striking it
                 // once a second, the effect 35 keyed by the spell, and the effect 15 of its
                 // time's factor by its level for the spell's seconds (`spells::choir_slows`).
                 let seconds = fight_seconds(spells::value(record, 0, act.level));
                 let damages = bolt_damages(record, level, multipliers);
-                let taken: Vec<(Entity, f32)> = hearers
+                let floor = body.level();
+                // On her floor (`0x600730` at `0x527DD9`), taking the nearest 20 of those its
+                // tests admit (docs/decisions/arts.md, "The changeling takes the nearest 20").
+                let mut taken: Vec<(Entity, f32, f32)> = hearers
                     .iter()
                     .filter(|(hearer, at, mind, effects, _)| {
                         mind.hostile()
                             && targets
                                 .get(*hearer)
                                 .is_ok_and(|(health, ..)| health.current > 0)
+                            && sent.get(*hearer).ok().and_then(|(_, way, _)| way.level) == floor
                             && !mind.big
                             && !effects.is_some_and(|e| e.holds_any(&[act.spell]))
                             && (at.translation() - here).xz().length() < spells::CHOIR_REACH
                     })
-                    .map(|(entity, .., size)| (entity, size.map_or(arrows::size(0), |size| size.0)))
-                    .take(spells::CHOIR_MOST)
+                    .map(|(entity, at, .., size)| {
+                        (
+                            entity,
+                            size.map_or(arrows::size(0), |size| size.0),
+                            (at.translation() - here).xz().length_squared(),
+                        )
+                    })
                     .collect();
-                for (hearer, size) in taken {
+                taken.sort_by(|a, b| a.2.total_cmp(&b.2));
+                taken.truncate(spells::CHOIR_MOST);
+                for (hearer, size, _) in taken {
                     let effect = Effect {
                         id: BORNE,
                         whole: 0,
@@ -817,36 +867,17 @@ pub(super) fn act(
             }
             HOLY_SHIELD => given.push(spells::holy_shield(record, act.level)),
             IRRITATION | CONVERSION => {
-                // On a hostile creature alive; a boss or a champion (`+0x2B8` bit `0x40`), or one
-                // of a big type for the conversion, is refused the action 7's effect (`0x524196`,
-                // `0x5242D3`).
-                // Not followed (#5414): the irritation's and the conversion's objects follow a
-                // boss or a champion too; only the action 7's effect is withheld.
+                // On a hostile creature alive; conversion (`0x5242D3`) refuses a big type whole,
+                // while a boss or a champion (`+0x2B8` bit `0x40`) still gets the object's sight
+                // (`0x524196`, `0x5242D3`) and only the action 7's effect is withheld.
                 let Ok((health, Some(mind), rank)) = targets.get(act.target) else {
                     continue;
                 };
-                let ranked = rank.map(|rank| rank.0);
-                let held = !matches!(
-                    ranked,
-                    Some(
-                        opensacred_rules::fight::Rank::Boss
-                            | opensacred_rules::fight::Rank::Champion
-                    )
-                );
-                if !mind.hostile()
-                    || health.current == 0
-                    || !held
-                    || (act.spell == CONVERSION && mind.big)
-                {
+                let alive = health.current > 0;
+                if !mind.hostile() || !alive || (act.spell == CONVERSION && mind.big) {
                     info!("spells: {} does not hold {}", act.spell, act.target);
                     continue;
                 }
-                given.extend(spells::holding(
-                    record,
-                    act.level,
-                    experience.level,
-                    health.level,
-                ));
                 // Its sight for the hold's seconds untruncated (816, 806; `holding_sights`).
                 let seconds =
                     spells::holding_sight(record, act.level, experience.level, health.level);
@@ -854,6 +885,17 @@ pub(super) fn act(
                     crate::holding_sights::burn(&mut commands, act.target, seconds);
                 } else {
                     crate::holding_sights::convert(&mut commands, act.target, seconds);
+                }
+                let rank = rank.map_or(fight::Rank::Common, |rank| rank.0);
+                if spells::holds_target(act.spell, (mind.hostile(), alive), rank, mind.big) {
+                    given.extend(spells::holding(
+                        record,
+                        act.level,
+                        experience.level,
+                        health.level,
+                    ));
+                } else {
+                    info!("spells: {} does not hold {}", act.spell, act.target);
                 }
             }
             CRUSADERS_STRENGTH => {
@@ -928,6 +970,7 @@ pub(super) fn act(
                     word: fight::Word::None,
                     ward: true,
                     object: true,
+                    weapon: None,
                 });
                 crate::lightning_strikes::strike(
                     &mut commands,

@@ -1615,3 +1615,20 @@ The claims it bears: docs/re/arts.md, "A step's ends".
 - The hero at 4118,2672, the goblin at 4120,2673: 1058's clip started at the order's first later run, 0.10 s after it and before the kill (365.811 s); the runner gave the second step at 366.590 s, its kind 1 took the immortal goblin some ten cells off, and the order walked there and made 1059 at 4126,2659 (369.523 s), its four strikes on that goblin and the runner's end past the last step at 371.807 s.
 
 The claims it bears: docs/re/arts.md, "The order's distance", "A step's ends".
+
+## The master's steps and exchange pressed with another thing on the cursor
+
+**Seen** 2026-12-22 for #5859 under the driver (docs/03 §3.8): the save `all-arts-vampiress` at the combat master of the type 317 at 3258,2851, at 12:00 with day speed 0 and 10,000 gold; `combos set 0 1073:1 1028:1`, four runes of the type 5553 and two swords of the type 2013 spawned and collected into the backpack, and his window opened.
+- COMBO page with combo `0x200` (1073 in step 0, 1028 in step 1, steps 2 and 3 empty) dropped on the symbol's frame and sword 1154 (type 2013) held on the cursor:
+  - a left press on the empty step 2 at (224, 244) left sword 1154 on the cursor;
+  - a left press on the button at (462, 242) left sword 1154 on the cursor, gold at 10,000 and combo `0x200` unchanged, and switched the inventory to its combos page;
+  - a left press on the filled step 0 at (48, 244) emptied step 0 and put weapon art 1073 (kind 3) onto the cursor, while sword 1154 was gone from the backpack and not on the ground, before and after closing and reopening the inventory;
+  - with 1073 returned to step 0 and combo `0x201` (kind 4) held on the cursor, a left press on the empty step 2 kept `0x201` on the cursor, and a left press on the filled step 1 at (136, 244) emptied step 1 and put weapon art 1028 (kind 3) onto the cursor in its place.
+- EXCHANGE page with four runes of the type 5553 in the four slots (`doLottoSelect(6,2)` giving preview type 5557) and weapon art 1022 (kind 3) held on the cursor:
+  - a left press on the right arrow at (280, 244) stepped the preview to type 5558 (`doLottoSelect(6,1)`) and kept 1022 on the cursor;
+  - a left press on the left arrow at (144, 244) stepped the preview back to type 5557 (`doLottoSelect(6,0)`) and kept 1022 on the cursor;
+  - after stepping back to 5558, a left press on the button at (462, 242) took 2,000 gold (10,000 to 8,000), emptied the four slots, hid the arrows, made the rune of type 5558 in the result's slot and kept 1022 on the cursor;
+  - both a left press and a right press on the result's slot at (212, 244) kept 1022 on the cursor and left the made rune in the result's slot;
+  - after dropping 1022 on the spells page, a left press on the result's slot with the cursor empty put the made rune (item 1160) onto the cursor.
+
+The claims it bears: docs/re/arts.md, "The combat master" and "The combat master's exchange".

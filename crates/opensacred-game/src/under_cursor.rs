@@ -120,8 +120,21 @@ impl<'a> View<'a> {
     /// A model's rectangle, of the bounds of the points `points` about its place `at`: the
     /// screen's box of its bounds' eight corners (`0x44CF20`, `0x623B60`), its sides held at the
     /// least; none for a model not drawn yet.
+    #[cfg(test)]
     pub(crate) fn model(&self, points: &[Vec3], at: Vec3) -> Option<Rect> {
         self.point(at)?;
+        self.project_box(points, at)
+    }
+
+    /// A model's rectangle, computing `points` only when `at` lies within the screen and its
+    /// [`BEYOND`] margin so off-screen models skip CPU vertex skinning (#6112).
+    pub(crate) fn model_with(&self, at: Vec3, points: impl FnOnce() -> Vec<Vec3>) -> Option<Rect> {
+        self.point(at)?;
+        self.project_box(&points(), at)
+    }
+
+    /// Projects the world AABB of `points` about `at` onto the screen's rectangle.
+    fn project_box(&self, points: &[Vec3], at: Vec3) -> Option<Rect> {
         let (low, high) = model_box(points, at)?;
         let corners = (0..8).filter_map(|k: u8| {
             let pick = |bit: u8, low: f32, high: f32| if k & bit == 0 { low } else { high };
@@ -209,6 +222,7 @@ type Objects<'w, 's> = (
 /// Takes the object under the cursor ([`UnderCursor`]) from the rectangles of the objects in view.
 fn choose(
     mut picked: ResMut<UnderCursor>,
+    held: Option<Res<crate::frame::HeldBack>>,
     (pointer, keys, ui_scale, labels): (
         Res<crate::hud::Pointer>,
         crate::controls::Keys,
@@ -228,8 +242,13 @@ fn choose(
         picked.set_if_neq(UnderCursor(None));
         return;
     };
+    if held.as_deref().is_some_and(crate::frame::HeldBack::held) {
+        picked.set_if_neq(UnderCursor(None));
+        return;
+    }
     let view = View::new(*camera, ui_scale.0);
-    let model = |entity: Entity, at: Vec3| view.model(&points.bounds_points(entity, &meshes), at);
+    let model =
+        |entity: Entity, at: Vec3| view.model_with(at, || points.bounds_points(entity, &meshes));
     let mut drawn: Vec<(Entity, Class, Rect)> = Vec::new();
     for ((entity, at, visibility), mind, health, dies, ridden, dummy) in &creatures {
         let alive = !dies && health.current > 0;
@@ -330,6 +349,46 @@ mod tests {
             Some((at - Vec3::splat(10.0), at + Vec3::splat(10.0)))
         );
         assert_eq!(model_box(&[], at), None);
+    }
+
+    #[test]
+    fn model_with_skips_closure_for_off_screen_points() {
+        let mut camera = Camera::default();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        let projection = Projection::Orthographic(OrthographicProjection::default_3d());
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        let eye = GlobalTransform::from(
+            Transform::from_xyz(0.0, 0.0, 100.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        let view = View::new((&camera, &eye, &projection), 1.0);
+
+        let mut called = false;
+        let off_screen = Vec3::new(10_000.0, 0.0, 0.0);
+        assert_eq!(
+            view.model_with(off_screen, || {
+                called = true;
+                vec![off_screen]
+            }),
+            None
+        );
+        assert!(!called, "off-screen entity must not evaluate bounds_points");
+
+        let on_screen = Vec3::ZERO;
+        let rect = view.model_with(on_screen, || {
+            called = true;
+            vec![Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 0.0)]
+        });
+        assert!(called, "on-screen entity must evaluate bounds_points");
+        assert_eq!(
+            rect,
+            view.model(
+                &[Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 0.0)],
+                on_screen
+            )
+        );
     }
 }
 

@@ -28,6 +28,20 @@ impl Door {
     pub fn kind(&self) -> u32 {
         self.kind
     }
+
+    /// A door for a test.
+    #[cfg(test)]
+    pub(crate) fn for_test(open: bool) -> Self {
+        Self {
+            kind: 5700,
+            gltf: Handle::default(),
+            clips: None,
+            player: None,
+            open,
+            trigger: None,
+            along: Vec2::X,
+        }
+    }
 }
 
 /// An NPC rider that a door in its way gets off its horse (`0x53A170`, its mount its target;
@@ -99,16 +113,23 @@ impl Swing {
 /// and a container placed again emptied (`containers`).
 pub(crate) const AT_ONCE: f32 = 1000.0;
 
-/// The cells and levels that a trigger's cell `(x, y, floor)` closes: the ground's for the
-/// floors 0 and 1, the building's floor's for 1 and above (`0x463F50`, which keys the floors 0
-/// and 1 alike).
+/// The cells and levels that a trigger's cell `(x, y, floor)` closes or opens (`0x463F50`,
+/// `0x636C55`–`0x636C7B`): the ground for floors 0 and 1, the building's floor for 1 and above,
+/// and for floor 0 any building's floor-1 entrance cell at `(x, y)` that carries static door bit
+/// 2 (which `0x636C10` maps to key `floor = 0`).
 pub(super) fn spot_levels(heights: &Heights, (x, y, floor): Spot) -> Vec<((i32, i32), Level)> {
     let mut levels = Vec::new();
     if floor <= 1 {
         levels.push(((x, y), None));
     }
-    if let Ok(floor) = usize::try_from(floor)
-        && floor >= 1
+    if floor == 0 {
+        if let Some(building) = heights.building_on_floor((x, y), 1)
+            && let Some(level) = heights.floor_level(building, 1)
+            && heights.has_door_flag((x, y), Some(level))
+        {
+            levels.push(((x, y), Some(level)));
+        }
+    } else if let Ok(floor) = usize::try_from(floor)
         && let Some(building) = heights.building_on_floor((x, y), floor)
         && let Some(level) = heights.floor_level(building, floor)
     {
@@ -117,16 +138,51 @@ pub(super) fn spot_levels(heights: &Heights, (x, y, floor): Spot) -> Vec<((i32, 
     levels
 }
 
+/// Applies the `TriggerPatch`es recorded for sector `at` (`StartCode`'s and script updates,
+/// `0x463F50`, `0x637AF0`, `0x493440`) onto `heights`: opened triggers record an explicit open
+/// override (`Heights::free`), closed ones mark their cells closed (`Heights::occupy`).
+pub fn apply_trigger_patches(npcs: &Npcs, heights: &mut Heights, at: (u32, u32)) {
+    for (name, spot) in npcs.closed.get(&at).map(Vec::as_slice).unwrap_or_default() {
+        let open = npcs.opened.contains(name);
+        for (cell, level) in spot_levels(heights, *spot) {
+            if open {
+                heights.free(cell, level);
+            } else {
+                heights.occupy(cell, level);
+            }
+        }
+    }
+}
+
+/// Marks an [`AnimationPlayer`] whose ancestor chain has no [`Door`] so [`door_clips`] does not
+/// walk its ancestors on later frames.
+#[derive(Component)]
+pub(super) struct NotDoorPlayer;
+
 /// Gives each door's animation player its clips of opening and closing, the opening's played to
 /// its end at once for a door that stands open already ([`Swing::placed_open`]).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system's query carries its exclusion filters"
+)]
 pub(super) fn door_clips(
     mut commands: Commands,
     mut doors: Query<&mut Door>,
     gltfs: Res<Assets<Gltf>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
-    mut players: Query<(Entity, &mut AnimationPlayer), Without<AnimationGraphHandle>>,
+    mut players: Query<
+        (Entity, &mut AnimationPlayer),
+        (
+            Without<AnimationGraphHandle>,
+            Without<StaticPlayer>,
+            Without<NotDoorPlayer>,
+        ),
+    >,
     parents: Query<&ChildOf>,
 ) {
+    if doors.is_empty() {
+        return;
+    }
     for (entity, mut player) in &mut players {
         // The door this player belongs to: the nearest ancestor with `Door`.
         let mut ancestor = entity;
@@ -140,6 +196,9 @@ pub(super) fn door_clips(
             }
         };
         let Some(Ok(mut door)) = door.map(|door| doors.get_mut(door)) else {
+            if ancestor != entity {
+                commands.entity(entity).insert(NotDoorPlayer);
+            }
             continue;
         };
         let Some(gltf) = gltfs.get(&door.gltf) else {
@@ -189,11 +248,11 @@ pub(super) fn swing(
 ) {
     // No door's sound at the lowest sound quality (`0x695865`).
     let quiet = crate::settings::low_sound(settings.as_deref());
-    let mut sound = |entity, door: &Door, open: bool| {
+    let mut sound = |entity, door: &Door, open: bool, name: Option<&str>| {
         if door.open == open || quiet {
             return;
         }
-        let Some(profile) = sfx::door_profile(door.kind) else {
+        let Some(profile) = sfx::door_profile(door.kind, name) else {
             return;
         };
         let group = if open { sfx::OPEN } else { sfx::CLOSE };
@@ -221,13 +280,17 @@ pub(super) fn swing(
         let (Some((open, close)), Some(player)) = (door.clips, door.player) else {
             // Its clips not yet given, it waits, unless its model has none.
             if door.player.is_some() {
-                sound(entity, &door, swing.open);
+                let name = npcs.type_names.get(&door.kind).map(String::as_str);
+                sound(entity, &door, swing.open, name);
                 turn_trigger(&mut npcs, &mut heights, &door, swing);
                 door.open = swing.open;
                 commands.entity(entity).remove::<Swing>();
             }
             continue;
         };
+        // Skip replaying the clip when the door is already in the target state
+        // (docs/decisions/netscript.md, "Queued ActObj skips clip on a door already in state, and
+        // mounts are omitted").
         if door.open != swing.open
             && let Ok((mut player, mut transitions)) = players.get_mut(player)
         {
@@ -236,7 +299,8 @@ pub(super) fn swing(
                 .play(&mut player, clip, Duration::ZERO)
                 .set_speed(speed.0);
         }
-        sound(entity, &door, swing.open);
+        let name = npcs.type_names.get(&door.kind).map(String::as_str);
+        sound(entity, &door, swing.open, name);
         turn_trigger(&mut npcs, &mut heights, &door, swing);
         door.open = swing.open;
         commands.entity(entity).remove::<Swing>();

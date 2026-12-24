@@ -188,6 +188,12 @@ impl Explored {
     pub fn holds(&self, sector: (u16, u16)) -> bool {
         self.0.contains_key(&sector)
     }
+
+    /// The sector `sector`'s explored bitmap of [`BYTES`] bytes, if any cell in it has been
+    /// stamped.
+    pub fn bits(&self, sector: (u16, u16)) -> Option<&[u8]> {
+        self.0.get(&sector).map(Vec::as_slice)
+    }
 }
 
 /// The blocks of dungeon sectors that are not hidden, their columns' and rows' bounds (`0x6238C0`;
@@ -417,6 +423,10 @@ mod tests {
         assert!(explored.bit((50, 39), 18, 7));
         assert!(!explored.bit((50, 39), 0, 0));
         assert!(explored.holds((50, 39)) && !explored.holds((0, 0)));
+        assert_eq!(explored.bits((0, 0)), None);
+        let bits = explored.bits((50, 39)).expect("stamped sector holds bits");
+        assert_eq!(bits.len(), BYTES);
+        assert_ne!(bits[7 * ROW_BYTES + 18 / 8] & (1 << (18 % 8)), 0);
         // Off the world, nothing.
         explored.stamp((-100, 5), Stamp::Day);
         assert!(!explored.explored((-100, 5)));

@@ -218,6 +218,25 @@ fn the_dwarfs_ranged_combat_offers_its_guns_alone() {
 }
 
 #[test]
+fn another_heros_ranged_combat_offers_its_crossbows_too() {
+    let mut supply = Fake::of(&[(1786, 5), (1732, 5)]);
+    supply.kinds = [(1786, 12), (1732, 14)].into_iter().collect();
+    let hero = hero(DWARF + 1, 5, &[(7, 3)]);
+    let lists = [(7, vec![1786, 1732])];
+    let buyer = Buyer {
+        hero: &hero,
+        difficulty: Difficulty::Bronze,
+        weapons: &lists,
+    };
+    let mut shelf = Shelf::new(Page::Weapons);
+    // The crossbow drawn first and taken.
+    let mut dice = rolls(&[0, 3, 0, 0, 0]);
+    shelf.best_weapon(&buyer, buyer.keys(), &supply, &mut dice);
+    assert_eq!(shelf.items.len(), 1);
+    assert_eq!(shelf.items[0].1.item, 1786);
+}
+
+#[test]
 fn a_thinning_empties_the_cells_it_rolls() {
     let supply = Fake::of(&[(1713, 5), (1758, 5)]);
     let made = |item| supply.make(item, 1, 0, &mut rolls(&[])).unwrap();

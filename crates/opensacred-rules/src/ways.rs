@@ -1,23 +1,27 @@
 //! The ways and the cells in the way (docs/re/movement.md): the search of the fewest steps over
-//! the walkable cells of a 64 × 64 window (`0x421B90`), on a layer and, through the doors, the
-//! others, and which changes of floor the search over floor numbers takes (`0x4F8AF0`, [`change`]);
-//! the search's goal (`0x4F8560`, [`goal`]), its leg toward a far target (`0x4FABE0`, [`nearer`])
-//! and its line where no way leads (`0x4FB44A`, [`no_way_end`]); the straight line's test of the
-//! cells it crosses, and the original's test of a straight way by whole cells with its way round
-//! a closed cell (`0x4FCC80`); a door's points ([`DoorPoints`]); and who stops whose step into a
-//! cell that another creature holds (`0x4F7E10`, "The objects in the way"), with the creatures'
-//! flags words that tell it, as the scripts' tags make them ([`flags_word`], [`state_word`]).
+//! the walkable cells of a 64 × 64 window (departing from `0x4F8AF0`; docs/decisions/movement.md,
+//! "Way searched by the fewest steps"), on a layer and, through the doors, the others, and which
+//! changes of floor the search over floor numbers takes (`0x4F8AF0`, [`change`]); the search's
+//! goal (`0x4F8560`, [`goal`]), its leg toward a far target (`0x4FABE0`, [`nearer`]) and its line
+//! where no way leads (`0x4FB44A`, [`no_way_end`]); the straight line's test of the cells it
+//! crosses, and the original's test of a straight way by whole cells with its way round a closed
+//! cell (`0x4FCC80`); a door's points ([`DoorPoints`]); and who stops whose step into a cell that
+//! another creature holds (`0x4F7E10`, "The objects in the way"), with the creatures' flags words
+//! that tell it, as the scripts' tags make them ([`flags_word`], [`state_word`]).
 //! `opensacred-game` (`paths`, `crowd`) keeps the world's points, the cells that the creatures
 //! stand on and the systems that walk them; this module is the rules alone.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::hash::Hash;
 
 use crate::Cell;
 
-/// The side of the window the search covers, in cells, around the start's cell (`0x421B90`): from
-/// half of it before the start's cell to one less after it along each axis.
+/// The side of the window the search covers, in cells, around the start's cell (from half of it
+/// before the start's cell to one less after it along each axis; docs/decisions/movement.md,
+/// "Way searched by the fewest steps").
 pub const WINDOW: i32 = 64;
+/// [`WINDOW`] as an array dimension for the search's fixed-window head table.
+const WINDOW_SIDE: usize = 64;
 /// The steps to a neighbour: the four sides, then the four corners.
 pub const STEPS: [(i32, i32); 8] = [
     (1, 0),
@@ -80,44 +84,71 @@ pub fn path_beside<L: Copy + Eq + Hash>(
 
 /// The places from `from` to the first place in a cell that `ends` takes on a layer that `arrives`
 /// takes, of the fewest steps, within the window around `from`'s cell; `None` where `to` lies
-/// outside the window or none is reached.
-fn search<L: Copy + Eq + Hash>(
+/// outside the window or none is reached (docs/decisions/movement.md, "Way searched by the fewest
+/// steps").
+fn search<L: Copy + Eq>(
     from: (Cell, L),
     to: Cell,
     ends: impl Fn(Cell) -> bool,
     arrives: impl Fn(L) -> bool,
     neighbours: impl Fn((Cell, L)) -> Vec<(Cell, L)>,
 ) -> Option<Vec<(Cell, L)>> {
-    let inside = |cell: Cell| {
-        let (x, y) = (
-            cell.0 - from.0.0 + WINDOW / 2,
-            cell.1 - from.0.1 + WINDOW / 2,
-        );
-        (0..WINDOW).contains(&x) && (0..WINDOW).contains(&y)
+    const NONE: usize = usize::MAX;
+    let slot = |cell: Cell| -> Option<usize> {
+        let x = cell.0 - from.0.0 + WINDOW / 2;
+        let y = cell.1 - from.0.1 + WINDOW / 2;
+        if (0..WINDOW).contains(&x) && (0..WINDOW).contains(&y) {
+            let x = usize::try_from(x).ok()?;
+            let y = usize::try_from(y).ok()?;
+            Some(y * WINDOW_SIDE + x)
+        } else {
+            None
+        }
     };
-    if !inside(to) {
-        return None;
-    }
-    // Where each reached place was reached from.
-    let mut came = HashMap::from([(from, from)]);
-    let mut queue = VecDeque::from([from]);
-    while let Some(place) = queue.pop_front() {
+    slot(to)?;
+    // Head index into `nodes` for each cell in the window, chaining distinct layers at the same
+    // cell through each node's previous-layer index.
+    let mut heads = [NONE; WINDOW_SIDE * WINDOW_SIDE];
+    // Flat FIFO queue of visited `(place, parent_index, prev_layer_index)` entries.
+    let mut nodes: Vec<((Cell, L), usize, usize)> = Vec::new();
+    let start = slot(from.0)?;
+    heads[start] = 0;
+    nodes.push((from, NONE, NONE));
+    let mut head = 0;
+    while head < nodes.len() {
+        let place = nodes[head].0;
         if ends(place.0) && arrives(place.1) {
-            let mut way = vec![place];
-            let mut at = place;
-            while at != from {
-                at = *came.get(&at)?;
-                way.push(at);
+            let mut way = Vec::new();
+            let mut at = head;
+            while at != NONE {
+                let (step, parent, _) = nodes[at];
+                way.push(step);
+                at = parent;
             }
             way.reverse();
             return Some(way);
         }
         for next in neighbours(place) {
-            if inside(next.0) && !came.contains_key(&next) {
-                came.insert(next, place);
-                queue.push_back(next);
+            let Some(index) = slot(next.0) else {
+                continue;
+            };
+            let mut seen = false;
+            let mut cursor = heads[index];
+            while cursor != NONE {
+                if nodes[cursor].0.1 == next.1 {
+                    seen = true;
+                    break;
+                }
+                cursor = nodes[cursor].2;
+            }
+            if !seen {
+                let id = nodes.len();
+                let prev = heads[index];
+                heads[index] = id;
+                nodes.push((next, head, prev));
             }
         }
+        head += 1;
     }
     None
 }
@@ -153,6 +184,45 @@ pub fn change(start: usize, target: usize, from: usize, to: usize) -> Change {
     }
 }
 
+/// As [`change`], for wide walkers (`0x4F9410`; docs/re/movement.md, "The wide walkers
+/// (`+0x399`, `0x4F9410`)"): keeps changes of floor leading away from `target` open instead of
+/// closing them, closing only changes that lead to `from` or back to `start`.
+pub fn change_wide(start: usize, target: usize, from: usize, to: usize) -> Change {
+    if start == target {
+        Change::Ordinary
+    } else if to == from || to == start {
+        Change::Closed
+    } else {
+        Change::Taken
+    }
+}
+
+/// Cells along each axis of the world's 100 × 100 sectors (`0x1900`, `0x4FABE0`;
+/// docs/re/movement.md, "The way's reach and its sectors").
+pub const WORLD_CELLS: i32 = 6_400;
+
+/// Whether `cell` lies within the world's `0..WORLD_CELLS` (`0x1900`) bounds along both axes
+/// (`0x4FABE0`).
+pub fn in_world(cell: Cell) -> bool {
+    (0..WORLD_CELLS).contains(&cell.0) && (0..WORLD_CELLS).contains(&cell.1)
+}
+
+/// Maximum axis jitter in world units for `0x4F562E`'s single order-search retry
+/// (`rand() % 101 - 50`).
+pub const ORDER_RETRY_JITTER: i32 = 50;
+
+/// World-unit `(dx, dy)` offset for `0x4F562E`'s single retry on order search failure in AI
+/// states 2 and 4 (`rand() % 101 - 50` along each axis; docs/re/movement.md, "Searching again
+/// (`0x4F4770`)").
+pub fn order_retry_offset(roll_x: u32, roll_y: u32) -> (f32, f32) {
+    let span = u32::try_from(ORDER_RETRY_JITTER * 2 + 1).unwrap_or(101);
+    let axis = |roll: u32| {
+        let delta = i32::try_from(roll % span).unwrap_or(0) - ORDER_RETRY_JITTER;
+        f32::from(i16::try_from(delta).unwrap_or(0))
+    };
+    (axis(roll_x), axis(roll_y))
+}
+
 /// How far along an axis a creature's way's search takes its target as it is (`0x4FABE0`).
 const NEARER_THAN: i32 = 25;
 /// The steps along the line that the leg is tried at, from the farthest (`0x4FABE0`).
@@ -160,10 +230,10 @@ const LEG_STEPS: std::ops::RangeInclusive<i32> = 2..=27;
 
 /// The cell that a creature's way's search from `from` heads for, its target `to` (`0x4FABE0`,
 /// docs/re/movement.md, "The way"): a target farther than 25 cells along an axis it first brings
-/// nearer along the line to a leg, the first of the cells `from + ⌊span · k / d⌋` for `k` from
-/// 27 down to 2 that it may stand on (`walkable`, the test of `0x4EBCA0` on the target's floor),
-/// `d` the distance in cells rounded to the nearest, plus 1; where none may be, the cell of `k`
-/// 2 all the same.
+/// nearer along the line to a leg, the first of the cells `from + trunc(span · k / d)` (signed
+/// integer division truncated toward zero) for `k` from 27 down to 2 that it may stand on
+/// (`walkable`, the test of `0x4EBCA0` on the target's floor), `d` the distance in cells rounded
+/// to the nearest, plus 1; where none may be, the cell of `k` 2 all the same.
 pub fn nearer(from: Cell, to: Cell, walkable: impl Fn(Cell) -> bool) -> Cell {
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     if dx.abs().max(dy.abs()) <= NEARER_THAN {
@@ -220,14 +290,18 @@ pub enum Goal {
 /// Where a way's search from `from` ends for the target `to` (`0x4F8560`, which both of the
 /// original's searches, `0x4F8AF0` and `0x4F9410`, ask first): the target's own cell where the
 /// walker may step into it (`open`, the step's test `0x4F7E10` on the target's floor);
-/// [`Goal::Beside`] where `from` is one of its neighbours ([`BESIDE`], tried in that order);
-/// else [`Goal::Around`], the search ending at the first place it reaches beside the target
-/// (`0xAD3BA5`, read in `0x4F8AF0`), so that a walker sent to a chest or a creature goes round
-/// what is between them to the nearest cell beside it by its way, not by the straight distance:
-/// sent from a pond's shore to a book stand on its island, over the bridge (#1877).
-pub fn goal(from: Cell, to: Cell, open: impl Fn(Cell) -> bool) -> Goal {
+/// [`Goal::Beside`] where `same_floor` holds (walker and target share a floor) and `from` is one
+/// of its neighbours ([`BESIDE`], tried in that order); else [`Goal::Around`], the search ending
+/// at the first place it reaches beside the target (`0xAD3BA5`, read in `0x4F8AF0`), so that a
+/// walker sent to a chest or a creature goes round what is between them to the nearest cell
+/// beside it by its way, not by the straight distance: sent from a pond's shore to a book stand
+/// on its island, over the bridge (#1877).
+pub fn goal(from: Cell, to: Cell, same_floor: bool, open: impl Fn(Cell) -> bool) -> Goal {
     if open(to) {
         return Goal::Cell(to);
+    }
+    if !same_floor {
+        return Goal::Around(to);
     }
     if BESIDE
         .iter()
@@ -290,6 +364,55 @@ impl Line {
 /// The cells of the line that a search with no way walks at the most (`0x4FB44A`: its count of
 /// steps ends the line as it reaches 15, untested).
 pub const NO_WAY_STEPS: u8 = 14;
+
+/// Result of testing every cell crossed by a single frame's step (`0x5961F5`, `0x596340`;
+/// docs/re/movement.md, "The walk's step into a closed cell").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepCheck {
+    /// Every cell along the frame's step passed without hitting a stop cell.
+    Clear,
+    /// A passable teleport or floor-change cell (nibbles 3 or 5–10, `0x596340`) along a diagonal
+    /// or multi-cell step ends the frame's step at that cell's centre.
+    StopAt(Cell),
+    /// A cell along the step failed the walker's step test (`0x4F7DD0`).
+    Blocked(Cell),
+}
+
+/// Tests the cells of one frame's step from `from` to `to` (`0x5961F5`, `0x596340`):
+/// - same cell (`from == to`): [`StepCheck::Clear`];
+/// - single-cell cardinal step (`|dx| + |dy| == 1`): tests `to` alone (`0x593CE0`);
+/// - diagonal or multi-cell step (`|dx| + |dy| > 1`): walks [`Line`] from `from` through `to`,
+///   returning [`StepCheck::Blocked`] at the first cell failing `passes` (`0x4F7DD0`) and
+///   [`StepCheck::StopAt`] at the first passing cell where `stop_at` holds (`0x596340`).
+pub fn step_cells(
+    from: Cell,
+    to: Cell,
+    passes: impl Fn(Cell) -> bool,
+    stop_at: impl Fn(Cell) -> bool,
+) -> StepCheck {
+    let span = (to.0 - from.0).abs() + (to.1 - from.1).abs();
+    if span == 0 {
+        return StepCheck::Clear;
+    }
+    if span == 1 {
+        return if passes(to) {
+            StepCheck::Clear
+        } else {
+            StepCheck::Blocked(to)
+        };
+    }
+    let mut line = Line::new(from, to);
+    while line.at != to {
+        let next = line.advance();
+        if !passes(next) {
+            return StepCheck::Blocked(next);
+        }
+        if stop_at(next) {
+            return StepCheck::StopAt(next);
+        }
+    }
+    StepCheck::Clear
+}
 
 /// Where a walker in cell `from` heads for when no way leads to cell `to` (`0x4FB44A`, after
 /// `0x4FABE0`'s search fails): along the line by whole cells ([`Line`]) toward `to`, up to
@@ -357,42 +480,76 @@ const MARKED_STEPS: u32 = 4;
 /// The cells that a wide walker of the radius `radius` in cell `from` has marked by the single
 /// cell's test before its search toward `to` (`0x4FABE0`; docs/re/movement.md, "The wide
 /// walkers"), which its search then takes by that test alone ([`wide_passes`] for the others):
-/// the squares of its line's cells ([`square_passes`]) up to the first that fails; where that
-/// line failed while its count of steps was below four (the first step and a diagonal one
-/// counting two), the three by three cells about each of its next cells until the count is
-/// four; and the five by five cells about `from`. With the line clear, none: it goes straight.
+/// the squares of its line's cells ([`square_passes`]) — and the two cells beside each diagonal
+/// step (`0x4FB038`, `0x4FB079`) — up to the first that fails, skipping floor-change cells
+/// (`0x4F87C0`, `floor_change`); when `line` is `false` (forced window search, `0x4FABE0`'s last
+/// argument `!= 0`, or cross-floor rejection), the line fails at its first step; where the line
+/// failed while its count of steps was below four (the first step and a diagonal one counting
+/// two), the three by three cells about each of its next cells until the count is four; and the
+/// five by five cells about `from` (excluding floor-change cells). With a clear straight line
+/// (`line` and no failure), none: it goes straight.
 pub fn wide_marks(
     from: Cell,
     to: Cell,
     radius: i32,
+    line: bool,
     walkable: impl Fn(Cell) -> bool,
+    floor_change: impl Fn(Cell) -> bool,
 ) -> HashSet<Cell> {
-    let mut marks: HashSet<Cell> = square(from, 2).collect();
-    let mut line = Line::new(from, to);
+    let mut marks: HashSet<Cell> = HashSet::new();
+    let mut path = Line::new(from, to);
     let mut count = 0;
-    let mut failed = false;
-    while line.at != to {
-        let before = line.at;
-        let next = line.advance();
-        let diagonal = next.0 != before.0 && next.1 != before.1;
-        count += if count == 0 || diagonal { 2 } else { 1 };
-        let cells: Vec<Cell> = square(next, radius).collect();
-        let passes = cells.iter().all(|&cell| walkable(cell));
-        marks.extend(cells);
-        if !passes {
-            failed = true;
-            break;
+    let mut failed = !line;
+    let test_square = |center: Cell, marks: &mut HashSet<Cell>| -> bool {
+        let mut ok = true;
+        for cell in square(center, radius) {
+            if floor_change(cell) {
+                continue;
+            }
+            marks.insert(cell);
+            if !walkable(cell) {
+                ok = false;
+            }
+        }
+        ok
+    };
+    if line {
+        while path.at != to {
+            let before = path.at;
+            let next = path.advance();
+            let diagonal = next.0 != before.0 && next.1 != before.1;
+            count += if count == 0 || diagonal { 2 } else { 1 };
+            let passes = if diagonal {
+                test_square((next.0, before.1), &mut marks)
+                    && test_square((before.0, next.1), &mut marks)
+                    && test_square(next, &mut marks)
+            } else {
+                test_square(next, &mut marks)
+            };
+            if !passes {
+                failed = true;
+                break;
+            }
         }
     }
     if !failed {
         return HashSet::new();
     }
-    while count < MARKED_STEPS && line.at != to {
-        let before = line.at;
-        let next = line.advance();
+    while count < MARKED_STEPS && path.at != to {
+        let before = path.at;
+        let next = path.advance();
         let diagonal = next.0 != before.0 && next.1 != before.1;
-        count += if diagonal { 2 } else { 1 };
-        marks.extend(square(next, 1));
+        count += if count == 0 || diagonal { 2 } else { 1 };
+        for cell in square(next, 1) {
+            if !floor_change(cell) {
+                marks.insert(cell);
+            }
+        }
+    }
+    for cell in square(from, 2) {
+        if !floor_change(cell) {
+            marks.insert(cell);
+        }
     }
     marks
 }
@@ -521,8 +678,9 @@ fn round(before: Cell, closed: Cell, beyond: Cell, passes: impl Fn(Cell) -> bool
     way(&mut (start..start + 8)) || way(&mut (start..start + 8).rev())
 }
 
-/// The walkable neighbours of `cell` on one layer, by `walkable`: round a corner, not between two
-/// cells that touch at it.
+/// The walkable neighbours of `cell` on one layer, by `walkable`: round a corner, never cutting a
+/// diagonal when either orthogonal neighbour is closed (docs/decisions/movement.md, "Way never
+/// cuts a corner").
 pub fn around(cell: Cell, walkable: impl Fn(Cell) -> bool) -> impl Iterator<Item = Cell> {
     STEPS.iter().filter_map(move |&(dx, dy)| {
         let next = (cell.0 + dx, cell.1 + dy);
@@ -543,8 +701,8 @@ const CORNER: f32 = 2e-3;
 /// for the cell of `a`.
 ///
 /// Every cell the line passes through counts, cell by cell along it, and where it passes a
-/// corner, the two cells beside the corner too: a hero cannot slip between two cells that touch
-/// at a corner.
+/// corner, the two cells beside the corner too: a hero cannot cut a corner where either side is
+/// closed (docs/decisions/movement.md, "Way never cuts a corner").
 pub fn clear(a: Point, b: Point, walkable: impl Fn(Cell) -> bool) -> bool {
     clear_by(a, b, &walkable, &walkable)
 }
@@ -552,7 +710,8 @@ pub fn clear(a: Point, b: Point, walkable: impl Fn(Cell) -> bool) -> bool {
 /// Whether the straight line from `a` to `b` crosses only cells that `crossed` takes, but for
 /// the cell of `a`, and passes a corner only between two cells that `beside` takes: as
 /// [`clear`], for a line that keeps to some cells, a way's, while a corner it passes needs only
-/// cells that may be walked on beside it, as the way's own diagonal steps do ([`around`]).
+/// cells that may be walked on beside it, as the way's own diagonal steps do ([`around`];
+/// docs/decisions/movement.md, "Way never cuts a corner").
 pub fn clear_by(
     a: Point,
     b: Point,
@@ -715,6 +874,23 @@ pub const FLYING: u32 = 0x20_0000;
 /// The types that the constructor makes flying: the hornets 190, 335 and 336 (`0x52E2DC`).
 const BORN_FLYING: [u32; 3] = [190, 335, 336];
 
+/// The half width of a creature's box above which the cell's test of a crowd counts the eight
+/// cells about it too (`0x54FD71`).
+pub const CROWDED_WIDER: u16 = 60;
+
+/// The height of a creature's box above which the cell's test of a crowd counts the eight cells
+/// about it too (`0x54FD95`).
+pub const CROWDED_TALLER: u16 = 110;
+
+/// Whether the cell's test of a crowd (`0x54FCB0`; docs/re/ai.md, "The peaceful creatures'
+/// behaviours") counts the eight cells about a creature of the box `size` (its half width, height
+/// and lift, [`crate::pick::creature_size`]) beside its own: one wider than [`CROWDED_WIDER`] or
+/// taller than [`CROWDED_TALLER`]. The original asks the horses' class 4 first, every type of
+/// which is taller.
+pub fn crowded_about(size: (u16, u16, u16)) -> bool {
+    size.0 > CROWDED_WIDER || size.1 > CROWDED_TALLER
+}
+
 /// How a creature or an object stands in the others' way, as the client's test of a step has it
 /// stop another's step into its cell (`0x4F7E10`, docs/re/movement.md, "The objects in the
 /// way").
@@ -733,6 +909,34 @@ pub struct InTheWay {
     /// Whether it is a creature, which crowds another in its cell (`0x54FCB0` counts the types
     /// of the categories 2, 3 and `0x20`, `0x426610`); an object is not.
     pub creature: bool,
+}
+
+/// Flags word bits (`+0x1F4 & 0x408`, modes 8 and `0x400`) of townsfolk stopped by `0x4F7710`
+/// when ordered beyond [`TOWNSFOLK_ORDER_LIMIT`] (docs/re/movement.md, "Searching again
+/// (`0x4F4770`)").
+pub const TOWNSFOLK_ORDER_MASK: u32 = 0x408;
+
+/// Distance in world units beyond which `0x4F7710` stops a non-follower townsperson (`+0x1F4 &
+/// 0x408`) with no way (`0x54E6D0(1, 0)`; docs/re/movement.md, "Searching again (`0x4F4770`)").
+pub const TOWNSFOLK_ORDER_LIMIT: f32 = 1_300.0;
+
+/// Whether `0x4F7710` refuses a way and stops a creature (`0x54E6D0(1, 0)`) because it is a
+/// non-follower townsperson (`+0x1F4 & 0x408`) ordered farther than [`TOWNSFOLK_ORDER_LIMIT`]
+/// (docs/re/movement.md, "Searching again (`0x4F4770`)").
+pub fn townsperson_order_too_far(flags: u32, hero_follower: bool, distance: f32) -> bool {
+    !hero_follower && flags & TOWNSFOLK_ORDER_MASK != 0 && distance > TOWNSFOLK_ORDER_LIMIT
+}
+
+/// Flags word bits (`+0x1F4 & 0xF0`) of animals barred from teleport (3) and stair (5–8) cells
+/// by `0x4F7E10` (docs/re/movement.md, "The objects in the way"; docs/re/horses.md, "The cells
+/// and the buildings").
+pub const BARRED_FROM_STAIRS_FLAGS: u32 = 0xF0;
+
+/// Whether `0x4F7E10` bars a creature from teleport (3) and stair (5–8) cells: a horse
+/// (`class == 4`), a mounted creature, or a creature with `+0x1F4 & 0xF0` (docs/re/movement.md,
+/// "The objects in the way"; docs/re/horses.md, "The cells and the buildings").
+pub fn barred_from_stairs(horse: bool, mounted: bool, flags: u32) -> bool {
+    horse || mounted || flags & BARRED_FROM_STAIRS_FLAGS != 0
 }
 
 impl InTheWay {
@@ -761,6 +965,20 @@ impl InTheWay {
     pub fn stops_step(self, hero: bool) -> bool {
         self.stops && (self.hostile || !hero)
     }
+
+    /// Whether it stops a hero's step into its cell (`0x4F7E10`): a hostile creature always, and
+    /// every live non-big non-critter creature (`self.creature`) while the hero has a stamped
+    /// `Popup` dialogue (`+0x245 > 0`, `0x5498F0`; docs/re/movement.md, "The objects in the
+    /// way"). Never stops the hero at a category-4 object (`self.creature == false`).
+    pub fn stops_hero_step(self, popup_stamped: bool) -> bool {
+        self.stops && (self.hostile || (popup_stamped && self.creature))
+    }
+
+    /// Whether it is a category-4 object that stops an NPC's own-id straight-way test (`0x4F7E10`,
+    /// `0x4F823D`–`0x4F824D`; docs/re/movement.md, "The straight way (`0x4FCC80`)").
+    pub fn stops_object(self) -> bool {
+        self.stops && !self.creature
+    }
 }
 
 /// The guards' mode of the flags word (`CreateNPC`'s tag `0x46`).
@@ -774,6 +992,61 @@ const SOLDIERS: u8 = 7;
 /// through it whatever its flags, a summoned one's bit 0 among them (#1013).
 pub fn stops_its_master(hostile: bool, class: u8, word: u32) -> bool {
     hostile || class == SOLDIERS || word & GUARDS_MODE != 0
+}
+
+/// The Dark Elf's creature type id (`0x54A6D0`; docs/re/movement.md, "The unseen walker").
+pub const DARK_ELF: u32 = 4;
+
+/// What a hero is currently doing, as `0x54A6D0` checks it for invisibility to creatures and
+/// stepping through them (docs/re/movement.md, "The unseen walker").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnseenActivity {
+    /// An attack ordered or a strike/shot in play (AI state 4 or 8, or action 3 or 5), including
+    /// a Ctrl-click attack in the air (`Attack` with no target).
+    pub attacking: bool,
+    /// A spell cast ordered (`Making` of a spell, `art < 1000`, AI state 6).
+    pub casting: bool,
+    /// A weapon art ordered before its clip starts (`Making` of `art >= 1000`, AI state 11).
+    pub ordering_art: bool,
+    /// An art or spell clip playing (`Playing`, action 3, 4 or 5).
+    pub playing: bool,
+    /// In a dialogue (`Talking`, action 7).
+    pub talking: bool,
+}
+
+/// Whether a creature in the water form (overlay state `+0x60` in `1..=3`) passes `0x54A6D0`
+/// (docs/re/movement.md, "The unseen walker"): AI state not in `{4, 6, 8}` and action not in
+/// `{3, 4, 5}`, so ordered weapon arts (AI state 11 before playing) and dialogues (action 7)
+/// stay unseen.
+pub fn unseen_water_form(activity: UnseenActivity) -> bool {
+    !activity.attacking && !activity.casting && !activity.playing
+}
+
+/// Whether the Dark Elf ([`DARK_ELF`]) wearing at least seven pieces of set 26 (`set_unseen`)
+/// passes `0x54A6D0` (docs/re/movement.md, "The unseen walker"): AI state not in `{4, 6, 8, 11}`
+/// and action in `{0, 1, 2}`, so attacking, casting, ordered weapon arts, playing clips and
+/// talking all break invisibility.
+pub fn unseen_dark_elf_set(kind: u32, set_unseen: bool, activity: UnseenActivity) -> bool {
+    kind == DARK_ELF
+        && set_unseen
+        && !activity.attacking
+        && !activity.casting
+        && !activity.ordering_art
+        && !activity.playing
+        && !activity.talking
+}
+
+/// Whether a hero goes unseen by creatures and steps through them (`0x54A6D0`;
+/// docs/re/movement.md, "The unseen walker"): by [`unseen_water_form`] while `water_form` holds,
+/// or by [`unseen_dark_elf_set`] for the Dark Elf's seven-piece set 26.
+pub fn unseen_hero(
+    water_form: bool,
+    kind: Option<u32>,
+    set_unseen: bool,
+    activity: UnseenActivity,
+) -> bool {
+    (water_form && unseen_water_form(activity))
+        || kind.is_some_and(|kind| unseen_dark_elf_set(kind, set_unseen, activity))
 }
 
 /// The bits that the constructor (`0x52DE40`) sets on the flags word of a creature of type
@@ -886,7 +1159,8 @@ const KEPT_BY_GROUP: u32 = 0x668_2304;
 /// A member's flags word `old` after a `SetGroupState` whose tags make `word` ([`state_word`],
 /// `0x49E760`, #1021): the record's word with the old one's [`KEPT_BY_GROUP`] bits, or the old
 /// word where the record makes none. The original carries each member's kept bits on to the
-/// members after it, which the game does not follow (docs/re/netscript.md, "`SetGroupState`").
+/// members after it, which the game does not follow (docs/decisions/netscript.md, "Group states
+/// without carried bits").
 pub fn grouped_word(old: u32, word: u32) -> u32 {
     if word == 0 {
         old
@@ -914,6 +1188,22 @@ pub fn stated_word(old: u32, word: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cell's test of a crowd counts the eight cells about a type wider or taller than the
+    /// bounds: the default box, a horse's and a big type's, not the bound's own nor the small
+    /// types' (docs/re/ai.md, "The peaceful creatures' behaviours").
+    #[test]
+    fn a_wide_or_tall_type_is_crowded_by_the_eight_cells_about_it() {
+        use crate::pick::creature_size;
+        for creature in [76, 550, 52] {
+            assert!(crowded_about(creature_size(creature)), "{creature}");
+        }
+        for creature in [35, 75, 1249] {
+            assert!(!crowded_about(creature_size(creature)), "{creature}");
+        }
+        assert!(crowded_about((CROWDED_WIDER + 1, 0, 0)));
+        assert!(!crowded_about((CROWDED_WIDER, CROWDED_TALLER, u16::MAX)));
+    }
 
     #[test]
     fn the_big_types_walk_wide_by_their_radius() {
@@ -955,30 +1245,110 @@ mod tests {
 
     #[test]
     fn a_wide_walkers_marks_before_its_search() {
+        let no_change = |_: Cell| false;
         // A clear line marks nothing.
-        assert!(wide_marks((5, 4), (5, 2), 1, fenced).is_empty());
+        assert!(wide_marks((5, 4), (5, 2), 1, true, fenced, no_change).is_empty());
         // Failing at once by the fence: the squares of its line to the fence, the three by three
         // about its next cells to four steps, and the five by five about it.
-        let marks = wide_marks((5, 8), (5, 14), 1, fenced);
+        let marks = wide_marks((5, 8), (5, 14), 1, true, fenced, no_change);
         for cell in [(3, 6), (7, 10), (4, 9), (6, 9), (4, 11), (6, 12)] {
             assert!(marks.contains(&cell), "{cell:?}");
         }
         assert!(!marks.contains(&(5, 13)) && !marks.contains(&(8, 8)));
         // Failing far down its line: the squares to the fence, no three by three past it.
-        let far = wide_marks((5, 2), (5, 14), 1, fenced);
+        let far = wide_marks((5, 2), (5, 14), 1, true, fenced, no_change);
         assert!(far.contains(&(6, 10)) && far.contains(&(3, 0)) && !far.contains(&(5, 11)));
         // A straight step after the first counts one: failing at the second, one cell more.
-        assert!(wide_marks((5, 7), (5, 14), 1, fenced).contains(&(5, 11)));
+        assert!(wide_marks((5, 7), (5, 14), 1, true, fenced, no_change).contains(&(5, 11)));
         // Across, the same, the fence turned along a column.
         let turned = |(x, y): Cell| fenced((y, x));
-        assert!(wide_marks((7, 5), (14, 5), 1, turned).contains(&(11, 5)));
-        assert!(wide_marks((8, 5), (14, 5), 1, turned).contains(&(12, 5)));
+        assert!(wide_marks((7, 5), (14, 5), 1, true, turned, no_change).contains(&(11, 5)));
+        assert!(wide_marks((8, 5), (14, 5), 1, true, turned, no_change).contains(&(12, 5)));
         // A diagonal step counts two, before the line fails and after.
         let corner = |cell: Cell| cell != (8, 8);
-        assert!(!wide_marks((5, 5), (11, 11), 1, corner).contains(&(9, 9)));
+        assert!(!wide_marks((5, 5), (11, 11), 1, true, corner, no_change).contains(&(9, 9)));
         let first = |cell: Cell| cell != (7, 7);
-        let after = wide_marks((5, 5), (11, 11), 1, first);
+        let after = wide_marks((5, 5), (11, 11), 1, true, first, no_change);
         assert!(after.contains(&(8, 8)) && !after.contains(&(9, 9)));
+        // Diagonal step tests both side-corner squares (`0x4FB038`, `0x4FB079`): (7, 4) lies only
+        // in square((6, 5), 1), and (4, 7) lies only in square((5, 6), 1).
+        let side_x = wide_marks((5, 5), (6, 6), 1, true, |c| c != (7, 4), no_change);
+        assert!(side_x.contains(&(7, 4)) && side_x.contains(&(3, 3)));
+        let side_y = wide_marks((5, 5), (6, 6), 1, true, |c| c != (4, 7), no_change);
+        assert!(side_y.contains(&(4, 7)) && side_y.contains(&(3, 3)));
+        // Floor-change cells (`0x4F87C0`) are skipped by both the line test and mark writes
+        // (including post-failure 3×3 and 5×5 around `from`).
+        let stair = |c: Cell| c == (6, 5) || c == (4, 4) || c == (5, 9);
+        assert!(wide_marks((5, 5), (5, 7), 1, true, |c| c != (6, 5), stair).is_empty());
+        let forced_stair = wide_marks((5, 5), (5, 14), 1, false, |_| true, stair);
+        assert!(forced_stair.contains(&(3, 3)));
+        assert!(forced_stair.contains(&(5, 8)));
+        assert!(!forced_stair.contains(&(4, 4)));
+        assert!(!forced_stair.contains(&(5, 9)));
+        // Forced search (`line == false`) returns 3×3 + 5×5 marks even on clear ground, stopping
+        // at MARKED_STEPS = 4 (first straight step counts 2, next two count 1 each: steps 1..=3).
+        let forced = wide_marks((5, 5), (5, 14), 1, false, |_| true, no_change);
+        assert!(forced.contains(&(3, 3)));
+        assert!(forced.contains(&(5, 9)));
+        assert!(!forced.contains(&(5, 10)));
+    }
+
+    #[test]
+    fn step_cells_walks_diagonal_and_multi_cell_frame_steps_and_stops_at_transitions() {
+        // #6154 (`0x5961F5`, `0x596340`): same cell is always Clear; 1-cell cardinal step tests
+        // destination alone without stopping at transition cells; diagonal and >1-cell steps walk
+        // every cell along `Line`, returning Blocked on closed cells and StopAt on passable
+        // teleport/floor-change cells.
+        assert_eq!(
+            step_cells((5, 5), (5, 5), |_| false, |_| true),
+            StepCheck::Clear
+        );
+        // 1-cell cardinal steps along x and y.
+        assert_eq!(
+            step_cells((5, 5), (6, 5), |_| true, |_| true),
+            StepCheck::Clear
+        );
+        assert_eq!(
+            step_cells((5, 5), (5, 6), |_| true, |_| true),
+            StepCheck::Clear
+        );
+        assert_eq!(
+            step_cells((5, 5), (4, 5), |_| false, |_| false),
+            StepCheck::Blocked((4, 5))
+        );
+        // 1-cell diagonal step stops at a transition cell or blocks if closed.
+        assert_eq!(
+            step_cells((5, 5), (6, 6), |_| true, |c| c == (6, 6)),
+            StepCheck::StopAt((6, 6))
+        );
+        assert_eq!(
+            step_cells((5, 5), (6, 6), |_| true, |_| false),
+            StepCheck::Clear
+        );
+        assert_eq!(
+            step_cells((5, 5), (6, 6), |c| c != (6, 6), |_| true),
+            StepCheck::Blocked((6, 6))
+        );
+        // Multi-cell step blocks at intermediate closed cell even when destination is open.
+        assert_eq!(
+            step_cells((5, 5), (8, 5), |c| c != (6, 5), |_| false),
+            StepCheck::Blocked((6, 5))
+        );
+        // Multi-cell step stops at intermediate transition cell before a later closed cell.
+        assert_eq!(
+            step_cells((5, 5), (8, 5), |c| c != (7, 5), |c| c == (6, 5)),
+            StepCheck::StopAt((6, 5))
+        );
+        // Closed transition cell returns Blocked rather than StopAt.
+        assert_eq!(
+            step_cells((5, 5), (8, 5), |c| c != (6, 5), |c| c == (6, 5)),
+            StepCheck::Blocked((6, 5))
+        );
+        // Open multi-cell step with no transition cells returns Clear.
+        assert_eq!(
+            step_cells((5, 5), (8, 5), |_| true, |_| false),
+            StepCheck::Clear
+        );
     }
 
     #[test]
@@ -1171,13 +1541,16 @@ mod tests {
         let chest = (5, 5);
         let closed = |cell: Cell| cell != chest;
         // A target it may step into stays.
-        assert_eq!(goal((0, 0), (5, 6), closed), Goal::Cell((5, 6)));
+        assert_eq!(goal((0, 0), (5, 6), true, closed), Goal::Cell((5, 6)));
         // A closed one is reached beside it, whichever side the way comes to first.
-        assert_eq!(goal((0, 5), chest, closed), Goal::Around(chest));
-        assert_eq!(goal((0, 5), chest, |_| false), Goal::Around(chest));
-        // The walker beside it: no search, whatever comes before its cell in the order.
-        assert_eq!(goal((6, 6), chest, closed), Goal::Beside);
-        assert_eq!(goal((4, 4), chest, closed), Goal::Beside);
+        assert_eq!(goal((0, 5), chest, true, closed), Goal::Around(chest));
+        assert_eq!(goal((0, 5), chest, true, |_| false), Goal::Around(chest));
+        // The walker beside it on the same floor: no search.
+        assert_eq!(goal((6, 6), chest, true, closed), Goal::Beside);
+        assert_eq!(goal((4, 4), chest, true, closed), Goal::Beside);
+        // 2D-adjacent on a different floor must still search around (to reach stairs/exits).
+        assert_eq!(goal((6, 6), chest, false, closed), Goal::Around(chest));
+        assert_eq!(goal((5, 6), chest, false, closed), Goal::Around(chest));
     }
 
     #[test]
@@ -1408,5 +1781,220 @@ mod tests {
         let one_side = |cell: Cell, on_floor: bool| !on_floor && cell == (10, 11);
         let points = DoorPoints::of((10, 10), (1.0, 0.0), one_side);
         assert_eq!(points.near((10.5, 6.0), false), Some((10, 11)));
+    }
+
+    #[test]
+    fn revisiting_a_cell_on_another_layer_keeps_each_layers_first_parent() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        // Cell (1, 0) is visited on layers 0, 1 and 2, then revisited on layers 0 and 1 via
+        // longer routes; each layer keeps its first parent and is expanded at most once.
+        let counts: RefCell<HashMap<(Cell, u8), usize>> = RefCell::new(HashMap::new());
+        let neighbours = |place: (Cell, u8)| -> Vec<(Cell, u8)> {
+            *counts.borrow_mut().entry(place).or_default() += 1;
+            match place {
+                ((0, 0), 0) => vec![((1, 0), 0), ((0, 1), 0)],
+                ((1, 0), 0) => vec![((0, 0), 0), ((1, 0), 1)],
+                ((0, 1), 0) => vec![((1, 1), 1), ((1, 0), 0)],
+                ((1, 0), 1) => vec![((2, 0), 1), ((1, 0), 2)],
+                ((1, 1), 1) => vec![((1, 0), 1), ((1, 0), 0)],
+                ((1, 0), 2) => vec![((2, 0), 2), ((1, 0), 0), ((1, 0), 1)],
+                _ => Vec::new(),
+            }
+        };
+        let to_one = path_onto(((0, 0), 0), (2, 0), |layer| layer == 1, neighbours);
+        assert_eq!(
+            to_one,
+            Some(vec![((0, 0), 0), ((1, 0), 0), ((1, 0), 1), ((2, 0), 1)])
+        );
+        let to_two = path_onto(((0, 0), 0), (2, 0), |layer| layer == 2, neighbours);
+        assert_eq!(
+            to_two,
+            Some(vec![
+                ((0, 0), 0),
+                ((1, 0), 0),
+                ((1, 0), 1),
+                ((1, 0), 2),
+                ((2, 0), 2),
+            ])
+        );
+        // Unreachable target exhausts the graph; every reachable `(cell, layer)` is expanded once.
+        counts.borrow_mut().clear();
+        assert_eq!(path_onto(((0, 0), 0), (3, 0), |_| true, neighbours), None);
+        let counts = counts.borrow();
+        assert_eq!(counts.get(&((0, 0), 0)), Some(&1));
+        assert_eq!(counts.get(&((1, 0), 0)), Some(&1));
+        assert_eq!(counts.get(&((1, 0), 1)), Some(&1));
+        assert_eq!(counts.get(&((1, 0), 2)), Some(&1));
+    }
+
+    #[test]
+    fn search_window_bounds_accept_edges_and_reject_outside_steps() {
+        let open = |(cell, ()): (Cell, ())| {
+            STEPS
+                .iter()
+                .map(|&(dx, dy)| ((cell.0 + dx, cell.1 + dy), ()))
+                .collect()
+        };
+        let start = (10, 20);
+        // All four edges of the 64 × 64 window around `start` (`-32..=31`) are reachable.
+        for target in [(-22, 20), (41, 20), (10, -12), (10, 51), (-22, -12)] {
+            let way = path((start, ()), target, open).expect("edge cell inside window");
+            assert_eq!(way.first(), Some(&(start, ())));
+            assert_eq!(way.last(), Some(&(target, ())));
+        }
+        // One cell past each edge lies outside the window.
+        for outside in [(-23, 20), (42, 20), (10, -13), (10, 52)] {
+            assert_eq!(path((start, ()), outside, open), None, "{outside:?}");
+        }
+        // A target inside the window whose only route steps out of the window is unreachable.
+        let bridge_outside = |(cell, ()): (Cell, ())| match cell {
+            (10, 20) => vec![((10, 51), ())],
+            (10, 51) => vec![((10, 52), ())],
+            (10, 52) => vec![((11, 51), ())],
+            _ => Vec::new(),
+        };
+        assert_eq!(path((start, ()), (11, 51), bridge_outside), None);
+    }
+
+    #[test]
+    fn unseen_walker_splits_water_form_and_dark_elf_set_26_gates() {
+        let idle = UnseenActivity::default();
+        let attacking = UnseenActivity {
+            attacking: true,
+            ..idle
+        };
+        let casting = UnseenActivity {
+            casting: true,
+            ..idle
+        };
+        let ordering_art = UnseenActivity {
+            ordering_art: true,
+            ..idle
+        };
+        let playing = UnseenActivity {
+            playing: true,
+            ..idle
+        };
+        let talking = UnseenActivity {
+            talking: true,
+            ..idle
+        };
+
+        // Water form: idle, ordered weapon art (AI state 11), and talking (action 7) stay unseen;
+        // attacking (including Ctrl-click), casting (AI state 6), and playing break it.
+        assert!(unseen_water_form(idle));
+        assert!(unseen_water_form(ordering_art));
+        assert!(unseen_water_form(talking));
+        assert!(!unseen_water_form(attacking));
+        assert!(!unseen_water_form(casting));
+        assert!(!unseen_water_form(playing));
+
+        // Dark Elf set 26: only Dark Elf (type 4) with set_unseen and standing/moving passes;
+        // attacking, casting, ordered weapon art, playing, and talking all break it.
+        assert!(unseen_dark_elf_set(DARK_ELF, true, idle));
+        assert!(!unseen_dark_elf_set(3, true, idle));
+        assert!(!unseen_dark_elf_set(DARK_ELF, false, idle));
+        for breaks in [attacking, casting, ordering_art, playing, talking] {
+            assert!(!unseen_dark_elf_set(DARK_ELF, true, breaks), "{breaks:?}");
+        }
+
+        // Combined query: water form works for any class or None; Dark Elf set works without water.
+        assert!(unseen_hero(true, None, false, idle));
+        assert!(unseen_hero(true, Some(3), false, ordering_art));
+        assert!(!unseen_hero(true, Some(3), false, casting));
+        assert!(unseen_hero(false, Some(DARK_ELF), true, idle));
+        assert!(!unseen_hero(false, Some(DARK_ELF), true, ordering_art));
+        assert!(!unseen_hero(false, Some(DARK_ELF), true, talking));
+        assert!(!unseen_hero(false, Some(DARK_ELF), false, idle));
+    }
+
+    #[test]
+    fn change_wide_keeps_away_from_target_floor_changes_open() {
+        // Same start and target floor stays Ordinary for both narrow and wide walkers.
+        assert_eq!(change_wide(1, 1, 1, 2), Change::Ordinary);
+        // Self-loop and return to start floor remain Closed.
+        assert_eq!(change_wide(0, 2, 1, 1), Change::Closed);
+        assert_eq!(change_wide(0, 2, 1, 0), Change::Closed);
+        assert_eq!(change_wide(2, 0, 1, 2), Change::Closed);
+        // Away-from-target floor changes stay Taken for wide walkers (Closed for narrow).
+        assert_eq!(change(0, 2, 1, 0), Change::Closed);
+        assert_eq!(change(3, 1, 2, 3), Change::Closed);
+        assert_eq!(change(0, 1, 2, 3), Change::Closed);
+        assert_eq!(change_wide(0, 1, 2, 3), Change::Taken);
+        assert_eq!(change(3, 2, 1, 0), Change::Closed);
+        assert_eq!(change_wide(3, 2, 1, 0), Change::Taken);
+        // Toward-target changes are Taken for both.
+        assert_eq!(change_wide(0, 2, 0, 1), Change::Taken);
+        assert_eq!(change_wide(2, 0, 2, 1), Change::Taken);
+    }
+
+    #[test]
+    fn in_world_checks_both_axes_against_6400() {
+        assert!(in_world((0, 0)));
+        assert!(in_world((WORLD_CELLS - 1, WORLD_CELLS - 1)));
+        assert!(in_world((3200, 2500)));
+        assert!(!in_world((-1, 0)));
+        assert!(!in_world((0, -1)));
+        assert!(!in_world((WORLD_CELLS, 0)));
+        assert!(!in_world((0, WORLD_CELLS)));
+    }
+
+    #[test]
+    fn order_retry_offset_maps_rolls_mod_101_minus_50() {
+        assert_eq!(order_retry_offset(0, 100), (-50.0, 50.0));
+        assert_eq!(order_retry_offset(50, 50), (0.0, 0.0));
+        assert_eq!(order_retry_offset(101, 201), (-50.0, 50.0));
+        assert_eq!(order_retry_offset(37, 89), (-13.0, 39.0));
+    }
+
+    #[test]
+    fn townsperson_order_gate_matches_0x408_non_followers_past_1300() {
+        assert!(townsperson_order_too_far(0x8, false, 1_300.1));
+        assert!(townsperson_order_too_far(0x400, false, 1_500.0));
+        assert!(!townsperson_order_too_far(0x8, false, 1_300.0));
+        assert!(!townsperson_order_too_far(0x8, true, 1_500.0));
+        assert!(!townsperson_order_too_far(0x4000, false, 1_500.0));
+        assert!(!townsperson_order_too_far(0, false, 1_500.0));
+    }
+
+    #[test]
+    fn barred_from_stairs_matches_horses_mounted_and_0xf0_flags() {
+        assert!(barred_from_stairs(true, false, 0));
+        assert!(barred_from_stairs(false, true, 0));
+        for bit in [0x10, 0x20, 0x40, 0x80] {
+            assert!(barred_from_stairs(false, false, bit));
+        }
+        assert!(!barred_from_stairs(false, false, 0));
+        assert!(!barred_from_stairs(false, false, 0x408));
+        assert!(!barred_from_stairs(false, false, 0x4000));
+    }
+
+    #[test]
+    fn stops_hero_step_and_stops_object_gate_on_creature_flag() {
+        let peaceful = InTheWay::of(0, 0);
+        let hostile = InTheWay::of(0, HOSTILE);
+        let big = InTheWay::of(BIG, 0);
+        let critter = InTheWay::of(0, CRITTER);
+        let object = InTheWay::object();
+        let non_stopping_object = InTheWay {
+            stops: false,
+            hostile: false,
+            creature: false,
+        };
+
+        assert!(!peaceful.stops_hero_step(false));
+        assert!(peaceful.stops_hero_step(true));
+        assert!(hostile.stops_hero_step(false));
+        assert!(hostile.stops_hero_step(true));
+        assert!(!big.stops_hero_step(true));
+        assert!(!critter.stops_hero_step(true));
+        assert!(!object.stops_hero_step(false));
+        assert!(!object.stops_hero_step(true));
+
+        assert!(object.stops_object());
+        assert!(!non_stopping_object.stops_object());
+        assert!(!peaceful.stops_object());
+        assert!(!hostile.stops_object());
     }
 }

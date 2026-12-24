@@ -36,8 +36,9 @@ pub trait Saves: Component + Sized {
     fn again(saved: Self::Saved, at: &Moment) -> Option<Self>;
 }
 
-/// The moment of a save or of a load: the real clock's seconds, from which a saved form keeps
-/// its clocks of the real time and on which a load puts them (`Time<Real>`).
+/// The moment of a save or of a load: the seconds since the run's first specials decision
+/// (`ai::Minds::specials_elapsed`, or `Time<Real>` where no `ai::Minds` resource is present), from
+/// which a saved form keeps its clocks of the real time and on which a load puts them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Moment {
     pub now: f64,
@@ -46,11 +47,13 @@ pub struct Moment {
 impl Moment {
     /// The moment of `world` now.
     pub fn of(world: &World) -> Self {
-        Self {
-            now: world
-                .get_resource::<Time<bevy::time::Real>>()
-                .map_or(0.0, Time::<bevy::time::Real>::elapsed_secs_f64),
-        }
+        let real = world
+            .get_resource::<Time<bevy::time::Real>>()
+            .map_or(0.0, Time::<bevy::time::Real>::elapsed_secs_f64);
+        let now = world
+            .get_resource::<crate::ai::Minds>()
+            .map_or(real, |minds| minds.specials_elapsed(real));
+        Self { now }
     }
 }
 
@@ -132,6 +135,7 @@ pub struct Doing {
     seat: Option<crate::riding::SavedSeat>,
     held: Option<crate::hero_held::HeroHeld>,
     downed: Option<crate::fight::Downed>,
+    #[entities]
     pushed: Option<crate::fight::Pushed>,
     /// The hero's arts (#3764): its order to make one, the one playing, a leap in its flight, a
     /// creature knocked back by one, and the combo that runs.
@@ -202,6 +206,9 @@ pub struct Doing {
     /// The seconds left of its emerging glow (`skins::emerging_left`, #4882).
     #[serde(default)]
     glow: Option<f32>,
+    /// Whether it already wore the raised dead's blood lines (`skins::bloodlined`, #6019).
+    #[serde(default)]
+    bloodlined: bool,
 }
 
 impl Doing {
@@ -272,6 +279,7 @@ impl Doing {
             marks: saved::<KnockMarks>(world, entity, &at),
             ring: saved::<crate::health_rings::Ring>(world, entity, &at),
             glow: crate::skins::emerging_left(world, entity),
+            bloodlined: crate::skins::bloodlined(world, entity),
         };
         (doing != Self::default()).then_some(doing)
     }
@@ -368,6 +376,7 @@ impl Doing {
         put::<KnockMarks>(&mut creature, self.marks, &at);
         put::<crate::health_rings::Ring>(&mut creature, self.ring, &at);
         crate::skins::emerge_again(&mut creature, self.glow);
+        crate::skins::bloodline_again(&mut creature, self.bloodlined);
         if let Some(horse) = mounting {
             crate::riding::seat_again(world, entity, horse);
         }
@@ -548,6 +557,7 @@ pub const DERIVED: &[&str] = &[
     "opensacred_game::npcs::RisesAgain",
     "opensacred_game::steps::Stepped",
     "opensacred_game::voices::Speaking",
+    "opensacred_game::voices::IdleSpeaking",
     "opensacred_game::creature_arts::Bolted",
     "opensacred_game::creature_casts::DruidThorns",
     "opensacred_game::spells::Banished",
@@ -622,14 +632,54 @@ pub const SAVED: &[&str] = &[
     "opensacred_game::health_rings::Ring",
 ];
 
+/// A named creature near the hero and what it is doing, as the command `doings` lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    /// Its entity.
+    pub entity: Entity,
+    /// The name a save refers to it by.
+    pub id: Id,
+    /// Its distance from the hero in cells, along the farther axis.
+    pub cells: u32,
+    /// What it is doing as a save keeps it, none where it does nothing a save keeps.
+    pub doing: Option<Doing>,
+}
+
+impl Listed {
+    /// Its line: its entity, its name, its distance and its doing, as Rust's debug prints them.
+    pub fn line(&self) -> String {
+        format!(
+            "{} {:?} at {} cells: {:?}",
+            self.entity, self.id, self.cells, self.doing
+        )
+    }
+
+    /// Its JSON, of the values of its line ([`Self::line`]): the doing as a save's serde writes
+    /// it, its entities as their bits.
+    pub fn json(&self) -> Result<serde_json::Value, String> {
+        let doing = serde_json::to_value(&self.doing)
+            .map_err(|error| format!("the doing of {}: {error}", self.entity))?;
+        let id = serde_json::to_value(self.id)
+            .map_err(|error| format!("the name of {}: {error}", self.entity))?;
+        Ok(serde_json::json!({
+            "id": self.entity.to_string(),
+            "name": id,
+            "cells": self.cells,
+            "doing": doing,
+        }))
+    }
+}
+
 /// The named creatures within `radius` cells of the hero, the nearest first, each with what it
 /// is doing as a save keeps it (the command `doings`).
-pub fn dump(world: &mut World, radius: u32) -> Vec<String> {
+pub fn dump(world: &mut World, radius: u32) -> Vec<Listed> {
     near(world, radius)
         .into_iter()
-        .map(|(id, entity, cells)| {
-            let doing = Doing::of(world, entity);
-            format!("{entity} {id:?} at {cells} cells: {doing:?}")
+        .map(|(id, entity, cells)| Listed {
+            entity,
+            id,
+            cells,
+            doing: Doing::of(world, entity),
         })
         .collect()
 }
@@ -687,6 +737,41 @@ mod tests {
     /// A creature's mind, which the doings' creatures bear.
     fn mind() -> crate::ai::Mind {
         crate::ai::Mind::new(Vec3::ZERO, 0, (false, false), None, [70.0, 180.0], (76, 2))
+    }
+
+    #[test]
+    fn the_doings_listed_print_and_give_the_same_values_as_json() {
+        let mut world = World::new();
+        world.spawn((
+            Named(Id::Hero),
+            crate::hero::Body::standing(),
+            KnockMarks(KnockMarks::SECOND),
+            Transform::default(),
+        ));
+        let wolf = world
+            .spawn((
+                Named(Id::Placed(30)),
+                mind(),
+                Transform::from_xyz(300.0, 0.0, 0.0),
+            ))
+            .id();
+        let listed = dump(&mut world, 20);
+        let found = listed.iter().find(|listed| listed.entity == wolf).unwrap();
+        assert_eq!(found.id, Id::Placed(30));
+        let doing = found.doing.as_ref().unwrap();
+        assert_eq!(
+            found.line(),
+            format!(
+                "{wolf} Placed(30) at {} cells: Some({doing:?})",
+                found.cells
+            )
+        );
+        let json = found.json().unwrap();
+        assert_eq!(json["id"], wolf.to_string());
+        assert_eq!(json["name"], serde_json::json!({ "Placed": 30 }));
+        assert_eq!(json["cells"], found.cells);
+        assert_eq!(json["doing"], serde_json::to_value(doing).unwrap());
+        assert!(json["doing"]["mind"].is_object());
     }
 
     #[test]

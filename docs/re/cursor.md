@@ -34,7 +34,7 @@ Implemented in `opensacred-game` (`attack`, `cursors`, `foe_panel`, `hover`, `hu
    - **A creature** (the category 2, 3 or `0x20`, `0x426610`), considered only where the hero stands on the ground or the first floor (its byte `+0x24` below 2) or on the creature's floor; where the local player's object is a horse with a rider (`+0x1EC`), the rider stands for the hero in these tests (**hypothesis** for the meaning).
      - In a network game (`0x182EBEC`) with Shift held over another player's hero (`+0x200` bit `0x40`) hostile neither way (`0x548FB0`): the hover's highlight alone.
      - **A living foe** (the hero takes it for one, `0x548F60`: its AI's state not 9, its action not 6, its health not 0, the sides hostile; and alive, `0x549080`): a horse whose rider (`+0x1EC`) is not the hero gives way to its rider; the enemy's panel goes to the interface (`0x75C760`) while `Settings.cfg`'s `SHOW_ENEMYINFO` is on (`0x81CDD0`; "The foe's panel" below); its float `+0x20C` is raised to at least 1.0 (**hypothesis**: its health's bar shown); it takes the hover's highlight; then the look by the hero's weapons in its two hands (`+0x1D4`, `+0x1D8`):
-       a weapon of the kind 13 or 14 (`Weapon.pak +0x1E`; 14 the muskets, 13 the Dwarf's cannons) in either hand (`0x54A340`, `0x428000`) **`MOUSE_GUN.TGA`** (a pistol);
+       a weapon of the kind 13 or 14 (`Weapon.pak +0x1E`; 13 the pistols, 14 the muskets, docs/02 §6.2) in either hand (`0x54A340`, `0x428000`) **`MOUSE_GUN.TGA`** (a pistol);
        else a weapon of the kind 7, 12, 13 or 14 (the bows and the crossbows) in either hand (`0x54A2A0`), the hero not in the Vampiress's night's form (`+0x14` bit `0x2000`), **`MOUSE_ATTACKA.TGA`** (a bow);
        else **`MOUSE_ATTACK.TGA`** (a sword).
        `MOUSE_MAGIC.TGA` is looked up while the engine's art of the right button (`+0x5A`) is below 14, but its handle is dropped (`0x6125BA` to `0x6125C6`): it never shows (**seen**: no lookup with the Seraphim's 1071 selected).
@@ -81,7 +81,7 @@ All are 64 × 64 RGBA in `texture.pak`, the picture in the top left with its poi
 | `mouse_action` | an open hand, the fingertips at the top left | the items, the chests, the doors, the other objects of the kind 34, the teleports, the stairs, the scripts' spots |
 | `MOUSE_ATTACK` | a sword, its tip at (0, 0) | a foe, in melee |
 | `MOUSE_ATTACKA` | a bow and an arrow | a foe, a bow or a crossbow in hand |
-| `MOUSE_GUN` | a flintlock pistol, its muzzle at the top left | a foe, a musket or a cannon in hand |
+| `MOUSE_GUN` | a flintlock pistol, its muzzle at the top left | a foe, a pistol or a musket in hand |
 | `MOUSE_MAGIC` | a casting hand | never (its handle dropped) |
 | `MOUSE_DIALOG04` | a speech bubble | a creature of a dialogue or of chatter |
 | `MOUSE_TRADER` | a bag of money | the merchants (`0x2000`) |

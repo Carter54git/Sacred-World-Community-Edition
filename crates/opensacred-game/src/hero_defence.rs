@@ -165,10 +165,12 @@ fn defend(
     keys: crate::controls::Keys,
     buttons: Res<ButtonInput<MouseButton>>,
     nearest: Res<crate::crowd::Nearest>,
-    (clips, speed, animations): (
+    (clips, speed, animations, the_hero, rules): (
         Option<Res<Clips>>,
         Res<GameSpeed>,
         Res<Assets<AnimationClip>>,
+        Option<Res<crate::hero::Hero>>,
+        Option<Res<crate::fight::Rules>>,
     ),
     mut heroes: Query<
         (
@@ -179,6 +181,7 @@ fn defend(
                 Option<&crate::fight::Holding>,
                 Option<&crate::fight::Combat>,
                 Option<&crate::fight::Frenzy>,
+                Option<&crate::effects::Effects>,
             ),
             (
                 Has<crate::attack::Attack>,
@@ -213,7 +216,7 @@ fn defend(
         hero,
         body,
         defending,
-        (holding, combat, frenzy),
+        (holding, combat, frenzy, effects),
         (attack, striking, making, dies, downed),
         shooed,
     ) in &mut heroes
@@ -246,11 +249,12 @@ fn defend(
         match defending.step((time.delta_secs(), ticked), played, (stance, ordered)) {
             Next::Holds => {}
             Next::Starts => {
-                // At its attack speed over 100, quickened by the frenzy and the bloodlust
-                // (`0x584FE0`).
-                let rate = combat.map_or(100.0, |combat| {
-                    opensacred_rules::arts::quickened(combat.speed, frenzy.map_or(0.0, |f| f.0))
-                }) / 100.0;
+                // At its attack speed over 100, quickened by the frenzy and braked by
+                // `Kampfdaemonbremse` (`0x584FE0`).
+                let kind = the_hero.as_deref().map_or(0, |hero| hero.creature);
+                let rate =
+                    crate::fight::attack_speed(combat, frenzy, (kind, effects, rules.as_deref()))
+                        / 100.0;
                 let blend = opensacred_rules::arts::clip_blend(BLEND, rate);
                 transitions
                     .play(&mut player, node, Duration::from_secs_f32(blend))
@@ -485,10 +489,7 @@ mod tests {
     fn a_shoo_puts_the_hero_in_its_stance_with_no_foe_near_and_its_clip_plays_out() {
         // docs/re/fight.md, "The hero's defence", "With no foe near": the shoo's bit, set until
         // the hero's next look, takes the defence with Shift held.
-        let shoo = crate::ai::Shoos {
-            toward: Vec3::X,
-            left: 0.3,
-        };
+        let shoo = crate::ai::Shoos { toward: Vec3::X };
         let shooed = |shoos: bool| {
             defends_at(154.0, |world, hero| {
                 world.resource_mut::<crate::crowd::Nearest>().found = false;
