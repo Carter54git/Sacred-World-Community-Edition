@@ -18,6 +18,20 @@ use crate::verify::read_game_file;
 /// The language directory of the GOG installation and its Fluent locale.
 pub const LANGUAGES: [(&str, &str); 1] = [("scripts/us/global.res", "en-US")];
 
+/// The Russian release's strings, which stand where the English ones do in the others.
+const RUSSIAN: &str = "scripts/ru/global.res";
+
+/// The file of `game_dir` that holds the strings of `source`: itself, or [`RUSSIAN`] in an
+/// installation that has that one alone.
+#[must_use]
+pub fn source_in<'a>(game_dir: &Path, source: &'a str) -> &'a str {
+    if !game_dir.join(source).is_file() && game_dir.join(RUSSIAN).is_file() {
+        RUSSIAN
+    } else {
+        source
+    }
+}
+
 pub fn output_dir(out: &Path) -> PathBuf {
     out.join("text")
 }
@@ -38,6 +52,10 @@ pub struct Summary {
 pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
     let mut summary = Summary::default();
     for (source, locale) in LANGUAGES {
+        // The Russian strings go under the locale that the game asks for, and the repairs, which
+        // mend English words, are not theirs.
+        let source = source_in(game_dir, source);
+        let english = source != RUSSIAN;
         let data = read_game_file(&game_dir.join(source))?;
         let res = GlobalRes::parse(&data).context(source)?;
         let mut ftl = format!(
@@ -48,7 +66,12 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
             let text = entry
                 .text()
                 .with_context(|| format!("{source}: string {} is not UTF-16", entry.id))?;
-            let text = match text_repairs::apply(&text_repairs::WORDS, entry.id, &text) {
+            let outcome = if english {
+                text_repairs::apply(&text_repairs::WORDS, entry.id, &text)
+            } else {
+                Outcome::None
+            };
+            let text = match outcome {
                 Outcome::None => text,
                 Outcome::Repaired(repaired, words) => {
                     summary.repaired_strings += 1;
@@ -63,7 +86,7 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
             let _ = writeln!(ftl, "id-{} = {}", entry.id, pattern(&text));
             summary.strings += 1;
         }
-        for word in &text_repairs::WORDS {
+        for word in text_repairs::WORDS.iter().filter(|_| english) {
             for &id in word.ids.iter().filter(|&&id| res.get(id).is_none()) {
                 summary.warnings.push(format!(
                     "{source}: string {id}, whose {} a repair replaces, is missing",
@@ -72,7 +95,7 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
             }
         }
         let mut added = String::new();
-        for (name, text) in text_repairs::added() {
+        for (name, text) in text_repairs::added().into_iter().filter(|_| english) {
             let id = text_repairs::id_of(&name);
             if res.get(id).is_some() {
                 summary.warnings.push(format!(
@@ -188,6 +211,34 @@ mod tests {
         for ((id, text), expected) in back.iter().zip(texts) {
             assert_eq!(text, expected, "{id}");
         }
+    }
+
+    #[test]
+    fn a_russian_installation_gives_its_own_strings() {
+        let game = scratch_dir("text-ru");
+        let ru = game.join(RUSSIAN);
+        fs::create_dir_all(ru.parent().unwrap()).unwrap();
+        // One record: the count, then its id, offset from byte 4, flags and length.
+        let text: Vec<u8> = "Лекарь".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let length = u32::try_from(text.len()).unwrap();
+        let mut data = Vec::new();
+        for word in [1_u32, 49, 16, 0, length] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        data.extend_from_slice(&text);
+        fs::write(&ru, &data).unwrap();
+        let out = game.join("out");
+        let summary = convert(&game, &out).unwrap();
+        assert_eq!((summary.strings, summary.added_strings), (1, 0));
+        assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+        let ftl = fs::read_to_string(output_dir(&out).join("en-US/global.ftl")).unwrap();
+        assert_eq!(read_back(&ftl), [("id-49".to_owned(), "Лекарь".to_owned())]);
+        // The English file, where there is one, is the source.
+        let us = game.join("scripts/us");
+        fs::create_dir_all(&us).unwrap();
+        fs::write(us.join("global.res"), &data).unwrap();
+        assert_eq!(source_in(&game, LANGUAGES[0].0), LANGUAGES[0].0);
+        fs::remove_dir_all(&game).unwrap();
     }
 
     /// Every string of the game reads back from the Fluent file as it is in `global.res`, or as

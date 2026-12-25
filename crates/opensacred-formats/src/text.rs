@@ -45,9 +45,6 @@ impl<'a> GlobalRes<'a> {
         let file = Reader::new(data);
         let mut r = file.clone();
         let magic: [u8; 4] = r.array("global.res magic")?;
-        if magic != MAGIC {
-            return Err(file.error(ErrorKind::Signature { what: "global.res" }));
-        }
         // The records end where the first string starts.
         let first_at = r.offset() + 4;
         let first = to_usize(Reader::at(data, first_at).u32()?);
@@ -62,6 +59,10 @@ impl<'a> GlobalRes<'a> {
             ));
         }
         let count = first / RECORD_SIZE;
+        // The Russian release writes the records' count where the others keep the magic.
+        if magic != MAGIC && u32::try_from(count).ok() != Some(u32::from_le_bytes(magic)) {
+            return Err(file.error(ErrorKind::Signature { what: "global.res" }));
+        }
         let mut records = r.take(first, "global.res records")?;
         let mut entries: Vec<Entry<'a>> = Vec::with_capacity(count);
         let mut previous: Option<u32> = None;
@@ -150,6 +151,16 @@ mod tests {
         }
         out.extend(pool);
         out
+    }
+
+    #[test]
+    fn the_records_count_stands_for_the_magic() {
+        let mut data = table(&[(1, "Акт I"), (2, "Акт II")]);
+        data[..4].copy_from_slice(&3_u32.to_le_bytes());
+        assert!(GlobalRes::parse(&data).is_err());
+        data[..4].copy_from_slice(&2_u32.to_le_bytes());
+        let text = GlobalRes::parse(&data).unwrap();
+        assert_eq!(text.get(2).unwrap().text().unwrap(), "Акт II");
     }
 
     #[test]

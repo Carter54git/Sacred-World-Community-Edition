@@ -78,6 +78,22 @@ pub fn sources(command: &str) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+/// [`sources`] as `game_dir` holds them: the strings of its own language.
+fn local_sources(game_dir: &Path, command: &str) -> Result<Vec<String>> {
+    let mut paths = sources(command)?;
+    for path in &mut paths {
+        if let Some((_, own)) = crate::text::LANGUAGES
+            .iter()
+            .map(|&(source, _)| (source, crate::text::source_in(game_dir, source)))
+            .find(|(source, _)| source == path)
+        {
+            own.clone_into(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 /// Whether some command reads the installation file `path`.
 pub fn is_source(path: &str) -> bool {
     matches!(status(path), Status::Converted(_) | Status::Partial(..))
@@ -131,7 +147,7 @@ fn hash_all(root: &Path, paths: &[String]) -> Result<Vec<FileHash>> {
 /// Records the run of `command`: its sources in `game_dir` and every file under
 /// `<out>/<command>/`.
 pub fn record(game_dir: &Path, out: &Path, command: &str) -> Result<RunManifest> {
-    let sources = hash_all(game_dir, &sources(command)?)?;
+    let sources = hash_all(game_dir, &local_sources(game_dir, command)?)?;
     let mut outputs = Vec::new();
     files(out, &out.join(command), &mut outputs)?;
     outputs.sort();
@@ -188,7 +204,8 @@ pub fn up_to_date(game_dir: &Path, out: &Path, command: &str, converter: &str) -
         return Ok(false);
     }
     let names: Vec<String> = manifest.sources.iter().map(|s| s.path.clone()).collect();
-    if names != sources(command)? || hash_all(game_dir, &names)? != manifest.sources {
+    if names != local_sources(game_dir, command)? || hash_all(game_dir, &names)? != manifest.sources
+    {
         return Ok(false);
     }
     let mut outputs = Vec::new();

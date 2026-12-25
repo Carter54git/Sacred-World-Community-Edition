@@ -44,7 +44,35 @@ pub struct Image<'a> {
     resources: Option<(u32, u32)>,
 }
 
+/// How far below their GOG 2.28 addresses the Russian build keeps its static data tables, and
+/// the interface's images' table (docs/02 §6.5).
+const RUSSIAN_SHIFT: u32 = 0xFF8;
+const RUSSIAN_IMAGES_SHIFT: u32 = 0x1008;
+
 impl<'a> Image<'a> {
+    /// The address in this build of the static data table that GOG 2.28 keeps at `address`: the
+    /// Russian build, known by where its types' names begin, holds the tables lower down. Its
+    /// code and resources stand at GOG's addresses and are not to be asked for here.
+    #[must_use]
+    pub fn table_address(&self, address: u32) -> u32 {
+        const FIRST: &[u8] = b"TYPE_INVALID";
+        let russian = self
+            .at(
+                crate::type_names::ADDRESS - RUSSIAN_SHIFT + 4,
+                FIRST.len(),
+                "type's name",
+            )
+            .and_then(|mut r| r.bytes(FIRST.len(), "type's name"))
+            .is_ok_and(|name| name == FIRST);
+        if !russian {
+            address
+        } else if address == crate::portraits::IMAGES_ADDRESS {
+            address - RUSSIAN_IMAGES_SHIFT
+        } else {
+            address - RUSSIAN_SHIFT
+        }
+    }
+
     /// Reads the headers and the section table of the file `data`.
     pub fn parse(data: &'a [u8]) -> Result<Self> {
         let mut r = Reader::new(data);
@@ -251,6 +279,22 @@ pub(crate) mod tests {
         assert_eq!(r.u16().unwrap(), 0x0302);
         assert!(r.u8().is_err(), "the window ends with its length");
         assert_eq!(image.at(0x40_21FC, 4, "table").unwrap().offset(), 0x5FC);
+    }
+
+    #[test]
+    fn the_russian_builds_tables_stand_lower() {
+        use crate::{portraits::IMAGES_ADDRESS, type_names::ADDRESS};
+        let mut names = vec![0; 2 * 0x44];
+        names[4..16].copy_from_slice(b"TYPE_INVALID");
+        let gog = image(ADDRESS, &names);
+        let gog = Image::parse(&gog).unwrap();
+        assert_eq!(gog.table_address(ADDRESS), ADDRESS);
+        assert_eq!(gog.table_address(IMAGES_ADDRESS), IMAGES_ADDRESS);
+        let russian = image(ADDRESS - 0xFF8, &names);
+        assert_eq!(crate::type_names::type_names(&russian).unwrap().len(), 1);
+        let russian = Image::parse(&russian).unwrap();
+        assert_eq!(russian.table_address(ADDRESS), 0x008E_B330);
+        assert_eq!(russian.table_address(IMAGES_ADDRESS), 0x009E_BEA8);
     }
 
     #[test]

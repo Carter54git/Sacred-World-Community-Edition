@@ -889,6 +889,8 @@ A value by the level `L` is a pair `(a, b)`, `a + L·b`.
 - **The texts**: `name` and `description` are text indices, and the short description's index is the long one's plus 600, or 0 where the long one is 0 (`0x5893B0` at `0x589521`); an index names the `global.res` string whose id is the hash of the index in decimal, as a numeric `res:N` (§8).
   Every name is a string of `global.res`, and every description but those of the eleven spells 43 to 53, whose index is 0, so that they have no short description either (**confirmed** on the data).
 
+The Russian GOG release's `Sacred.exe` holds this build's static data tables `0xFF8` lower, and the interface's images' table (`0x9ECEB0`) `0x1008` lower; its code and resources stand at the same addresses (**community-reported**, Sacred World Community Edition).
+
 `opensacred_formats::arts` reads both tables, the addresses mapped through the section table (`opensacred_formats::pe`), and matches the prototype on every field of every record; `opensacred-convert tables` writes them into `tables/arts.ron` (`opensacred_data::tables::Arts`) with their fields named and the text indices as `global.res` ids, after it checks `Sacred.exe` against the manifest.
 
 ### 6.6 The voices' byte table in Sacred.exe
@@ -1130,6 +1132,7 @@ The earlier reading counted 23,122 strings and read the fields with a shift (the
 Every string decodes as UTF-16 without unpaired surrogates; none holds a line break or a brace, 48 start and 1,343 end with spaces.
 Binary search by id (`FUN_0080F5E0`).
 The path is `.\SCRIPTS\%s\global.res` by the `LANGUAGE` key (the GOG installation has only `us`, `Settings.cfg` has `LANGUAGE : US`; the GOG product has separate French and Russian language depots, not checked locally); the save stores "save language"/"game language".
+The Russian GOG release keeps its strings in `scripts/ru/global.res` alone: 23,128 records, whose count stands in the first four bytes where the others have `"SZ\0\0"` (**community-reported**, Sacred World Community Edition).
 Implemented 2026-10-17: `opensacred_formats::text` (`GlobalRes`, `sacred_hash`), matching the prototype on every record; `opensacred-convert text` writes `text/en-US/global.ftl`, one message `id-N` per string with id `N` (the spaces at the ends of a string kept as string literals, which Fluent would trim), and a test reads every message back with `fluent-syntax` as the string of `global.res`.
 The file itself is not encoded: the encoding that community notes mention belongs to the copy embedded in the exe as the `BINARY #107` resource (loader `FUN_0080E680`), which the port does not read (§2; docs/01 §4.6).
 

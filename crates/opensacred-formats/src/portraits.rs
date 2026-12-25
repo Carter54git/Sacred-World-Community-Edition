@@ -151,7 +151,7 @@ fn entry(image: &Image<'_>, index: u32) -> Result<InterfaceImage> {
             ),
         ));
     }
-    let at = IMAGES_ADDRESS + index * IMAGE_SIZE;
+    let at = image.table_address(IMAGES_ADDRESS) + index * IMAGE_SIZE;
     let mut r = image.at(at, 0x54, "interface's image")?;
     let entry = r.bytes(0x54, "interface's image")?;
     let name = &entry[NAME_AT..HANDLE_AT];

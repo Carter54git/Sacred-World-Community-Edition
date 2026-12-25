@@ -12,6 +12,7 @@
 /assets-src/
 /assets-hd/
 /extracted/
+/conversion/
 /analysis-output/
 /out/
 *.ghidra/

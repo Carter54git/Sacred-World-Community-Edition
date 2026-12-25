@@ -112,7 +112,7 @@ fn table<'a>(
     what: &'static str,
 ) -> Result<Reader<'a>> {
     let image = Image::parse(exe)?;
-    let mut r = image.at(address, size * (count + 1), what)?;
+    let mut r = image.at(image.table_address(address), size * (count + 1), what)?;
     let start = r.offset();
     let mut first = r.take(size, what)?;
     let head = head(&mut first)?;

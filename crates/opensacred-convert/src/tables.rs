@@ -305,7 +305,11 @@ const WEATHER_ROLLS_ADDRESS: u32 = 0x95_FA84;
 /// intensities (`0x625290`, #1072).
 fn weather_rolls(exe: &[u8]) -> Result<Vec<u8>> {
     let image = opensacred_formats::pe::Image::parse(exe)?;
-    let mut rolls = image.at(WEATHER_ROLLS_ADDRESS, 256, "the weather's rolls")?;
+    let mut rolls = image.at(
+        image.table_address(WEATHER_ROLLS_ADDRESS),
+        256,
+        "the weather's rolls",
+    )?;
     Ok(rolls.bytes(256, "the weather's rolls")?.to_vec())
 }
 
@@ -319,7 +323,7 @@ const RUNES_COUNT: usize = 123;
 fn runes(exe: &[u8]) -> Result<Vec<u32>> {
     const WHAT: &str = "the drops' runes";
     let image = opensacred_formats::pe::Image::parse(exe)?;
-    let mut table = image.at(RUNES_ADDRESS, RUNES_COUNT * 4, WHAT)?;
+    let mut table = image.at(image.table_address(RUNES_ADDRESS), RUNES_COUNT * 4, WHAT)?;
     (0..RUNES_COUNT).map(|_| Ok(table.u32()?)).collect()
 }
 
@@ -333,7 +337,11 @@ const FIGURE_SIZE: usize = 0x50;
 fn figures(exe: &[u8]) -> Result<Vec<Figure>> {
     const WHAT: &str = "the figures of the choice of the hero";
     let image = opensacred_formats::pe::Image::parse(exe)?;
-    let mut table = image.at(FIGURES_ADDRESS, FIGURES_COUNT * FIGURE_SIZE, WHAT)?;
+    let mut table = image.at(
+        image.table_address(FIGURES_ADDRESS),
+        FIGURES_COUNT * FIGURE_SIZE,
+        WHAT,
+    )?;
     (0..FIGURES_COUNT)
         .map(|_| {
             let class = table.u32()?;

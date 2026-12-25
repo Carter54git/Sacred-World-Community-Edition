@@ -28,6 +28,10 @@ pub const GOG_MANIFEST: &str = include_str!("../../../docs/manifest-gog-2.28.txt
 /// Its other files are the GOG release's.
 pub const STEAM_MANIFEST: &str = include_str!("../../../docs/manifest-steam-2.28.txt");
 
+/// SHA-256 of the `Sacred.exe` of the Russian GOG release of Sacred Gold 2.28, whose data tables
+/// [`opensacred_formats::pe::Image::table_address`] finds.
+const RUSSIAN_EXE: &str = "3b480ace2e3c219870b7c6ead996ca9d1b3a4ff2aa5fcd90551af52282958191";
+
 /// Contents of a file of the installation.
 pub fn read_game_file(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("reading {}", path.display()))
@@ -36,7 +40,7 @@ pub fn read_game_file(path: &Path) -> Result<Vec<u8>> {
 /// Contents of a file of the installation that must be the reference's own, its SHA-256 the GOG
 /// manifest's or the Steam one's: for a reader that takes its data from fixed places of the
 /// 2.28 build's data sections (the combat arts' tables of `Sacred.exe`, docs/02 §6.5), which the
-/// two releases hold alike.
+/// two releases hold alike; or the Russian release's `Sacred.exe`.
 pub fn read_reference_file(game_dir: &Path, path: &str) -> Result<Vec<u8>> {
     read_checked(
         game_dir,
@@ -61,7 +65,8 @@ fn read_checked(
     let bytes = read_game_file(&file)?;
     let found = hex(&Sha256::digest(&bytes));
     let variant = variants.iter().any(|e| e.path == path && e.sha256 == found);
-    if found != expected && !variant {
+    let russian = path == "Sacred.exe" && found == RUSSIAN_EXE;
+    if found != expected && !variant && !russian {
         bail!(
             "{} is not the GOG or Steam Sacred Gold 2.28 file: its SHA-256 is {found}, the GOG \
              manifest's {expected}; its data is read from that build's addresses",
