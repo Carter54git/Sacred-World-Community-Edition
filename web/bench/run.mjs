@@ -1,7 +1,7 @@
 // Measures a build in a Chrome of its own, over the DevTools protocol: the route of frames.js,
 // then a CPU profile of the main thread by function. The display's refresh rate does not hold it.
 //
-// node web/bench/run.mjs <url of game.html> <chrome.exe> <empty profile dir> [--names <unstripped.wasm>] [--shot <out.png>] [--steady <seconds> [--passes]] [--skip <pass>] [--inject <script.js>]
+// node web/bench/run.mjs <url of game.html> <chrome.exe> <empty profile dir> [--names <unstripped.wasm>] [--shot <out.png>] [--steady <seconds> [--passes]] [--skip <pass>] [--inject <script.js>] [--own]
 import {spawn} from 'node:child_process'
 import {readFileSync, writeFileSync} from 'node:fs'
 
@@ -158,6 +158,12 @@ try {
     }
   })()`})
   if (rest.includes('--passes')) await send('Page.addScriptToEvaluateOnNewDocument', {source: passes})
+  if (rest.includes('--own')) {
+    // The archives from the browser's private storage, copied there first.
+    await send('Page.navigate', {url: new URL('./', url).href})
+    await pause(1500)
+    console.log('copied', await run(`import('./import.js').then(async own => { if (!await own.stored()) await own.fromServer(() => {}); return [...(await own.stored()).files.keys()].join(' ') })`))
+  }
   await send('Page.navigate', {url})
   let up = false
   for (let i = 0; i < 40 && !up; i++) { await pause(500); up = await run('!document.querySelector("aside")') }
