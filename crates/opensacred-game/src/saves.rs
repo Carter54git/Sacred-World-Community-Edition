@@ -125,7 +125,7 @@ use crate::{arts, drops, making};
 /// save is a ZIP of RON parts read by field name, and a load refuses one only where a part does
 /// not read, never for its version alone (docs/decisions/saves.md, "A save of any version
 /// loaded").
-pub const VERSION: u32 = 151;
+pub const VERSION: u32 = 152;
 
 /// Whether a save or exported hero written by layout `version` is newer than this game's
 /// ([`VERSION`]; docs/decisions/saves.md, "A save of any version loaded").
@@ -574,6 +574,8 @@ pub struct Looks {
     pub changeling_rings: Vec<crate::changeling_rings::SavedLook>,
     /// The Gladiator's rings under the bearers of his heroic courage and his dagger stare (#4074).
     pub glad_rings: Vec<crate::glad_rings::SavedRings>,
+    /// Per-vertex blood spatter on wounded creature models (part `0x94`, `0x403EA0`).
+    pub blood_stains: Vec<crate::blood_stains::SavedStains>,
 }
 
 impl MapEntities for Looks {
@@ -622,6 +624,7 @@ impl MapEntities for Looks {
         self.blows.map_entities(mapper);
         self.summonings.map_entities(mapper);
         self.lightnings.map_entities(mapper);
+        self.blood_stains.map_entities(mapper);
     }
 }
 
@@ -1425,6 +1428,7 @@ pub(crate) fn save_in(world: &mut bevy::prelude::World, stem: &str, name: &str) 
         spark_lamps: crate::hit_sparks::saved(world),
         changeling_rings: crate::changeling_rings::saved(world),
         glad_rings: crate::glad_rings::saved(world),
+        blood_stains: crate::blood_stains::saved(world),
     };
     let looks = crate::names::mapped(
         looks,
@@ -1899,6 +1903,7 @@ fn resume(world: &mut bevy::prelude::World) {
     crate::hit_sparks::again(world, looks.spark_lamps);
     crate::changeling_rings::again(world, looks.changeling_rings);
     crate::glad_rings::again(world, looks.glad_rings);
+    crate::blood_stains::again(world, looks.blood_stains);
     // The scripts' special objects, once the creatures they hunt are back (#3768).
     let (specials, lost_specials) = loaded(world, &live.refs, live.specials);
     let lost = lost + lost_specials;

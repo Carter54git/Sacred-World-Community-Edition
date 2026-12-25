@@ -1488,6 +1488,7 @@ pub(crate) fn script_healths(
                     if health.current >= 2 {
                         body.halt();
                         commands.entity(entity).remove::<(Dies, hero::Fallen)>();
+                        commands.trigger(crate::blood_stains::Wash(entity));
                         lifted.insert(entity);
                         bevy::log::info!(
                             "npcs: the scripts raise the hero at {}/{}",
@@ -1501,6 +1502,8 @@ pub(crate) fn script_healths(
                 if health.current == 0 {
                     commands.entity(entity).insert(Dies::unkilled());
                     lifted.remove(&entity);
+                } else {
+                    commands.trigger(crate::blood_stains::Wash(entity));
                 }
             }
             bevy::log::info!("npcs: the scripts set the hero's health to {} %", set.share);
@@ -1523,6 +1526,7 @@ pub(crate) fn script_healths(
                     && health.current >= 2
                 {
                     lift(&mut commands, entity, stashed);
+                    commands.trigger(crate::blood_stains::Wash(entity));
                     lifted.insert(entity);
                     bevy::log::info!(
                         "npcs: the scripts raise {name} at {}/{}",
@@ -1541,6 +1545,8 @@ pub(crate) fn script_healths(
             if health.current == 0 {
                 commands.entity(entity).insert(Dies::unkilled());
                 lifted.remove(&entity);
+            } else {
+                commands.trigger(crate::blood_stains::Wash(entity));
             }
         }
         if let Some(npcs) = npcs.as_deref_mut() {

@@ -160,6 +160,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/blast.rs`: The Daemon's blast as her charge 1091 lands
 - `crates/opensacred-game/src/blended.rs`: The order of the blended things
 - `crates/opensacred-game/src/blood_fountains.rs`: The blood fountains
+- `crates/opensacred-game/src/blood_stains.rs`: Per-vertex red blood spatter on wounded creature models
 - `crates/opensacred-game/src/blow_sights.rs`: The blows' sights
 - `crates/opensacred-game/src/bodies.rs`: The bodies' end
 - `crates/opensacred-game/src/body_parts.rs`: The body parts of a creature's burst

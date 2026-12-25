@@ -590,6 +590,7 @@ pub const DERIVED: &[&str] = &[
     "opensacred_game::rank_symbols::Symbol",
     "opensacred_game::voices::Motions",
     "opensacred_game::fight::Immortal",
+    "opensacred_game::blood_stains::PendingStains",
 ];
 
 /// The components that a creature's [`Doing`] keeps, by their types' paths.
@@ -651,6 +652,7 @@ pub const SAVED: &[&str] = &[
     "opensacred_game::effects::Effects",
     "opensacred_game::fight::KnockMarks",
     "opensacred_game::health_rings::Ring",
+    "opensacred_game::blood_stains::BloodStains",
 ];
 
 /// A named creature near the hero and what it is doing, as the command `doings` lists it.

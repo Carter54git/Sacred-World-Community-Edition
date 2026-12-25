@@ -230,6 +230,8 @@ pub(super) fn change(world: &mut World, original: Entity, animal: u32, seconds: 
         },
     ));
     hand_foes(world, original, made);
+    // Effect 20 changeling clears per-vertex blood stains on the original creature (`0x5848B3`).
+    world.trigger(crate::blood_stains::Wash(original));
     world
         .entity_mut(original)
         .remove::<(ai::Mind, InTheWay, crate::npcs::Walk, crate::npcs::Strikes)>()
@@ -303,6 +305,8 @@ pub(super) fn changelings(
             } else {
                 entity.insert(Visibility::Inherited);
                 hand_foes(world, animal, original);
+                // Effect 20 changeling end clears per-vertex blood stains (`0x588039`).
+                world.trigger(crate::blood_stains::Wash(original));
             }
         });
     }

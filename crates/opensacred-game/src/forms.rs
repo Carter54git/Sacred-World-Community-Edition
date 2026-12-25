@@ -335,6 +335,8 @@ fn change(
         if !change.night && !change.again {
             commands.trigger(crate::followers::RaisedEnd(body));
         }
+        // Vampiress form change clears per-vertex blood stains (`0x557AE8`, `0x402470`).
+        commands.trigger(crate::blood_stains::Wash(body));
         // The change's event of the ring's flag (0x115's `+0x18`, at the night form's end, not
         // at 1022's `0x51285A` nor 1023's `0x512963`) makes the object 781 of the variant 2 at
         // her, riding with her: its ring (`puffs`), and its sound once (`0x5306A9`,

@@ -33,6 +33,7 @@ mod blacksmith;
 mod blast;
 mod blended;
 mod blood_fountains;
+mod blood_stains;
 mod blow_sights;
 mod bodies;
 mod body_parts;
@@ -648,9 +649,12 @@ fn run(cli: Cli) -> Result<AppExit> {
         blast::BlastPlugin,
         blended::BlendedPlugin,
         blood_fountains::BloodFountainsPlugin,
+        blood_stains::BloodStainsPlugin,
         blow_sights::BlowSightsPlugin,
         bodies::BodiesPlugin,
         body_parts::BodyPartsPlugin,
+    ))
+    .add_plugins((
         bolt_hands::BoltHandsPlugin,
         bolt_looks::BoltLooksPlugin,
         bolt_trails::BoltTrailsPlugin,

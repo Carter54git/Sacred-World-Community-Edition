@@ -126,8 +126,6 @@ fn make(
         if !parade && !blow_bleeds(blow.damage, blow.most) {
             continue;
         }
-        // Not followed (#6351): per-vertex blood spatter on wounded creature models (`0x402560`,
-        // `0xA23FC0`) and saving it (part `0x94`, `0x403EA0`).
         let Ok(root) = places.get(blow.target).map(GlobalTransform::translation) else {
             continue;
         };

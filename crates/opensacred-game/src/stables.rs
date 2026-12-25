@@ -821,6 +821,7 @@ fn heal(world: &mut World, opened: &Opened) {
     if let Some(mut health) = world.get_mut::<Health>(horse) {
         health.current = health.most;
     }
+    world.trigger(crate::blood_stains::Wash(horse));
     info!("stables: {horse} healed for {price}");
     let again = self::opened(world, opened.horse, opened.trader);
     world.insert_resource(again);

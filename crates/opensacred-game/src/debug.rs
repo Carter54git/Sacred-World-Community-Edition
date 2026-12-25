@@ -450,23 +450,29 @@ pub fn heal(world: &mut World, id: Option<Entity>, to: Option<u32>) -> Result<St
     if to == Some(0) {
         return Err("--to takes 1 to the most health".into());
     }
-    let mut health = match id {
+    let target = match id {
         None => {
-            let mut heroes = world.query_filtered::<&mut Health, With<Body>>();
+            let mut heroes = world.query_filtered::<Entity, (With<Health>, With<Body>)>();
             heroes
-                .iter_mut(world)
+                .iter(world)
                 .next()
                 .ok_or("the hero is not in the world yet")?
         }
         Some(id) => {
-            let mut creatures = world.query_filtered::<&mut Health, Without<Dies>>();
+            let mut creatures = world.query_filtered::<Entity, (With<Health>, Without<Dies>)>();
             creatures
-                .get_mut(world, id)
+                .get(world, id)
                 .map_err(|_| format!("{id} is no living creature"))?
         }
     };
-    health.current = to.map_or(health.most, |to| to.min(health.most));
-    let line = format!("health {}/{}", health.current, health.most);
+    let line = {
+        let mut health = world
+            .get_mut::<Health>(target)
+            .ok_or("the creature has no health")?;
+        health.current = to.map_or(health.most, |to| to.min(health.most));
+        format!("health {}/{}", health.current, health.most)
+    };
+    world.trigger(crate::blood_stains::Wash(target));
     Ok(match id {
         Some(id) => format!("{id} {line}"),
         None => line,

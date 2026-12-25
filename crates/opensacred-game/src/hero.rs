@@ -2797,6 +2797,8 @@ pub fn fall(
             }
         }
         commands.entity(entity).remove::<(Dies, Fallen)>();
+        // Hero respawn clears per-vertex blood stains (`0x53E577`, `0x402470`).
+        commands.trigger(crate::blood_stains::Wash(entity));
         // Its raised dead go as it is brought home (`0x541150`–`0x54137A`, #4047), the hardcore
         // byte `0x182EE50` clear, as a new game of one player clears it and the game makes no
         // hardcore hero.

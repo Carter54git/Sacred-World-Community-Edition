@@ -4348,6 +4348,7 @@ fn deaths(
                 commands
                     .entity(entity)
                     .remove::<(Dies, crate::undead::Rises)>();
+                commands.trigger(crate::blood_stains::Wash(entity));
                 bevy::log::info!(
                     "scripts: {} rises at {}/{}",
                     name.map_or("a creature", |name| name.0.as_str()),

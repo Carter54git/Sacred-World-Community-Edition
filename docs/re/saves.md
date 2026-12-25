@@ -3,7 +3,7 @@
 What the original's save holds, and when it saves and loads (**confirmed** by code unless marked otherwise).
 The saves' window is in docs/re/menus.md, "The saves' window"; the driver's view of it and the keys are in docs/re/window.md ("The menus that the driver clicks", the keys of `cEngine_receiveEvent`).
 The exported heroes `save/hero*.pax` are not saves (docs/02 §9, docs/re/menus.md).
-Implemented in `opensacred-game` (`ai`, `arrows`, `attack`, `blood_fountains`, `bolts`, `doings`, `names`, `npcs/saves`, `npcs/striking`, `npcs/walking`, `pickup`, `puffs`, `riding`, `save_picture`, `saves`, `scripts`, `shaddar_slaves`, `shipped_heroes`, `spells/saves`) and `opensacred-rules` (`arts`, `minds`, `quests`) (generated from the code's citations of this note).
+Implemented in `opensacred-game` (`ai`, `arrows`, `attack`, `blood_fountains`, `blood_stains`, `bolts`, `doings`, `names`, `npcs/saves`, `npcs/striking`, `npcs/walking`, `pickup`, `puffs`, `riding`, `save_picture`, `saves`, `scripts`, `shaddar_slaves`, `shipped_heroes`, `spells/saves`) and `opensacred-rules` (`arts`, `minds`, `quests`) (generated from the code's citations of this note).
 
 ## The file
 
@@ -28,14 +28,16 @@ The file begins with a header of 256 bytes, then a table of its parts, 64 entrie
 - **the calendar** (`0x8B`): the day and the time.
 - **the blood** (`0x94`, `0x403EA0`), so named by its line on the loading screen: the renderer's (`cGranny`, `0x401660`) 32 per-vertex blood-spatter slots (`0xA23FC0`, `0x80100` bytes) and the 32-bit allocation mask (`0xAA42C0`), bracketed by `0xDEADC0DE`.
   Each slot is `0x4008` bytes: a 4-byte sub-mesh rendering-state index (`+0x00`), a 4-byte vertex count (`+0x04`) and 4,096 32-bit ARGB vertex colours (`+0x08`).
-  When a creature takes damage of at least `⌊max_health / 50⌋` (the same gate as the blood fountain `0x304`, `0x5325FB`–`0x532711`), it calls `0x402560` on `cGranny` with its slot bitmask (`cObject3D +0x5C`, saved and loaded by `0x44FC50` at `0x44FCCB` and `0x44FF06`).
+  When a creature takes damage of at least `⌊max_health / 50⌋` (the same gate as the blood fountain `0x304`, `0x5325FB`–`0x532711`), it calls `0x402560` unconditionally on `cGranny` with its slot bitmask (`cObject3D +0x5C`, saved and loaded by `0x44FC50` at `0x44FCCB` and `0x44FF06`).
+  That call checks neither `VIOLENCE` (`0x819FD0`), gib set, blood colour nor whether the target survives the blow.
   `0x402560` returns the mask unchanged if `0xAA42C0` is full (`0xFFFFFFFF`).
   Otherwise it locks the Granny sequence, picks a random rendering state with fewer than 4,096 vertices and reuses a matching slot in the mask or claims the lowest free bit in `0xAA42C0`, initialised to white (`0xFFFFFFFF`).
-  It then paints one random triangle's three vertices `0xFFrr0000` with `rr = 200 + (rand() % 56)` and returns the updated mask.
+  It then always paints one random triangle's three vertices red (`0xFFrr0000` with `rr = 200 + (rand() % 56)`) regardless of creature type or blood colour and returns the updated mask.
   `cGranny::render` (`0x405C90` at `0x40610D`–`0x40618E`) matches any set bit in `+0x5C` whose slot matches the rendering-state index and vertex count, binding `+0x08` as per-vertex diffuse colours (`FVF 0x152` in place of `0x112`).
   `0x402490(mask, step)` sets every stained vertex's green and blue channels to `step & 0xFF` (clamped to `0xFF` from `0xF0` up) and clears `mask` from `0xAA42C0` once none stays below `0xF0`.
-  Its only two callers — event 6's healing handler (`0x52EE43`–`0x52EE58`) and `cCreature::update` (`0x5375C0` at `0x5395D7`–`0x5395FE`) when health reaches full — both pass `0xFF`, washing all blood off and freeing the slots at once.
-  `0x402470(mask)` clears `mask` in `0xAA42C0` directly on object destruction (`0x44A498`), hero respawn (`0x53E577`), the Vampiress's form change (`0x557AE8`) and creature type-change effects (`0x5848B3`, `0x588039`).
+  Its only two callers both pass `0xFF`, washing all blood off and freeing the slots at once: creature event 6 (`0x52EC85`, epilogue `0x52EE43`–`0x52EE58`), whose every sub-kind (`1`–`10` and default) calls it regardless of whether health reaches full, and `cCreature::update` (`0x5375C0` at `0x53959C`–`0x5395FE`, test at `0x5395D7`).
+  In `cCreature::update` the call runs only while the creature is not dead or dying (`+0xFC != 9`) and passive regeneration (`0x562730`) crosses health from below maximum to equal maximum.
+  `0x402470(mask)` clears `mask` in `0xAA42C0` directly on object destruction (`0x44A498`), hero respawn (`0x53E577`), the Vampiress's form change (`0x557AE8`) and effect 20 (`0x14`, changeling) start (`0x582D50` at `0x5848B3`) and end (`0x586D80` at `0x588039`).
 - **the regions** (`0x99`, `0x61D450`, `0x61DE30`): the areas' table whole, its 256 entries of 24 bytes (docs/re/inventory.md, docs/re/sound.md), the mark of an area pacified (`+2`) and of a region run (`+8`, docs/re/spawning.md) among them.
 - **the sides** (`0x9A`, `0x422820`, `0x423960`): the sides' table, 256 bytes that tell whether each of 16 sides is hostile to each (`sdk_SCRAMBLED_MATRIX`, copied at start from the built-in one, `0x4227C0`, and changed only by the horse theft's effect for 25 s, `0x423430`; docs/re/horses.md, "The horse window"), and the 16 players' team words, 64 bytes.
   The explored land lies in the world's sectors' part `0x81`, each sector's bitmap at its `+0x180` (docs/re/maps.md).

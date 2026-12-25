@@ -230,10 +230,10 @@ fn drink(
     };
     let drinking = (follower.unwrap_or(hero), follower.is_none());
     // The hero's horse under it, healed with it.
-    let mut horse = seat
+    let ridden_horse = seat
         .and_then(crate::riding::Seat::ridden)
-        .filter(|_| follower.is_none())
-        .and_then(|horse| horses.get_mut(horse).ok());
+        .filter(|_| follower.is_none());
+    let mut horse = ridden_horse.and_then(|horse| horses.get_mut(horse).ok());
     let dice = dice.get_or_insert_with(|| crate::seed::dice(1311));
     if drunk(
         &mut commands,
@@ -242,6 +242,11 @@ fn drink(
         (item, &healing),
         (combos.as_deref_mut(), &mut sounds, dice),
     ) {
+        if let Some(horse_entity) = ridden_horse
+            && matches!(healing.drink(item), Some(Drink::Heals(_)))
+        {
+            commands.trigger(crate::blood_stains::Wash(horse_entity));
+        }
         pack.use_up(key);
         spent.write(crate::pickup::Spent(item));
         play(&mut sounds, USED_UP);
@@ -330,6 +335,8 @@ pub(crate) fn drunk(
             return false;
         }
     }
+    // Every creature event 6 sub-kind washes per-vertex blood stains off (`0x52EE43`, `0x402490`).
+    commands.trigger(crate::blood_stains::Wash(drinker));
     true
 }
 

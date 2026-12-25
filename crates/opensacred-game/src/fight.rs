@@ -2333,6 +2333,9 @@ fn take_health(
             commands.write_message(crate::hit_sparks::Guarded(bat));
         }
         health.current = (health.current + taken).min(health.most);
+        if taken > 0 {
+            commands.trigger(crate::blood_stains::Wash(hit.target));
+        }
         debug!(
             "fight: {}'s guarding bats take {taken} of {damage}",
             hit.target
@@ -3511,11 +3514,18 @@ impl Regenerates {
     reason = "a Bevy system's queries carry their filters"
 )]
 fn regenerate(
+    mut commands: Commands,
     tick: Res<crate::frame::WorldTick>,
     rules: Res<Rules>,
     nearest: Res<crate::crowd::Nearest>,
     mut living: Query<
-        (&mut Health, &mut Regenerates, Has<Body>, Option<&Holding>),
+        (
+            Entity,
+            &mut Health,
+            &mut Regenerates,
+            Has<Body>,
+            Option<&Holding>,
+        ),
         (Without<Dies>, Without<crate::sectors::OffTimer>),
     >,
 ) {
@@ -3523,13 +3533,18 @@ fn regenerate(
         return;
     };
     let hostile = nearest.found.then_some(nearest.distance);
-    for (mut health, mut regenerates, hero, holding) in &mut living {
+    for (entity, mut health, mut regenerates, hero, holding) in &mut living {
         let ranged = holding.is_some_and(|holding| holding.0.ranged);
         let rate = rules.regeneration_rate(hero, hostile, ranged);
+        let was_wounded = health.current > 0 && health.current < health.most;
         let full = health.current == 0 || health.current >= health.most;
         let gained = regenerates.gather(rate, seconds, full);
         if gained > 0 {
             health.current = (health.current + gained).min(health.most);
+            // `cCreature::update` washes vertex blood off when regen reaches full (`0x53959C`).
+            if was_wounded && health.current >= health.most {
+                commands.trigger(crate::blood_stains::Wash(entity));
+            }
         }
     }
 }

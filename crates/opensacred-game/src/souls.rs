@@ -261,6 +261,7 @@ fn home(
             if let Some(mut effects) = effects {
                 effects.cure(crate::effects::HEAL_CURES);
             }
+            commands.trigger(crate::blood_stains::Wash(soul.to));
             debug!(
                 "souls: {entity} heals {} by {}, health {}/{}",
                 soul.to, soul.heals, health.current, health.most

@@ -421,12 +421,14 @@ const CURED_LEFT: f32 = 0.001;
 /// value 0, its key of 90 and above (the adder's row 30, #3139).
 pub(crate) const HEAL_CURES: u32 = 100;
 
-/// Cures the poisons of `target` as a heal's effect 30 does ([`HEAL_CURES`]).
+/// Cures the poisons of `target` as a heal's effect 30 does ([`HEAL_CURES`]) and washes any
+/// per-vertex blood stains off it (`0x52EE43`, `0x402490`).
 pub(crate) fn heal_cures(commands: &mut Commands, target: Entity) {
     commands
         .entity(target)
         .entry::<Effects>()
         .and_modify(|mut effects| effects.cure(HEAL_CURES));
+    commands.trigger(crate::blood_stains::Wash(target));
 }
 
 /// The effect whose going kills an NPC: the raised dead's and the spiders' time (`0x586D80`).
