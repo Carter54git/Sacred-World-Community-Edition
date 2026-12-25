@@ -1127,9 +1127,10 @@ pub fn place(
             if entered.fill { "anew" } else { "nothing" }
         );
         let had_back = !entered.back.is_empty();
-        // The crabs and fish of its waters where none comes back (`0x4939F0`), once the sectors
-        // about it are in.
-        if !had_back && !npcs.waters.contains(&at) {
+        // The crabs and fish of its waters where none comes back (`0x4939F0`), or at a load since
+        // a save keeps none (docs/decisions/saves.md, "Crabs and fish made anew at a load"), once
+        // the sectors about it are in.
+        if (!had_back || entered.loaded) && !npcs.waters.contains(&at) {
             npcs.waters.push(at);
         }
         // A kept black horse's rider seated on it again, on the cell it shares with it
@@ -1375,5 +1376,127 @@ mod tests {
         )
         .unwrap();
         assert!(older.near.is_empty());
+    }
+
+    #[test]
+    fn standing_sector_with_living_fills_spawns_swimmers_on_load_while_reentry_skips_them() {
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_data::world::{Cell, Sector};
+
+        let make_ponds = || {
+            let mut cells = Vec::with_capacity(SIDE * SIDE);
+            for r in 0..SIDE {
+                for c in 0..SIDE {
+                    // 4×4 shallow ponds separated by grass so every interior cell (all parities)
+                    // has 8 water neighbours (ring 1) and 7 < 14 water cells at ring 2.
+                    let water = r % 7 < 4 && c % 7 < 4;
+                    cells.push(Cell {
+                        tile: 0,
+                        overlays: Vec::new(),
+                        heights: if water { [-5; 4] } else { [0; 4] },
+                        light: [255; 4],
+                        heights2: [0; 4],
+                        offsets: [0; 2],
+                        flags: 0,
+                        ground: if water { 0x90 } else { 0x40 },
+                    });
+                }
+            }
+            let mut heights = Heights::default();
+            heights.add(&Sector {
+                x: 0,
+                y: 0,
+                id: 0,
+                liquids: [0, 0],
+                cells,
+                statics: Vec::new(),
+                layers: Vec::new(),
+                buildings: Vec::new(),
+            });
+            heights
+        };
+
+        let run_case = |standing: bool| -> usize {
+            let mut npcs = super::super::tests::bare_npcs();
+            for id in [spawning::CRAB, spawning::FISH[0], spawning::FISH[1]] {
+                npcs.templates.insert(
+                    id,
+                    Placement {
+                        creature: (id, 0, 0),
+                        ..Placement::default()
+                    },
+                );
+            }
+            let fill_placement = Placement {
+                creature: (999, 0, 0),
+                cell: (5, 5),
+                ..Placement::default()
+            };
+            let stood = Stood {
+                cell: (5, 5),
+                layer: 0,
+                heading: 0.0,
+                health: fight::Health {
+                    current: 20,
+                    most: 20,
+                    level: 1,
+                },
+                marked: false,
+            };
+            npcs.kept
+                .filled
+                .insert((0, 0), vec![(fill_placement, stood)]);
+            if standing {
+                npcs.kept.standing.insert((0, 0));
+            }
+
+            let shared = std::sync::Arc::new(crate::sectors::Shared {
+                assets: std::path::PathBuf::new(),
+                world: opensacred_data::world::World {
+                    sectors: Vec::new(),
+                    sheets: Vec::new(),
+                    atlases: Vec::new(),
+                    assembled_from: Vec::new(),
+                },
+                sprites: opensacred_data::world::Sprites {
+                    sprites: Vec::new(),
+                },
+                tables: crate::tables::Tables::new(std::path::Path::new("")),
+                shadows: None,
+            });
+            let mut streamer = crate::sectors::Streamer::empty(shared);
+            let mut app = App::new();
+            app.add_plugins(bevy::asset::AssetPlugin::default());
+            let dummy = app.world_mut().spawn_empty().id();
+            {
+                let mut commands = app.world_mut().commands();
+                streamer.adopt(&mut commands, (0, 0), dummy);
+            }
+            app.world_mut().flush();
+            app.insert_resource(npcs)
+                .insert_resource(streamer)
+                .insert_resource(make_ponds())
+                .init_resource::<buildings::Buildings>()
+                .init_resource::<daynight::Dungeons>()
+                .init_resource::<fight::Experience>()
+                .init_resource::<drops::Survival>();
+            app.world_mut().run_system_once(place).unwrap();
+            let fills = app.world_mut().query::<&Placed>().iter(app.world()).count();
+            assert_eq!(fills, 1, "kept living fill must respawn");
+            app.world_mut()
+                .query_filtered::<&Npc, Without<Placed>>()
+                .iter(app.world())
+                .count()
+        };
+
+        assert!(
+            run_case(true) > 0,
+            "loaded standing sector with living fills must spawn swimmers anew"
+        );
+        assert_eq!(
+            run_case(false),
+            0,
+            "non-standing sector returning kept fills must skip swimmers (0x4939F0)"
+        );
     }
 }

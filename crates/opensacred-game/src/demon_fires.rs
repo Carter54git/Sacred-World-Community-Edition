@@ -318,3 +318,36 @@ impl Plugin for DemonFiresPlugin {
             );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_demon_fire_keeps_its_shown_look_across_save_and_load() {
+        let mut world = World::new();
+        let mut fire = DemonFire::new((1.5, 4.0));
+        fire.update(0.4, &mut opensacred_rules::spawning::Rng::of(1, 2, 3));
+        world.spawn((
+            crate::spells::DemonFire { times: (1.5, 4.0) },
+            Transform::from_xyz(10.0, 2.0, 30.0),
+            Shown {
+                fire: fire.clone(),
+                spheres: [None, None],
+                materials: None,
+                mesh: Handle::default(),
+            },
+        ));
+
+        let saved = crate::spells::saved_objects(&mut world);
+        assert_eq!(saved.len(), 1);
+
+        let mut loaded = World::new();
+        crate::spells::objects_again(&mut loaded, saved);
+        let resumed = loaded
+            .query::<&crate::fx::Resumes<DemonFire>>()
+            .single(&loaded)
+            .expect("reloaded DemonFire must carry Resumes<DemonFire>");
+        assert_eq!(resumed.0, fire);
+    }
+}

@@ -424,6 +424,7 @@ fn make(
                     },
                     Transform::from_translation(place),
                     Visibility::default(),
+                    // docs/decisions/saves.md, "Effect loops sound again after a load".
                     crate::hums::Hum(GHOST_LOOP),
                 ));
             }
@@ -462,6 +463,7 @@ fn make(
                     },
                     Transform::from_translation(place),
                     Visibility::default(),
+                    // docs/decisions/saves.md, "Effect loops sound again after a load".
                     crate::hums::Hum(CURSE_LOOP),
                     crate::hums::Rate(CURSE_RATE),
                 ));

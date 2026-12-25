@@ -2,7 +2,7 @@
 
 Recovered from the GOG `Sacred.exe` 2.28 with Ghidra and in the running original under the driver of #448 on 2026-10-27 (#1147, a subagent of the session).
 Status: **confirmed** by code unless marked otherwise; **seen** where the running original showed it (probes of the chooser and screenshots, which include the cursor; the frames stay in the scratchpad).
-Implemented in `opensacred-game` (`attack`, `cursors`, `foe_panel`, `hover`, `hud`, `terrain`, `under_cursor`) and `opensacred-rules` (`pick`) (generated from the code's citations of this note).
+Implemented in `opensacred-game` (`attack`, `cursors`, `foe_panel`, `hover`, `hud`, `portals`, `terrain`, `under_cursor`) and `opensacred-rules` (`pick`) (generated from the code's citations of this note).
 
 ## Where the cursor comes from
 
@@ -70,6 +70,26 @@ For a horse that the hero does not take for a foe, its owner the creature of the
 Since #2936 `opensacred-game` follows them (`cursors::horse_look`, `riding::HorseOwners`, `cursors::describe_horse`): the owner the hero's own (`riding::Owned`), a stable's trader of the horse trader's trade (`stables::Stabled`), another NPC of a stable without it, or none; whether the hero may ride by `opensacred_rules::horses::rides`; Shift the walk's key; the description `riding::HorseSheet`'s, as the mount's bar shows it.
 Each horse of a stable keeps its trader in the game (docs/decisions/interface.md, "Horse window of its own state"), so each shows the horse trader's look, where the original's other horses of a stable, of no owner, show the ride.
 **Seen** beside the original's frames: the ride and the horseshoe crossed over a horse of no owner beside the Seraphim and the Dwarf, the description beside the cursor.
+
+### The stargates (`FX_STARGATE`, `FX_STARGATE_UW`)
+
+**Confirmed** by code and data unless marked otherwise.
+
+- **Picking (`0x5B6680`, `0x5A61A0`).**
+  `cObjectFX::0x5B6680` returns 1 only for types `802` (`FX_STARGATE`) and `1180` (`FX_STARGATE_UW`) and 0 for every other FX type.
+  It projects `(+0x1C, +0x20, 0)` through `0x622620` to isometric `(sx, sy)` and builds `x = floor(floor(sx − 50) · zoom)`, `y = floor(floor(sy − 200) · zoom)`, and unscaled `w = 100`, `h = 200`; callers `0x62FCD3` and `0x631936` pass view zoom `+0xB60`, add `(512 − view_x, 384 − view_y)`, and append to `[view + 0x96B30]`.
+  `cObjectFX::query(1)` (`0x5A61A0`) returns 0, placing stargates in pick bucket 0 (highest priority when Alt is not held).
+- **Hover cursor and `bin/treppe.bin` (`0xAB4498`).**
+  In `PAK/items.pak`, both `802` and `1180` have category `+0x2E = 12` and `dw0 = 0x00000002` (bit 5 clear), so picking an active stargate in step 4 falls through step 6 to the default cursor `MOUSE_MAIN.TGA` with no tooltip or label (**seen**, docs/re/evidence/cursor.md, "Stargate hover and click on foot and mounted").
+  None of the 20 portal cells has `+0x1F` low nibble 3 in `sectors.wldx`, and none of the 7 Underworld portals (`14..20`) appears in `bin/treppe.bin`.
+  All 13 Ancaria portals (`0..12`) map their 2 × 2 ground square `{(tx, ty), (tx + 1, ty), (tx, ty + 1), (tx + 1, ty + 1)}` onto their `Wegpunkte_*` base trigger cell `(tx, ty, 0)` in `bin/treppe.bin` (BST `0xAB4498`).
+  Hovering a dormant Ancaria arch (no `802` object yet) or the portion of that 2 × 2 square outside an active stargate's 100 × 200 pick box hits step 7 (`0xAB4498`) and shows `mouse_action.tga` (the open hand) with no tooltip (**seen**, docs/re/evidence/cursor.md, "Stargate hover and click on foot and mounted").
+  Clicking on foot there sends ground event 4 through `0x617030`, which redirects the walk target onto `(tx, ty, 0)`, firing `OMO-1Wegpunkte_*`.
+- **Clicking an active stargate (`0x6172C0`, `0x53A170`).**
+  A left click inside an active stargate's 100 × 200 pick box posts creature event 7 (`KiInteract`, `0x53A170`) rather than ground event 4, bypassing `0x617030`'s `treppe.bin` redirect.
+  Category 12 reaches `0x53A170`'s `default:` branch, which never opens the portal dialog directly and instead issues Action 1 (walk).
+  On foot, `0x6172C0` supplies the ground click point `(click_x, click_y)`, so `0x53A170` walks to `(click_x, click_y, hero_floor)` (stopping immediately if `|dx| < 25` and `|dy| < 25`), missing `(tx, ty)` and not opening the dialog when clicking the upper vortex (**seen**, docs/re/evidence/cursor.md, "Stargate hover and click on foot and mounted").
+  While mounted on a horse or boat, `0x6172C0` passes `(0, 0)` as the click point; `0x53A170` then walks the mount to the stargate object's own `(x, y, floor)`, stepping onto the `Wegpunkte_*` base trigger and opening the portal dialog (**seen**, docs/re/evidence/cursor.md, "Stargate hover and click on foot and mounted").
 
 ## The textures
 

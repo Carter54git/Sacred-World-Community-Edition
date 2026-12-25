@@ -2,7 +2,7 @@
 
 The record format is in [docs/02 §7](../02-data-formats.md#7-netscript-scripts); this document describes how Sacred Gold 2.28 reads it.
 Status: **confirmed** on the code and on all 2,203,278 records of the 20 trees, unless marked otherwise.
-Implemented in `opensacred-convert` (`flow`, `luau`, `portraits`, `script_repairs`, `ui`), `opensacred-data` (`luau`, `netscript`, `tables`, `text`), `opensacred-formats` (`netscript`, `portraits`), `opensacred-game` (`bodies`, `carried`, `cinema`, `fades`, `fight`, `frame`, `group_looks`, `icons`, `lens_creatures`, `mercenaries`, `npcs`, `npcs/added`, `npcs/animating`, `npcs/levels`, `npcs/morphing`, `npcs/objects`, `npcs/queue`, `npcs/records`, `npcs/running`, `npcs/states`, `npcs/walking`, `pause`, `pictures`, `rewards`, `script_attacks`, `script_particles`, `scripts`, `talk`), `opensacred-rules` (`drops`, `fight/rules`, `minds`, `quests`, `rewards`, `shaddar`, `ways`) and `opensacred-scripts` (`lib`) (generated from the code's citations of this note).
+Implemented in `opensacred-convert` (`flow`, `luau`, `portraits`, `script_repairs`, `ui`), `opensacred-data` (`luau`, `netscript`, `tables`, `text`), `opensacred-formats` (`netscript`, `portraits`), `opensacred-game` (`bodies`, `carried`, `cinema`, `fades`, `fight`, `frame`, `group_looks`, `icons`, `lens_creatures`, `mercenaries`, `npcs`, `npcs/added`, `npcs/animating`, `npcs/levels`, `npcs/morphing`, `npcs/objects`, `npcs/queue`, `npcs/records`, `npcs/running`, `npcs/states`, `npcs/walking`, `pause`, `pictures`, `portals`, `rewards`, `riding`, `saves`, `script_attacks`, `script_particles`, `scripts`, `talk`), `opensacred-rules` (`drops`, `fight/rules`, `minds`, `portals`, `quests`, `rewards`, `shaddar`, `ways`) and `opensacred-scripts` (`lib`) (generated from the code's citations of this note).
 
 ## Record walker `FUN_00475680`
 
@@ -322,6 +322,62 @@ The quests' hook's event 5 is a base trigger's, called once for each of the hero
 `0x491D40` turns the creature to the record's heading (`03`) through `0x44DDC0` as it lands, where the record gives one not below 0; a record without one leaves it facing as it faced.
 **Seen**: `OMO-1tpreinR07_MH_1` lands the Seraphim facing heading 135 (docs/re/evidence/netscript.md, "Teleport heading on OMO-1tpreinR07_MH_1").
 In the Seraphim's tree the base triggers' `Teleport`s take the hero into the caves and the dungeons by their entrances and out by their exits: into 2.3 by 3047,2892 to 4086,83 and out by 4083,83 to 3042,2892.
+
+## Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)
+
+**Confirmed** by code and on the 20 trees unless marked otherwise.
+
+- **`Teleporter` (record type 130).**
+  The walker's jump table `0x4784C0` entry 130 (`0x4786C8`) jumps to `0x475D37`, which calls `0x4AE040`.
+  `0x4AE040` initializes `idx = −1` and loops `0x472BC0`: for each tag `0x0B` it reads `idx` from `this + 0xA860`, sets `mask = 1u << (idx & 0x1F)`, logs `cInterpretSQW::Teleporter(hex=%x)`, and calls `0x55D0C0(mask, 1)` on the local hero (`0x603E30`).
+  It then calls `0x54E6D0(1, 0)` on the local hero to stop movement and reads the hero's portal bitmask at `+0x578`.
+  For `0 <= idx < 14` it posts `cEventUI2` (`0x39`, kind 2, mode 5, `param[4] = bitmask`) to `DEFAULT_BUSYDLG`; for `idx >= 14` it posts mode 6 instead (docs/re/menus.md, "Portal selection (modes 5 and 6)").
+  For `idx < 0` (omitted or negative `0x0B`) it posts no UI event, though a negative `0x0B` still sets `1u << (idx & 0x1F)` in `+0x578`.
+- **The hero bitmask (`cCreature + 0x578`, `u32`).**
+  `cCreature`'s constructor (`0x52DE40`) zeroes `+0x578`, and `0x55D0C0(mask, notify)` is its sole mutator.
+  `0x55D0C0` ORs `mask` into `+0x578` and, in multiplayer (`0x182EBEC != 0`) when the hero is locally owned and `notify != 0`, broadcasts network event `0x131` with `(id, bitmask)`.
+  Readers are `cCreature::query` (`0x55D260`) case `0x41`, `0x4AE040`, and `0x604690`.
+  Full saves persist `+0x578` inside part `0x8E` (docs/re/saves.md, "A creature's record"), and hero exports carry it verbatim in `0xC7` across imports, campaigns, and difficulties (docs/re/underworld.md, "What the hero's file carries").
+- **Shipped waypoint scripts.**
+  Every Ancaria tree registers 13 waypoints (`0..12`) in `StartCode.bin`; every Underworld tree and multiplayer tree registers both the 7 Underworld waypoints (`14..20`) and the 13 Ancaria waypoints (`0..12`).
+  Each waypoint has a `StartCode.bin` triple: type 39 linking `Wegpunkte_*` to `OMO-1Wegpunkte_*`, type 4 (`SetBaseTrigger`) on a single ground cell `(tx, ty, 0)`, and type 97 (`SetMapIcon`) with `kind = 1` and no text.
+  Every `OMO-1Wegpunkte_*` function has the same 6-record body: `Teleporter(N)`, `IF` bit `N` of variable `Teleporter_WP` is set, `NOP`, `ELSE`, `CreateObj` of `802` (`FX_STARGATE`, Ancaria) or `1180` (`FX_STARGATE_UW`, Underworld) at `(tx, ty, 0)`, and `SetVarBit` bit `N` of `Teleporter_WP`.
+  Only `cheat_tp` (developer function) also emits `Teleporter` records (`0..12`); index `13` and index `27` (`UI_PORTAL_ISLE`, multiplayer islands) occur in no shipped `Teleporter` record.
+- **`EE_USEPORTAL` (`cEngine_receiveEvent` `0x618090`, event `0x16`).**
+  Clicking an unlocked portal row in `DEFAULT_BUSYDLG` posts engine event `0x16` with `(i16)param_2[2]` as the portal id.
+  The switch maps ids `0..27` to ground cells `(x, y)` (ids `21..26` and any out-of-range id map to `(0, 0)`), calls `sdk_ENGINE_TP(x, y, 0, 1)` (`0x54D9D0`) on the local hero, and logs `EE_USEPORTAL id=[%d] to [%d,%d]`.
+  Floor is always `0` and heading stays unchanged; travel snaps the camera synchronously with no loading screen, no screen fade, no teleport flash effect, and no travel sound (**seen**, docs/re/evidence/netscript.md, "Quick-travel portals in Ancaria and the Underworld").
+  Landing directly on a `Wegpunkte_*` trigger cell does not re-open the dialog because `sdk_ENGINE_TP` sets `+0x14` bit `0x40000000`, suppressing base triggers until the hero steps onto another cell ("Base triggers" above).
+- **Followers, summons, mounts, and unmounted horses.**
+  Both hired followers (`sdk_HIRE`, `0x54CF70`) and summoned or bound creatures (`0x52E590` at `0x52E824`, `0x52EB90`, `0x530467`) reside in the hero's `+0x39C` list (`0x54B200`).
+  `sdk_ENGINE_TP` relocates up to 99 entries of `+0x39C` around the landing cell via `0x4EBF20` (**seen** for a hired follower, docs/re/evidence/netscript.md, "Quick-travel portals in Ancaria and the Underworld").
+  When the hero rides a horse (`0x4266F0`) or boat (`1879`) in slot 18 (`+0x1EC`, `+0x14` bit 2 set), `sdk_ENGINE_TP` delegates to the mount (`0x54DBAC`–`0x54DC34`, "Order traps" below).
+  None of the 21 destination sectors (`0..20`) is a dungeon in `sectors.keyx` (`0x63D1C0`), so the mount teleports, carries its rider (`+0x200` bit 8), and relocates the rider's `+0x39C` followers via `0x4EBF20` (**seen** for a ridden horse and a hired follower, docs/re/evidence/netscript.md, "Quick-travel portals in Ancaria and the Underworld").
+  An unmounted owned horse (`+0x570`) is not in `+0x39C` and stays where left until called (docs/re/horses.md, "The horse's button, the call and the horse left alone").
+
+| Id | Trigger suffix (`Wegpunkte_*`) | Text key (`UI_PORTAL_*`) | Trigger / FX cell | `SetMapIcon` cell | `EE_USEPORTAL` cell |
+|---|---|---|---|---|---|
+| 0 | `Schoenblick` | `UI_PORTAL_SCHOENBLICK` | (3355, 2457) | (3355, 2457) | (3357, 2459) |
+| 1 | `Kernland` | `UI_PORTAL_KERNLAND` | (2642, 3057) | (2643, 3058) | (2642, 3057) |
+| 2 | `NördlicheGrenzen` | `UI_PORTAL_NGRENZEN` | (1343, 2239) | (1343, 2239) | (1343, 2239) |
+| 3 | `Lindwurmpass` | `UI_PORTAL_LINDWURM` | (2383, 4160) | (2383, 4160) | (2383, 4160) |
+| 4 | `westlichenWälder` | `UI_PORTAL_WWALDER` | (1393, 2832) | (1393, 2832) | (1393, 2832) |
+| 5 | `WestlichesKernland` | `UI_PORTAL_WKERNLAND` | (1860, 3496) | (1860, 3496) | (1860, 3496) |
+| 6 | `OrkHauptstadt` | `UI_PORTAL_CAPITAL_ORC` | (3500, 3590) | (3500, 3590) | (3500, 3590) |
+| 7 | `KöniglicheHauptstadt` | `UI_PORTAL_CAPITAL_KING` | (2455, 2010) | (2455, 2010) | (2455, 2010) |
+| 8 | `SeraphimKloster` | `UI_PORTAL_SERAKLOSTER` | (1395, 1508) | (1395, 1508) | (1395, 1508) |
+| 9 | `östlichesKernland` | `UI_PORTAL_OKERNLAND` | (3132, 2220) | (3132, 2220) | (3132, 2220) |
+| 10 | `östlicheMoorgebiete` | `UI_PORTAL_OMOOR` | (3291, 1397) | (3291, 1397) | (3291, 1397) |
+| 11 | `MagierEnklave` | `UI_PORTAL_MAGIERENKLAVE` | (4062, 2508) | (4062, 2508) | (4062, 2508) |
+| 12 | `ShaddarNur` | `UI_PORTAL_SHADDARNUR` | (4625, 2488) | (4625, 2488) | (4625, 2489) |
+| 13, 27 | (none; multiplayer) | `UI_PORTAL_ISLE` | — | — | (3251, 2857) |
+| 14 | `Zwergenruinen` | `UI_PORTAL_UW_01` | (1778, 1463) | (1778, 1463) | (1778, 1463) |
+| 15 | `Purgatori` | `UI_PORTAL_UW_02` | (1027, 996) | (1027, 996) | (1027, 996) |
+| 16 | `NukNukWald` | `UI_PORTAL_UW_03` | (578, 904) | (578, 904) | (578, 904) |
+| 17 | `PiratenInsel` | `UI_PORTAL_UW_04` | (3188, 4537) | (3188, 4537) | (3188, 4537) |
+| 18 | `Dryadenwald` | `UI_PORTAL_UW_05` | (2098, 552) | (2098, 552) | (2098, 552) |
+| 19 | `GratDerHoelle` | `UI_PORTAL_UW_06` | (1234, 263) | (1234, 263) | (1234, 263) |
+| 20 | `TalDerTraenen` | `UI_PORTAL_UW_07` | (142, 2257) | (142, 2257) | (142, 2257) |
 
 ## `SetHP`
 

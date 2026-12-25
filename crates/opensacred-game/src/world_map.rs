@@ -185,23 +185,9 @@ pub(crate) const INK: &str = "ui_worldmapfontbg";
 const PIN_MARK: f32 = 64.0;
 const PIN_SPOT: f32 = 16.0;
 
-/// The portals (`0x6C8A40`, `EE_USEPORTAL`'s cells 0 to 12), each shown once its sector has been
-/// visited, the image 125 32 × 32 about its cell's pixel.
-const PORTALS: [(i32, i32); 13] = [
-    (3357, 2459),
-    (2642, 3057),
-    (1343, 2239),
-    (2383, 4160),
-    (1393, 2832),
-    (1860, 3496),
-    (3500, 3590),
-    (2455, 2010),
-    (1395, 1508),
-    (3132, 2220),
-    (3291, 1397),
-    (4062, 2508),
-    (4625, 2489),
-];
+/// The portal icon image (125, `UI_MAP_TELEPORTER`, 32 × 32 about each visited portal's cell;
+/// `0x6C8A40`, `0x6C92C0`; docs/decisions/interface.md, "Underworld portals shown on the world
+/// map").
 const PORTAL: u32 = 125;
 const ICON: f32 = 32.0;
 /// The people's icons (`0x49A350`, `bin/merc.bin`'s places, `0x46F9B0`;
@@ -419,7 +405,8 @@ fn show_layers(
         }
     }
     debug!("world map: {shown} people's icons, the areas initialised {initialised:?}");
-    for cell in PORTALS {
+    for portal in opensacred_rules::portals::all() {
+        let cell = portal.destination;
         let sector = (
             u16::try_from(cell.0 / 64).unwrap_or(u16::MAX),
             u16::try_from(cell.1 / 64).unwrap_or(u16::MAX),

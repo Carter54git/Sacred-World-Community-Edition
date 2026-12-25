@@ -430,6 +430,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/points.rs`: The taskbar's points "+"
 - `crates/opensacred-game/src/poison_rings.rs`: The look of the Daemon's ring of poison 1101
 - `crates/opensacred-game/src/pong.rs`: The scripts' Pong
+- `crates/opensacred-game/src/portals.rs`: Quick-travel waypoint portals (docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)"; docs/re/menus.md, "Portal selection
 - `crates/opensacred-game/src/post.wesl`: What the game's materials do to their colour last
 - `crates/opensacred-game/src/power_auras.rs`: The auras of the effect 33
 - `crates/opensacred-game/src/prepass.wesl`: The models' prepass's vertex stage
@@ -693,6 +694,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/particles/wood_elf.rs`: The Wood Elf's sights
 - `crates/opensacred-rules/src/pick.rs`: What lies under the cursor
 - `crates/opensacred-rules/src/pong.rs`: The scripts' Pong
+- `crates/opensacred-rules/src/portals.rs`: Quick-travel waypoint portals (docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)"; docs/re/menus.md, "Portal selection
 - `crates/opensacred-rules/src/potions.rs`: The potions and the belt
 - `crates/opensacred-rules/src/quests.rs`: The scripts' state
 - `crates/opensacred-rules/src/regions.rs`: The regions' kills

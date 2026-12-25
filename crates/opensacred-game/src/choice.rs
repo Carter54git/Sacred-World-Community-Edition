@@ -2080,17 +2080,23 @@ fn list(picture: &mut ChildSpawnerCommands, words: &Words, font: &Handle<Font>) 
 fn frame(picture: &mut ChildSpawnerCommands, atlases: &Atlases) {
     picture.spawn((Pickable::IGNORE, place(FILL), BackgroundColor(SHADE)));
     frame_about(picture, atlases, FRAMED);
-    put(picture, atlases, RULE_LEFT, RULE_AT);
-    let end = RULE_AT.x + RULE_WIDTH - atlases.size(RULE_RIGHT).x;
+    rule(picture, atlases, RULE_AT, RULE_WIDTH);
+}
+
+/// Lays a horizontal `UI_STATIC_TEXTBAR` rule (`0x725870` style 2, images 296, 294, and 297) from
+/// `at` across `width` pixels of the original's screen.
+pub(crate) fn rule(picture: &mut ChildSpawnerCommands, atlases: &Atlases, at: Vec2, width: f32) {
+    put(picture, atlases, RULE_LEFT, at);
+    let end = at.x + width - atlases.size(RULE_RIGHT).x;
     let step = atlases.size(RULE_MIDDLE).x;
     if step > 0.0 {
-        let mut x = RULE_AT.x + atlases.size(RULE_LEFT).x;
+        let mut x = at.x + atlases.size(RULE_LEFT).x;
         while x < end {
-            put(picture, atlases, RULE_MIDDLE, Vec2::new(x, RULE_AT.y));
+            put(picture, atlases, RULE_MIDDLE, Vec2::new(x, at.y));
             x += step;
         }
     }
-    put(picture, atlases, RULE_RIGHT, Vec2::new(end, RULE_AT.y));
+    put(picture, atlases, RULE_RIGHT, Vec2::new(end, at.y));
 }
 
 /// The interface's standard frame (`UI_STATIC_FRAME`), as the original draws it about the box
@@ -2412,7 +2418,8 @@ fn checked(
 /// script places it (`IMPORT_DO`, `0x70DC20`; docs/re/underworld.md), the import's in the class's
 /// own tree of the Ancaria campaign (#2552); a saved hero gives the game's hero its whole
 /// character (`saves::Chosen`, #2552, #4193). A saved hero written by a layout newer than
-/// `saves::VERSION` is named in the busy dialog before starting (docs/13 §4).
+/// `saves::VERSION` is named in the busy dialog before starting (docs/decisions/saves.md, "A save
+/// of any version loaded").
 fn start(
     mut commands: Commands,
     choice: Res<Choice>,

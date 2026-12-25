@@ -12,7 +12,7 @@ A new clock reads **08:00**.
 
 The renderer's update of a frame (`0x41A4F0`) advances it by the frame's time (the clock's second virtual function, `0x4176C0`): the time times 24.0 (`+0x0C`) times a speed of the day or of the night (`+0x10` from 07:00 to 19:59, `+0x14` otherwise, both 1.0) is added in seconds (`0x416F00`), carried into minutes, hours and days, and a day carries into the date (`0x416DA0`).
 **Hypothesis**: the frame's time is in seconds, so a day of the game lasts an hour; the driver's reading agrees (docs/re/objects.md, "The clock": 08:31:06 a minute and a half into a new game).
-In a network game the server sets the clock (the message `0x8B` of `0x61B6F0`).
+In a save, `cEngine::load` (`0x61B6F0`) reads the calendar and time of day from part `0x8B` (docs/re/saves.md, "The file").
 
 Read 2026-11-23 for #3492 (**confirmed** by code, and **seen** in the running original where marked):
 

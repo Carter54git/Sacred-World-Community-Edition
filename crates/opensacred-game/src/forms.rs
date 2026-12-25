@@ -149,12 +149,46 @@ impl Forms {
         self.by_night
     }
 
+    /// Normalises `base` back to the hero's day form (`0x6058A0` at `0x605B04`;
+    /// docs/re/underworld.md, "What the hero's file carries"): her day record's base attributes
+    /// and `night` false.
+    pub fn normalize_day(&self, base: &mut opensacred_rules::fight::Base) {
+        base.attributes = self.day.base.0.attributes;
+        base.night = false;
+    }
+
+    /// The hero's night form's active-table base attributes (`Form::night`).
+    pub fn night_attributes(&self) -> [u8; 6] {
+        self.night.base.0.attributes
+    }
+
     /// Minimal day/night [`Forms`] for unit tests that only inspect [`Self::by_night`].
     #[cfg(test)]
     pub(crate) fn for_test(by_night: bool) -> Self {
         Self {
             day: tests::form(rules::VAMPIRESS_BY_DAY),
             night: tests::form(rules::VAMPIRESS_BY_NIGHT),
+            by_night,
+            steps: Footsteps::silent(),
+        }
+    }
+
+    /// Day/night [`Forms`] with distinct day and night base attributes for export/import tests.
+    #[cfg(test)]
+    pub(crate) fn for_test_bases(
+        by_night: bool,
+        day_attributes: [u8; 6],
+        night_attributes: [u8; 6],
+    ) -> Self {
+        let mut day = tests::form(rules::VAMPIRESS_BY_DAY);
+        day.base.0.attributes = day_attributes;
+        day.base.0.night = false;
+        let mut night = tests::form(rules::VAMPIRESS_BY_NIGHT);
+        night.base.0.attributes = night_attributes;
+        night.base.0.night = true;
+        Self {
+            day,
+            night,
             by_night,
             steps: Footsteps::silent(),
         }

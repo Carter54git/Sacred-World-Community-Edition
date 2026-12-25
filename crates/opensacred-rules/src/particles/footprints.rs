@@ -69,7 +69,7 @@ pub fn lays_footprints(class: u8, item_class: u8) -> bool {
 pub fn footprint_axes([dx, dy]: [f32; 2]) -> Option<([f32; 2], [f32; 2])> {
     let unit = |[x, y]: [f32; 2]| {
         let length = x.hypot(y);
-        (length > 0.0).then(|| [x / length, y / length])
+        (length > 0.0).then_some([x / length, y / length])
     };
     Some((
         unit([3.0 * dx - dy, 3.0 * dy - dx])?,

@@ -63,6 +63,7 @@
 
 #[cfg(target_arch = "wasm32")]
 use opensacred_data::archive::web as fs;
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 
@@ -120,121 +121,14 @@ use crate::{arts, drops, making};
 
 /// The saves' version, the layout that wrote a save, which its header keeps and a report can
 /// name: raised at each change of a saved structure's layout, which a test traces from the types
-/// and compares with the layout recorded for the version in `saves-layouts/` (#2306, #4097). Since
-/// the version 92 (#4095) a save is RON, read by its fields' names, and a load refuses one only
-/// where a part does not read, never for its version alone; up to the version 91 it was postcard,
-/// read by the fields' order alone, and a save of another version was refused, as the original's
-/// load refuses one (`0x61B6F0`). The version 5
-/// (#1125) keeps the levels of the scripts' items lying and the creatures' placements as they
-/// stand since #2249, #2290 and #2305, which the version 4 had changed under it (#2306); the
-/// version 6 keeps no effect's source (#2308); the version 7 the hero's own horse (#2301); the
-/// version 8 a stable's horse's trader (#2300); the version 9 a fill's rider on its horse (#2288);
-/// the version 10 the hero's own horse's bridle (#2316); the version 11 the items' names that a
-/// carried hero's file keeps (#2390); the version 12 a game's script tree (#2472); the version 13
-/// a creature's defending slot, its parry's (#2487); the version 14 whether its model has a dying
-/// clip in the slot 173 (#2514); the version 15 the hero's wins of each difficulty (#2464); the
-/// version 16 the type of a placement's prison, a magic one's or a bubble's (#2750); the version
-/// 17 the item on the cursor (#2822); the version 18 the runes of its class given the hero
-/// (#2799); the version 19 whether a follower rises again and how long one has lain dead to
-/// rise (#2947); the version 20 the creatures' queues and the scripts' modes (#2890); the version
-/// 21 the scripts' functions done by their files and keys (#2810); the version 22 the difficulty
-/// a made item was made on (#2807); the version 23 the stalls that purchases emptied (#2907); the
-/// version 24 the hero's counts of its quests (#2886); the version 25 the buildings' states
-/// (#2888); the version 26 the function that a script's plain item's taking runs (#2891); the
-/// version 27 the type of a placement's trap of the scripts (#2916); the version 28 a
-/// placement's vision's mark (#3064); the version 29 the name a fill's creature is called by
-/// (#3071); the version 30 a placement's emerging (#3075); the version 31 the `Use:` function
-/// that a drop keeps (#3099); the version 32 the script names of the items carried and of a drop
-/// (#3147); the version 33 those names kept in the items themselves, the weapon sets' too
-/// (#3217); the version 34 the art slots' second bank (#2928); the version 35 the lens's places
-/// of `SetMapIcon` (#2932); the version 36 a placement's fire of list 4 (#3286); the version 37
-/// a `ReplaceSpawn`'s flags word (#3073); the version 38 the mark of a bonus against the undead
-/// on a creature (#3385); the version 39 the dying clips by their slots (#3400); the version 40
-/// the scripts' traps as they stand (#3450); the version 41 the scripts' gold arrows (#3456); the
-/// version 42 a follower's entry in the portraits' column (#3102); the version 43 the hero's
-/// shots' chain (#3568); the version 44 the marks of the items that the scripts put into the
-/// backpack (#3543); the version 45 the hero's knock-downs' marks (#3673); the version 46 whether a
-/// creature's attack's clips are a stand-in (#3314); the version 47 the camera's zoom (#3740); the
-/// version 48 the hero's and the kept creatures' headings (#3744); the version 49 the hero's walk
-/// under way (#3742); the version 50 whether the hero rides its own horse (#3743); the version 51
-/// the quest book and the inventory shown (#3741); the version 52 the names of the creatures that
-/// the effects' sources are and the serials of the creatures made in play (#3755); the version 53
-/// the part of what lives, the creatures' doings (#3756); the version 54 the creatures' minds
-/// (#3757); the version 55 the respawn's gate's passes and clock (#3786); the version 56 the
-/// creatures' walks and heights aloft (#3758); the version 57 the strikes, the scripts' clips and
-/// the hero's attack mid-way (#3759); the version 58 the arrows and the bolts in flight (#3760); the
-/// version 59 the sectors' `Enter` creatures as they stood (#3761); the version 60 the bodies
-/// (#3762); the version 61 the hero's orders and the drops' names (#3763); the version 62 the hero's
-/// arts and combo under way (#3764); the version 63 the special arts' states and the blasts
-/// (#3765); the version 64 the creatures' casts and arts (#3766); the version 65 the spells'
-/// states and the changelings' animals (#3767); the version 66 the special creatures' states
-/// (#3768); the version 67 the things thrown and shot (#3769); the version 68 the spells'
-/// objects (#3770); the version 69 the elves' and the Vampiress's (#3771); the version 70 the
-/// Dwarf's and the Daemon's, and the breaths (#3772); the version 71 the looks' bursts (#3773);
-/// the version 72 the bolts' and the guns' looks (#3774); the version 73 the Seraphim's and the
-/// Mage's looks (#3775); the version 74 the elves' looks (#3776); the version 75 the Dwarf's,
-/// the Daemon's and the Gladiator's looks (#3777); the version 76 the fight's and the bodies'
-/// looks (#3778); the version 77 the bearers' looks and the casts' glows (#3779); the version
-/// 78 the shields', the casts' sights and the scripts' objects' looks (#3814); the version 79
-/// the Vampiress's and the souls' looks, the souls and the soulcatchers (#3809); the version 80
-/// the marks', the blood's and the strikes' looks (#3812); the version 81 the teleports' sights'
-/// places (#3822); the version 82 the health rings' timers (#3780); the version 84 the creatures'
-/// fixed attack slots' clips (#3894); the version 85 a creature that another carries (#3959); the
-/// version 86 a stuck arrow's place in its creature's neck's frame (#3978); the version 87 a
-/// shot's release and whether its arrow has left (#3983); the version 88 the hurled weapon's own
-/// item in flight, out of its weapon set (#4029); the version 89 the changeling's rings (#4056);
-/// the version 90 the Gladiator's rings (#4074); the version 91 a burning bone's bone (#4098);
-/// the version 92 the save a ZIP of RON parts (#4095); the version 93 the hero's character in a
-/// part of its own (#4192); the version 94 the place where a multiple shot's sight burst and its
-/// hand's (#4202); the version 95 a creature's wait after a strike in melee no more kept, counted
-/// in ticks as its fight's take-up's (#4308); the version 96 whether a fill's black rider's
-/// weapon is made on bronze's scale, riding or thrown off (#4322); the version 97 a creature's
-/// step's counters in melee (#4401); the version 98 whether a creature was split (#4409); the
-/// version 99 the hero's quest bits of each difficulty in its character (#4417); the version 100
-/// the art that a creature makes, by which its kick knocks and sparks (#4600); the version 101
-/// the weapon whose strikes alone a script's creature takes (#4626); the version 102 whether a
-/// creature's clip is a fidget's (#4562); the version 103 a magician's ticks still to stand in its
-/// band (#4496); the version 104 whether Anducar's guard takes the hero as its cast ends (#4650);
-/// the version 105 a spider's leap (#4686); the version 106 a knocked creature's slide without
-/// its kicker's place (#4707); the version 107 a homing fire's rise (#4715); the version 108
-/// whether a burst's sparks trail copies (#4739); the version 109 a bolt that strikes nothing
-/// (#4796); the version 110 a scripts' clip kept to the world's ticks (#4881); the version 111
-/// an emerging glow's seconds left (#4882); the version 112 the combat art of a creature's shot
-/// (#4930); the version 113 a creature's dodge's bit (#4423); the version 114 a creature's
-/// casting counts kept in its step's counters (#4583); the version 115 whether a fire spiral's
-/// flame is a creature's (#4970); the version 116 a breath's step's share along the ground
-/// (#5029); the version 117 the regions entered (#5146); the version 118 a mine's or a bomb
-/// trap's blast yet to strike (#5009); the version 119 a chain lightning's last impact (#4973);
-/// the version 120 a gust's colour (#4988); the version 121 a stargate's or an element stone's
-/// height (#5040); the version 122 the Seraphim's charge's finger's places (#5045); the version
-/// 123 whether a burst is drawn against the models of its cell (#5050); the version 124 the
-/// hero's and a body's blood fountains' part and the bone that one spurted from (#5098); the
-/// version 125 the hero's level and survival counter as each region first came near (#5148); the
-/// version 126 a particle system's way at its last emission (#5206); the version 127 a burst's
-/// layer among a building's floors (#5208); the version 128 the looks' places of the frame before
-/// left out (#5248); the version 129 a meteor's look's caster (#5236); the version 130 a ring of
-/// poison's layer (#5253); the version 131 whether the hero's next step is a placement's first
-/// (#5268); the version 132 a bolt's mark of its first contact left out, the BFG striking once a
-/// second (#5271); the version 133 a bubble's stand where a cell stopped it or an arrow burst it
-/// (#5273); the version 134 what the kept creatures away from the world did as they went (#5293);
-/// the version 135 whether a placement's spell cleared its creature's mark (#5543); the version 136
-/// whether a creature's last walk ran, which its follower takes, in place of a follower's own
-/// gait after its partner (#5513); the version 137 the skill slots of the rules' own count, each
-/// base's slots up to its last held, which an older save's eight read into (#5625); the version
-/// 138 the experience without its count of the skills learnt, which a load counts from the base
-/// (#5634); the version 139 whether a creature's walk steps off from its partner (#5660); the
-/// version 140 a follower's own items that came off it (#5557); the version 141 a follower's
-/// current dialogue (#5903); the version 142 a knocked hero's sender (#5369); the version 143 the
-/// scripts' unused dialogues' table (#5486) and a shoo's timer (#5514) left out; the version 144 a
-/// combo step's level in 16 bits (#5886); the version 145 a fire spiral flame's stop at a
-/// blocking cell (#5417); the version 146 a corpse's script spell (#5418) and a character's layout
-/// version (#5639); the version 147 queued teleport headings (#6013) and a creature's bloodlines
-/// mark (#6019); the version 148 an NPC's saved walk pace (#6119); the version 149 a teleporting
-/// hero's caster level (#6123); the version 150 an arrow's firing weapon (#6257).
-pub const VERSION: u32 = 150;
+/// and compares with the layout recorded for the version in `saves-layouts/` (#2306, #4097). A
+/// save is a ZIP of RON parts read by field name, and a load refuses one only where a part does
+/// not read, never for its version alone (docs/decisions/saves.md, "A save of any version
+/// loaded").
+pub const VERSION: u32 = 151;
 
 /// Whether a save or exported hero written by layout `version` is newer than this game's
-/// ([`VERSION`]; docs/13 §4).
+/// ([`VERSION`]; docs/decisions/saves.md, "A save of any version loaded").
 pub fn is_newer_layout(version: u32) -> bool {
     version > VERSION
 }
@@ -263,7 +157,8 @@ pub struct Header {
     pub hero: String,
     pub difficulty: Difficulty,
     pub level: u32,
-    /// The game's time of day, in seconds.
+    /// The game's time of day, in seconds (docs/decisions/saves.md, "Calendar date omitted from
+    /// clock and saves").
     pub clock: f64,
     /// The computer's time of the save, in seconds since 1970.
     pub saved: u64,
@@ -323,6 +218,10 @@ pub struct Character {
     /// `0xCE` and its save in its stats part (`0x6054B2`, `0x424F13`).
     #[serde(default)]
     pub quest_bits: QuestBits,
+    /// Unlocked quick-travel waypoint portals bitmask (`cCreature +0x578`, `0x54B3D0`, `0x604690`,
+    /// `0x6058A0`; docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)").
+    #[serde(default)]
+    pub portals: u32,
 }
 
 impl Character {
@@ -383,15 +282,17 @@ pub struct Hero {
     #[serde(default)]
     pub effects: Effects,
     pub home: Option<Teleport>,
+    /// The time of day (docs/decisions/saves.md, "Calendar date omitted from clock and saves").
     pub clock: Clock,
-    /// The steps of its queue under the scripts' anim mode, a `Teleport`'s among them (#2890).
+    /// The steps of its queue under the scripts' anim mode, a `Teleport`'s among them (#2890;
+    /// docs/decisions/saves.md, "Queued script waits rebased and begun steps restarted at a load").
     #[serde(default)]
     pub queue: crate::npcs::SavedQueue,
     /// Its shots' chain (`attack::ShotChain`), which the original's creature's stream keeps
     /// (`0x54B761`, #3568).
     #[serde(default = "one")]
     pub chain: f32,
-    /// Its knock-downs' marks (`fight::KnockMarks`), the stats' `+0x2B7` word that the stream
+    /// Its knock-downs' marks (`fight::KnockMarks`), the creature's `+0x2B7` word that the stream
     /// keeps whole (`0x54B856`, #3673).
     #[serde(default)]
     pub marks: u8,
@@ -490,7 +391,7 @@ struct RideOn {
 /// scripts' state, functions done and `rand()`, and what their play changed of the placements.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 // Named apart from another saved type of its name, which the saves' layout test traces by
-// name (#2306); postcard writes no names.
+// name (#2306); RON writes no struct names.
 #[serde(rename = "SavedScripts")]
 pub struct Scripts {
     pub seed: u64,
@@ -939,10 +840,12 @@ pub struct Parts {
     pub live: Live,
 }
 
-/// Reads the save at `path` (#4095), whatever version wrote it (docs/decisions/saves.md, "A save
-/// of any version loaded"): refused where a part does not read, the error naming the file, the
-/// part and RON's place and message. A save of the version 92 or older, which has no character's
-/// part, takes its character from its hero's ([`Character::older`], #4192).
+/// Reads the save at `path` (#4095), whatever version wrote it (where the original's `0x61B6F0`
+/// admits only versions 21 to 27 unless `0x182EE38` bit `0x4000000` is set;
+/// docs/decisions/saves.md, "A save of any version loaded"): refused where a part does not read,
+/// the error naming the file, the part and RON's place and message. A save of the version 92 or
+/// older, which has no character's part, takes its character from its hero's
+/// ([`Character::older`], #4192).
 pub fn read(path: &Path) -> Result<Parts> {
     let archive = Archive::open(path).with_context(|| format!("reading {}", path.display()))?;
     let parts = || -> Result<_> {
@@ -1168,7 +1071,8 @@ pub(crate) fn gather(
     let blood = crate::blood_fountains::blood_of(world, entity);
     let chain = chain.map_or_else(one, |chain| chain.0);
     let marks = marks.map_or(0, |marks| marks.0);
-    // A dead hero, which rises at its home, is not saved: its save would load it dead.
+    // A dead hero, which rises at its home, is not saved: its save would load it dead
+    // (docs/decisions/saves.md, "Dead hero not saved").
     ensure!(health.current > 0, "the hero is dead");
     let floor = world
         .get_resource::<Heights>()
@@ -1264,6 +1168,9 @@ pub(crate) fn gather(
             .get_non_send::<crate::scripts::Live>()
             .map(crate::scripts::Live::quest_bits)
             .unwrap_or_default(),
+        portals: world
+            .get_resource::<crate::portals::Unlocked>()
+            .map_or(0, |portals| portals.0),
     };
     let hero = Hero {
         at,
@@ -1339,7 +1246,8 @@ fn world_of(world: &mut bevy::prelude::World, refs: &mut Refs) -> Result<World> 
     let bridle = crate::riding::bridle_of(world);
     let ridden = horse.is_some() && crate::riding::rides_own(world);
     let drops = drops::laid(world);
-    // The weather's timers from the save's time of real time, which a load's run starts anew.
+    // The weather's timers from the save's time of real time, which a load's run starts anew
+    // (docs/decisions/saves.md, "Weather and flier timers kept and rebased through a save").
     let now = world
         .get_resource::<Time<Real>>()
         .map_or(0.0, |time| time.elapsed_secs_f64() * 1_000.0);
@@ -1575,7 +1483,8 @@ pub fn load_named(world: &mut bevy::prelude::World, name: &str) -> Result<Header
 }
 
 /// Loads the save of the file `stem`: a game of its hero starts of its scripts and its sectors'
-/// creatures, whose hero and world [`restore`] puts back.
+/// creatures, whose hero and world [`restore`] puts back; logs a warning when a newer layout
+/// wrote the save (docs/decisions/saves.md, "A save of any version loaded").
 pub fn load(world: &mut bevy::prelude::World, stem: &str) -> Result<Header> {
     let dir = directory(world.get_resource::<SettingsFile>()).context("no directory for saves")?;
     let Parts {
@@ -1667,23 +1576,16 @@ fn restore(world: &mut bevy::prelude::World) {
         return;
     };
     let (character, hero) = *saved;
-    // Its effects' sources, the creatures that bear their names now (#3755).
-    let (mut effects, lost) = loaded(world, &live.refs, hero.effects.clone());
-    effects.forget_lost();
-    clean_loaded_effects(&mut effects);
-    if lost > 0 {
-        info!("saves: {lost} of the hero's effects' sources are not in the world");
-    }
-    bevy::log::debug!(
-        "saves: the hero's effects' sources {:?}",
-        effects
-            .timed()
-            .iter()
-            .filter_map(|timed| timed.source)
-            .collect::<Vec<_>>()
-    );
+    // Keep the raw hero effects for [`resume`] so NPC-sourced timed effects resolve once sectors
+    // spawn their NPCs into [`Names`] (#3755); insert a preliminary cleaned copy now with any
+    // unresolved entity sources stripped so [`put_character`]'s [`refit`] computes buffed max
+    // health without storing placeholder entities.
+    let hero_effects = hero.effects;
+    let (mut preliminary, _) = loaded(world, &live.refs, hero_effects.clone());
+    preliminary.forget_lost();
+    clean_loaded_effects(&mut preliminary);
     if let Ok(mut entity) = world.get_entity_mut(entity) {
-        entity.insert((effects, crate::attack::ShotChain(hero.chain)));
+        entity.insert((preliminary, crate::attack::ShotChain(hero.chain)));
         if hero.marks == 0 {
             entity.remove::<crate::fight::KnockMarks>();
         } else {
@@ -1730,6 +1632,7 @@ fn restore(world: &mut bevy::prelude::World) {
     // What lives, once the loaded scene is whole ([`resume`]).
     world.insert_resource(Resuming {
         live: *live,
+        hero_effects,
         frames: 0,
     });
 }
@@ -1793,6 +1696,7 @@ fn ride_on(world: &mut bevy::prelude::World) {
 #[derive(Resource)]
 pub struct Resuming {
     live: Live,
+    hero_effects: Effects,
     frames: u32,
 }
 
@@ -1867,12 +1771,41 @@ fn resume(world: &mut bevy::prelude::World) {
     if !(settled && come) && frames < RESUME_WAIT {
         return;
     }
-    let Some(Resuming { live, .. }) = world.remove_resource::<Resuming>() else {
+    let Some(Resuming {
+        live, hero_effects, ..
+    }) = world.remove_resource::<Resuming>()
+    else {
         return;
     };
     // The bodies first, which the things' arrows may stick in.
     crate::npcs::lay_again(world, live.bodies);
-    let (doings, lost) = loaded(world, &live.refs, live.doings);
+    // Resolve the hero's effects' sources now that loaded sectors' NPCs are in [`Names`] (#3755),
+    // and strip drowning 55 when Daemon form 50 holds > 1 s (`0x605C1C`) before `forms::wear_again`.
+    let (mut effects, lost_hero) = loaded(world, &live.refs, hero_effects);
+    effects.forget_lost();
+    clean_loaded_effects(&mut effects);
+    if lost_hero > 0 {
+        info!("saves: {lost_hero} of the hero's effects' sources are not in the world");
+    }
+    bevy::log::debug!(
+        "saves: the hero's effects' sources {:?}",
+        effects
+            .timed()
+            .iter()
+            .filter_map(|timed| timed.source)
+            .collect::<Vec<_>>()
+    );
+    let hero_entity = world
+        .query_filtered::<Entity, With<Body>>()
+        .iter(world)
+        .next();
+    if let Some(hero_entity) = hero_entity
+        && let Ok(mut entity) = world.get_entity_mut(hero_entity)
+    {
+        entity.insert(effects);
+    }
+    let (doings, lost_doings) = loaded(world, &live.refs, live.doings);
+    let lost = lost_hero + lost_doings;
     let (given, missing) = crate::doings::give(world, doings);
     // The Vampiress's night's form, which her effects kept (#3768).
     crate::forms::wear_again(world);
@@ -2002,9 +1935,32 @@ fn put_character(
     hero: &Character,
     health: Option<u32>,
 ) {
+    // Hydrate every static `Creature.pak` field from the freshly spawned hero's active-table
+    // `Base` (docs/13-mods.md, §4) while keeping the saved hero's mutable progression (`skills`,
+    // `extras`, `levels`, and `night` on a full-save load). On import (`health.is_none()`), a
+    // night-form Vampiress reverts to day form (`0x6058A0` at `0x605B04`; docs/re/underworld.md,
+    // "What the hero's file carries").
+    let keep_night = health.is_some();
+    let mut base_in = match world.get::<crate::fight::Base>(entity) {
+        Some(active) => active.0.with_saved_progress(&hero.base, keep_night),
+        None => {
+            let mut base = hero.base;
+            if !keep_night {
+                base.night = false;
+            }
+            base
+        }
+    };
+    if let Some(forms) = world.get_resource::<crate::forms::Forms>() {
+        if keep_night && base_in.night {
+            base_in.attributes = forms.night_attributes();
+        } else if !keep_night {
+            forms.normalize_day(&mut base_in);
+        }
+    }
     if let Ok(mut entity) = world.get_entity_mut(entity) {
         if let Some(mut base) = entity.get_mut::<crate::fight::Base>() {
-            base.0 = hero.base;
+            base.0 = base_in;
         }
         // Its health at its level, so that no level-up fills it (`fight::level_up`).
         if let Some(mut now) = entity.get_mut::<Health>() {
@@ -2015,9 +1971,7 @@ fn put_character(
     // The taskbar's "+" as the hero's points left it (`0x585260`, #1992).
     world.insert_resource(crate::points::Plus::loaded(&hero.experience));
     // Its skill slots counted from its base, which no save keeps apart from it.
-    world.insert_resource(crate::fight::Experience(
-        hero.experience.holding(&hero.base),
-    ));
+    world.insert_resource(crate::fight::Experience(hero.experience.holding(&base_in)));
     // Put back, not gained: no line of it over the hero.
     world.insert_resource(crate::rewards::Unearned(true));
     if let Some(mut arts) = world.get_resource_mut::<arts::HeroArts>() {
@@ -2030,7 +1984,12 @@ fn put_character(
     world.insert_resource(making::Selected(hero.selected));
     world.insert_resource(hero.combos.clone());
     if let Some(mut pack) = world.get_resource_mut::<Pack>() {
-        pack.restore(hero.pack.clone());
+        let mut kept = hero.pack.clone();
+        if health.is_none() {
+            // An imported hero carries no item on the cursor (`crate::exports::export`).
+            kept.clear_held();
+        }
+        pack.restore(kept);
     }
     // The sets as saved: a musket beside a shield, which a save made before the muskets were held
     // in both hands holds, stays until the player changes the set (the maintainer's choice, #5801;
@@ -2053,6 +2012,7 @@ fn put_character(
     if let Some(mut live) = world.get_non_send_mut::<crate::scripts::Live>() {
         live.put_quest_bits(hero.quest_bits);
     }
+    world.insert_resource(crate::portals::Unlocked(hero.portals));
     if let Err(e) = world.run_system_cached(refit) {
         warn!("saves: making the hero's values anew: {e}");
     }
@@ -2138,13 +2098,6 @@ fn import(world: &mut bevy::prelude::World) {
     );
 }
 
-/// Puts a loaded save's world back after the resets of a game's start, its sectors' creatures put
-/// back as they come in (`npcs::Npcs::remember`): the town stash, the merchants' stock, the land
-/// explored, the map's pin and the weather, its timers on this run's real time; the drops, laid
-/// once the tables are read (`drops::Again`); the hero's followers beside it; its own horse
-/// where it stood, with its bridle (`npcs::mount_again`, `riding::bridle_again`); and the scripts'
-/// traps, put back onto those of their points (`pill_fields::Again`, `laser_fences::Again`); and
-/// their gold arrows, in place of those that the load's start made (`beacons::again`).
 /// `value` with the references that a save keeps by their names in `refs` mapped to the entities
 /// of `world` that bear those names, and the count of those that none bears (`names::Loading`).
 pub(crate) fn loaded<T: MapEntities>(
@@ -2163,6 +2116,13 @@ pub(crate) fn loaded<T: MapEntities>(
     (value, loading.lost)
 }
 
+/// Puts a loaded save's world back after the resets of a game's start, its sectors' creatures put
+/// back as they come in (`npcs::Npcs::remember`): the town stash, the merchants' stock, the land
+/// explored, the map's pin and the weather, its timers on this run's real time; the drops, laid
+/// once the tables are read (`drops::Again`); the hero's followers beside it; its own horse
+/// where it stood, with its bridle (`npcs::mount_again`, `riding::bridle_again`); and the scripts'
+/// traps, put back onto those of their points (`pill_fields::Again`, `laser_fences::Again`); and
+/// their gold arrows, in place of those that the load's start made (`beacons::again`).
 fn restore_world(world: &mut bevy::prelude::World, kept: World, (health, refs): (u32, &Refs)) {
     let World {
         creatures: _,
@@ -2203,6 +2163,7 @@ fn restore_world(world: &mut bevy::prelude::World, kept: World, (health, refs): 
     if let Some(mut map) = world.get_resource_mut::<Map>() {
         map.pin_again(pin);
     }
+    // docs/decisions/saves.md, "Weather and flier timers kept and rebased through a save".
     let now = world
         .get_resource::<Time<Real>>()
         .map_or(0.0, |time| time.elapsed_secs_f64() * 1_000.0);
@@ -2359,7 +2320,8 @@ enum Quick {
 struct Asked(Option<Quick>);
 
 /// F9 and Control+Z ask for the quick save where the interface allows one, F8 and Control+X for
-/// its load (`cEngine_receiveEvent`, `0x618090`; docs/re/saves.md, "When it saves").
+/// its load (`cEngine_receiveEvent`, `0x618090`; docs/re/saves.md, "When it saves";
+/// docs/decisions/saves.md, "Quick save and load held back by pause and modal windows").
 fn quick_keys(mut keys: crate::controls::KeysMut, refusing: Refusing, mut asked: ResMut<Asked>) {
     if keys.take(crate::controls::Action::QuickSave) {
         if allowed(&refusing) {
@@ -2397,68 +2359,114 @@ enum Waits {
     Named { stem: String, name: String },
 }
 
-/// The save waiting for its picture, the pictures taken as it began to wait, and the frames it
-/// has waited.
+/// One save queued behind a screenshot capture ([`Waiting`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pending {
+    save: Waits,
+    target: u32,
+    frames: u32,
+}
+
+/// Saves waiting for their pictures, in the order they were requested ([`picture_first`],
+/// [`wait_for_picture`]).
 #[derive(Resource, Default)]
-pub(crate) struct Waiting(Option<(Waits, u32, u32)>);
+pub(crate) struct Waiting(VecDeque<Pending>);
 
 impl Waiting {
-    /// Whether a save waits for its picture, which the console stands aside for (#4019).
+    /// Whether any save waits for its picture, which the console stands aside for (#4019).
     pub(crate) fn waits(&self) -> bool {
-        self.0.is_some()
+        !self.0.is_empty()
     }
 }
 
 /// The frames a save waits for its picture at most, after which it saves with the last taken.
 const PICTURE_WAIT: u32 = 30;
 
-/// Takes the save's picture, and has `save` wait for it ([`waited`]).
+/// Takes a fresh picture and queues `save` behind it ([`waited`]).
 fn picture_first(world: &mut bevy::prelude::World, save: Waits) {
-    let since = world
-        .get_resource::<crate::save_picture::Taken>()
-        .map_or(0, |taken| taken.count);
-    crate::save_picture::take_in(world);
-    world.resource_mut::<Waiting>().0 = Some((save, since, 0));
+    let target = crate::save_picture::take_in(world);
+    world.init_resource::<Waiting>();
+    world.resource_mut::<Waiting>().0.push_back(Pending {
+        save,
+        target,
+        frames: 0,
+    });
 }
 
-/// Saves the save that waited, once its picture is taken or it has waited long enough.
+/// Queues a saves-window save behind an already in-flight capture (from Esc or S) without spawning
+/// a second screenshot over the open saves window ([`waited`]).
+pub(crate) fn wait_for_picture(world: &mut bevy::prelude::World, stem: String, name: String) {
+    let target = world
+        .get_resource::<crate::save_picture::Taken>()
+        .map_or(0, |taken| taken.requested);
+    world.init_resource::<Waiting>();
+    world.resource_mut::<Waiting>().0.push_back(Pending {
+        save: Waits::Named { stem, name },
+        target,
+        frames: 0,
+    });
+}
+
+/// Saves each queued save whose picture has arrived or waited long enough, in order.
 fn waited(world: &mut bevy::prelude::World) {
-    let Some((save, since, frames)) = world.resource_mut::<Waiting>().0.take() else {
-        return;
-    };
     let taken = world
         .get_resource::<crate::save_picture::Taken>()
         .map_or(0, |taken| taken.count);
-    if taken <= since && frames < PICTURE_WAIT {
-        world.resource_mut::<Waiting>().0 = Some((save, since, frames + 1));
-        return;
-    }
-    match save {
-        Waits::Quick => {
-            if let Err(e) = save_in(world, QUICK_FILE, QUICK_SAVE) {
-                warn!("saves: the quick save: {e:#}");
+    let mut ready = Vec::new();
+    {
+        let mut waiting = world.resource_mut::<Waiting>();
+        while let Some(front) = waiting.0.front() {
+            if taken >= front.target || front.frames >= PICTURE_WAIT {
+                if let Some(pending) = waiting.0.pop_front() {
+                    ready.push(pending.save);
+                }
+            } else {
+                break;
             }
         }
-        Waits::Auto(number) => autosave_now(world, number),
-        Waits::Named { stem, name } => {
-            if let Err(e) = save_in(world, &stem, &name) {
-                warn!("saves: {name}: {e:#}");
+        for pending in &mut waiting.0 {
+            pending.frames += 1;
+        }
+    }
+    for save in ready {
+        match save {
+            Waits::Quick => {
+                if let Err(e) = save_in(world, QUICK_FILE, QUICK_SAVE) {
+                    warn!("saves: the quick save: {e:#}");
+                }
+            }
+            Waits::Auto(number) => autosave_now(world, number),
+            Waits::Named { stem, name } => {
+                if let Err(e) = save_in(world, &stem, &name) {
+                    warn!("saves: {name}: {e:#}");
+                }
             }
         }
     }
 }
 
-/// Drops the save that waits for its picture as its game is left (a load, the main menu), which
-/// would otherwise save the game that comes next under its name.
-fn leave(mut waiting: ResMut<Waiting>) {
-    if let Some((save, _, _)) = waiting.0.take() {
-        warn!("saves: {save:?} left unsaved, its game left before its picture came");
+/// Drops pending saves, queued script autosaves, and unconsumed quick save/load requests as the
+/// game is left (a load, the main menu), matching the original clearing `+0x54` bits `0x3C0` on
+/// load (`0x61B6F0`; docs/re/saves.md, "What a load puts back").
+fn leave(
+    mut waiting: ResMut<Waiting>,
+    mut auto_saves: ResMut<AutoSaves>,
+    mut asked: ResMut<Asked>,
+) {
+    for pending in waiting.0.drain(..) {
+        warn!(
+            "saves: {:?} left unsaved, its game left before its picture came",
+            pending.save
+        );
     }
+    auto_saves.0.clear();
+    asked.0 = None;
 }
 
-/// Forgets a load that did not get as far as its game (the menu again before its hero stood), so
-/// that no later game takes its hero or its scripts.
-fn forget(mut commands: Commands) {
+/// Forgets a load that did not get as far as its game (the menu again before its hero stood),
+/// along with any queued script autosaves or quick save/load requests, so that no later game
+/// takes them.
+fn forget(mut commands: Commands, mut auto_saves: ResMut<AutoSaves>, mut asked: ResMut<Asked>) {
     commands.remove_resource::<Restore>();
     commands.remove_resource::<Resuming>();
     commands.insert_resource(Held(false));
@@ -2467,6 +2475,8 @@ fn forget(mut commands: Commands) {
     commands.remove_resource::<Resume>();
     commands.remove_resource::<drops::Again>();
     commands.remove_resource::<Filling>();
+    auto_saves.0.clear();
+    asked.0 = None;
 }
 
 /// The saves: a loaded game's hero and world put back, a chosen hero's import, the quick save
@@ -2538,7 +2548,16 @@ impl Plugin for SavesPlugin {
             // Not while a load puts its game back, whose hero a save would not hold yet.
             .add_systems(
                 Update,
-                (quick_keys, quick, autosave, waited)
+                quick_keys
+                    .before(quick)
+                    .in_set(crate::frame::Menus)
+                    .run_if(in_state(crate::pause::Play::Running))
+                    .run_if(not(resource_exists::<Restore>))
+                    .run_if(not(resource_exists::<Resuming>)),
+            )
+            .add_systems(
+                Update,
+                (quick, autosave, waited)
                     .chain()
                     .run_if(in_state(AppState::InGame))
                     .run_if(not(resource_exists::<Restore>))
@@ -2604,6 +2623,184 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn quick_keys_are_held_back_while_paused_or_under_modal_windows_while_waited_still_runs() {
+        use crate::frame::HoldsControl;
+        use bevy::input::ButtonState;
+        use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
+        use bevy::state::app::AppExtStates;
+
+        #[derive(Resource)]
+        struct ModalOpen(bool);
+
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_state::<AppState>()
+        .add_sub_state::<crate::pause::Play>()
+        .insert_resource(ModalOpen(false));
+        crate::frame::held_back(&mut app);
+        app.hold_control(|modal: Res<ModalOpen>| !modal.0)
+            .add_plugins(SavesPlugin);
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::InGame);
+        app.update();
+        app.update();
+
+        let press = |app: &mut App, keys: &[KeyCode]| {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                for &key in keys {
+                    app.world_mut().write_message(KeyboardInput {
+                        key_code: key,
+                        logical_key: Key::F9,
+                        state,
+                        text: None,
+                        repeat: false,
+                        window: Entity::PLACEHOLDER,
+                    });
+                }
+                app.update();
+            }
+        };
+
+        // Paused (Esc menu, Options, P pause dialog): F9, Ctrl+Z, F8, Ctrl+X do not fire.
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Paused);
+        app.update();
+        press(&mut app, &[KeyCode::F9]);
+        press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyZ]);
+        assert!(!app.world().resource::<Waiting>().waits());
+        press(&mut app, &[KeyCode::F8]);
+        press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyX]);
+        assert!(app.world().resource::<Asked>().0.is_none());
+
+        // Running, but modal holds control (Export screen, horse purchase, world map, cinema):
+        // quick keys stay blocked while console/script waited saves still advance.
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Running);
+        app.world_mut().resource_mut::<ModalOpen>().0 = true;
+        app.update();
+        press(&mut app, &[KeyCode::F9]);
+        press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyZ]);
+        assert!(!app.world().resource::<Waiting>().waits());
+        press(&mut app, &[KeyCode::F8]);
+        press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyX]);
+        assert!(app.world().resource::<Asked>().0.is_none());
+
+        // Pending waited save still drains while modal holds control.
+        app.insert_resource(crate::save_picture::Taken::for_test(2, None));
+        app.world_mut()
+            .resource_mut::<Waiting>()
+            .0
+            .push_back(Pending {
+                save: Waits::Auto(30000),
+                target: 2,
+                frames: 0,
+            });
+        app.update();
+        assert!(!app.world().resource::<Waiting>().waits());
+
+        // Running with no modal: F9 starts a waiting quick save.
+        app.world_mut().resource_mut::<ModalOpen>().0 = false;
+        app.update();
+        press(&mut app, &[KeyCode::F9]);
+        assert!(app.world().resource::<Waiting>().waits());
+    }
+
+    /// Builds a minimal saveable `World` backed by a temporary `SettingsFile` directory, returning
+    /// its `saves/` directory.
+    pub(crate) fn saveable_world(dir: &Path) -> (bevy::prelude::World, PathBuf) {
+        let (settings_file, _) =
+            crate::settings::SettingsFile::read(Some(dir.join("settings.toml")));
+        let saves_dir = directory(Some(&settings_file)).unwrap();
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(settings_file);
+        world.insert_resource(crate::save_picture::Taken::default());
+        world.insert_resource(Waiting::default());
+        world.insert_resource(crate::fight::Experience::default());
+        world.insert_resource(Clock::default());
+        world.insert_resource(arts::HeroArts::default());
+        world.insert_resource(Pack::default());
+        world.insert_resource(crate::seed::Game(0));
+        world.insert_resource(crate::npcs::Npcs::bare(&[]));
+        world.insert_non_send(crate::scripts::Live::for_test_quests(
+            opensacred_rules::quests::Quests::default(),
+        ));
+        world.spawn((
+            Body::standing(),
+            Transform::default(),
+            crate::fight::Base(opensacred_rules::fight::Base::default()),
+            Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+        ));
+        (world, saves_dir)
+    }
+
+    /// Runs `waited` once on `world`, for tests outside `saves`.
+    pub(crate) fn flush_waited(world: &mut bevy::prelude::World) {
+        waited(world);
+    }
+
+    #[test]
+    fn leave_and_forget_each_clear_queued_autosaves_and_asked() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        // Test `leave` independently of `forget`.
+        let mut leave_world = bevy::prelude::World::new();
+        leave_world.insert_resource(Waiting::default());
+        leave_world.insert_resource(AutoSaves(vec![30001]));
+        leave_world.insert_resource(Asked(Some(Quick::Save)));
+        leave_world.run_system_once(leave).unwrap();
+        assert!(leave_world.resource::<AutoSaves>().0.is_empty());
+        assert!(leave_world.resource::<Asked>().0.is_none());
+
+        // Test `forget` independently of `leave`.
+        let mut forget_world = bevy::prelude::World::new();
+        forget_world.insert_resource(AutoSaves(vec![30002]));
+        forget_world.insert_resource(Asked(Some(Quick::Load)));
+        forget_world.run_system_once(forget).unwrap();
+        assert!(forget_world.resource::<AutoSaves>().0.is_empty());
+        assert!(forget_world.resource::<Asked>().0.is_none());
+    }
+
+    #[test]
+    fn picture_first_queues_overlapping_saves_and_dispatches_both_when_captures_arrive() {
+        let dir = scratch("overlapping-waits");
+        let (mut world, saves_dir) = saveable_world(&dir);
+
+        picture_first(&mut world, Waits::Quick);
+        picture_first(&mut world, Waits::Auto(30000));
+        assert_eq!(world.resource::<Waiting>().0.len(), 2);
+
+        // First capture arrives: Quick writes GAME00.zip while Auto(30000) stays queued.
+        world.resource_mut::<crate::save_picture::Taken>().count = 1;
+        waited(&mut world);
+        assert!(
+            saves_dir
+                .join(format!("{QUICK_FILE}.{EXTENSION}"))
+                .is_file()
+        );
+        assert!(!saves_dir.join(format!("GAME01.{EXTENSION}")).is_file());
+        assert_eq!(world.resource::<Waiting>().0.len(), 1);
+
+        // Second capture arrives: Auto(30000) writes GAME01.zip and queue drains.
+        world.resource_mut::<crate::save_picture::Taken>().count = 2;
+        waited(&mut world);
+        assert!(saves_dir.join(format!("GAME01.{EXTENSION}")).is_file());
+        assert!(!world.resource::<Waiting>().waits());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_autosave_takes_the_first_slot_from_1_that_no_save_holds() {
         let dir = scratch("slots");
         assert_eq!(free_slot(&dir), "GAME01");
@@ -2664,6 +2861,7 @@ pub(crate) mod tests {
             },
             survival: 125.0,
             quest_bits: QuestBits::of_word(1, 0b100_0001),
+            portals: 0b1_0000_0000_0001,
         }
     }
 
@@ -3262,6 +3460,7 @@ pub(crate) mod tests {
             "quests",
             "survival",
             "quest_bits",
+            "portals",
         ];
         let trimmed = without(&text_of(&character()).unwrap(), &defaulted);
         for field in defaulted {
@@ -3279,6 +3478,7 @@ pub(crate) mod tests {
             quests: opensacred_rules::rewards::QuestCounts::default(),
             survival: 0.0,
             quest_bits: QuestBits::default(),
+            portals: 0,
             ..character()
         };
         assert_eq!(text_of(&read).unwrap(), text_of(&nothing).unwrap());
@@ -3526,5 +3726,337 @@ pub(crate) mod tests {
         ending.add(Effect::new(DROWNS, 1.0), 5.0);
         clean_loaded_effects(&mut ending);
         assert!(ending.holds(DROWNS));
+    }
+
+    #[test]
+    fn restore_and_resume_preserve_cleaned_hero_effects_knock_marks_and_npc_sources() {
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_rules::arts::{DROWNS, FORMED};
+        use opensacred_rules::fight::{Effect, Poison};
+
+        let run_case = |populate_hero_doing: bool| {
+            // Prepare a saved hero with Daemon form 50 (> 1 s), drowning 55, and an NPC-sourced
+            // poison effect mapped into `refs`.
+            let mut source_app = App::new();
+            source_app.add_plugins(crate::names::NamesPlugin);
+            let source_npc = source_app
+                .world_mut()
+                .spawn(crate::names::Named(crate::names::Id::Born(4)))
+                .id();
+            let mut raw_effects = Effects::default();
+            raw_effects.add(Effect::new(FORMED, 0.0), 2.0);
+            raw_effects.add(Effect::new(DROWNS, 1.0), 5.0);
+            raw_effects.poison(
+                Poison {
+                    whole: 4,
+                    value: 0.4,
+                    seconds: 12.0,
+                    gathered: 3,
+                },
+                source_npc,
+            );
+            let mut refs = Refs::default();
+            let saved_effects = crate::names::mapped(
+                raw_effects.clone(),
+                &mut Saving {
+                    world: source_app.world(),
+                    refs: &mut refs,
+                },
+            );
+
+            let mut saved_hero = hero();
+            saved_hero.effects = saved_effects.clone();
+            saved_hero.marks = crate::fight::KnockMarks::FIRST;
+
+            let hero_doing = if populate_hero_doing {
+                // Simulate an older save's `live.ron` holding an uncleaned hero `effects` copy
+                // and `marks: None`.
+                crate::doings::Doing::with_effects_and_marks(Some(saved_effects), None)
+            } else {
+                crate::doings::Doing::default()
+            };
+            let live = Live {
+                refs,
+                doings: crate::doings::Doings(vec![(crate::names::Id::Hero, hero_doing)]),
+                ..Live::default()
+            };
+
+            let mut app = App::new();
+            app.add_plugins((
+                bevy::MinimalPlugins,
+                bevy::asset::AssetPlugin::default(),
+                crate::names::NamesPlugin,
+            ));
+            let hero_entity = app
+                .world_mut()
+                .spawn((
+                    crate::names::Named(crate::names::Id::Hero),
+                    Body::standing(),
+                    Transform::default(),
+                    crate::fight::Base(opensacred_rules::fight::Base::default()),
+                    Health {
+                        current: 100,
+                        most: 100,
+                        level: 1,
+                    },
+                ))
+                .id();
+            app.insert_resource(Restore(
+                Box::new((character(), saved_hero)),
+                Box::default(),
+                Box::new(live),
+            ));
+
+            // `restore` runs before sectors spawn NPCs (`Id::Born(4)` is not in `Names` yet).
+            app.world_mut().run_system_once(restore).unwrap();
+            assert!(app.world().contains_resource::<Resuming>());
+
+            // Sectors spawn the NPC before `resume` completes.
+            let loaded_npc = app
+                .world_mut()
+                .spawn(crate::names::Named(crate::names::Id::Born(4)))
+                .id();
+            app.world_mut().run_system_once(resume).unwrap();
+            assert!(!app.world().contains_resource::<Resuming>());
+
+            let effects = app.world().get::<Effects>(hero_entity).unwrap();
+            assert!(effects.holds(FORMED));
+            assert!(
+                !effects.holds(DROWNS),
+                "drowning 55 must stay removed after resume (populate_hero_doing={populate_hero_doing})"
+            );
+            let poison_sources: Vec<Entity> = effects
+                .timed()
+                .iter()
+                .filter_map(|timed| timed.source)
+                .collect();
+            assert_eq!(
+                poison_sources,
+                vec![loaded_npc],
+                "NPC effect source must resolve at resume rather than be lost in restore"
+            );
+            assert_eq!(
+                app.world()
+                    .get::<crate::fight::KnockMarks>(hero_entity)
+                    .map(|marks| marks.0),
+                Some(crate::fight::KnockMarks::FIRST),
+                "hero KnockMarks must survive resume (populate_hero_doing={populate_hero_doing})"
+            );
+        };
+
+        run_case(true);
+        run_case(false);
+    }
+
+    #[test]
+    fn put_character_on_import_normalizes_night_vampiress_base_to_day_form() {
+        let day_attrs = [18, 22, 14, 16, 12, 10];
+        let night_attrs = [34, 28, 20, 24, 16, 12];
+
+        for with_forms in [true, false] {
+            let mut world = bevy::prelude::World::new();
+            if with_forms {
+                world.insert_resource(crate::forms::Forms::for_test_bases(
+                    false,
+                    day_attrs,
+                    night_attrs,
+                ));
+            }
+            let day_base = opensacred_rules::fight::Base {
+                attributes: day_attrs,
+                night: false,
+                ..opensacred_rules::fight::Base::default()
+            };
+            let hero_entity = world
+                .spawn((
+                    Body::standing(),
+                    crate::fight::Base(day_base),
+                    Health {
+                        current: 100,
+                        most: 100,
+                        level: 1,
+                    },
+                ))
+                .id();
+            let mut night_character = character();
+            night_character.class = Class::Vampiress;
+            night_character.base.attributes = night_attrs;
+            night_character.base.night = true;
+
+            put_character(&mut world, hero_entity, &night_character, None);
+            let loaded = world.get::<crate::fight::Base>(hero_entity).unwrap().0;
+            assert_eq!(
+                loaded.attributes, day_attrs,
+                "with_forms={with_forms}: imported Vampiress must keep day base attributes"
+            );
+            assert!(
+                !loaded.night,
+                "with_forms={with_forms}: imported Vampiress must start with night == false"
+            );
+        }
+    }
+
+    #[test]
+    fn put_character_hydrates_static_base_fields_from_active_tables_and_reads_full_or_slim_ron() {
+        let active_base = opensacred_rules::fight::Base {
+            id: 1,
+            attributes: [25, 21, 19, 17, 15, 13],
+            bonus: [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10], [11, 12]],
+            bonus_value: [5, 10, 15, 20, 25, 30],
+            bonus_class: [1, 0, 2, 0, 3, 0],
+            damping: [
+                [10, 20, 30, 40, 50],
+                [11, 21, 31, 41, 51],
+                [12, 22, 32, 42, 52],
+                [13, 23, 33, 43, 53],
+            ],
+            experience: [120, 240],
+            learnable: [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32],
+            ..opensacred_rules::fight::Base::default()
+        };
+        let mut stale_saved = character();
+        stale_saved.base = opensacred_rules::fight::Base {
+            id: 77,
+            attributes: [1, 2, 3, 4, 5, 6],
+            bonus: [[9, 9]; 6],
+            bonus_value: [88; 6],
+            bonus_class: [7; 6],
+            damping: [[99; 5]; 4],
+            experience: [900, 901],
+            skills: [12, 25, 4, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0],
+            extras: [3, 4, 5, 6, 7, 8],
+            levels: [2, 1, 3, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            learnable: [99; 16],
+            night: false,
+            vision: false,
+            hardened: opensacred_rules::fight::Hardened::Platinum,
+        };
+
+        for health in [Some(99), None] {
+            let mut world = bevy::prelude::World::new();
+            let hero_entity = world
+                .spawn((
+                    Body::standing(),
+                    crate::fight::Base(active_base),
+                    Health {
+                        current: 100,
+                        most: 100,
+                        level: 1,
+                    },
+                ))
+                .id();
+            put_character(&mut world, hero_entity, &stale_saved, health);
+            let loaded = world.get::<crate::fight::Base>(hero_entity).unwrap().0;
+            assert_eq!(loaded.id, active_base.id);
+            assert_eq!(loaded.attributes, active_base.attributes);
+            assert_eq!(loaded.bonus, active_base.bonus);
+            assert_eq!(loaded.bonus_value, active_base.bonus_value);
+            assert_eq!(loaded.bonus_class, active_base.bonus_class);
+            assert_eq!(loaded.damping, active_base.damping);
+            assert_eq!(loaded.experience, active_base.experience);
+            assert_eq!(loaded.learnable, active_base.learnable);
+            assert_eq!(loaded.hardened, active_base.hardened);
+            assert_eq!(loaded.skills, stale_saved.base.skills);
+            assert_eq!(loaded.extras, stale_saved.base.extras);
+            assert_eq!(loaded.levels, stale_saved.base.levels);
+        }
+
+        // Full RON `Character` (as written by existing saves/exports) round-trips cleanly.
+        let full_text = text_of(&stale_saved).unwrap();
+        let read_full: Character = ron::from_str(&full_text).unwrap();
+        assert_eq!(read_full.base, stale_saved.base);
+
+        // Slim RON `Base` (omitting static table fields) also deserializes cleanly.
+        let slim_base = "(skills: (12, 25, 4, 0, 0, 0, 0, 7), extras: (3, 4, 5, 6, 7, 8), levels: (2, 1, 3, 0, 0, 0, 0, 5))";
+        let read_slim: opensacred_rules::fight::Base = ron::from_str(slim_base).unwrap();
+        assert_eq!(read_slim.skills[..8], [12, 25, 4, 0, 0, 0, 0, 7]);
+        assert_eq!(read_slim.extras, [3, 4, 5, 6, 7, 8]);
+        assert_eq!(read_slim.levels[..8], [2, 1, 3, 0, 0, 0, 0, 5]);
+    }
+
+    #[test]
+    fn put_character_clears_held_item_on_import_and_preserves_it_on_load() {
+        let held = crate::pickup::Held {
+            key: 9,
+            dropped: opensacred_rules::drops::Dropped {
+                kind: opensacred_rules::drops::Kind::Weapon,
+                item: 1853,
+                level: 1,
+                key: 9,
+                quality: 0,
+                amount: 1,
+                values: None,
+                named: None,
+                socketed: Vec::new(),
+                name_key: 0,
+                script: None,
+            },
+            size: (1, 2),
+        };
+        let mut source_pack = Pack::default();
+        source_pack.held = Some(held.clone());
+        let hero_with_held = Character {
+            pack: source_pack.kept(),
+            ..character()
+        };
+
+        // Import (`health == None`) clears any cursor item even if a hero file carried one.
+        let mut import_world = bevy::prelude::World::new();
+        import_world.insert_resource(Pack::default());
+        let import_hero = import_world
+            .spawn((
+                Body::standing(),
+                crate::fight::Base(opensacred_rules::fight::Base::default()),
+                Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+            ))
+            .id();
+        put_character(&mut import_world, import_hero, &hero_with_held, None);
+        assert_eq!(import_world.resource::<Pack>().held, None);
+
+        // Full-save load (`health == Some(_)`) preserves the saved cursor item (#2822).
+        let mut load_world = bevy::prelude::World::new();
+        load_world.insert_resource(Pack::default());
+        let load_hero = load_world
+            .spawn((
+                Body::standing(),
+                crate::fight::Base(opensacred_rules::fight::Base::default()),
+                Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+            ))
+            .id();
+        put_character(&mut load_world, load_hero, &hero_with_held, Some(99));
+        assert_eq!(load_world.resource::<Pack>().held, Some(held));
+    }
+
+    #[test]
+    fn put_character_restores_unlocked_portals_on_both_load_and_import() {
+        let mask = (1 << 0) | (1 << 12) | (1 << 14);
+        let saved = Character {
+            portals: mask,
+            ..character()
+        };
+        for health in [Some(100), None] {
+            let mut world = bevy::prelude::World::new();
+            let hero_entity = world
+                .spawn((
+                    Body::standing(),
+                    crate::fight::Base(opensacred_rules::fight::Base::default()),
+                    Health {
+                        current: 100,
+                        most: 100,
+                        level: 1,
+                    },
+                ))
+                .id();
+            put_character(&mut world, hero_entity, &saved, health);
+            assert_eq!(world.resource::<crate::portals::Unlocked>().0, mask);
+        }
     }
 }

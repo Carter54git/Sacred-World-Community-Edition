@@ -122,7 +122,8 @@ It is made in place or by `0x51CB60`, which Ghidra names as an effect's construc
   As the sector goes (`0x6262A0`), the kind 11 takes them out (`0x5FF160`).
 - Apart from the weather, `0x625290` sends, but by night, every 20 to 180 s, a flier of a pool of eight (`0x637060`) over the camera: the type 513 `CROW.GRN` where the camera's sector has the byte `+0x2C` at `0x10`, the type 514 `BAT.GRN` where it has `0x80` (read 2026-10-27, **confirmed** by code):
   - The byte is the sector's `sectors.keyx +0x1D8` (docs/02 §5.1; **confirmed** by a trace of `0x626017` in the running original: `0x40` in 50,39, `0x10` in 51,51).
-  - In a sector whose byte is not 0, a timer of real time (`0xAD77BC`) is first armed `b % 161 + 20` seconds on by the weather's rolls (`0x95FA84`, whose index `0xAD77C0` the weather's timers share); once it passes, the byte's flier is sent and the timer armed anew the same way; another byte sends none but runs the timer.
+  - In a sector whose byte is not 0, a timer of the game's clock `m_SimSec` (`0xCD7A60`), stored as a float at `0xAD77BC` (`0x626067`, `0x626081`, `0x626109`), is first armed `b % 161 + 20` seconds on by the weather's rolls (`0x95FA84`, whose index `0xAD77C0` the weather's timers share) (**confirmed** by code).
+    Once it passes, the byte's flier is sent and the timer armed anew the same way; another byte sends none but runs the timer.
   - It is sent but by night (`0x41BAB0`, 22:20 to 03:20), while `0x637060` finds a free place among its eight (`+0x828C`, `0x34` bytes each), and while a value of the world view (`0x6413E0`'s `+8`) is under 10 (not read).
   - It lives 20 s (`0x41F180`).
     As it is made (`0x41F400`), it takes its type's model and the clip of the motion slot 179 (`CROW_FLY_LOOP`, `BATX_FLY_LOOP`) and starts at even odds 1,124 world units behind the camera's point or 1,024 ahead of it along the world's x, at `rand() % 1536 − 768` along y, for a point as far on the other side and its own `rand() % 1536 − 768`, both turned into the models' space, 240 of its units up; it faces its way and flies straight along it at 115 of those units a second (`0x41F1B0`).
@@ -131,8 +132,9 @@ It is made in place or by `0x51CB60`, which Ghidra names as an effect's construc
 ## The network, the console and the settings
 
 - An event whose `+0x14` is 0 goes over the network while `0x182EBEC` is set (**hypothesis**: on the host); the kinds 10 and 11 never go.
-  `0x41BBA0` writes the whole state: the host in `0x619BF0`, which logs `Weather`, and a client reads it in `0x61B6F0`, which logs `* Weather`; those two strings are the message's names, no setting and no command.
-  `0x41C0F0` restores it, called by `cEngine_ctor` from the game's state `+0x37D4` and `+0x37D8`, which the client's dispatcher of messages `0x7DC260` fills, and by that dispatcher; no code of the saves is known to keep it (**hypothesis**: the weather is not saved).
+  `0x41BBA0` writes and reads `cWeather`'s renderer state as part `0x92` of a save: `cEngine::save` (`0x619BF0`, logging `Weather`) saves it and `cEngine::load` (`0x61B6F0`, logging `* Weather`) loads it (**confirmed** by code; docs/re/saves.md, "The file").
+  `0x625290`'s static sector-choice and flier timers (`0xAD77AC`–`0xAD77C0`, `0x95F930`) are held by no part (docs/re/saves.md, "The clocks").
+  In a network game `0x41C0F0` restores the weather state from the game's state `+0x37D4` and `+0x37D8`, called by `cEngine_ctor` and the client's message dispatcher `0x7DC260`.
 - The console's commands (`0x614230`): `setrain N`, `setfog N`, `setsnow N` and `setquake N` send their kinds, staying on this machine, at most 100; `setdungeon N` sets the dungeon's byte to `N == 1`.
 - `Settings.cfg` has no key of the weather's own; `DETAILLEVEL` and `SCREEN_QUAKE` only hold its drawing and its shakes back.
 - `sim_talk_weather.tga` is one of seven icons of talk (the gamble, the war, the money, the politics, the weather, the music, the romance; `0x4090D0`; **hypothesis**: the townsfolk's), not of the weather.

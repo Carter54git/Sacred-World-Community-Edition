@@ -132,7 +132,7 @@ pub type Equipped = (usize, Vec<u32>, Vec<u32>);
 /// the lying items were made at (#1125).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 // Named apart from another saved type of its name, which the saves' layout test traces by
-// name (#2306); postcard writes no names.
+// name (#2306); RON writes no struct names.
 #[serde(rename = "SavedPlacements")]
 pub struct Saved {
     pub records: Vec<Vec<Record>>,

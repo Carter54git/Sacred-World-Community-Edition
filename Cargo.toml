@@ -5,7 +5,7 @@ exclude = ["web/rav1d"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zarcsis/OpenSacred"
 publish = false

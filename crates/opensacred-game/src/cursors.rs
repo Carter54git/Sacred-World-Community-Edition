@@ -478,9 +478,10 @@ fn choose(
         ),
         Without<Dies>,
     >,
-    (items, doors, containers, stashes, corpses): (
+    (items, doors, gates, containers, stashes, corpses): (
         Query<(&Lying, Option<&TextName>)>,
         Query<(), With<Door>>,
+        Query<(), With<crate::stargates::Gate>>,
         Query<&crate::containers::Container>,
         Query<&crate::stashes::Stash>,
         Query<(&crate::npcs::Corpse, Option<&Talk>)>,
@@ -610,6 +611,9 @@ fn choose(
                     Some(Look::Hand)
                 })
                 .or_else(|| doors.contains(picked?).then_some(Look::Hand))
+                // Active stargates show the open hand (docs/decisions/interface.md, "Clicking an
+                // active stargate walks to its portal cell").
+                .or_else(|| gates.contains(picked?).then_some(Look::Hand))
                 // A container that opens, not one emptied (`0x612843`, #1380).
                 .or_else(|| {
                     let entity = picked?;

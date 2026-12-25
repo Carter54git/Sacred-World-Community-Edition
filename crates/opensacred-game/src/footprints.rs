@@ -234,7 +234,8 @@ fn age(
     }
 }
 
-/// Clears tracked footprint cells on leaving a game as `DespawnOnExit` despawns their entities.
+/// Clears tracked footprint cells on leaving a game as `DespawnOnExit` despawns their entities
+/// (docs/decisions/saves.md, "Footprints not kept through a save").
 fn clear_lying(mut lying: ResMut<Lying>) {
     lying.0.clear();
 }

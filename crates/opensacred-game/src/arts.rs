@@ -83,6 +83,27 @@ impl HeroArts {
         skills: Vec<(u8, u32)>,
         balance: Option<&Balance>,
     ) -> Self {
+        let mut hero = Self::loaded(assets, kind, skills, balance);
+        hero.arts = Arts::new_game(template, &hero.context());
+        hero
+    }
+
+    /// A saved hero file's arts (`0x6058A0` → `0x585260`; `Arts::of_hero`), retaining every entry
+    /// regardless of `TAUGHT` (bit 0) and recomputing their times from `assets` and `balance`.
+    pub fn of_hero(
+        assets: &Path,
+        kind: u32,
+        arts: &[HeroArt],
+        skills: Vec<(u8, u32)>,
+        balance: Option<&Balance>,
+    ) -> Self {
+        let mut hero = Self::loaded(assets, kind, skills, balance);
+        hero.arts = Arts::of_hero(arts, &hero.context());
+        hero
+    }
+
+    /// Builds a [`HeroArts`] shell with `assets`'s `tables/arts.ron` and `balance`'s shortening.
+    fn loaded(assets: &Path, kind: u32, skills: Vec<(u8, u32)>, balance: Option<&Balance>) -> Self {
         let path = assets.join("tables").join(ARTS);
         let tables = match files::read_to_string(&path) {
             Ok(text) => ron::from_str::<Tables>(&text).unwrap_or_else(|e| {
@@ -94,7 +115,7 @@ impl HeroArts {
                 Tables::default()
             }
         };
-        let mut hero = Self {
+        Self {
             arts: Arts::default(),
             kind,
             tables: Arc::new(tables),
@@ -102,9 +123,7 @@ impl HeroArts {
             shortening: balance.map(Shortening::of).unwrap_or_default(),
             combo_uses: None,
             speeds: Speeds::default(),
-        };
-        hero.arts = Arts::new_game(template, &hero.context());
-        hero
+        }
     }
 
     /// What the stats' recomputation makes the hero's arts' times of.

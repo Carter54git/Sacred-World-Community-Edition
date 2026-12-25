@@ -235,7 +235,8 @@ pub struct ComboRun {
 }
 
 /// The combo that runs and its mark, which a save keeps with the hero's doing, its target by its
-/// name (#3764): the original's creature's record keeps its step `+0x2B3` and its combo `+0x2B4`.
+/// name (#3764; docs/decisions/saves.md, "Combo order target and ground kept through a save"): the
+/// original's creature's record keeps its step `+0x2B3` and its combo `+0x2B4`.
 impl bevy::ecs::entity::MapEntities for ComboRun {
     fn map_entities<E: bevy::ecs::entity::EntityMapper>(&mut self, mapper: &mut E) {
         if let Some(run) = &mut self.running {

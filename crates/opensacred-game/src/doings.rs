@@ -147,6 +147,8 @@ pub struct Doing {
     #[entities]
     knocked: Option<crate::making::Knocked>,
     #[entities]
+    /// The hero's combo under way (docs/decisions/saves.md, "Combo order target and ground kept
+    /// through a save").
     combo: Option<crate::combos::ComboRun>,
     /// The special arts' states (#3765): a hurl, a creature taken up or flung, a trample, a
     /// script's attack's phase, the glances' counts.
@@ -215,6 +217,7 @@ impl Doing {
     /// The doing of `entity` as it stands, none where it does nothing that a save keeps.
     pub fn of(world: &World, entity: Entity) -> Option<Self> {
         let at = Moment::of(world);
+        let is_hero = world.get::<crate::hero::Body>(entity).is_some();
         let doing = Self {
             mind: saved::<crate::ai::Mind>(world, entity, &at),
             woken: saved::<crate::ai::Woken>(world, entity, &at),
@@ -275,8 +278,14 @@ impl Doing {
                 .and_then(|_| world.get_resource::<crate::combos::ComboRun>())
                 .copied()
                 .filter(|run| *run != crate::combos::ComboRun::default()),
-            effects: saved::<Effects>(world, entity, &at),
-            marks: saved::<KnockMarks>(world, entity, &at),
+            // The hero's effects and knock-downs' marks live in `saves::Hero` alone so `resume`
+            // resolves and cleans them once without `doings::give` overwriting them.
+            effects: (!is_hero)
+                .then(|| saved::<Effects>(world, entity, &at))
+                .flatten(),
+            marks: (!is_hero)
+                .then(|| saved::<KnockMarks>(world, entity, &at))
+                .flatten(),
             ring: saved::<crate::health_rings::Ring>(world, entity, &at),
             glow: crate::skins::emerging_left(world, entity),
             bloodlined: crate::skins::bloodlined(world, entity),
@@ -293,6 +302,16 @@ impl Doing {
             carried: None,
             ghost: None,
             ..self
+        }
+    }
+
+    /// A synthetic doing with explicit `effects` and `marks`, for tests of older `live.ron` files.
+    #[cfg(test)]
+    pub(crate) fn with_effects_and_marks(effects: Option<Effects>, marks: Option<u8>) -> Self {
+        Self {
+            effects,
+            marks: marks.map(Marks),
+            ..Self::default()
         }
     }
 
@@ -372,8 +391,10 @@ impl Doing {
             }
             None => None,
         };
-        put::<Effects>(&mut creature, self.effects, &at);
-        put::<KnockMarks>(&mut creature, self.marks, &at);
+        if !hero {
+            put::<Effects>(&mut creature, self.effects, &at);
+            put::<KnockMarks>(&mut creature, self.marks, &at);
+        }
         put::<crate::health_rings::Ring>(&mut creature, self.ring, &at);
         crate::skins::emerge_again(&mut creature, self.glow);
         crate::skins::bloodline_again(&mut creature, self.bloodlined);
@@ -780,7 +801,7 @@ mod tests {
         world.spawn((
             Named(Id::Hero),
             crate::hero::Body::standing(),
-            KnockMarks(KnockMarks::SECOND),
+            crate::fight::Frenzy(10.0),
             Transform::default(),
         ));
         world.spawn((

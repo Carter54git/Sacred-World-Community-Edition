@@ -28,8 +28,9 @@ impl ScriptQueue {
 }
 
 /// A creature's [`ScriptQueue`] as a save keeps it (#2890; the original saves each creature's
-/// queue with it, `0x54B3D0`, docs/re/netscript.md): its steps, one begun taken again from its
-/// start (a teleport's or a cast's, a cast at a creature made at the place it was ordered at), a
+/// queue with it, `0x54B3D0`, docs/re/netscript.md; docs/decisions/saves.md, "Queued script waits
+/// rebased and begun steps restarted at a load"): its steps, one begun taken again from its start
+/// (a teleport's or a cast's, a cast at a creature made at the place it was ordered at), a
 /// `Partikel`'s caster, of the run that saved, left out, and a `Wait`'s deadline of the real
 /// clock kept as the seconds left.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

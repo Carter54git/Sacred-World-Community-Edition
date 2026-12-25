@@ -61,7 +61,7 @@ const BEAT: f32 = 3.0;
 /// A piece of a field.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 // Named apart from another saved type of its name, which the saves' layout test traces by
-// name (#2306); postcard writes no names.
+// name (#2306); RON writes no struct names.
 #[serde(rename = "TrapPiece")]
 pub enum Piece {
     /// A pill at its place on the ground, until the hero takes it.

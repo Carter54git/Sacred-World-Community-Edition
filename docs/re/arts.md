@@ -2164,7 +2164,7 @@ Before that the adder has cases of its own by the effect's id (`0x582D50`), most
 | 16 (`0x10`) | `+0x200` bit `0x200000`, and the object of its `+0x263` equipped (made where it is none or flagged); the taker (`0x586D80`) takes it out and destroys it (the Seraphim's 1018 above) |
 | 17 (`0x11`) | `+0x200` bit `0x400000`, the interface's taskbar told for the local player, two objects at it, and two of its items re-equipped (`0x556A30`) |
 | 18 (`0x12`) | `+0x200` bit `0x800000`, which nothing reads, with 1,000 in the entry, the milliseconds to its bearer's strikes (the Gladiator's 1016 above) |
-| 19 (`0x13`) | two calls of the renderer's (`0x422820` with `0x423460` and `0x423430`), not traced |
+| 19 (`0x13`) | horse theft's 25 s hostility toggle on `sdk_SCRAMBLED_MATRIX`: keeps the relation of sides 7 and 1 (`0x422820(7, 1)`, `0x423460`) and sets it to 0 (`0x423430`), restored at its end (docs/re/horses.md, "The horse window"; docs/re/saves.md, "The file") |
 | 20 (`0x14`) | for a creature of an id above 16 alone: its items destroyed, its model made anew, its type set to the effect's whole value and its `+0x1F4` to `0x20` (a change of creature, not traced further) |
 | 21 (`0x15`) | `+0x2B7` bit 4 (the multi-shot, docs/re/fight.md) |
 | 23 (`0x17`) | `+0x1F4` bit `0x4000000` (the Vampiress's death's kiss, 1033) |
@@ -3046,7 +3046,7 @@ Each entry carries its time at level 1 as the stats' recomputation left it: the 
 A new game of a class reads no template: it makes its hero's arts anew by the hero's type, the class's first art at the level 1, the Daemon's 1097 with its counterpart 1092 and the Vampiress's 1022 with her night's 1023 (`0x55FE20` through `0x580750`; docs/re/saves.md, "A new game's hero").
 So a new hero's arts are in every class the template's whose bit 0 is clear, at the times that the recomputation gives them, and the template's marked arts it never has (**confirmed** by code and on the files).
 **Seen**: the Seraphim had 1071 alone, of the time 15.0, the Gladiator 1059 alone, the Daemon 1097 of 32.0 s and 1092 of 12.0 s and the Vampiress 1022 of 30.0 s and 1023 of 2.7 s, each at level 1 (docs/re/evidence/arts.md, "The heroes' starting arts").
-The hero's loader `0x585C60` reads every entry of a hero's file, a network hero's made of its template among them (docs/re/saves.md, "What a template holds beside it").
+The hero's disk loader `0x585260` (called by `cCreature::save` `0x54B3D0` during `cObjectManager::loadHero` `0x6058A0`) and the network loader `0x585C60` both read every art entry of a hero's file unchanged, including entries with bit 0 set, a network hero's made of its template among them (docs/re/saves.md, "What a template holds beside it") (**confirmed** by code).
 
 ## Open
 

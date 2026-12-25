@@ -364,3 +364,16 @@ The claims it bears: docs/re/netscript.md, "The other kinds, the waits and the c
 **Seen** 2026-11-03 in the running original for quest 10252: `Attack` read key `0xCF0288D9`, lookup returned −1, attacker was 0, art 26 was read, no `0x105` was sent, and the boss stayed in AI state 0 throughout.
 
 The claims it bears: docs/re/netscript.md, "The other kinds, the waits and the cinema".
+
+## Quick-travel portals in Ancaria and the Underworld
+
+**Seen** 2026-12-25 for #6362 under the driver (`--mute`, docs/03 §3.8) in two games of one run: a Seraphim's new game of the Ancaria campaign on bronze (`god on`) and the Underworld save `uw-start-4868` (level 29 Dwarf, `god on`).
+
+- In Ancaria, walking onto Bellevue's trigger `(3355, 2457)` logged `WorkFunktion (11 "OMO-1Wegpunkte_Schoenblick", 1, 0)` and `cInterpretSQW::Teleporter(hex=1)`, spawned `FX_STARGATE` (`802`), and opened `DEFAULT_BUSYDLG` (mode 5) with 1 portal unlocked.
+- Moving to Porto Vallum and walking onto `(2642, 3057)` logged `WorkFunktion (12 "OMO-1Wegpunkte_Kernland", 1, 0)` and `cInterpretSQW::Teleporter(hex=2)` and spawned `802`.
+- With hired follower `773` beside her on foot at Porto Vallum, clicking row 0 in mode 5 logged `EE_USEPORTAL id=[0] to [3357,2459]`, snapped instantly to `(3357, 2459)` with no loading screen, fade, or flash effect, did not re-open the dialog, and brought follower `773` beside her.
+- Mounting spawned horse `1668` (`550`), clicking Bellevue's vortex rode onto `(3355, 2457)` (`WorkFunktion (11 "OMO-1Wegpunkte_Schoenblick", 1668, 0)`), and clicking row 1 logged `EE_USEPORTAL id=[1] to [2642,3057]`, placing the hero still mounted on horse `1668` at `(2642, 3057)` with follower `773` beside her and no dialog re-opened.
+- In Underworld `uw-start-4868`, walking onto `(1778, 1463)` logged `WorkFunktion (144 "OMO-1Wegpunkte_Zwergenruinen", 1, 0)` and `cInterpretSQW::Teleporter(hex=4000)` and spawned `FX_STARGATE_UW` (`1180`).
+- Walking onto `(1027, 996)` logged `WorkFunktion (145 "OMO-1Wegpunkte_Purgatori", 1, 0)` and `cInterpretSQW::Teleporter(hex=8000)`, spawned `1180`, and opened mode 6; clicking row 0 logged `EE_USEPORTAL id=[14] to [1778,1463]` and snapped instantly to `(1778, 1463)` with no loading screen or fade.
+
+The claims it bears: docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)".

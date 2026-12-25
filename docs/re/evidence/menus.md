@@ -140,3 +140,15 @@ The claims it bears: docs/re/menus.md, "The main menu's controls" and "The choic
 - `ui press UI_MAINMENU UI_LABEL_NEWGAME` (512,285) showed the choice of the hero: `ui` listed `UI_CHARACTER` (`+0x134`) in the mode 0 with the figure −1, and no main menu.
 
 The claims it bears: docs/re/menus.md, "The main menu's controls".
+
+## The portal dialog in Ancaria and the Underworld
+
+**Seen** 2026-12-25 for #6362 under the driver (`--mute`, docs/03 §3.8) in a 1024 × 768 window, in the Ancaria Seraphim and Underworld Dwarf runs of `docs/re/evidence/netscript.md`, "Quick-travel portals in Ancaria and the Underworld", with `playSFX` (`0x693510`) traced.
+
+- Stepping onto Bellevue's trigger `(3355, 2457)` with only bit 0 unlocked opened `DEFAULT_BUSYDLG` (mode 5) over the fullscreen dim backdrop: `UI_PORTAL_TITLE` in light yellow above a horizontal `UI_STATIC_TEXTBAR` rule, row 0 in white, rows 1–12 in dim grey, and a single centred Cancel button at the bottom.
+- Behind the dim backdrop the world kept running unpaused (the clock advanced from 08:09:39 while the dialog stayed open, and NPCs animated).
+- Pressing Enter left the dialog open; pressing Escape closed it cleanly; clicking Cancel played `7000` (`UI_CLICK01`) and closed it.
+- With bits 0 and 1 unlocked in mode 5, hovering row 0 at `(512, 205)` lit row 0 yellow (`0xFFFFFF80`) while row 1 stayed white and rows 2–12 stayed dim grey; clicking `(512, 188)` did nothing (above row 0's `y = 190..216` band), whereas clicking `(512, 205)` and `(512, 232)` fired `EE_USEPORTAL` for ids 0 and 1 with zero `7000` click sound.
+- In Underworld mode 6 with bits 14 and 15 unlocked, the same 320 × 504 panel showed `UI_PORTAL_TITLE`, rows 0–6 (row 0 lit yellow under hover at `(512, 205)`, row 1 white, rows 2–6 dim grey), then six empty rows of dark fill above Cancel.
+
+The claims it bears: docs/re/menus.md, "Portal selection (modes 5 and 6)".

@@ -111,7 +111,8 @@ fn show(
     crate::inventory::play(&mut sounds, crate::inventory::CLICK);
     lit.0 = None;
     // The save's picture as the window opens (`0x6BB795`'s `(0x13, 5, 1)`), of this frame, which
-    // the window shows only after (#1991).
+    // the window shows only after (#1991; docs/decisions/interface.md, "Save's picture of the
+    // screen's middle").
     crate::save_picture::take(&mut commands);
     spawn(&mut commands, (&ui, &assets, texts.as_deref()));
 }
@@ -184,7 +185,8 @@ fn spawn(commands: &mut Commands, (ui, assets, texts): (&UiImages, &AssetServer,
 }
 
 /// A window that shows once its frames have passed: the menu's, hidden from the frame that the
-/// save's picture takes (#1991).
+/// save's picture takes (#1991; docs/decisions/interface.md, "Save's picture of the screen's
+/// middle").
 #[derive(Component)]
 struct Unveils(u8);
 

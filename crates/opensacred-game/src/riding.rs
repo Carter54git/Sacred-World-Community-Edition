@@ -1023,6 +1023,12 @@ fn dismount(mut commands: Commands, time: Res<Time>, mut heroes: Query<(Entity, 
     }
 }
 
+/// Marks a mounted hero teleporting via `EE_USEPORTAL` (`portals::travel`, `0x54DBAC`–`0x54DC34`)
+/// so [`carry`] keeps the rider seated and moves the mount to the outdoor destination instead of
+/// dismounting.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct CarryMount;
+
 /// Carries each ridden horse under its rider, its walk or run playing as the rider moves
 /// (docs/decisions/movement.md, "Riding hero steers its horse"; `0x5941A0` copies the horse's
 /// place into its rider, here the rider's into its horse); a rider whose horse is dead or gone,
@@ -1030,7 +1036,9 @@ fn dismount(mut commands: Commands, time: Res<Time>, mut heroes: Query<(Entity, 
 /// horseback (`hero::fall`).
 /// A rider that a script's `Teleport` puts somewhere (`hero::Body::landing`) gets off at once and
 /// lands there on foot, its horse left where it stood (docs/decisions/netscript.md, "Mounted hero
-/// dismounted by a teleport", #2798).
+/// dismounted by a teleport", #2798); a quick-travel portal (`EE_USEPORTAL`, [`CarryMount`])
+/// carries the mount with its rider onto the outdoor destination instead (`0x54DBAC`–`0x54DC34`;
+/// docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)").
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its queries with their filters"
@@ -1038,17 +1046,20 @@ fn dismount(mut commands: Commands, time: Res<Time>, mut heroes: Query<(Entity, 
 fn carry(
     mut commands: Commands,
     mut owned: ResMut<Owned>,
-    heroes: Query<(Entity, &Transform, &Body, &Seat, Has<Dies>), Without<Horse>>,
+    heroes: Query<(Entity, &Transform, &Body, &Seat, Has<Dies>, Has<CarryMount>), Without<Horse>>,
     mut horses: Query<(&mut Transform, &mut Steered, Has<Dies>), With<Horse>>,
 ) {
-    for (me, transform, body, seat, dying) in &heroes {
+    for (me, transform, body, seat, dying, carry_mount) in &heroes {
         let Some(horse) = seat.ridden() else {
             continue;
         };
-        if body.landing() {
+        if body.landing() && !carry_mount {
             info!("riding: the hero is put elsewhere and leaves {horse} where it stands");
             commands.queue(move |world: &mut World| leave(world, me));
             continue;
+        }
+        if carry_mount && !body.landing() {
+            commands.entity(me).remove::<CarryMount>();
         }
         match horses.get_mut(horse) {
             Ok((mut at, mut steered, false)) if !dying => {
@@ -1836,6 +1847,45 @@ mod tests {
         );
         assert!(world.get::<Ridden>(horse).is_none());
         assert!(world.get::<Body>(me).unwrap().landing());
+    }
+
+    #[test]
+    fn a_rider_travelling_by_portal_keeps_its_horse() {
+        let mut world = World::new();
+        world.init_resource::<Owned>();
+        let start = Vec3::new(100.0, 0.0, 100.0);
+        let horse = world
+            .spawn((
+                Transform::from_translation(start),
+                Horse { class: 1 },
+                Steered::default(),
+            ))
+            .id();
+        let me = world
+            .spawn((
+                Transform::from_translation(start),
+                Body::standing(),
+                Seat::Riding {
+                    horse,
+                    speeds: [200.0, 400.0],
+                    offset: Vec3::ZERO,
+                },
+            ))
+            .id();
+        world.entity_mut(horse).insert(Ridden::by(me, None));
+        let dest = Vec3::new(9_000.0, 0.0, 4_000.0);
+        let mut hero = world.entity_mut(me);
+        let mut transform = *hero.get::<Transform>().unwrap();
+        hero.get_mut::<Body>()
+            .unwrap()
+            .put(&mut transform, dest, hero::Arrival::On(Some(0)));
+        hero.insert((transform, CarryMount));
+        world.run_system_cached(carry).unwrap();
+        world.flush();
+        assert!(matches!(world.get::<Seat>(me), Some(Seat::Riding { .. })));
+        assert!(world.get::<Ridden>(horse).is_some());
+        assert_eq!(world.get::<Transform>(horse).unwrap().translation, dest);
+        assert!(world.get::<CarryMount>(me).is_some());
     }
 
     #[test]

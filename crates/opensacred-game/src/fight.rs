@@ -268,7 +268,7 @@ impl Rules {
     serde::Deserialize,
 )]
 // Named apart from another saved type of its name, which the saves' layout test traces by
-// name (#2306); postcard writes no names.
+// name (#2306); RON writes no struct names.
 #[serde(rename = "CreatureBase")]
 pub struct Base(pub opensacred_rules::fight::Base);
 
@@ -567,7 +567,7 @@ impl crate::doings::Saves for Pushed {
     }
 }
 
-/// A creature's marks of the stats' `+0x2B7` bits `0x80` and `0x100` ([`Self::FIRST`],
+/// A creature's marks of the creature's `+0x2B7` bits `0x80` and `0x100` ([`Self::FIRST`],
 /// [`Self::SECOND`]): a player's hero's first and second knock-downs, after which it falls no more
 /// (`0x56E366`–`0x56E8CC`), cleared where its health is whole in a settlement (`0x54808A`); the
 /// second, the bit 1 of `+0x2B8`, a death by a strike whose record's kind is not 0 sets too, on

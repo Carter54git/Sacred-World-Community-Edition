@@ -7,7 +7,8 @@
 use super::*;
 
 /// What the sectors keep of their creatures as a save keeps it (#1959; the original's object
-/// manager keeps every creature, alive and dead, `0x602300`): [`Kept`] with the creatures of the
+/// manager keeps every creature, alive and dead, `0x602300`; docs/decisions/spawning.md,
+/// "Sectors' fills kept through a save"): [`Kept`] with the creatures of the
 /// sectors in the world gone as [`keep`] notes them going with their sectors, so that a load puts
 /// them back as their sectors come in, but for the hero's followers, which go with the hero
 /// ([`Following`]), the bodies that their dialogues hold lying where they fell (#2457); and the

@@ -37,6 +37,11 @@ impl Gate {
             _ => None,
         }
     }
+
+    /// Whether this gate is an Underworld stargate (`1180`, `FX_STARGATE_UW`).
+    pub(crate) fn is_underworld(self) -> bool {
+        self.underworld
+    }
 }
 
 /// How far behind the gate's depth in the order its window lies at the nearest, in world units:

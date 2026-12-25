@@ -1385,4 +1385,17 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn auto_save_emits_order_when_operand_tags_are_out_of_order() {
+        let autosave = record(
+            121,
+            vec![op(0x1E, Value::I32(30001)), op(0x16, Value::I32(30002))],
+        );
+        let rendered = call(&autosave).unwrap();
+        assert!(
+            rendered.contains("order = { 0x1E, 0x16 }"),
+            "expected stream-order tag list in `{rendered}`"
+        );
+    }
 }

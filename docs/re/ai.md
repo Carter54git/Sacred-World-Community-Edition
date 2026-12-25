@@ -1159,7 +1159,7 @@ A creature is held while its `+0x200` has the bit `0x40000`, which its timer's f
     So the knock holds her before its own strike is resolved (`0x56B130`), and the resolution takes that blow's damage as 0 (`0x56E38D`–`0x56E399`, "No damage" above): a whirlwind that knocks her back hurts her by none of its bolts, the first bolt's hold sparing her the blows of the bolts after it as well as its own, and each later pass of a bolt, a second after the last, knocks her again before it strikes.
     What the resolution does before the damage's block it still does: the poison's roll (`0x56DFB3`, docs/re/fight.md, "The poison") may give her the effect 30 of a bolt whose blow comes to nothing.
     Each knock sets the slide's count to its value anew (`0x531AF7`), so that bolts meeting her in one frame slide her as far as one of them does, and sets the 3 s anew from its own frame.
-    Where the `lord` cheat (`0x182EE3C` bit 1) or the stats' `+0x2B7` bit 8 passes over the block (docs/re/fight.md, "A knock-down"), the hold makes no blow 0.
+    Where the `lord` cheat (`0x182EE3C` bit 1) or the creature's `+0x2B7` bit 8 passes over the block (docs/re/fight.md, "A knock-down"), the hold makes no blow 0.
     **Seen**: docs/re/evidence/ai.md, "A whirlwind's bolts knocking the Vampiress back".
 - **The hit leaves the hold as it is.**
   Neither the strike's resolution (`0x56B130`) nor the event 5's handler writes the bit, `+0x204` or `+0x208` on a held creature's path: the handler's one write of them, the swoop's fall (`0x535D30`–`0x535D64`), lies past the hold's test.

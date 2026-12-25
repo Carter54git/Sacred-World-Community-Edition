@@ -3,7 +3,7 @@
 Read 2026-11-08 for #1675 in `Sacred.exe` (GOG 2.28) and in the running original under the driver of #448.
 Each claim is **confirmed** (read in the code, or seen in the running original) or a **hypothesis**; texts are named by their keys.
 The choice of the hero's screen itself is in docs/re/menus.md, "The choice of the hero"; the heroes' file format in docs/02-data-formats.md §9.
-Implemented in `opensacred-convert` (`heroes`), `opensacred-data` (`heroes`) and `opensacred-game` (`choice`, `exports`, `game`, `pause`, `saves`, `shipped_heroes`) (generated from the code's citations of this note).
+Implemented in `opensacred-convert` (`heroes`), `opensacred-data` (`heroes`) and `opensacred-game` (`choice`, `exports`, `forms`, `game`, `pause`, `saves`, `shipped_heroes`) (generated from the code's citations of this note).
 
 ## The heroes of `save/hero*.pax`
 
@@ -34,6 +34,9 @@ Read in the code (**confirmed**) and on the frames of the run (**seen**):
   The menu over the game is hidden under it, and the game's time goes on: the clock ran and the game's timer stood unpaused (**seen**, docs/re/evidence/menus.md, "The export's choice: the clock, Back and Esc").
 - Export (`0x70EC50` in the mode 5) on a free pedestal runs the action 6 (`0x70E502`): it formats `Save\Hero%.2d.pax` (`0x95E4D4`) with the slot, writes the hero there (`0x61CD00`) and shows the mode 5 again, the new hero on its pedestal (**confirmed**; **seen**: a new game's level-1 Seraphim exported to the slot 0 wrote `save/Hero00.pax`, 19,094 bytes, standing on the front left pedestal).
   The file has the shipped heroes' eight sections (`0xC7`, `0xCA`, `0xCB`, `0xC8`, `0xC3`, `0xC4`, `0xCD` of 822,824 bytes, `0xCE`), and `tools/analysis/formats/amh_dump.py --saves` reads it (**confirmed**); its name is written in mixed case, `Hero00.pax`, where the shipped ones are `hero06.pax` (**seen**).
+  `0x604690` refuses to export (returning 0) while `+0x14` bit `0x10` or `+0x200` bit `0x10` (`query(0x26, 0)`) is set (`0x6047A8`, `0x6047EE`) (**confirmed** by code).
+  It never reads `cMouse` (`0x655550`), so any item held on `cMouse +0x68` is omitted from the file and stays on the cursor in the running game.
+  It writes a Vampiress in night form verbatim (type 7 and night stats) without reverting her.
 - On a taken pedestal the action 9 (`0x70D71E`) sets the mode 6, the question `UI_MSG_OVERWRITE_CHAR` with OK and Cancel; OK (the answer 2, `0x70EE60`) runs the action 6, and Cancel goes back to the mode before (`+0x394`), writing nothing (**confirmed**; **seen**).
 - Back in the mode 5 hides the choice alone (`0x70D6E0`'s action 0, `0x7325C0`), so that the game goes on with no window over it, before a write or after one (**confirmed**; **seen**, docs/re/evidence/menus.md, "The export's choice: the clock, Back and Esc").
 - Esc brings the menu over the game back, the game's time standing again (**seen**, docs/re/evidence/menus.md, "The export's choice: the clock, Back and Esc").
@@ -66,7 +69,8 @@ Read in the code (**confirmed**) and on the frames of the run (**seen**):
 
 ### The choice
 
-- The main menu's Underworld campaign sets the campaign `0x182EE48` to 1 (`UI_LABEL_NEWADDON`), the Ancaria campaign to 0 (`UI_LABEL_NEWGAME`) (`0x7127B7`, `0x7127DE`; **confirmed**); docs/re/saves.md reads a save's campaign at `+0x24` as 2 and 3 (**hypothesis**: the global plus 2).
+- The main menu's Underworld campaign sets `0x182EE48` to 1 (`UI_LABEL_NEWADDON`) and the Ancaria campaign to 0 (`UI_LABEL_NEWGAME`) (`0x7127B7`, `0x7127DE`; **confirmed** by code).
+  `cEngine::save` writes header `+0x24` as 2 when `0x182EE48` is 0, 3 when 1, else 0 (`0x61A525`–`0x61A54E`), and `cEngine::load` sets `0x182EE48` to 1 for 3 and 0 otherwise (`0x61BA4F`–`0x61BA79`; docs/re/saves.md, "The file") (**confirmed** by code).
 - The screen opens in the mode 7 (`0x70E8A0`), its water without a reflection (`UI_CHAR_REF.TGA` in the modes 0 to 2 alone), the pedestals filled from `save/` (`0x70C6A0` with 5) (**confirmed**).
 - **A hero below level 25 is not chosen**: in the mode 7 of a single player's Underworld campaign a pedestal's click chooses it only where its level is above 24 (`0x70CA30`: the pedestal's `+0x2FC` as a word against `0x18`) (**confirmed**); a click on a lower hero shows a red title, a level of 25 needed, and chooses nothing, Start Game greyed (**seen**: an exported level-1 Seraphim); a click on a free pedestal does nothing (**seen**).
   The title is `UI_ADDON_MINREQ` (`0x70F450`), drawn while the pedestal under the cursor (`+0x1D8`, which the cursor's coming onto a pedestal sets, `0x70F9E5`) holds a saved hero below level 25 in the mode 7 of a single player's Underworld campaign: across the screen's width from the row 92, 16 high, centred, in the font 3, red (`0xFFFF0000`) (**confirmed** by code).
@@ -104,6 +108,10 @@ From `bin/Addon/TYPE_NPC_ZWERG/StartCode.bin` and the run's log:
 The loader `0x6058A0` reads every section onto the hero that `initGame` made of its class (**confirmed** by code), and the Dwarf's start matched `save/hero06.pax` (**seen**):
 
 - **The creature `0xC7`**, through the hero's own load (its virtual table's `+0x1C`, `0x54B3D0`): the level 29, the experience 1,800,000 and the gold 977,384, the health full, the attributes and their bases, the skills with their points and the skills to learn, the combat arts and the spells at the file's levels, bonuses and times, the combos, and the equipment's slots by the items' ids (**seen**; the layout in docs/02 §9, "The creature", #2361).
+  It also holds the hero's unlocked quick-travel portal bitmask (`cCreature + 0x578`, byte 943 of `0xC7`), written by `ItemDataMgr::saveHero` (`0x604690`, logging `portals[%x]`).
+  `0x6058A0` (`loadHero`, logging `portals[%x]` via `query(0x41)`) loads it without clearing, so exported heroes carry unlocked portals across imports, campaigns, and difficulties (**seen**, docs/re/evidence/saves.md, "Portal bitmask through full save and hero export").
+  Where the loaded hero's type (`+0x10`) is 7 (a Vampiress exported in night form), `0x6058A0` (`0x605B04`–`0x605B12`) calls `query(0x15, 0)` (`0x55D260` → `0x557040(0, 1)`) (**confirmed** by code).
+  That reverts her to day form (type 6), reloads type 6's day base attributes (`0x43AD80`), strips effect 22, resets art slots to the day bank (`0x5D9240(0)` at `0x60618E`) and recomputes stats (`0x5796A0`).
 - **The inventory `0xC8` and the containers `0xCA`, `0xCB`**: the file's 52 items with their ids, 15 worn, the weapon sets and the backpack's 33 in its grid (**seen**; the sets a **hypothesis**), a healing potion in the belt (**seen**); the weapon of the class's equipment's row is gone (**hypothesis**: the load replaces it).
 - **The summary `0xC3`**: the hero's wins of each difficulty, set into the player's statistics (`0x425290`, `0x424D30`; docs/re/fight.md, "What opens the levels"), and the hardcore flag.
 - **`0xC4`** (64 bytes) is read only for the profile's own hero, into the player's statistics (`0xAA5598`) by their setters, its bytes as docs/02 §9, "The statistics", lays them out (**confirmed** by code and on the files; a new game of a class reads no template's, docs/re/saves.md, "The hero's quest bits"):

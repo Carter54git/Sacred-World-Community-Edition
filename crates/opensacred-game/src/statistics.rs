@@ -165,7 +165,7 @@ pub struct Kills {
 /// chance to hit the hero at that level's first kill, in per cent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 // Named apart from another saved type of its name, which the saves' layout test traces by
-// name (#2306); postcard writes no names.
+// name (#2306); RON writes no struct names.
 #[serde(rename = "KillsOfType")]
 pub struct Kind {
     pub count: u32,

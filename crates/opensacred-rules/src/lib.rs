@@ -18,7 +18,8 @@
 //! traps ([`script_traps`]) with the sword's guard ([`zhadum`]), the
 //! backpack's grid ([`inventory`]), the equipment's slots and who may use an item
 //! ([`equipment`]), the land explored ([`explored`]), the compass's ways across the dungeons'
-//! mouths ([`mouths`]), the potions and the belt ([`potions`]),
+//! mouths ([`mouths`]), the quick-travel waypoint portals ([`portals`]), the potions and the belt
+//! ([`potions`]),
 //! the weapon sets ([`sets`]), the item sets' bonuses ([`set_bonuses`]), the prices and the
 //! merchants' stock ([`trade`]), the blacksmith ([`smith`]), the horses ([`horses`]) and the last
 //! fight's slaves with Shaddar's ward ([`shaddar`]).
@@ -46,6 +47,7 @@ pub mod music;
 pub mod particles;
 pub mod pick;
 pub mod pong;
+pub mod portals;
 pub mod potions;
 pub mod quests;
 pub mod regions;

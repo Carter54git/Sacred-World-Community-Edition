@@ -249,7 +249,7 @@ pub(super) fn bolt_clip(
             .slots
             .get(&npc.model)
             .and_then(|slots| slots.slot(bolt.slot()))
-            .map(&fractions)
+            .map(fractions)
             .unwrap_or_default();
         return BoltClip::Plays(node, clip, own);
     }

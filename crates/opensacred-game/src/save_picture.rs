@@ -1,23 +1,19 @@
 //! A save's picture (#1991, #4020; docs/re/saves.md, "The picture"): the frame as the game is
-//! saved, 384 × 288 at eight bits a channel kept as PNG, which the saves' window shows in its rows
-//! at the size it draws it.
+//! saved, 384 × 288 RGB8 PNG, which the saves' window shows in its rows at the size it draws it.
 //!
-//! The original takes it as the menu over a game opens (its `(0x13, 5, 1)`, `0x6BB6C0`), right
-//! before a quick save and before an autosave, and a save keeps the last taken. The game takes
-//! the window's frame ([`take`]), its middle of the original's screen's shape where the window is
-//! wider or taller (docs/decisions/interface.md, "Save's picture of the screen's middle"), and
-//! makes it smaller by a box, each pixel the mean of the frame's pixels it covers
-//! ([`Picture::sample`]), three times the original's 128 × 96 each way, where the original's
-//! `cEngine_captureInternal` (`0x613670`) keeps four single pixels 8 apart of its 1024 × 768 back
-//! buffer at four bits a channel (docs/decisions/interface.md, "Save's picture finer than the
-//! original's"); the frame arrives a frame or two later, counted in [`Taken`], which a save that
-//! waits for its picture asks. The window makes it smaller again to its own pixels
-//! ([`Picture::shown`]).
+//! The original takes it as the menu opens (`esc_menu::show`), on key S before the saves' window,
+//! and before quick saves and autosaves, keeping the last taken. The game takes the window's frame
+//! ([`take`]), its 4:3 middle (docs/decisions/interface.md, "Save's picture of the screen's
+//! middle"), and box-filters it ([`Picture::sample`]) to three times the original's 128 × 96,
+//! where `cEngine_captureInternal` (`0x613670`) averages up to four pixels 8 apart per output
+//! pixel at 4 bits a channel (docs/decisions/interface.md, "Save's picture finer than the
+//! original's"); readback arrives a frame or two later in [`Taken`], and [`Picture::shown`] scales
+//! it to the window's pixels.
 
 use std::io::Cursor;
 
 use anyhow::{Context, Result, ensure};
-use bevy::prelude::{App, Commands, On, Plugin, ResMut, Resource, World, warn};
+use bevy::prelude::{App, Commands, On, OnExit, Plugin, ResMut, Resource, World, warn};
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +24,7 @@ pub const HEIGHT: u32 = 288;
 const SCREEN: (u32, u32) = (1024, 768);
 
 /// A save's picture: the bytes of a PNG of [`WIDTH`] × [`HEIGHT`] pixels at eight bits a channel
-/// of red, green and blue. A save made before #4020 holds the original's ARGB4444 words here,
-/// which are no PNG and show none.
+/// of red, green and blue; non-PNG bytes fail decoding and show nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture(pub Vec<u8>);
 
@@ -179,26 +174,75 @@ fn png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The last picture taken, and how many have been taken, which a save waiting for its picture
-/// counts on.
+/// The last picture taken, how many captures have completed, how many have been requested in this
+/// game, and the game's generation, which discards late captures from an exited game.
 #[derive(Resource, Default)]
 pub struct Taken {
     pub picture: Option<Picture>,
     pub count: u32,
+    pub requested: u32,
+    generation: u64,
+}
+
+impl Taken {
+    /// Whether a capture requested in this game has not arrived yet.
+    pub fn pending(&self) -> bool {
+        self.requested > self.count
+    }
+
+    /// Clears the picture and invalidates any capture still in flight from an exited game.
+    fn clear(&mut self) {
+        self.picture = None;
+        self.requested = self.count;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Constructs [`Taken`] with an explicit completion count and picture for unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(count: u32, picture: Option<Picture>) -> Self {
+        Self {
+            picture,
+            count,
+            requested: count,
+            generation: 0,
+        }
+    }
 }
 
 /// Takes the window's next frame as the save's picture ([`Taken`]).
 pub fn take(commands: &mut Commands) {
-    commands.spawn(Screenshot::primary_window()).observe(taken);
+    commands.queue(|world: &mut World| {
+        take_in(world);
+    });
 }
 
-/// Takes the window's next frame as the save's picture, from a system of the whole world.
-pub fn take_in(world: &mut World) {
-    world.spawn(Screenshot::primary_window()).observe(taken);
+/// Takes the window's next frame as the save's picture, from a system of the whole world,
+/// returning the [`Taken::count`] target at which this capture completes.
+pub fn take_in(world: &mut World) -> u32 {
+    let (target, generation) = match world.get_resource_mut::<Taken>() {
+        Some(mut taken) => {
+            taken.requested += 1;
+            (taken.requested, taken.generation)
+        }
+        None => (1, 0),
+    };
+    world.spawn(Screenshot::primary_window()).observe(
+        move |captured: On<ScreenshotCaptured>, taken: Option<ResMut<Taken>>| {
+            taken_of(captured, taken, generation);
+        },
+    );
+    target
 }
 
-/// The frame captured, made the picture into [`Taken`].
-fn taken(captured: On<ScreenshotCaptured>, mut taken: ResMut<Taken>) {
+/// The frame captured, made the picture into [`Taken`] unless the game that requested it has
+/// already been left.
+fn taken_of(captured: On<ScreenshotCaptured>, taken: Option<ResMut<Taken>>, generation: u64) {
+    let Some(mut taken) = taken else {
+        return;
+    };
+    if taken.generation != generation {
+        return;
+    }
     let picture = captured
         .image
         .clone()
@@ -212,12 +256,19 @@ fn taken(captured: On<ScreenshotCaptured>, mut taken: ResMut<Taken>) {
     taken.count += 1;
 }
 
+/// Clears [`Taken`] as the game is left so no previous game's picture or late readback leaks into
+/// the next game.
+fn clear(mut taken: ResMut<Taken>) {
+    taken.clear();
+}
+
 /// The saves' pictures.
 pub struct SavePicturePlugin;
 
 impl Plugin for SavePicturePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Taken>();
+        app.init_resource::<Taken>()
+            .add_systems(OnExit(crate::game::AppState::InGame), clear);
     }
 }
 
@@ -331,9 +382,74 @@ mod tests {
 
     #[test]
     fn a_picture_of_the_original_words_shows_none() {
-        // A save made before #4020 keeps 128 × 96 ARGB4444 words, which are no PNG.
+        // Non-PNG bytes (such as raw 128 × 96 ARGB4444 words) fail decoding and show nothing.
         let words = Picture([0x0F, 0xF0].repeat(128 * 96));
         assert!(words.rgba().is_err());
         assert!(words.shown((360, 270)).is_err());
+    }
+
+    #[test]
+    fn exiting_in_game_clears_taken_picture_and_ignores_late_captures() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::image::Image;
+        use bevy::prelude::NextState;
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        use bevy::state::app::AppExtStates;
+
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            SavePicturePlugin,
+        ))
+        .init_state::<crate::game::AppState>();
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::InGame);
+        app.update();
+
+        // Populate a picture and spawn a capture that has not completed yet before leaving InGame.
+        let sample = Picture::sample(&frame(16, 12, |_, _| [10, 20, 30]), 16, 12).unwrap();
+        app.world_mut().resource_mut::<Taken>().picture = Some(sample);
+        let target = take_in(app.world_mut());
+        assert_eq!(target, 1);
+        assert!(app.world().resource::<Taken>().pending());
+        let shot = app
+            .world_mut()
+            .query_filtered::<bevy::prelude::Entity, bevy::prelude::With<Screenshot>>()
+            .single(app.world())
+            .unwrap();
+
+        // Transition InGame -> Menu: picture clears and pending capture is invalidated.
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::Menu);
+        app.update();
+        let after_exit = app.world().resource::<Taken>();
+        assert!(after_exit.picture.is_none());
+        assert!(!after_exit.pending());
+        let count_after_exit = after_exit.count;
+
+        // A late ScreenshotCaptured from the exited game must be ignored.
+        let late = Image::new(
+            Extent3d {
+                width: 16,
+                height: 12,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            frame(16, 12, |_, _| [200, 100, 50]),
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        app.world_mut()
+            .entity_mut(shot)
+            .trigger(|entity| ScreenshotCaptured {
+                entity,
+                image: late,
+            });
+        let after_late = app.world().resource::<Taken>();
+        assert!(after_late.picture.is_none());
+        assert_eq!(after_late.count, count_after_exit);
     }
 }

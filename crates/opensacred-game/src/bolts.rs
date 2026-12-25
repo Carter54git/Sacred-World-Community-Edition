@@ -466,6 +466,8 @@ pub fn again(world: &mut World, mut bolts: Vec<SavedBolt>) {
         if let Some(look) = saved.bubble_look {
             bolt.insert(crate::fx::Resumes(look));
         }
+        // Restarts the bolt's sound loop as well (docs/decisions/saves.md, "Effect loops sound
+        // again after a load").
         dress(&mut bolt, saved.course, saved.direction, saved.hero);
     }
     world.flush();

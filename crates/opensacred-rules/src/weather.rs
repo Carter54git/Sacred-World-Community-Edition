@@ -114,8 +114,9 @@ pub struct Weather {
     index: u8,
     /// The view's sector last seen (`0x95F930`).
     sector: Option<u32>,
-    /// When the next flier is due over the camera, in seconds of real time (`0xAD77BC`), none
-    /// until a sector of fliers is first seen.
+    /// When the next flier is due over the camera, in seconds of real time (where the original's
+    /// `0xAD77BC` compares against `m_SimSec` `0xCD7A60`; docs/decisions/weather.md, "Fliers
+    /// share the real-time clock with weather"), none until a sector of fliers is first seen.
     fliers: Option<f64>,
 }
 
@@ -206,7 +207,8 @@ impl Weather {
         }
     }
 
-    /// The fliers over the camera at the time `now` (seconds of real time) in a sector whose
+    /// The fliers over the camera at the time `now` (seconds of real time; docs/decisions/
+    /// weather.md, "Fliers share the real-time clock with weather") in a sector whose
     /// fliers' byte is `byte` (`0x625290`'s end): in a sector of any byte but 0 their timer runs,
     /// first armed `rand() % 161 + 20` seconds on by the rolls `rolls`, which the weather's
     /// timers share; once it is passed, the flier of the byte is due, a crow (513) for `0x10` or
@@ -237,7 +239,8 @@ impl Weather {
     }
 
     /// Its timers of real time moved on by `ms` milliseconds: a save keeps them from its own time
-    /// and a load puts them on the time of its run, whose real time starts anew (#1959).
+    /// and a load puts them on the time of its run, whose real time starts anew (#1959;
+    /// docs/decisions/saves.md, "Weather and flier timers kept and rebased through a save").
     pub fn rebase(&mut self, ms: f64) {
         for deadline in self.deadlines.iter_mut().flatten() {
             *deadline += ms;

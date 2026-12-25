@@ -101,8 +101,8 @@ pub(crate) fn saved(world: &mut World) -> Vec<SavedCatcher> {
         .collect()
 }
 
-/// Hangs a loaded save's soulcatchers at their bearers again (#3809); one whose bearer the load
-/// finds not is left out.
+/// Hangs a loaded save's soulcatchers at their bearers again (#3809; docs/decisions/saves.md,
+/// "Effect loops sound again after a load"); one whose bearer the load finds not is left out.
 pub(crate) fn again(world: &mut World, catchers: Vec<SavedCatcher>) {
     for saved in catchers {
         let Some(bearer) = crate::names::found(Some(saved.bearer))

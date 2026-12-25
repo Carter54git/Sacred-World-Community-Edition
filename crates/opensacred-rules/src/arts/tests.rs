@@ -383,6 +383,12 @@ fn a_new_game_keeps_the_arts_that_no_rune_taught() {
     // The time of the record, before any skill shortens it (#507).
     assert_eq!(arts.entries[0].time, 15.0);
     assert_eq!(arts.entries[0].slot(), 0);
+
+    // A saved hero file (`0x585260`) keeps TAUGHT (bit 0) entries too and recomputes their times.
+    let hero_arts = Arts::of_hero(&template, &context(GLADIATOR, &tables()));
+    assert_eq!(levels(&hero_arts), [(1059, 1), (1057, 1)]);
+    assert_eq!(hero_arts.entries[0].time, 15.0);
+    assert_ne!(hero_arts.entries[1].time, 7.142_857);
 }
 
 #[test]

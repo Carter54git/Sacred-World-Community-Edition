@@ -132,7 +132,7 @@ pub enum Standing {
 /// it was entered since the game began (`+0xC` bit 0, which no save keeps).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 // Named apart from another saved type of its name, which the saves' layout test traces by
-// name (#2306); postcard writes no names.
+// name (#2306); RON writes no struct names.
 #[serde(rename = "BookEntry")]
 pub struct Entry {
     pub quest: u32,

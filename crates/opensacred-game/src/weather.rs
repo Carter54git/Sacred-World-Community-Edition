@@ -148,6 +148,7 @@ fn choose(
         weather
             .state
             .choose(now, *id, entries, &rolls.0, &mut weather.dice);
+        // docs/decisions/weather.md, "Fliers share the real-time clock with weather".
         if let Some(kind) = weather.state.fliers(now / 1_000.0, *nature, &rolls.0) {
             due.write(crate::fliers::Due(kind));
         }

@@ -2632,6 +2632,7 @@ None of the five starts a sound, and their sound profiles are 0.
 | The add-on's gates | 1180 `FX_STARGATE_UW` | `cParticleSystem_stargate_uw` (`0x899118`) | `0x7C5C10`, `0x7C6BE0`, `0x7C6480`, `0x7C67C0` |
 
 The scripts make them by `CreateObj` (the Seraphim's tree's 65 of 802, the waypoints' functions `OMO_Wegpunkte_*` after their `teleporter` where the bit `Teleporter_WP` is not set, the quests' and the regions'; the add-on's of 1180 alike); their FX events (`0x22`, `0xB3`) put the system at the event's point, a cell's centre at the height 0, with no variant.
+Their waypoint triggers, `Teleporter` record, and travel handling are in docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)", and their cursor picking and click behaviour in docs/re/cursor.md, "The stargates (`FX_STARGATE`, `FX_STARGATE_UW`)".
 That height is `CreateObj`'s, 0 unless the script's tag `0x7E` gives one (`0x485DA8`, `0x4861BF`), not the ground's: the handler's cases `0x22` (`0x5A5AE2`, the element stones' `0x36` alike) and `0xB3` (`0x5A3BE8`) put the system at the event's point (`0x7CBB00`) and start it (`0x7CC040`), adding no ground, and the draw (`0x780790`) stands the window 95 over the system's `z`.
 Of the scripts' 65 gates 802, 2 give the tag `0x7E` the value 0 and the rest none; the ground under them stands mostly at 5, under the gate of 937,5503 at about 20 (**estimate**: the sectors' corner heights), so that a gate stands mostly 5 below the ground about it.
 The two run one code: their runs, draws, saves and loads are equal instruction for instruction but for their addresses, their constructors but for the FX type handed to the base (802, 1180) and the textures' names.
@@ -3092,7 +3093,8 @@ Each case holds its style's times, layer, block and ramp as immediates or pooled
   Its draw (`0x44AA8E`) draws the model (`0x44A8C0`) through the light manager's material `+0x120`, of the diffuse and the ambient (0.6, 0.6, 0.3), and sets the default `+0x10` again (`SetMaterial`, the device's `+0x40`; "The systems' Direct3D lights").
   Then its second pass as the skin of lava's (`0x44AACE`): the model again in the texture by its own coordinates, unlit and added, in a grey of `⌊192 + 64·sin(4t)⌋` (the float 192.0 at `0x890D30`), `t` the timer, a pulse of about 1.57 s from 128 up.
   So the pulse runs in game time from the state's start, stands while the game is paused (`0x44B9D0` runs no update then), and each creature has its own phase.
-  `cGranny::render` lights the model (`0x405CE4`) and sets no material of its own; it hands the vertex format `0x112`, of no colours, unless an entry of the table `0xA23FC0` matches the model, then `0x152` (`0x406112`–`0x40618E`) (**hypothesis** for the look: the raised dead darker and yellowed).
+  `cGranny::render` lights the model (`0x405CE4`) and sets no material of its own, so the raised dead's material `+0x120` alone gives its darker yellow tint (**confirmed** by code).
+  The vertex format stays `0x112` (no colours) unless the object holds a blood-spatter slot in `0xA23FC0` matching the sub-mesh, which binds its vertex colours with `0x152` (`0x40610D`, `0x406112`–`0x40618E`; docs/re/saves.md, "The file").
 
 **The overlay on what a creature holds** (**confirmed** by code, **seen** where marked):
 - An object's draw (`cObject3D`'s `0x44B230`) hands the overlay's draw (`0x44A9D0`) a state, a timer, a texture and flags, by its type's category (`0x426610`, `items.pak +0x2E`, docs/02-data-formats.md: 2, 3 and `0x20` the creatures):

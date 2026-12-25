@@ -719,8 +719,8 @@ fn redraw(
                         ));
                     }
                 } else {
-                    // A save made before #4020 holds a picture of the original's words, no PNG,
-                    // and shows none.
+                    // Non-PNG bytes fail decoding and show nothing
+                    // (docs/decisions/interface.md, "Save's picture finer than the original's").
                     let picture = save.and_then(|slot| {
                         slot.picture.as_ref().map(|picture| {
                             picture.shown(place).inspect_err(|e| {
@@ -863,7 +863,8 @@ const PICTURE_PIXELS: (u32, u32) = (128, 96);
 const SCREEN_HEIGHT: u32 = 768;
 
 /// The pixels of the window `window` over which a row's picture shows: [`PICTURE`] scaled as the
-/// interface scales with the window's height (`hud::scale`).
+/// interface scales with the window's height (`hud::scale`; docs/decisions/interface.md, "Save's
+/// picture finer than the original's").
 fn shown_place(window: &Window) -> (u32, u32) {
     let height = window.physical_height();
     let scaled = |side: u32| (side * height + SCREEN_HEIGHT / 2) / SCREEN_HEIGHT;
@@ -1008,6 +1009,7 @@ fn pressed(
     }
     let (line, yes, no) = match button {
         Button::Load => (
+            // docs/decisions/saves.md, "A save of any version loaded".
             if listing
                 .save_of(listing.selected)
                 .is_some_and(|save| saves::is_newer_layout(save.header.version))
@@ -1042,15 +1044,37 @@ fn pressed(
             return;
         }
     };
-    let buttons = busy_dialog::spawn(
+    spawn_question(
         &mut commands,
         (&ui, &assets, texts.as_deref()),
-        ((Question, DespawnOnExit(Screen::Load)), line),
+        listing.mode,
+        line,
         &[
             (yes, busy_dialog::OK_BESIDE, ("UI_NET_OK", "OK")),
             (no, busy_dialog::CANCEL, ("UI_NET_CANCEL", "Cancel")),
         ],
     );
+}
+
+/// Spawns a busy dialog with `line` and `choices`, despawned when the active saves window exits
+/// (`Screen::Load` in the main menu; in a game [`busy_dialog::spawn`] already attaches
+/// `DespawnOnExit(Play::Paused)`).
+fn spawn_question(
+    commands: &mut Commands,
+    ui: (&UiImages, &AssetServer, Option<&Texts>),
+    mode: Mode,
+    line: (&str, &str),
+    choices: &[(Answer, Rect, (&str, &str))],
+) {
+    let buttons = match mode {
+        Mode::Load => busy_dialog::spawn(
+            commands,
+            ui,
+            ((Question, DespawnOnExit(Screen::Load)), line),
+            choices,
+        ),
+        Mode::Save => busy_dialog::spawn(commands, ui, (Question, line), choices),
+    };
     for (entity, answer) in buttons {
         commands
             .entity(entity)
@@ -1064,22 +1088,22 @@ fn pressed(
 
 /// A save that does not read, which is not loaded (docs/decisions/saves.md, "A save of any
 /// version loaded"): the busy dialog tells that it is of another version over a Cancel alone, as
-/// the original's tells of one (docs/re/menus.md, "The busy dialog (`DEFAULT_BUSYDLG`)", #3171),
+/// the original's tells of one (docs/re/menus.md, "The saves' window (`UI_WND_SAVEGAME`)", #3171),
 /// whether its header did not read and the list marked it or a part of it did not as it loaded,
 /// its error in the log (#4095).
 fn unreadable(
     mut commands: Commands,
+    listing: Option<Res<Listing>>,
     (ui, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
 ) {
-    let buttons = busy_dialog::spawn(
+    let mode = listing.map_or(Mode::Load, |listing| listing.mode);
+    spawn_question(
         &mut commands,
         (&ui, &assets, texts.as_deref()),
+        mode,
         (
-            (Question, DespawnOnExit(Screen::Load)),
-            (
-                "UI_BUSY_SAVEGAME_VER",
-                "The saved game is of another version.",
-            ),
+            "UI_BUSY_SAVEGAME_VER",
+            "The saved game is of another version.",
         ),
         &[(
             Answer::Load(false),
@@ -1087,15 +1111,6 @@ fn unreadable(
             ("UI_NET_CANCEL", "Cancel"),
         )],
     );
-    for (entity, answer) in buttons {
-        commands
-            .entity(entity)
-            .observe(move |click: On<PointerClick>, mut commands: Commands| {
-                if click.button == PointerButton::Primary {
-                    commands.run_system_cached_with(answered, answer);
-                }
-            });
-    }
 }
 
 /// A question answered: OK loads the selected save, erases it, its list read anew, or saves over
@@ -1143,7 +1158,8 @@ fn answered(
 
 /// Saves the game into the selected row, named by its name's field (`0x71CC90`'s action 2): over
 /// its save, or into the first free slot from 1 for the empty row; the window closes and the game
-/// goes on (seen).
+/// goes on (seen). When the pre-menu picture capture started by Esc or S is still in flight, waits
+/// for it rather than saving prematurely or spawning a second capture over the saves window.
 fn save_selected(world: &mut World) {
     let empty = word(world.get_resource::<Texts>(), ("UI_SAVE_EMPTY", "<empty>"));
     let (Some(listing), Some(dir)) = (
@@ -1156,7 +1172,12 @@ fn save_selected(world: &mut World) {
         .save_of(listing.selected)
         .map_or_else(|| saves::free_slot(&dir), |save| save.stem.clone());
     let name = listing.name_field(&empty);
-    if let Err(e) = saves::save_in(world, &stem, &name) {
+    let pending_picture = world
+        .get_resource::<crate::save_picture::Taken>()
+        .is_some_and(crate::save_picture::Taken::pending);
+    if pending_picture || saves::saving(world) {
+        saves::wait_for_picture(world, stem, name);
+    } else if let Err(e) = saves::save_in(world, &stem, &name) {
         warn!("saves window: {e:#}");
     }
     if let Some(mut play) = world.get_resource_mut::<NextState<Play>>() {
@@ -1308,7 +1329,9 @@ impl Plugin for SavesWindowPlugin {
             .add_systems(
                 Update,
                 (
-                    s_key.run_if(in_state(Play::Running)),
+                    s_key
+                        .in_set(crate::frame::Menus)
+                        .run_if(in_state(Play::Running)),
                     (blink, keys, redraw, colour_words)
                         .chain()
                         .run_if(resource_exists::<Listing>),
@@ -1320,6 +1343,7 @@ impl Plugin for SavesWindowPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::AppState;
 
     fn slot(stem: &str) -> Slot {
         Slot {
@@ -1566,5 +1590,189 @@ mod tests {
         );
         assert!(!older_texts.iter().any(|t| t.contains("newer version")));
         assert!(older_answers.contains(&Answer::Load(true)));
+    }
+
+    #[test]
+    fn in_game_confirmation_and_unreadable_dialogs_despawn_on_unpause() {
+        use bevy::ecs::system::RunSystemOnce;
+        let run_case = |spawn_dialog: fn(&mut World)| {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                bevy::state::app::StatesPlugin,
+                AssetPlugin::default(),
+            ))
+            .init_asset::<Font>()
+            .init_asset::<Image>()
+            .init_state::<AppState>()
+            .add_sub_state::<Play>()
+            .add_sub_state::<Screen>()
+            .init_resource::<UiImages>();
+            app.world_mut()
+                .resource_mut::<NextState<AppState>>()
+                .set(AppState::InGame);
+            app.update();
+            app.world_mut()
+                .resource_mut::<NextState<Play>>()
+                .set(Play::Paused);
+            app.update();
+            app.insert_resource(Listing {
+                mode: Mode::Save,
+                quick: None,
+                saves: vec![slot("GAME01")],
+                place: 0,
+                selected: 1,
+                pattern: "dd/MM/yyyy".to_owned(),
+                typed: Some("Test".to_owned()),
+            });
+            spawn_dialog(app.world_mut());
+            app.update();
+            let mut spawned = app
+                .world_mut()
+                .query_filtered::<Option<&DespawnOnExit<Screen>>, With<Question>>();
+            let screen_scoped: Vec<bool> = spawned
+                .iter(app.world())
+                .map(|scoped| scoped.is_some())
+                .collect();
+            assert_eq!(screen_scoped, vec![false]);
+            app.world_mut()
+                .resource_mut::<NextState<Play>>()
+                .set(Play::Running);
+            app.update();
+            let remaining = app
+                .world_mut()
+                .query::<&Question>()
+                .iter(app.world())
+                .count();
+            assert_eq!(remaining, 0);
+        };
+        run_case(|world| {
+            world.run_system_once_with(pressed, Button::Load).unwrap();
+        });
+        run_case(|world| {
+            world.run_system_once_with(pressed, Button::Save).unwrap();
+        });
+        run_case(|world| {
+            world.run_system_once(unreadable).unwrap();
+        });
+    }
+
+    #[test]
+    fn s_key_is_held_back_while_modal_holds_control() {
+        use crate::frame::HoldsControl;
+        use bevy::input::ButtonState;
+        use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
+
+        #[derive(Resource)]
+        struct ModalOpen(bool);
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_state::<AppState>()
+        .add_sub_state::<Play>()
+        .add_sub_state::<Screen>()
+        .init_resource::<Images>()
+        .init_resource::<UiImages>()
+        .insert_resource(ModalOpen(true));
+        crate::frame::held_back(&mut app);
+        app.hold_control(|modal: Res<ModalOpen>| !modal.0)
+            .add_plugins(SavesWindowPlugin);
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::InGame);
+        app.update();
+        app.update();
+
+        let press_s = |app: &mut App| {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                app.world_mut().write_message(KeyboardInput {
+                    key_code: KeyCode::KeyS,
+                    logical_key: Key::Character("s".into()),
+                    state,
+                    text: None,
+                    repeat: false,
+                    window: Entity::PLACEHOLDER,
+                });
+                app.update();
+            }
+        };
+
+        // Modal open (Export screen / horse purchase): S is ignored.
+        press_s(&mut app);
+        assert!(!app.world().resource::<Asked>().0);
+        assert_eq!(*app.world().resource::<State<Play>>().get(), Play::Running);
+
+        // Modal closed: S opens the saves window and pauses the game.
+        app.world_mut().resource_mut::<ModalOpen>().0 = false;
+        app.update();
+        press_s(&mut app);
+        assert!(app.world().resource::<Asked>().0);
+        assert_eq!(*app.world().resource::<State<Play>>().get(), Play::Paused);
+    }
+
+    #[test]
+    fn save_selected_waits_for_in_flight_capture_without_spawning_a_second_screenshot() {
+        use bevy::render::view::screenshot::Screenshot;
+
+        let dir = std::env::temp_dir().join(format!(
+            "opensacred-saves-window-picture-wait-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut world, saves_dir) = saves::tests::saveable_world(&dir);
+
+        // Simulate Esc/S starting a capture before the saves window opens.
+        let target = crate::save_picture::take_in(&mut world);
+        assert_eq!(target, 1);
+        assert!(world.resource::<crate::save_picture::Taken>().pending());
+        let shots_before = world
+            .query_filtered::<Entity, With<Screenshot>>()
+            .iter(&world)
+            .count();
+        assert_eq!(shots_before, 1);
+
+        world.insert_resource(Listing {
+            mode: Mode::Save,
+            quick: None,
+            saves: Vec::new(),
+            place: 0,
+            selected: 1,
+            pattern: "dd/MM/yyyy".to_owned(),
+            typed: Some("BeforeMenu".to_owned()),
+        });
+
+        // Clicking Save while capture is still in flight queues the save without writing yet or
+        // spawning a second Screenshot over the saves window.
+        save_selected(&mut world);
+        assert!(saves::saving(&world));
+        let path = saves_dir.join("GAME01.sav");
+        assert!(!path.is_file());
+        let shots_after = world
+            .query_filtered::<Entity, With<Screenshot>>()
+            .iter(&world)
+            .count();
+        assert_eq!(shots_after, 1);
+
+        // Once the in-flight capture finishes, `waited` writes GAME01.sav with `picture.png`.
+        let sample = crate::save_picture::Picture::sample(&vec![128; 16 * 12 * 4], 16, 12).unwrap();
+        {
+            let mut taken = world.resource_mut::<crate::save_picture::Taken>();
+            taken.picture = Some(sample.clone());
+            taken.count = target;
+        }
+        saves::tests::flush_waited(&mut world);
+        assert!(!saves::saving(&world));
+        assert!(path.is_file());
+        let archive = opensacred_data::archive::Archive::open(&path).unwrap();
+        assert_eq!(archive.read("picture.png").unwrap().unwrap(), sample.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

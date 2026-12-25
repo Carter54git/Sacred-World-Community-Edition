@@ -4,7 +4,8 @@
 //! (PLAN.md, ADR-08), in place of the original's `Save\Hero%.2d.pax`; the choices' pedestals show
 //! it, and a game started with it takes its character again (`saves::Chosen`). The game makes the
 //! folder where there is none, once the items' tables are read, with the installation's two heroes
-//! of the Underworld campaign in it (`shipped_heroes`), `hero06.ron` and `hero07.ron`, as the
+//! of the Underworld campaign in it (`shipped_heroes`; docs/decisions/interface.md, "The
+//! installation's Underworld heroes"), `hero06.ron` and `hero07.ron`, as the
 //! original's installer lays its `Save\Hero06.pax` and `Hero07.pax` ([`check`]). The console's
 //! `export SLOT` writes a hero, and so does the menu over a game's Export through the choice in
 //! its export mode (`choice`, #2554), whose Delete erases one (#2552); the console's `exports
@@ -100,7 +101,16 @@ fn older_file(dir: &Path, slot: u8) -> PathBuf {
 pub fn export(world: &mut bevy::prelude::World, slot: u8) -> Result<PathBuf> {
     ensure!(slot < SLOTS, "a hero's slot is 0 to {}", SLOTS - 1);
     let dir = directory(world).context("no directory for the heroes")?;
-    let (_, character, _) = saves::gather(world, "export", &mut crate::names::Refs::default())?;
+    let (_, mut character, _) = saves::gather(world, "export", &mut crate::names::Refs::default())?;
+    // A Vampiress exported in night form starts imported games in day form with day base
+    // attributes (`0x6058A0` at `0x605B04`; docs/re/underworld.md, "What the hero's file
+    // carries").
+    if let Some(forms) = world.get_resource::<crate::forms::Forms>() {
+        forms.normalize_day(&mut character.base);
+    }
+    // Hero export omits any item held on the cursor, leaving the running game's cursor untouched
+    // (`0x604690`; docs/re/underworld.md, "When the original writes one").
+    character.pack.clear_held();
     let path = file(&dir, slot);
     write(&path, &character)?;
     Ok(path)
@@ -344,6 +354,106 @@ mod tests {
         // The erase takes both away, so that the next read does not bring it back.
         erase(&dir, 5).unwrap();
         assert!(!present(&older) && list(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_in_night_form_normalizes_vampiress_base_to_day_form() {
+        let dir = scratch("night-vampiress");
+        let (settings_file, _) =
+            crate::settings::SettingsFile::read(Some(dir.join("settings.toml")));
+        let day_attrs = [18, 22, 14, 16, 12, 10];
+        let night_attrs = [34, 28, 20, 24, 16, 12];
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(settings_file);
+        world.insert_resource(crate::fight::Experience::default());
+        world.insert_resource(crate::daynight::Clock::default());
+        world.insert_resource(crate::arts::HeroArts::default());
+        world.insert_resource(crate::pickup::Pack::default());
+        world.insert_resource(crate::forms::Forms::for_test_bases(
+            true,
+            day_attrs,
+            night_attrs,
+        ));
+        let night_base = opensacred_rules::fight::Base {
+            attributes: night_attrs,
+            night: true,
+            ..opensacred_rules::fight::Base::default()
+        };
+        let hero_entity = world
+            .spawn((
+                crate::hero::Body::standing(),
+                bevy::prelude::Transform::default(),
+                crate::fight::Base(night_base),
+                crate::fight::Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+            ))
+            .id();
+
+        let path = export(&mut world, 0).unwrap();
+        let exported = read(&path).unwrap();
+        assert_eq!(exported.base.attributes, day_attrs);
+        assert!(!exported.base.night);
+
+        // Live night-form hero stays untouched in the running game.
+        let live = world.get::<crate::fight::Base>(hero_entity).unwrap().0;
+        assert_eq!(live.attributes, night_attrs);
+        assert!(live.night);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_clears_held_item_without_touching_live_pack() {
+        let dir = scratch("held-item");
+        let (settings_file, _) =
+            crate::settings::SettingsFile::read(Some(dir.join("settings.toml")));
+        let mut pack = crate::pickup::Pack::default();
+        let held = crate::pickup::Held {
+            key: 7,
+            dropped: opensacred_rules::drops::Dropped {
+                kind: opensacred_rules::drops::Kind::Weapon,
+                item: 1853,
+                level: 1,
+                key: 7,
+                quality: 0,
+                amount: 1,
+                values: None,
+                named: None,
+                socketed: Vec::new(),
+                name_key: 0,
+                script: None,
+            },
+            size: (1, 2),
+        };
+        pack.held = Some(held.clone());
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(settings_file);
+        world.insert_resource(crate::fight::Experience::default());
+        world.insert_resource(crate::daynight::Clock::default());
+        world.insert_resource(crate::arts::HeroArts::default());
+        world.insert_resource(pack);
+        world.spawn((
+            crate::hero::Body::standing(),
+            bevy::prelude::Transform::default(),
+            crate::fight::Base(opensacred_rules::fight::Base::default()),
+            crate::fight::Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+        ));
+
+        let path = export(&mut world, 0).unwrap();
+        let exported = read(&path).unwrap();
+        assert!(!exported.pack.has_held());
+
+        // Live pack still holds the cursor item in the running game.
+        assert_eq!(world.resource::<crate::pickup::Pack>().held, Some(held));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

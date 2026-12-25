@@ -308,7 +308,8 @@ pub fn gather(
 /// ticks (`minds::Look`, #617) among the creatures of the 3 × 3 sectors about the hero within
 /// [`minds::RANGE`], at most 55, nearest first.
 /// The distance to the nearest is kept as it was while none is found, 0 before any is, as the
-/// client's is when the process starts.
+/// client's is when the process starts; rebuilt after a load (docs/decisions/saves.md, "Hero's
+/// nearby hostiles list rebuilt at a load").
 #[derive(Resource, Default)]
 pub struct Nearest {
     pub distance: f32,

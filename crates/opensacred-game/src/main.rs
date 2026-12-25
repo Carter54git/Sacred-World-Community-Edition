@@ -223,6 +223,7 @@ mod plant_healings;
 mod points;
 mod poison_rings;
 mod pong;
+mod portals;
 mod power_auras;
 mod prisons;
 mod puffs;
@@ -855,6 +856,7 @@ fn run(cli: Cli) -> Result<AppExit> {
         points::PointsPlugin,
         poison_rings::PoisonRingsPlugin,
         pong::PongPlugin,
+        portals::PortalsPlugin,
         power_auras::PowerAurasPlugin,
         prisons::PrisonsPlugin,
         puffs::PuffsPlugin,

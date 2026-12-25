@@ -59,9 +59,9 @@ pub struct QuestWon(pub u32);
 
 /// The runes of its class that the quests gave the hero (the player's statistics' `+0x5710`,
 /// `0x424690`), which weigh against the next
-/// ([`opensacred_rules::drops::Rules::quest_rune_range`]); a save keeps it with the hero, as the
-/// original's keeps its player's statistics (`saves::Hero`, #2799), and a new game starts it
-/// at 0 ([`start`]).
+/// ([`opensacred_rules::drops::Rules::quest_rune_range`]); a save keeps it with the character, as
+/// the original's keeps its player's statistics (`saves::Character`, #2799), and a new game starts
+/// it at 0 ([`start`]).
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RunesGiven(pub(crate) u32);
 
@@ -96,8 +96,8 @@ impl RunesGiven {
 
 /// The hero's counts of its quests' rewards and of those since the last that had it drop a set's
 /// piece (`opensacred_rules::rewards::QuestCounts`, its object's `+0x2CF` and `+0x2CD`), which a
-/// save keeps with the hero as the original's file keeps its object (`saves::Hero`, #2886), and a
-/// new game starts at 0 ([`start`]).
+/// save keeps with the character as the original's file keeps its object (`saves::Character`,
+/// #2886), and a new game starts at 0 ([`start`]).
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct QuestCounts(pub(crate) opensacred_rules::rewards::QuestCounts);
 

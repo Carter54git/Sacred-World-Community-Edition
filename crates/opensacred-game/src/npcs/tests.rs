@@ -4720,7 +4720,7 @@ fn a_save_keeps_the_doings_of_the_creatures_that_the_loads_sectors_bring_back() 
     world.spawn((
         Named(Id::Hero),
         crate::hero::Body::standing(),
-        crate::fight::KnockMarks(crate::fight::KnockMarks::SECOND),
+        crate::fight::Frenzy(10.0),
         Transform::default(),
     ));
     let filled = |at| Placed {

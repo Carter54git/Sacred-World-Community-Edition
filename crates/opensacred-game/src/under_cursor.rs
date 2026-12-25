@@ -35,6 +35,9 @@ const FALLBACK: f32 = 10.0;
 /// (**estimate**, measured 2026-11-02 beside the original at the Seraphim's start's chest), until
 /// its model is drawn.
 const CONTAINER_BOX: Vec2 = Vec2::new(35.0, 57.0);
+/// An active stargate's pick box about its base on the screen at zoom 1 (`0x5B6680`: `x ± 50`,
+/// `y - 200..y`; docs/re/cursor.md, "The stargates").
+const STARGATE_BOX: Vec2 = Vec2::new(50.0, 200.0);
 /// How far a hidden stash stands above its cell's ground, its box's point on the ground below it
 /// (`stashes`).
 const STASH_ABOVE: f32 = crate::stashes::PICKED_ABOVE;
@@ -162,6 +165,14 @@ impl<'a> View<'a> {
         Some(Rect::between(low.to_array(), high.to_array()).held())
     }
 
+    /// An active stargate's screen pick rectangle (`0x5B6680`; docs/re/cursor.md, "The stargates").
+    pub(crate) fn stargate(&self, at: Vec3) -> Option<Rect> {
+        let point = self.point(at)?;
+        let low = point - STARGATE_BOX / self.zoom;
+        let high = point + Vec2::new(STARGATE_BOX.x, 0.0) / self.zoom;
+        Some(Rect::between(low.to_array(), high.to_array()).held())
+    }
+
     /// A scripts' event's rectangle, its box `boxed` about its cell's point below `at`, at the zoom
     /// 1 in pixels (`0x62CF20`).
     pub(crate) fn event(&self, at: Vec3, boxed: [i16; 4]) -> Option<Rect> {
@@ -199,13 +210,14 @@ type Creatures<'w, 's> = Query<
     Without<crate::hero::Body>,
 >;
 
-/// The other objects drawn: the hero, the items lying, the containers, the doors, the dead lying,
-/// the specials and the scripts' events.
+/// The other objects drawn: the hero, the items lying, the containers, the doors, the active
+/// stargates, the dead lying, the specials and the scripts' events.
 type Objects<'w, 's> = (
     Query<'w, 's, Place, With<crate::hero::Body>>,
     Query<'w, 's, Place, With<crate::drops::Lying>>,
     Query<'w, 's, Place, With<crate::containers::Container>>,
     Query<'w, 's, Place, With<crate::npcs::Door>>,
+    Query<'w, 's, Place, With<crate::stargates::Gate>>,
     Query<'w, 's, (Place, &'static crate::npcs::Corpse), Without<crate::ai::Mind>>,
     Query<'w, 's, Place, With<crate::npcs::Special>>,
     Query<
@@ -236,7 +248,7 @@ fn choose(
         Option<Res<crate::arts::HeroArts>>,
     ),
     creatures: Creatures,
-    (heroes, items, containers, doors, corpses, specials, events): Objects,
+    (heroes, items, containers, doors, gates, corpses, specials, events): Objects,
 ) {
     let Some(cursor) = pointer.0 else {
         picked.set_if_neq(UnderCursor(None));
@@ -298,6 +310,14 @@ fn choose(
     {
         drawn.extend(model(entity, at.translation()).map(|rect| (entity, Class::Other, rect)));
     }
+    // Active stargates (`802`, `1180`; `0x5B6680`) sit in `Class::Other` below foes and items
+    // (docs/decisions/interface.md, "Clicking an active stargate walks to its portal cell").
+    for (entity, at, _) in gates.iter().filter(|&(.., visibility)| shown(visibility)) {
+        drawn.extend(
+            view.stargate(at.translation())
+                .map(|rect| (entity, Class::Other, rect)),
+        );
+    }
     for ((entity, at, visibility), corpse) in &corpses {
         if !shown(visibility) {
             continue;
@@ -319,6 +339,34 @@ fn choose(
         under = labels.last_under(cursor);
     }
     picked.set_if_neq(UnderCursor(under));
+}
+
+/// Clears the pick outside a game.
+fn clear(mut picked: ResMut<UnderCursor>) {
+    picked.set_if_neq(UnderCursor(None));
+}
+
+/// The step of `PreUpdate` that takes the pick, after the pointer's place and the frame's hold
+/// (`frame::Hold`), on the places that the last frame drew.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Picking;
+
+/// Takes the object under the cursor at each frame of a game.
+pub struct UnderCursorPlugin;
+
+impl Plugin for UnderCursorPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<UnderCursor>()
+            .configure_sets(PreUpdate, Picking.after(crate::frame::Hold))
+            .add_systems(
+                PreUpdate,
+                (
+                    choose.run_if(in_state(AppState::InGame)),
+                    clear.run_if(not(in_state(AppState::InGame))),
+                )
+                    .in_set(Picking),
+            );
+    }
 }
 
 #[cfg(test)]
@@ -389,33 +437,5 @@ mod tests {
                 on_screen
             )
         );
-    }
-}
-
-/// Clears the pick outside a game.
-fn clear(mut picked: ResMut<UnderCursor>) {
-    picked.set_if_neq(UnderCursor(None));
-}
-
-/// The step of `PreUpdate` that takes the pick, after the pointer's place and the frame's hold
-/// (`frame::Hold`), on the places that the last frame drew.
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Picking;
-
-/// Takes the object under the cursor at each frame of a game.
-pub struct UnderCursorPlugin;
-
-impl Plugin for UnderCursorPlugin {
-    fn build(&self, app: &mut App) {
-        app.init_resource::<UnderCursor>()
-            .configure_sets(PreUpdate, Picking.after(crate::frame::Hold))
-            .add_systems(
-                PreUpdate,
-                (
-                    choose.run_if(in_state(AppState::InGame)),
-                    clear.run_if(not(in_state(AppState::InGame))),
-                )
-                    .in_set(Picking),
-            );
     }
 }

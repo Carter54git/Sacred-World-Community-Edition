@@ -35,7 +35,7 @@ pub struct Opens(Entity);
 /// The hero's walk to open a door as a save keeps it (#3763): the door by its name.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 // Named apart from the containers' of its name, which the saves' layout test traces by name
-// (#2306); postcard writes no names.
+// (#2306); RON writes no struct names.
 #[serde(rename = "SavedDoorOpens")]
 pub struct SavedOpens {
     #[serde(with = "crate::names::required")]

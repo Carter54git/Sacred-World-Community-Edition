@@ -343,3 +343,13 @@ The claims it bears: docs/re/menus.md, "The options window (`UI_WND_OPTIONS`, `c
 - Pressing `UI_ESC_OPTIONS`, `UI_ESC_SAVE`, `UI_ESC_EXPORT` and `UI_ESC_QUIT` each played zero 7000 clicks (`UI_ESC_EXPORT` played only 7017 `UI_MENUBURN` on frame 10909 as `UI_CHARACTER` opened).
 
 The claims it bears: docs/re/sound.md, "The interface"; docs/re/menus.md, "The menu over a game (Esc)".
+
+## Portal unlock and travel never reach SPELL_TELEPORTER_ENGAGE
+
+**Seen** 2026-12-25 for #6362 under the driver (`--mute`, docs/03 §3.8) in the Ancaria Seraphim and Underworld Dwarf runs of `docs/re/evidence/netscript.md`, "Quick-travel portals in Ancaria and the Underworld".
+
+- Traced: `0x67E5D0` (the `(9, 0x47)` handler in `cMSS::receive_event`), `playSFX` (`0x693510`), and `0x6934E0` (looped `playSFX`).
+- Across unlocking portals 0, 1, 14, and 15, opening modes 5 and 6, closing via Escape and Cancel, and traveling via `EE_USEPORTAL` for ids 0, 1, and 14, `0x67E5D0` fired 0 times and `2088` (`SPELL_TELEPORTER_ENGAGE`) never played.
+- Only `2087` (`SPELL_TELEPORTER`, looped via `0x6934E0` whenever an `802` or `1180` stood nearby) and `7000` (`UI_CLICK01`, on clicking Cancel) played.
+
+The claims it bears: docs/re/sound.md, "Spells and arts".

@@ -35,7 +35,7 @@ const PHASE_SOUND: u32 = 2023;
 /// left until it is there once it casts.
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 // Named apart from the hero's attack's phase, which the saves' layout test traces by name
-// (#2306); postcard writes no names.
+// (#2306); RON writes no struct names.
 #[serde(rename = "ScriptAttackPhase")]
 pub struct Phase {
     to: Vec3,

@@ -52,7 +52,7 @@ struct Flying {
 /// save"): each maker's point and its two timers, and each segment flying with its maker's point.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 // Named apart from another saved type of its name, which the saves' layout test traces by
-// name (#2306); postcard writes no names.
+// name (#2306); RON writes no struct names.
 #[serde(rename = "SavedFences")]
 pub struct Saved {
     pub makers: Vec<(Vec3, script_traps::Fences)>,

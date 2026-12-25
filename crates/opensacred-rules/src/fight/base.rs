@@ -48,12 +48,19 @@ pub(super) const NPC_SLOTS: usize = 8;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Base {
     /// Its type, the record's id.
+    #[serde(default)]
     pub id: u32,
+    #[serde(default)]
     pub attributes: [u8; 6],
+    #[serde(default)]
     pub bonus: [[u8; 2]; 6],
+    #[serde(default)]
     pub bonus_value: [u8; 6],
+    #[serde(default)]
     pub bonus_class: [u8; 6],
+    #[serde(default)]
     pub damping: [[u8; 5]; KINDS],
+    #[serde(default)]
     pub experience: [u16; 2],
     /// Its skill slots, 0 for none: of the original's eight (`0x586C00`), `+0x14`, `+0x15` and,
     /// for a type not of class 1, the first six of `+0x16`. A hero learns into its empty slots
@@ -68,9 +75,11 @@ pub struct Base {
     #[serde(with = "slots")]
     pub levels: [u8; SLOTS],
     /// The class's skills to learn, in their order (`Creature.pak +0x16`, `0x581070`).
+    #[serde(default)]
     pub learnable: [u8; 16],
     /// Whether its creature is in the Vampiress's night form (`+0x14` bit `0x2000`), which takes
     /// [`NIGHT_SLOWS`] off its three speeds.
+    #[serde(default)]
     pub night: bool,
     /// Whether its creature is a vision (`+0x14` bit `0x200000`), whose magic damage multiplier
     /// and resistances' factors [`combat_with`] changes ([`VISION_MAGIC_RISE`],
@@ -79,6 +88,7 @@ pub struct Base {
     #[serde(skip)]
     pub vision: bool,
     /// How the difficulty hardens its creature, hostile to the hero ([`Rules::hardened`]).
+    #[serde(default)]
     pub hardened: Hardened,
 }
 
@@ -154,6 +164,20 @@ impl Base {
             *skill = 0;
         }
         base
+    }
+
+    /// Applies a saved hero's mutable progression (`skills`, `extras`, `levels`, and `night` when
+    /// `keep_night` holds on a save load) onto this active-table base, keeping every static
+    /// `Creature.pak` field (`id`, `attributes`, `bonus`, `bonus_value`, `bonus_class`, `damping`,
+    /// `experience`, `learnable`, `hardened`) from the active tables (docs/13-mods.md, §4).
+    pub fn with_saved_progress(&self, saved: &Self, keep_night: bool) -> Self {
+        Self {
+            skills: saved.skills,
+            extras: saved.extras,
+            levels: saved.levels,
+            night: keep_night && saved.night,
+            ..*self
+        }
     }
 
     /// The skill slots that hold a skill.
@@ -368,5 +392,78 @@ impl Holds {
             24 => self.class == 0,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_saved_progress_hydrates_static_table_fields_and_keeps_mutable_progression() {
+        let mut active = Base {
+            id: 6,
+            attributes: [18, 22, 14, 16, 12, 10],
+            bonus: [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10], [11, 12]],
+            bonus_value: [10, 20, 30, 40, 50, 60],
+            bonus_class: [1, 2, 3, 4, 5, 6],
+            damping: [
+                [1, 2, 3, 4, 5],
+                [6, 7, 8, 9, 10],
+                [11, 12, 13, 14, 15],
+                [16, 17, 18, 19, 20],
+            ],
+            experience: [100, 200],
+            skills: [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            extras: [0; 6],
+            levels: [0; SLOTS],
+            learnable: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            night: false,
+            vision: false,
+            hardened: Hardened::No,
+        };
+        let mut saved = Base {
+            id: 99,
+            attributes: [1, 1, 1, 1, 1, 1],
+            bonus: [[99, 99]; 6],
+            bonus_value: [99; 6],
+            bonus_class: [99; 6],
+            damping: [[99; 5]; KINDS],
+            experience: [999, 999],
+            skills: [12, 25, 4, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0],
+            extras: [5, 6, 7, 8, 9, 10],
+            levels: [3, 1, 2, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
+            learnable: [99; 16],
+            night: true,
+            vision: false,
+            hardened: Hardened::Platinum,
+        };
+
+        let on_load = active.with_saved_progress(&saved, true);
+        assert_eq!(on_load.id, active.id);
+        assert_eq!(on_load.attributes, active.attributes);
+        assert_eq!(on_load.bonus, active.bonus);
+        assert_eq!(on_load.bonus_value, active.bonus_value);
+        assert_eq!(on_load.bonus_class, active.bonus_class);
+        assert_eq!(on_load.damping, active.damping);
+        assert_eq!(on_load.experience, active.experience);
+        assert_eq!(on_load.learnable, active.learnable);
+        assert_eq!(on_load.hardened, active.hardened);
+        assert_eq!(on_load.skills, saved.skills);
+        assert_eq!(on_load.extras, saved.extras);
+        assert_eq!(on_load.levels, saved.levels);
+        assert!(on_load.night);
+
+        let on_import = active.with_saved_progress(&saved, false);
+        assert_eq!(on_import.attributes, active.attributes);
+        assert_eq!(on_import.skills, saved.skills);
+        assert_eq!(on_import.extras, saved.extras);
+        assert_eq!(on_import.levels, saved.levels);
+        assert!(!on_import.night);
+
+        // `saved.night == false` stays false even when `keep_night` is true.
+        saved.night = false;
+        active.night = true;
+        assert!(!active.with_saved_progress(&saved, true).night);
     }
 }

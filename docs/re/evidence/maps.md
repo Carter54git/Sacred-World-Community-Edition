@@ -15,3 +15,12 @@ What runs of the original showed, as docs/re/evidence/README.md tells.
   the words `+8` read 1 for the areas 0, 6, 24 and 59 alone, and the map kept 8 entries, the seven of the area 6 and the area 59's (5414, 5168) of the kind 0, which lies below the map's pictures; no icon showed about the hero.
 
 The claims it bears: docs/re/maps.md, "The places, the people, the portals, the frontier and the pacified areas"; docs/re/spawning.md, "The sectors' functions".
+
+## Portal icons on the world map and detailed maps
+
+**Seen** 2026-12-25 for #6362 under the driver (`--mute`, docs/03 §3.8) in the Ancaria Seraphim and Underworld Dwarf runs of `docs/re/evidence/netscript.md`, "Quick-travel portals in Ancaria and the Underworld", opening `UI_WND_MEGAMAP` via `UI_TB_MAP`.
+
+- In Ancaria with portals 0 and 1 unlocked (`portals[3]`), moving into Hedgenton's sector `(48, 34)` without unlocking portal 9 (bit 9 clear) and opening `UI_WND_MEGAMAP` drew the same blue-white arch icon (image `125`) at Hedgenton under the hero cross as at unlocked portals 0 and 1.
+- In Underworld `uw-start-4868` after visiting and unlocking both `UW_01` at `(1778, 1463)` (`hex=4000`) and `UW_02` at `(1027, 996)` (`hex=8000`), opening `UI_WND_MEGAMAP` showed the white hero cross at `(1778, 1463)` and frontier dots with no portal icon anywhere on the world map.
+
+The claims it bears: docs/re/maps.md, "The places, the people, the portals, the frontier and the pacified areas".

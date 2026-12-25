@@ -162,6 +162,7 @@ fn make(
                 },
                 Transform::from_translation(at.translation()),
                 Visibility::default(),
+                // docs/decisions/saves.md, "Effect loops sound again after a load".
                 crate::hums::Hum(LOOP),
             ));
         if let Some(material) = materials.get(unmade.variant).cloned().flatten() {

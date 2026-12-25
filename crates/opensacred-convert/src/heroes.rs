@@ -161,8 +161,8 @@ const SHIPPED: [(u8, &str, &str); 2] = [
     ),
 ];
 
-/// Converts the templates, and the installation's Underworld heroes found as it ships them;
-/// returns how many.
+/// Converts the templates, and the installation's Underworld heroes found as it ships them
+/// (docs/decisions/interface.md, "The installation's Underworld heroes"); returns how many.
 pub fn convert(game_dir: &Path, out: &Path) -> Result<usize> {
     let dir = output_dir(out);
     let mut heroes = Vec::new();

@@ -1,7 +1,8 @@
 //! The installation's heroes of the Underworld campaign, `heroes.ron`'s `saved` (the Dwarf of
-//! `hero06.pax` and the Daemon of `hero07.pax`, docs/02 §9), made characters of the heroes' folder
-//! (#4193) as the original's loader puts a hero's file over the hero made from its class's template
-//! (`0x6058A0`; docs/re/underworld.md, "What the hero's file carries"; #2362): its level and
+//! `hero06.pax` and the Daemon of `hero07.pax`, docs/02 §9; docs/decisions/interface.md, "The
+//! installation's Underworld heroes"), made characters of the heroes' folder (#4193) as the
+//! original's loader puts a hero's file over the hero made for its class (`0x6058A0`;
+//! docs/re/underworld.md, "What the hero's file carries"; #2362): its level and
 //! experience, the attribute points spent on each attribute and those left, its skills with their
 //! bases, the skill points and the skills left to learn, and its gold, of its creature section
 //! (docs/02 §9, "The creature"); its items in place of its template's: those its equipment's slots
@@ -73,8 +74,9 @@ pub fn characters(shared: &crate::sectors::Shared, tables: &Tables) -> Vec<(u8, 
 /// The character of the installation's hero `saved`: its values over its class's `base` (its
 /// record's of `Creature.pak`), its combat arts its file's, their times by the arts' tables of
 /// `assets` and the balance and by its skills (which the game's values make anew with its items'
-/// bonuses as the hero stands, `arts`), its items made by `tables`, and its wins those its
-/// summary tells.
+/// bonuses as the hero stands, `arts`), its items made by `tables`, its seconds played
+/// (docs/decisions/interface.md, "The installation's heroes' seconds played"), and its wins those
+/// its summary tells.
 pub fn character(
     saved: &SavedHero,
     mut base: opensacred_rules::fight::Base,
@@ -87,8 +89,7 @@ pub fn character(
     hero.base(&mut base);
     let experience = hero.experience();
     let skills = crate::fight::hero_skills(&base, experience.level, &Default::default());
-    let arts =
-        crate::arts::HeroArts::new_game(assets, kind, &saved.hero.arts, skills, balance).arts;
+    let arts = crate::arts::HeroArts::of_hero(assets, kind, &saved.hero.arts, skills, balance).arts;
     let mut pack = Pack::default();
     hero.pack(&mut pack, tables);
     let mut wins = crate::statistics::Wins::default();
@@ -127,6 +128,8 @@ pub fn character(
         // The installation's heroes' sections `0xCE` hold no quest bit (docs/re/saves.md, "The
         // hero's quest bits").
         quest_bits: Default::default(),
+        // All shipped `.pax` files hold 0 at `0xC7` byte 943 (`+0x578`; docs/02 §9).
+        portals: 0,
     })
 }
 
@@ -450,7 +453,7 @@ mod tests {
                     socketed: Vec::new(),
                     name: 0,
                 }],
-                // The second taught by a rune, which a new game drops.
+                // A hero file keeps every art entry regardless of `TAUGHT` (bit 0) (`0x585260`).
                 arts: vec![art(1080, 0), art(1081, 1)],
                 art_slots: vec![(3, 1080), (0, 0), (0, 0), (0, 0), (0, 0)],
                 ..HeroEntry::default()
@@ -485,7 +488,7 @@ mod tests {
             (&saved.hero.stats.skills[..], &saved.hero.stats.bases[..])
         );
         let arts: Vec<u16> = character.arts.entries.iter().map(|e| e.art).collect();
-        assert_eq!(arts, [1080]);
+        assert_eq!(arts, [1080, 1081]);
         assert_eq!(
             (character.slots.arts[0], character.selected),
             (Some(1080), None)

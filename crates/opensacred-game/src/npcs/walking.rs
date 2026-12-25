@@ -71,7 +71,8 @@ pub struct Walk {
 /// A walk as a save keeps it (the original's creature's moving action, `+0x150` to `+0x1A3`,
 /// docs/re/saves.md, "A creature's record"): where it goes, on what level, how, and how near it
 /// stops; its course is found anew from where it stands (docs/decisions/movement.md, "Way found
-/// anew at a load", "Loads drop backwards gait and NPC placement marks").
+/// anew at a load", "Loads drop backwards gait and NPC placement marks", "Loaded NPC walks drop
+/// live-target tracking and search flags").
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SavedWalk {
     pub(super) target: Vec3,

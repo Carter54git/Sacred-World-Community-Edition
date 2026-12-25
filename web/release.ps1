@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/..").Path
 $Data = (Resolve-Path $Data).Path
 
-$env:RUSTUP_TOOLCHAIN = "1.100.1"
+$env:RUSTUP_TOOLCHAIN = "1.101.0"
 $env:CARGO_TARGET_DIR = if ($CheckOnly) { "$Data/engine-target" } else { "$Data/web-target" }
 $env:CARGO_BUILD_JOBS = if ($env:WEB_JOBS) { $env:WEB_JOBS } else { "8" }
 $llvm = (Resolve-Path "$Sdk/upstream/bin").Path

@@ -2,7 +2,7 @@
 
 Seen in the GOG `Sacred.exe` 2.28 with the driver of #448 on 2026-10-26 (#1114), in its window of 1024 × 768, and read in its strings, its text keys and the menus' textures.
 Status: **confirmed** by sight unless marked otherwise; the code that lays the screens out is not read.
-Implemented in `opensacred-game` (`busy_dialog`, `choice`, `credits`, `esc_menu`, `follow_foe`, `menu`, `menu_sound`, `options`, `ripples`, `saves_window`) (generated from the code's citations of this note).
+Implemented in `opensacred-game` (`busy_dialog`, `choice`, `credits`, `esc_menu`, `follow_foe`, `menu`, `menu_sound`, `options`, `portals`, `ripples`, `saves_window`) and `opensacred-rules` (`portals`) (generated from the code's citations of this note).
 
 The places below are the window's pixels, as the driver's clicks name them (`tools/original/host.py`).
 The interface's classes are `cUI_MainMenu` (the main menu and its submenus), `cUI_Character` (the choice of the hero) and `cUI_Manager`, which loads their textures (the names of their RTTI and logs).
@@ -336,7 +336,41 @@ Read 2026-11-01 (#1687), **confirmed** by code unless marked otherwise, and **se
   While the first button's reaction is 2, the dialog takes P itself (`0x50` or `0x70`): it hides, logs `busydialog: UNPAUSE` and goes on (`0x721380`).
 - **Seen**: P shows the screen darkened, the box and frame of the quit's question, the line in white about the row 367 and an OK alone under it, centred at x 512 about the row 440; Esc does nothing under it; the OK and P again go on.
   P pauses wherever the cursor is, over the taskbar too, and through a talk (**seen** 2026-11-18, #2877).
-- Its other modes and reactions serve the network's and the loading's waits; of its senders in a game of one, those but the pause, the menus' questions and the saves' are not read.
+- Its other modes and reactions serve the network's and the loading's waits; of its senders in a game of one, those but the pause, the portals, the menus' questions and the saves' are not read.
+
+### Portal selection (modes 5 and 6)
+
+**Confirmed** by code unless marked otherwise.
+
+- **Window and class.**
+  Quick-travel portal selection uses `DEFAULT_BUSYDLG` (`cUI_BusyDlg`, vtable `0x897134`, `cUI_Manager + 0x144`, constructed by `0x756CAC` → `0x720540`) in mode 5 (Ancaria) or mode 6 (Underworld), never `UI_WND_MEGAMAP`.
+  `cUI_MasterPortal` (vtable `0x896880`, methods `0x6D6070`–`0x6D60C0`) is an unused empty stub.
+- **Bitmask filtering.**
+  `Teleporter` (`0x4AE040`, docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)") sends event `0x39` kind 2 with mode 5 or 6 and the hero's `+0x578` bitmask (`param[4]`).
+  `0x721380` (`0x721761`–`0x721782`) masks the stored bitmask by `&= 0x77FFDFFF` in single-player (`0x182EBEC == 0`, clearing bits 13, 27, and 31) and by `|= 0x88002000` in multiplayer (`0x182EBEC != 0`, forcing bits 13, 27, and 31 unlocked).
+  The dialog opens even when 0 or 1 portals are unlocked, listing all rows with unlocked entries selectable and locked entries dimmed (**seen** with 1 and 2 unlocked, docs/re/evidence/menus.md, "The portal dialog in Ancaria and the Underworld").
+- **Layout (`0x722500` kind 2, `0x7208F0`).**
+  A fullscreen `UI_STATIC_BG` `(0, 0)` 1024 × 768 in `0xAF000000` dims the world behind an inner `UI_STATIC_BG` (`0xAF000000`) at `(352, 132)`, 320 × 504 in single-player or 320 × 536 in multiplayer.
+  The content box (`+0x158`..`+0x162`) is `(384, 164)`, 256 × 440 in single-player or 256 × 472 in multiplayer (`+32` px), surrounded by a style-1 `UI_STATIC_FRAME` (`0x725870`).
+  A horizontal `UI_STATIC_TEXTBAR` rule (`0x725870` style 2, images 296, 294, and 297 at `0x9F3EE8`, `0x9F3F3C`, `0x9F3F90`) spans `(364, 174)`, 296 × 17.
+  Only the Cancel button (`+0x17C`, `UI_NET_CANCEL`, images 280–282 at `0x9F2B0C`–`0x9F2B34`, 76 × 37) is shown and active, placed at `(474, 580)` in single-player or `(474, 612)` in multiplayer (`x = 512 − w/2`, `y = inner_y + inner_h − 24`); OK (`+0x238`) is hidden.
+- **Typography, rows, and colours (`0x721B10`, `0x721380`).**
+  Text uses font 3 (`getCharHeight('A') = 26` px, row stride `char_h + 4 = 30` px **seen**, docs/re/evidence/menus.md, "The portal dialog in Ancaria and the Underworld").
+  The title `UI_PORTAL_TITLE` is centred in `(384, 144, 256, 26)` in `0xFFFFFF80`.
+  Starting at `y = 160` and advancing `y += char_h + 4` before each row, rows `i = 0..12` (single-player, 13 rows) or `0..13` (multiplayer, 14 rows) occupy `x ∈ [384, 640]`, `y ∈ [190 + 30·i, 216 + 30·i]` (inclusive).
+  Locked entries draw in `0xFF3F3F3F`, unlocked entries in `0xFFFFFFFF`, and the hovered unlocked entry in `0xFFFFFF80` (**seen**, docs/re/evidence/menus.md, "The portal dialog in Ancaria and the Underworld").
+- **Text keys and Underworld mode-6 layout.**
+  Mode 5 caches its 14 keys at `0x17EA420`–`0x17EA454` (guard `0x17EA418` bit 0): `UI_PORTAL_SCHOENBLICK`, `UI_PORTAL_KERNLAND`, `UI_PORTAL_NGRENZEN`, `UI_PORTAL_LINDWURM`, `UI_PORTAL_WWALDER`, `UI_PORTAL_WKERNLAND`, and `UI_PORTAL_CAPITAL_ORC` for ids 0–6.
+  Ids 7–12 use `UI_PORTAL_CAPITAL_KING`, `UI_PORTAL_SERAKLOSTER`, `UI_PORTAL_OKERNLAND`, `UI_PORTAL_OMOOR`, `UI_PORTAL_MAGIERENKLAVE`, and `UI_PORTAL_SHADDARNUR`, and multiplayer row 13 uses `UI_PORTAL_ISLE`.
+  Mode 6 caches 14 keys at `0x17EA458`–`0x17EA48C` (guard `0x17EA418` bit 1): `UI_PORTAL_UW_01`–`UI_PORTAL_UW_13` (`0x9E4B9C`–`0x9E4ADC`) and `UI_PORTAL_ISLE` (`0x9E4BBC`).
+  Its draw switch (`0x722356`–`0x72236F`, table `0x722490`) switches on `i + 14` and draws only ids `14..20` (`i = 0..6`) and `27` (`i = 13`, MP), skipping `21..26` while still stepping `y`, which leaves six blank rows above Cancel (or above `UI_PORTAL_ISLE` in MP) (**seen**, docs/re/evidence/menus.md, "The portal dialog in Ancaria and the Underworld").
+  Its click switch (`0x721A28`–`0x721A45`, table `0x721A9C`) computes `portal_id = i + 14` for mode 6 yet switches on `i` (`0..13`), accepting every index; if bits `21..26` were set in `+0x578`, clicking blank rows `7..12` in mode 6 would still post `EE_USEPORTAL` for `21..26`.
+- **Input, pause, and sounds.**
+  Neither `0x4AE040` nor `cUI_BusyDlg` calls `0x641720` (`cTimer::setPaused`), so the world runs unpaused behind the dim backdrop (**seen**, docs/re/evidence/menus.md, "The portal dialog in Ancaria and the Underworld").
+  While visible (`+0x10` bit 0), `cUI_Manager_receiveEvent` (`0x757840`) dispatches to `+0x144` first and swallows all mouse and keyboard events (types 1–4).
+  `cUI_Window2::receiveEvent` (`0x726FF0`) sends `VK_ESCAPE` (`0x1B`) to virtual `+0x34` (`cUI_BusyDlg::0x721320`), which closes modes 5 and 6 alone via `0x7208F0(4, 0, 0)`, while Enter (`+0x38`, `0x724B50`) returns 0 and does nothing (**seen**, docs/re/evidence/menus.md, "The portal dialog in Ancaria and the Underworld").
+  Clicking Cancel plays `UI_CLICK01` (7000) via `cUI_Button2` and calls `0x7210E0(0)` (hiding the dialog and posting UI event `0x3A` kind 1).
+  Clicking an unlocked portal row calls `0x720A80(4, portal_id)` — posting `cEvent_engine` (`0x16`, `EE_USEPORTAL`, `param_2[2] = portal_id`) to target 2 — and hides via `0x7210E0(0)` with no UI click sound (**seen**, docs/re/evidence/menus.md, "The portal dialog in Ancaria and the Underworld").
 
 ## The saves' window (`UI_WND_SAVEGAME`)
 

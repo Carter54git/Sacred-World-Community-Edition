@@ -1090,7 +1090,9 @@ impl Plugin for OptionsPlugin {
             .add_systems(
                 Update,
                 (
-                    o_key.run_if(in_state(Play::Running)),
+                    o_key
+                        .in_set(crate::frame::Menus)
+                        .run_if(in_state(Play::Running)),
                     (o_again, drag, redraw)
                         .chain()
                         .run_if(resource_exists::<Draft>),
@@ -1176,5 +1178,69 @@ mod tests {
         let (_, read) = SettingsFile::read(Some(path));
         assert_eq!(read, settings);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn o_key_is_held_back_while_modal_holds_control() {
+        use crate::frame::HoldsControl;
+        use crate::game::AppState;
+        use bevy::input::ButtonState;
+        use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
+
+        #[derive(Resource)]
+        struct ModalOpen(bool);
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_state::<AppState>()
+        .add_sub_state::<Play>()
+        .add_sub_state::<Screen>()
+        .init_resource::<Images>()
+        .init_resource::<UiImages>()
+        .init_resource::<Settings>()
+        .init_resource::<Pointer>()
+        .init_resource::<UiScale>()
+        .insert_resource(ModalOpen(true));
+        crate::frame::held_back(&mut app);
+        app.hold_control(|modal: Res<ModalOpen>| !modal.0)
+            .add_plugins(OptionsPlugin);
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::InGame);
+        app.update();
+        app.update();
+
+        let press_o = |app: &mut App| {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                app.world_mut().write_message(KeyboardInput {
+                    key_code: KeyCode::KeyO,
+                    logical_key: Key::Character("o".into()),
+                    state,
+                    text: None,
+                    repeat: false,
+                    window: Entity::PLACEHOLDER,
+                });
+                app.update();
+            }
+        };
+
+        // Modal open (Export screen / horse purchase): O is held back.
+        press_o(&mut app);
+        assert!(!app.world().resource::<Asked>().0);
+        assert_eq!(*app.world().resource::<State<Play>>().get(), Play::Running);
+
+        // Modal closed: O opens Options and pauses the game.
+        app.world_mut().resource_mut::<ModalOpen>().0 = false;
+        app.update();
+        press_o(&mut app);
+        assert!(app.world().resource::<Asked>().0);
+        assert_eq!(*app.world().resource::<State<Play>>().get(), Play::Paused);
     }
 }

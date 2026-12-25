@@ -160,6 +160,7 @@ fn make(
                 Visibility::default(),
                 crate::lost_souls::Look(f32::INFINITY),
                 crate::lost_souls::Ghostly,
+                // docs/decisions/saves.md, "Effect loops sound again after a load".
                 crate::hums::Hum(DRYAD_GHOST_LOOP),
                 DespawnOnExit(AppState::InGame),
             ))
