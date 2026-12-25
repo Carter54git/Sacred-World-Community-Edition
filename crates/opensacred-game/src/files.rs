@@ -242,6 +242,13 @@ pub fn ready(path: impl AsRef<Path>) -> bool {
     })
 }
 
+/// The clips' names and motion slots of the model at `path` as a glTF's JSON, where the page has
+/// them ([`archive::web::clips`]).
+#[cfg(target_arch = "wasm32")]
+pub fn clips(path: &Path) -> Option<String> {
+    archive::web::clips(&layers()?.relative(path)?)
+}
+
 /// The text of the asset file at `path`.
 pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     String::from_utf8(read(path)?).map_err(|_| invalid("an asset file not in UTF-8"))
@@ -406,6 +413,8 @@ impl AssetReader for AssetFiles {
                 break;
             }
         }
+        // The loader takes the data apart as soon as it has it.
+        archive::web::turn().await;
         let data = archived(path).ok_or_else(missing)?;
         Ok(Counted::boxed(Box::new(VecReader::new(data))))
     }

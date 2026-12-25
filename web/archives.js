@@ -1,3 +1,4 @@
+import {read as readClips} from './clips.js'
 import {hold, stored} from './import.js'
 // The asset archives for the engine: the player's own ZIPs in the browser's private storage
 // (OPFS, `import.js`), else the local server's by byte ranges. The engine asks for bytes in three
@@ -111,10 +112,18 @@ export async function mount() {
     }
   }
   globalThis.sacredRange = (name, offset, size) => {
+    const out = new Uint8Array(size)
+    globalThis.sacredInto(name, offset, out)
+    return out
+  }
+  // The same, written where the game wants them.
+  globalThis.sacredInto = (name, offset, out) => {
+    const size = out.length
     if (offset + size > length(name)) throw RangeError(name)
     if (inHeld(name, offset)) {
       const {start, data} = held.get(name)
-      return data.subarray(offset - start, offset - start + size)
+      out.set(data.subarray(offset - start, offset - start + size))
+      return
     }
     // The blocks that are not here, in as few requests as their runs.
     const list = missing(name, offset, size), here = new Map()
@@ -135,20 +144,26 @@ export async function mount() {
       }
       i = j
     }
-    const out = new Uint8Array(size)
     for (let block = Math.floor(offset / BLOCK); block * BLOCK < offset + size; block++) {
       const start = block * BLOCK, data = here.get(block)
       const from = Math.max(offset, start), to = Math.min(offset + size, start + data.length)
       out.set(data.subarray(from - start, to - start), from - offset)
     }
-    return out
   }
+  // The models' clips by the models' paths, where they are here and no overlay changes a model.
+  const plain = ![...lengths.keys()].some(name => name.startsWith('assets/overlays/'))
+  let clips
+  globalThis.sacredClips = model => clips?.[model]
+  if (plain && own)
+    readClips(own.folder, own.files.get('models.zip'))
+      .then(models => { clips = models })
+      .catch(error => console.warn('The clips are read out of the models:', error.message))
   globalThis.sacredAtlasBegin = () => 0
   globalThis.sacredAtlasPoll = () => undefined
   globalThis.sacredAtlasCancel = () => {}
   // The sprites' pages decoded by a worker, where the index fits the world's archive.
   const world = 'assets/world.zip'
-  if (![...lengths.keys()].some(name => name.startsWith('assets/overlays/')))
+  if (plain)
     import('./atlas/stream.js')
       .then(({install}) => install(length(world),
         (offset, size) => missing(world, offset, size).length ? null : globalThis.sacredRange(world, offset, size),

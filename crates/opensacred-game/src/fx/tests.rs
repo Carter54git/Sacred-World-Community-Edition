@@ -1051,3 +1051,28 @@ fn quads_already_in_a_mesh_are_not_laid_again() {
     assert_eq!(changes(one(1.0)), 0);
     assert_eq!(changes(one(2.0)), 1);
 }
+
+#[test]
+fn a_texture_is_found_by_its_name_whatever_its_case_the_first_of_a_name() {
+    let assets = std::env::temp_dir().join(format!("opensacred-names-{}", std::process::id()));
+    let dir = assets.join("textures").join("texture");
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in [
+        "0007-FX_a-b.ktx2",
+        "0009-fx_A-B.ktx2",
+        "0008-GLOW.x.ktx2",
+        "none.ktx2",
+    ] {
+        std::fs::write(dir.join(file), []).unwrap();
+    }
+    let found = |name| texture_path(&assets, name);
+    let expected = Some("textures/texture/0007-FX_a-b.ktx2".to_owned());
+    assert_eq!(found("fx_A-b"), expected);
+    assert_eq!(
+        found("glow.X").as_deref(),
+        Some("textures/texture/0008-GLOW.x.ktx2")
+    );
+    assert_eq!(found("none"), None);
+    std::fs::remove_dir_all(&assets).unwrap();
+    assert_eq!(found("fx_a-b"), None);
+}

@@ -377,15 +377,35 @@ pub fn spawn(
 /// The path of the `texture.pak` texture of `name`, its case aside, relative to the asset
 /// directory (`textures/texture/<number>-<name>.<extension>`).
 pub(crate) fn texture_path(assets: &std::path::Path, name: &str) -> Option<String> {
+    // The browser's archives do not change while the game runs, and listing the thousands of
+    // textures anew for each effect holds its one thread.
+    #[cfg(target_arch = "wasm32")]
+    {
+        static TEXTURES: std::sync::OnceLock<Names> = std::sync::OnceLock::new();
+        let textures = TEXTURES.get_or_init(|| textures(assets).unwrap_or_default());
+        textures.get(&name.to_ascii_lowercase()).cloned()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    textures(assets)?.remove(&name.to_ascii_lowercase())
+}
+
+/// Paths by names.
+type Names = std::collections::HashMap<String, String>;
+
+/// The paths of [`texture_path`] by the textures' names in lower case, the first of a name.
+fn textures(assets: &std::path::Path) -> Option<Names> {
     let dir = assets.join("textures").join("texture");
-    let entries = crate::files::read_dir(&dir).ok()?;
-    entries.into_iter().find_map(|entry| {
-        let file = entry.file_name()?.to_string_lossy().into_owned();
-        let (_, rest) = file.split_once('-')?;
-        let (stem, _) = rest.rsplit_once('.')?;
-        stem.eq_ignore_ascii_case(name)
-            .then(|| format!("textures/texture/{file}"))
-    })
+    let mut textures = Names::new();
+    for entry in crate::files::read_dir(&dir).ok()? {
+        let file = entry.file_name().unwrap_or_default().to_string_lossy();
+        let Some((stem, _)) = file.split_once('-').and_then(|(_, r)| r.rsplit_once('.')) else {
+            continue;
+        };
+        textures
+            .entry(stem.to_ascii_lowercase())
+            .or_insert_with(|| format!("textures/texture/{file}"));
+    }
+    Some(textures)
 }
 
 /// The particles' texture of `name` (`textures/texture/<number>-<name>.<extension>`), sampled

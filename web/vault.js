@@ -37,12 +37,13 @@ export async function mountProfile(){
  addEventListener('pagehide',()=>unlock(),{once:true})
  addEventListener('pageshow',e=>{if(e.persisted)location.reload()})
  const map=new Map((await list()).map(f=>[f.path,f.data]))
- const {sacredRange:range,sacredPaths:paths,sacredLength:length}=globalThis
+ const {sacredRange:range,sacredInto:into,sacredPaths:paths,sacredLength:length}=globalThis
  const profile=p=>p.startsWith('profile/')
  const get=p=>{if(!map.has(p))throw Error('Missing '+p);return map.get(p)}
  globalThis.sacredPaths=p=>profile(p)?[...map.keys()].filter(k=>k.startsWith(p+'/')&&!k.endsWith('.partial')).join('\n'):paths(p)
  globalThis.sacredLength=p=>p==='profile/heroes'||p==='profile/saves'?0:profile(p)?get(p).length:length(p)
  globalThis.sacredRange=(p,a,n)=>profile(p)?get(p).subarray(a,a+n):range(p,a,n)
+ globalThis.sacredInto=(p,a,out)=>profile(p)?out.set(get(p).subarray(a,a+out.length)):into(p,a,out)
  globalThis.sacredPartySelect=path=>{
   if(!/^profile\/party\/NET[0-9]+\.ron$/.test(path))throw Error('Invalid character')
   map.set('profile/heroes/hero08.ron',get(path))

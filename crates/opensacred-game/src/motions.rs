@@ -295,6 +295,11 @@ impl Slots {
 
     /// The slots of the clips of the `.glb` at `path`, from its JSON chunk.
     pub fn read(path: &Path) -> Result<Self> {
+        // The browser would read hundreds of whole models for them, the page standing.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(clips) = files::clips(path) {
+            return Self::parse(clips.as_bytes());
+        }
         Self::parse(&json_chunk(path)?).with_context(|| format!("reading {}", path.display()))
     }
 

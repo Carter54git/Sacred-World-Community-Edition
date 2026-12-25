@@ -5,7 +5,7 @@
 // Memory reserved and not written yet takes no room in the computer's memory.
 
 /// What the game takes at the start, in bytes: more than it holds after some travelling.
-const RESERVE = 1 << 30
+const RESERVE = 3 << 29
 
 /// Has the allocator of `exports` keep `bytes` ready; answers whether it could.
 export function reserve(exports, bytes = RESERVE) {

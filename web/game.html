@@ -45,6 +45,7 @@ try{
  if(!module_or_path.ok)throw Error(tr('Не найден модуль WASM. Установите сборку из Releases.',"WASM module missing. Install the build from Releases."))
  flushProfile=await mountProfile()
  if(!new URLSearchParams(location.search).has('nopace'))(await import('./pace.js')).pace()
+ ;(await import('./turns.js')).install()
  if(!new URLSearchParams(location.search).has('nowarm'))(await import('./pipelines.js')).install()
  if(!['lowmem','noreserve'].some(q=>new URLSearchParams(location.search).has(q)))(await import('./reserve.js')).install()
  await init({module_or_path})

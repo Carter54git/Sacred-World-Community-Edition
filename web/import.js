@@ -1,3 +1,4 @@
+import {write as writeClips} from './clips.js'
 // The player's converted archives copied into the browser's private storage (OPFS), which
 // `archives.js` reads: from a folder the player picks, or from the server that offers them.
 // The marker `ready` is written last, so that a copy broken off midway is never played.
@@ -61,7 +62,7 @@ const read = name => absent(async () => {
   const files = new Map()
   for await (const [name, handle] of folder.entries())
     if (name.endsWith('.zip')) files.set(name, await handle.getFile())
-  return {name, files, world: (await marker.text()).trim()}
+  return {name, folder, files, world: (await marker.text()).trim()}
 })
 
 // Every folder but the one named.
@@ -119,7 +120,11 @@ async function fill(name, entries, total, progress) {
     if (file.size !== entry.size || !await whole(file)) throw new ImportError('damaged', {name: entry.name})
   }
   const world = await (await folder.getFileHandle('world.zip')).getFile()
+  const models = await (await folder.getFileHandle('models.zip')).getFile()
+  // Without them the game reads the models themselves.
+  const clips = writeClips(folder, models).catch(error => console.warn('The clips are not read:', error.message))
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await world.arrayBuffer()))
+  await clips
   const marker = await (await folder.getFileHandle('ready', {create: true})).createWritable()
   await marker.write([...digest].map(byte => byte.toString(16).padStart(2, '0')).join(''))
   await marker.close()

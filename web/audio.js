@@ -61,6 +61,27 @@ function bufferOutput(ctx){
 
 // Decode away from the render thread at libopus's native rate, independent
 // of the physical output device. Playback and mixing still go through Kira.
+let worker,serial=0
+const asked=new Map()
+function decodeApart(data){
+ if(!worker){
+  worker=new Worker(new URL('./opus-worker.js',import.meta.url),{type:'module'})
+  worker.onmessage=({data:{id,sound,error}})=>{
+   const [done,fail]=asked.get(id)
+   asked.delete(id)
+   sound?done(sound):fail(Error(error))
+  }
+  worker.onerror=event=>{
+   for(const [,fail] of asked.values())fail(Error(event.message))
+   asked.clear()
+  }
+ }
+ return new Promise((done,fail)=>{
+  asked.set(++serial,[done,fail])
+  worker.postMessage({id:serial,data})
+ })
+}
+// Browsers without the worker's decoder decode with this one.
 let decoder
 let active=0
 const waiting=[]
@@ -68,6 +89,10 @@ globalThis.sacredDecodeOpus=async data=>{
  if(active>=2)await new Promise(resolve=>waiting.push(resolve))
  else active++
  try{
+  if(globalThis.AudioDecoder)try{
+   const [left,right=left]=await decodeApart(data)
+   return [left,right]
+  }catch(err){console.warn('The page decodes a sound itself:',err.message)}
   decoder??=new OfflineAudioContext(2,1,48000)
   const sound=await decoder.decodeAudioData(data.buffer)
   if(sound.sampleRate!==48000 || !sound.length || sound.numberOfChannels>2)

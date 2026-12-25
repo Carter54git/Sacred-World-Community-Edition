@@ -12,10 +12,26 @@ extern "C" {
     fn length_js(path: &str) -> Result<u32, JsValue>;
     #[wasm_bindgen(catch, js_name = sacredRange)]
     fn range_js(path: &str, offset: u32, length: u32) -> Result<Vec<u8>, JsValue>;
+    #[wasm_bindgen(catch, js_name = sacredInto)]
+    fn into_js(path: &str, offset: u32, buffer: &mut [u8]) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = sacredClips)]
+    fn clips_js(model: &str) -> Option<String>;
+    #[wasm_bindgen(js_name = sacredTurn)]
+    async fn turn_js();
     #[wasm_bindgen(js_name = sacredReady)]
     fn ready_js(path: &str, offset: u32, length: u32) -> bool;
     #[wasm_bindgen(catch, js_name = sacredLoad)]
     async fn load_js(path: &str, offset: u32, length: u32) -> Result<JsValue, JsValue>;
+}
+/// The clips of the model at `name` in the archives as the page holds them: a glTF's JSON of its
+/// animations' names and motion slots alone. None where the page has none.
+pub fn clips(name: &str) -> Option<String> {
+    clips_js(name)
+}
+/// Waits for the turn of a file that has come: the page gives a frame only a few milliseconds of
+/// them (`web/turns.js`).
+pub async fn turn() {
+    turn_js().await;
 }
 fn error(e: JsValue) -> io::Error {
     io::Error::other(format!("archive request: {e:?}"))
@@ -50,12 +66,7 @@ impl WebFile {
         if at > self.length || buf.len() as u64 > self.length - at {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let bytes = range_js(&self.name, at as u32, buf.len() as u32).map_err(error)?;
-        if bytes.len() != buf.len() {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        buf.copy_from_slice(&bytes);
-        Ok(())
+        into_js(&self.name, at as u32, buf).map_err(error)
     }
 }
 impl WebFile {

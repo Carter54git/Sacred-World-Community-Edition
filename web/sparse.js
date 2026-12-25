@@ -127,6 +127,6 @@ export async function mount({localCache=false}={}) {
    }
    return result
  }
+ globalThis.sacredInto = (name,offset,out) => out.set(globalThis.sacredRange(name,offset,out.length))
+ globalThis.sacredClips = () => undefined
 }
-
-
