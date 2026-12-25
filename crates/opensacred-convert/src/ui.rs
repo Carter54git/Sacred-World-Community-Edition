@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use opensacred_formats::tex::{TexPak, Texture};
 use opensacred_formats::{bmp, pe};
+use sha2::{Digest, Sha256};
 
 use crate::textures::encode_png;
-use crate::verify::{read_game_file, read_reference_file};
+use crate::verify::{STEAM_MANIFEST, hex, parse_manifest, read_game_file, read_reference_file};
 
 /// The screens, fonts and texts, as the manifest names them.
 pub const SCREENS: [&str; 6] = [
@@ -58,6 +59,25 @@ pub const UNREAD: [&str; 4] = [
     "credits.txt",
 ];
 
+/// The loading screen that the game shows, and the one that stands in for it where it is the
+/// Chinese market's.
+const LOADING: &str = "PAK/loading0.bmp";
+const LOADING_STAND_IN: &str = "PAK/loadgame.bmp";
+
+/// The file of `game_dir` whose picture the screen `path` takes: its own, but for the
+/// [`LOADING`] of the Steam and the Russian GOG releases, a notice in Chinese
+/// (docs/decisions/interface.md, "Loading screen without the Chinese notice").
+fn screen_source<'a>(path: &'a str, data: &[u8]) -> Result<&'a str> {
+    if path != LOADING {
+        return Ok(path);
+    }
+    let found = hex(&Sha256::digest(data));
+    let notice = parse_manifest(STEAM_MANIFEST)?
+        .iter()
+        .any(|entry| entry.path == LOADING && entry.sha256 == found);
+    Ok(if notice { LOADING_STAND_IN } else { path })
+}
+
 /// Whether the master at `path`, relative to the masters' directory, is the output of one of
 /// [`UNREAD`].
 pub fn is_unread(path: &str) -> bool {
@@ -101,8 +121,13 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
     }
     let mut summary = Summary::default();
     for path in SCREENS {
-        let data = read_game_file(&game_dir.join(path))?;
-        let bitmap = bmp::decode(&data).context(path)?;
+        let mut data = read_game_file(&game_dir.join(path))?;
+        let source = screen_source(path, &data)?;
+        if source != path {
+            data = read_game_file(&game_dir.join(source))?;
+            println!("  repaired: {path}, a notice in Chinese, shown as {source}");
+        }
+        let bitmap = bmp::decode(&data).context(source)?;
         let png = encode_png(bitmap.width, bitmap.height, &bitmap.rgba)?;
         let file = dir.join("screens").join(target(path, Some("png")));
         fs::write(&file, png).with_context(|| format!("writing {}", file.display()))?;
@@ -138,6 +163,8 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
             let mut data = read_game_file(&game_dir.join(path))?;
             if text {
                 data = crate::utf8::normalized(&data).context(path)?;
+            } else if crate::font_repairs::repair(&mut data).context(path)? {
+                println!("  repaired: {path}, its descent above the line");
             }
             let file = dir.join(sub).join(target(path, None));
             fs::write(&file, data).with_context(|| format!("writing {}", file.display()))?;
@@ -242,6 +269,15 @@ mod tests {
     use super::*;
     use crate::ffmpeg;
     use crate::testing::{read_png_bytes, scratch_dir};
+
+    #[test]
+    fn a_loading_screen_of_ones_own_is_shown() {
+        assert_eq!(screen_source(LOADING, b"another").unwrap(), LOADING);
+        assert_eq!(
+            screen_source("PAK/loading1.bmp", b"").unwrap(),
+            "PAK/loading1.bmp"
+        );
+    }
 
     #[test]
     fn a_tiles_number_is_its_pictures_alone() {

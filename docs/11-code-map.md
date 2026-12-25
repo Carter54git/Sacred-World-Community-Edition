@@ -15,6 +15,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-convert/src/embedded.rs`: Images embedded in GRN files
 - `crates/opensacred-convert/src/ffmpeg.rs`: FFmpeg as an external program
 - `crates/opensacred-convert/src/flow.rs`: The control flow of a NetScript function
+- `crates/opensacred-convert/src/font_repairs.rs`: The repair of the fonts' line metrics that `ui` makes as it copies them
 - `crates/opensacred-convert/src/gltf.rs`: glTF 2.0 binary (`.glb`) of a GRN model
 - `crates/opensacred-convert/src/heroes.rs`: `heroes` subcommand
 - `crates/opensacred-convert/src/idle_noises.rs`: The creatures' idle noises

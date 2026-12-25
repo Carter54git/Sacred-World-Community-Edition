@@ -889,7 +889,7 @@ A value by the level `L` is a pair `(a, b)`, `a + L·b`.
 - **The texts**: `name` and `description` are text indices, and the short description's index is the long one's plus 600, or 0 where the long one is 0 (`0x5893B0` at `0x589521`); an index names the `global.res` string whose id is the hash of the index in decimal, as a numeric `res:N` (§8).
   Every name is a string of `global.res`, and every description but those of the eleven spells 43 to 53, whose index is 0, so that they have no short description either (**confirmed** on the data).
 
-The Russian GOG release's `Sacred.exe` holds this build's static data tables `0xFF8` lower, and the interface's images' table (`0x9ECEB0`) `0x1008` lower; its code and resources stand at the same addresses (**community-reported**, Sacred World Community Edition).
+The Russian GOG release's `Sacred.exe` holds this build's static data tables `0xFF8` lower, and the interface's images' table (`0x9ECEB0`) `0x1008` lower; its code and resources stand at the same addresses (**confirmed** on the data).
 
 `opensacred_formats::arts` reads both tables, the addresses mapped through the section table (`opensacred_formats::pe`), and matches the prototype on every field of every record; `opensacred-convert tables` writes them into `tables/arts.ron` (`opensacred_data::tables::Arts`) with their fields named and the text indices as `global.res` ids, after it checks `Sacred.exe` against the manifest.
 
@@ -1132,7 +1132,7 @@ The earlier reading counted 23,122 strings and read the fields with a shift (the
 Every string decodes as UTF-16 without unpaired surrogates; none holds a line break or a brace, 48 start and 1,343 end with spaces.
 Binary search by id (`FUN_0080F5E0`).
 The path is `.\SCRIPTS\%s\global.res` by the `LANGUAGE` key (the GOG installation has only `us`, `Settings.cfg` has `LANGUAGE : US`; the GOG product has separate French and Russian language depots, not checked locally); the save stores "save language"/"game language".
-The Russian GOG release keeps its strings in `scripts/ru/global.res` alone: 23,128 records, whose count stands in the first four bytes where the others have `"SZ\0\0"` (**community-reported**, Sacred World Community Edition).
+The Russian GOG release keeps its strings in `scripts/ru/global.res` alone: 23,128 records, whose count stands in the first four bytes where the others have `"SZ\0\0"` (**confirmed** on the data).
 Implemented 2026-10-17: `opensacred_formats::text` (`GlobalRes`, `sacred_hash`), matching the prototype on every record; `opensacred-convert text` writes `text/en-US/global.ftl`, one message `id-N` per string with id `N` (the spaces at the ends of a string kept as string literals, which Fluent would trim), and a test reads every message back with `fluent-syntax` as the string of `global.res`.
 The file itself is not encoded: the encoding that community notes mention belongs to the copy embedded in the exe as the `BINARY #107` resource (loader `FUN_0080E680`), which the port does not read (§2; docs/01 §4.6).
 
@@ -1384,6 +1384,8 @@ Since #827 the index names no file: it lists the ids of the samples and each mus
   The interface follows the original's places and images (`tables/ui_images.ron`, [docs/re/interface.md](re/interface.md)).
 - Loading screens: `pak/loading0/1.bmp`, `loadgame.bmp`, `savegame.bmp`, `LoadingUW00/01.bmp`: BMP 1024×768, 24-bit, uncompressed, rows from the bottom; three files carry 2 bytes after the pixels.
   The Steam release's `loading1.bmp` is 16-bit, uncompressed (`BI_RGB`, 5-5-5, the top bit unused), and its `loading0.bmp` carries 2 bytes after the pixels (docs/01 §1); since #1488 the reader takes 16 bits too, each channel widened to eight bits by repeating its top bits.
+  The Russian GOG release's `loading0.bmp` and `loading1.bmp` are the Steam release's own (**confirmed** by their SHA-256).
+  Its `ANTQS__.TTF` gives its descent in `hhea` and as `OS/2`'s typographic one as +210, above the base line, beside a sound Windows descent of 206; its `CAROLING.TTF` the typographic one alone, as +292 (**confirmed** on the data).
   **Implemented 2026-10-17:** `opensacred_formats::bmp` decodes them, `opensacred-convert ui` writes `ui/screens/*.png` (a test compares every pixel with FFmpeg's decoding) and copies the two fonts to `ui/fonts/` and `credits.txt`, `credits2.txt` (ASCII with CRLF) to `ui/texts/`, with LF since #835.
 - The main menu's picture: since #1824 `ui` assembles the twelve tiles `GUI_UW_OPTION1.TGA` to `12` of `texture.pak` (256 × 256, four to a row from the top left, the faint twelfth repaired first, §3.1, #352) into `ui/screens/mainmenu.png` of 1024 × 768, its alpha kept, which `build` writes as KTX2 like the other screens; the game draws that one picture, so that a screen larger than 1024 × 768 samples it across the tiles' joins, where twelve textures each ended at their edges and showed their seams at 4K.
 - The other menus' pictures, the same way since #2634: the hero's choice's `GUI_UW_CHAR_01.TGA` to `12` into `ui/screens/choice.png`, the options' window's `UW_OPTION_1_01.TGA` to `12` into `options.png`, the saves' window's `UW_OPTION_01.TGA` to `12` into `saves.png`, all of `texture.pak`; laid out as twelve nodes, their joins between a small window's pixels were left to neither tile or half to each, thin dark lines across the picture.

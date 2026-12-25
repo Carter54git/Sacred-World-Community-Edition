@@ -13,6 +13,7 @@ mod dead;
 mod embedded;
 mod ffmpeg;
 mod flow;
+mod font_repairs;
 mod gltf;
 mod heroes;
 mod idle_noises;
