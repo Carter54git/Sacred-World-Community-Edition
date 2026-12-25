@@ -201,6 +201,26 @@ fn projection(zoom: f32) -> Projection {
     })
 }
 
+/// The samples of a pixel of the world's cameras, which share a frame and so take the same: four,
+/// Bevy's own.
+#[cfg(not(target_arch = "wasm32"))]
+fn samples() -> Msaa {
+    Msaa::default()
+}
+
+/// The samples of a pixel of the world's cameras, which share a frame and so take the same: four
+/// where the page asks for smooth edges, else one. The frame's four samples of every pass go
+/// through the memory that an integrated card shares with the processor.
+#[cfg(target_arch = "wasm32")]
+fn samples() -> Msaa {
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = sacredSmooth)]
+        fn smooth() -> bool;
+    }
+    if smooth() { Msaa::Sample4 } else { Msaa::Off }
+}
+
 /// The camera that looks at `target` at `zoom` (clamped to the original's range).
 pub fn camera(target: Vec3, zoom: f32) -> impl Bundle {
     (
@@ -211,6 +231,7 @@ pub fn camera(target: Vec3, zoom: f32) -> impl Bundle {
         DebandDither::Disabled,
         // What is drawn blends with the frame's sRGB values as they are, as in the original.
         crate::srgb::Frame,
+        samples(),
         // The models' true depths, by which they are ordered among themselves (`models`).
         DepthPrepass,
         projection(zoom),
@@ -275,6 +296,7 @@ pub fn untinted() -> impl Bundle {
             },
             ..default()
         },
+        samples(),
         Tonemapping::None,
         DebandDither::Disabled,
         crate::srgb::Frame,

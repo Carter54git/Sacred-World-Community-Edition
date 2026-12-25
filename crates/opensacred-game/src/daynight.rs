@@ -338,8 +338,8 @@ pub(crate) fn on_demand(
         (Entity, &mut Camera, &ChildOf, Has<IsDefaultUiCamera>),
         (With<crate::iso::Untinted>, Without<crate::veil::Behind>),
     >,
-    worlds: Query<
-        (&Camera, &GlobalTransform, Has<IsDefaultUiCamera>),
+    mut worlds: Query<
+        (&mut Camera, &GlobalTransform, Has<IsDefaultUiCamera>),
         Without<crate::iso::Untinted>,
     >,
     parts: Query<UntintedPart, Without<Camera>>,
@@ -348,7 +348,7 @@ pub(crate) fn on_demand(
 ) {
     for (entity, mut camera, parent, marked) in &mut untinted {
         let world = parent.parent();
-        let Ok((world_camera, eye, world_marked)) = worlds.get(world) else {
+        let Ok((mut world_camera, eye, world_marked)) = worlds.get_mut(world) else {
             continue;
         };
         let frames = drawn.entry(entity).or_default();
@@ -357,9 +357,22 @@ pub(crate) fn on_demand(
         let shows = warming
             || parts
                 .iter()
-                .any(|part| untinted_shows(&part, (world_camera, eye), &meshes));
+                .any(|part| untinted_shows(&part, (&world_camera, eye), &meshes));
         if camera.is_active != shows {
             camera.is_active = shows;
+        }
+        // The untinted camera lays the whole frame of both onto the window: laid by the world's
+        // first, it would be written twice.
+        if matches!(
+            world_camera.output_mode,
+            bevy::camera::CameraOutputMode::Skip
+        ) != shows
+        {
+            world_camera.output_mode = if shows {
+                bevy::camera::CameraOutputMode::Skip
+            } else {
+                bevy::camera::CameraOutputMode::default()
+            };
         }
         if shows && (!marked || world_marked) {
             commands.entity(entity).insert(IsDefaultUiCamera);

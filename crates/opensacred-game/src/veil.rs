@@ -158,6 +158,8 @@ fn attach(mut commands: Commands, cameras: Query<Entity, iso::Eye<Added<Camera3d
                     order: BEHIND_ORDER,
                     clear_color: ClearColorConfig::None,
                     is_active: false,
+                    // The untinted camera, which draws after it, lays their frame onto the window.
+                    output_mode: bevy::camera::CameraOutputMode::Skip,
                     ..default()
                 },
                 MipBias(-0.0),

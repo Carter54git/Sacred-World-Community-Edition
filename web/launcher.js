@@ -17,7 +17,7 @@ for(const button of document.querySelectorAll('.language button')){
  }
 }
 const modal=$('dialog'),body=$('#content')
-const defaults={fps:60,cache:'',volume:100,fullscreen:false}
+const defaults={fps:60,cache:'',volume:100,smooth:false,fullscreen:false}
 const prefs=()=>({...defaults,...JSON.parse(localStorage.getItem('sacred-options')||'{}')})
 const portrait=new Image()
 portrait.onload=()=>document.body.classList.add('portrait')
@@ -126,13 +126,13 @@ $('#heroes').onclick=()=>library(true).catch(report)
 $('#settings').onclick=()=>{
  open(tr('Настройки',"Settings"))
  body.append($('#options').content.cloneNode(true))
- const fps=$('#fps'),vol=$('#volume'),cache=$('#cache'),full=$('#fullscreen')
+ const fps=$('#fps'),vol=$('#volume'),cache=$('#cache'),smooth=$('#smooth'),full=$('#fullscreen')
  vol.oninput=()=>$('output').value=vol.value+'%'
- const display=p=>{fps.value=p.fps;vol.value=p.volume;vol.oninput();cache.value=p.cache;full.checked=p.fullscreen}
+ const display=p=>{fps.value=p.fps;vol.value=p.volume;vol.oninput();cache.value=p.cache;smooth.checked=p.smooth;full.checked=p.fullscreen}
  display(prefs())
  $('#reset').onclick=()=>display(defaults)
  $('#apply').onclick=()=>{
-  localStorage.setItem('sacred-options',JSON.stringify({fps:+fps.value,volume:+vol.value,cache:cache.value,fullscreen:full.checked}))
+  localStorage.setItem('sacred-options',JSON.stringify({fps:+fps.value,volume:+vol.value,cache:cache.value,smooth:smooth.checked,fullscreen:full.checked}))
   modal.close()
  }
 }

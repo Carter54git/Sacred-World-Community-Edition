@@ -17,6 +17,7 @@ if(english){
 }
 const prefs=JSON.parse(localStorage.getItem('sacred-options')||'{}')
 if(prefs.fullscreen)addEventListener('pointerdown',()=>document.documentElement.requestFullscreen().catch(console.warn),{once:true})
+globalThis.sacredSmooth=()=>new URLSearchParams(location.search).get('smooth')==='1'||!!prefs.smooth
 let flushProfile,leaving=false
 globalThis.sacredReturnToLauncher=async()=>{
  if(leaving)return
