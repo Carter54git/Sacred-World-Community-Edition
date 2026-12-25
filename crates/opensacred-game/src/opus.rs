@@ -170,6 +170,7 @@ mod tests {
 mod browser {
     use super::{Frame, StaticSoundData, StaticSoundSettings};
     use js_sys::{Array, Float32Array, Uint8Array};
+    use std::sync::Arc;
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
@@ -178,6 +179,30 @@ mod browser {
         async fn decode_opus(data: Uint8Array) -> Result<JsValue, JsValue>;
         #[wasm_bindgen(catch, js_name = sacredAudioYield)]
         async fn yield_audio() -> Result<JsValue, JsValue>;
+    }
+
+    /// The frames of a track handled at a time.
+    const BLOCK: u32 = 16384;
+    /// The room of a shared slice's counts, in frames, with some to spare.
+    const SLICE_HEAD: usize = 16;
+    /// The work on a track in one frame of the game, in milliseconds.
+    const STEP: u128 = 2;
+
+    /// Gives the thread back to the game once a step's time is over.
+    struct Pace(web_time::Instant);
+
+    impl Pace {
+        fn new() -> Self {
+            Self(web_time::Instant::now())
+        }
+
+        async fn step(&mut self) {
+            if self.0.elapsed().as_millis() >= STEP {
+                // Never refused: the page's function only waits.
+                let _ = yield_audio().await;
+                self.0 = web_time::Instant::now();
+            }
+        }
     }
 
     pub(super) async fn decode_track(bytes: &[u8]) -> Option<StaticSoundData> {
@@ -190,25 +215,35 @@ mod browser {
         if len == 0 || right.length() != len {
             return None;
         }
-        const BLOCK: u32 = 16384;
+        // Kira plays from one shared slice. Memory new to the module costs as it is first
+        // written, so a track's is touched a step at a time and given back, for the slice to take
+        // it whole at once; the slice is then filled in place, with no second copy of the track.
+        let count = len as usize;
+        let mut pace = Pace::new();
+        let mut touched = Vec::with_capacity(count + SLICE_HEAD);
+        while touched.len() < count {
+            let more = (count - touched.len()).min(BLOCK as usize);
+            touched.extend(std::iter::repeat_n(Frame::ZERO, more));
+            pace.step().await;
+        }
+        drop(touched);
+        let mut frames: Arc<[Frame]> = std::iter::repeat_n(Frame::ZERO, count).collect();
         let mut l = vec![0.0; BLOCK as usize];
         let mut r = vec![0.0; BLOCK as usize];
-        let mut frames = Vec::with_capacity(len as usize);
-        let mut start = web_time::Instant::now();
         for pos in (0..len).step_by(BLOCK as usize) {
+            pace.step().await;
             let end = pos.saturating_add(BLOCK).min(len);
             let n = (end - pos) as usize;
             left.subarray(pos, end).copy_to(&mut l[..n]);
             right.subarray(pos, end).copy_to(&mut r[..n]);
-            frames.extend((0..n).map(|i| Frame::new(l[i], r[i])));
-            if start.elapsed().as_millis() >= 2 && end < len {
-                let _ = yield_audio().await;
-                start = web_time::Instant::now();
+            let block = &mut Arc::get_mut(&mut frames)?[pos as usize..end as usize];
+            for (frame, (&l, &r)) in block.iter_mut().zip(l.iter().zip(&r)) {
+                *frame = Frame::new(l, r);
             }
         }
         Some(StaticSoundData {
             sample_rate: 48_000,
-            frames: frames.into(),
+            frames,
             settings: StaticSoundSettings::default(),
             slice: None,
         })

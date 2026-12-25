@@ -91,7 +91,7 @@ const ARRIVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 #[cfg(target_arch = "wasm32")]
 const ARRIVAL_JOBS: usize = 4;
 /// [`UPLOAD_PER_FRAME`] while the hero arrives in the browser.
-const ARRIVAL_UPLOAD: usize = 8 << 20;
+const ARRIVAL_UPLOAD: usize = 4 << 20;
 
 /// The outcome of building a sector: `None` where the grid has no sector.
 type Building = Result<Option<Built>>;

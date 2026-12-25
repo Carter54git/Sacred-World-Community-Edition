@@ -80,5 +80,9 @@ globalThis.sacredDecodeOpus=async data=>{
   else active--
  }
 }
-globalThis.sacredAudioYield=()=>globalThis.scheduler?.yield?.() ??
- new Promise(resolve=>setTimeout(resolve,0))
+// Until a frame has been drawn: `scheduler.yield` goes on before the next one, so that the steps of a
+// long track ran on in one row. A page that is hidden draws none.
+globalThis.sacredAudioYield=()=>new Promise(resolve=>{
+ requestAnimationFrame(()=>setTimeout(resolve,0))
+ setTimeout(resolve,100)
+})

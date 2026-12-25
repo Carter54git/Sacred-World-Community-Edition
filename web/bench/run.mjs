@@ -25,9 +25,14 @@ await new Promise(done => socket.onopen = done)
 let last = 0, session
 const waiting = new Map(), errors = []
 let inWorld = false
+// Chrome's own trace, the graphics process's work in it: `--trace … --chrome <file>`.
+const traced = []
+let tracingOver
 socket.onmessage = ({data}) => {
   const {id, result, error, method, params} = JSON.parse(data)
   if (id) { const {done, fail} = waiting.get(id); waiting.delete(id); error ? fail(Error(error.message)) : done(result) }
+  else if (method === 'Tracing.dataCollected') traced.push(...params.value)
+  else if (method === 'Tracing.tracingComplete') tracingOver()
   else if (method === 'Runtime.exceptionThrown') errors.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text)
   else if (method === 'Log.entryAdded' && /warning|error/.test(params.entry.level) && !/404/.test(params.entry.text)) errors.push(params.entry.text)
   else if (method === 'Runtime.consoleAPICalled' && params.type === 'log') {
@@ -36,9 +41,9 @@ socket.onmessage = ({data}) => {
     if (/ERROR|did not load/.test(text)) errors.push(text)
   } else if (method === 'Runtime.consoleAPICalled' && params.type === 'error') errors.push(params.args.map(arg => arg.value ?? arg.description).join(' '))
 }
-const send = (method, params = {}) => new Promise((done, fail) => {
+const send = (method, params = {}, sessionId = session) => new Promise((done, fail) => {
   waiting.set(++last, {done, fail})
-  socket.send(JSON.stringify({id: last, method, params, sessionId: session}))
+  socket.send(JSON.stringify({id: last, method, params, sessionId: sessionId ?? undefined}))
 })
 const run = async expression => {
   const {result, exceptionDetails} = await send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true})
@@ -173,15 +178,28 @@ try {
   await run('bench.run("new-game --class gladiator")')
   await pause(9000)
   if (!inWorld) throw Error('The game did not start')
+  const pipelines = async when => console.log('pipelines ' + when, JSON.stringify(await run('globalThis.sacredPipelines')))
+  await pipelines('at the start')
   if (option('--trace')) {
     // The profile of a command and what follows it: `--trace "sector 45,45" --for 6`.
     const seconds = +(option('--for') ?? 6)
     for (const command of (option('--at') ?? '').split(';').filter(Boolean)) await run(`bench.run(${JSON.stringify(command)})`)
     if (option('--at')) await pause(6000)
-    const watched = profileFor(seconds * 1000)
+    const chrome = option('--chrome')
+    if (chrome) await send('Tracing.start', {traceConfig: {includedCategories: ['gpu', 'toplevel', 'ipc', 'disabled-by-default-gpu.dawn', 'blink.user_timing']}}, null)
+    // The trace alone: a profile beside it would slow what it times.
+    const watched = chrome ? pause(seconds * 1000) : profileFor(seconds * 1000)
     await run(`bench.start(); bench.run(${JSON.stringify(option('--trace'))})`)
     await watched
+    if (chrome) {
+      const over = new Promise(done => tracingOver = done)
+      await send('Tracing.end', {}, null)
+      await over
+      writeFileSync(chrome, JSON.stringify({traceEvents: traced}))
+    }
     console.log('traced', JSON.stringify(await run('bench.stop()')))
+    await pipelines('at the end')
+    if (option('--pipelines')) writeFileSync(option('--pipelines'), await run(`import('./pipelines.js').then(own => own.pack(sacredPipelines.list()))`))
     if (option('--inject')) console.log('injected', JSON.stringify(await run('globalThis.injected')))
     throw null
   }
