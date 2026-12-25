@@ -1,7 +1,7 @@
 // Measures a build in a Chrome of its own, over the DevTools protocol: the route of frames.js,
 // then a CPU profile of the main thread by function. The display's refresh rate does not hold it.
 //
-// node web/bench/run.mjs <url of game.html> <chrome.exe> <empty profile dir> [--names <unstripped.wasm>] [--shot <out.png>] [--steady <seconds> [--passes]] [--skip <pass>] [--inject <script.js>] [--own]
+// node web/bench/run.mjs <url of game.html> <chrome.exe> <empty profile dir> [--names <unstripped.wasm>] [--shot <out.png>] [--steady <seconds> [--passes]] [--skip <pass>] [--inject <script.js>] [--own] [--at <commands by ;>] [--cpu <out.cpuprofile>]
 import {spawn} from 'node:child_process'
 import {readFileSync, writeFileSync} from 'node:fs'
 
@@ -121,6 +121,7 @@ async function profileFor(ms) {
   await send('Profiler.start')
   await pause(ms)
   const {profile: cpu} = await send('Profiler.stop')
+  if (option('--cpu')) writeFileSync(option('--cpu'), JSON.stringify(cpu))
   const named = option('--names') ? names(option('--names')) : new Map()
   const nodes = new Map(cpu.nodes.map(node => [node.id, node])), own = new Map(), whole = new Map(), parent = new Map()
   for (const node of cpu.nodes) for (const id of node.children ?? []) parent.set(id, node.id)
@@ -174,7 +175,7 @@ try {
   if (!inWorld) throw Error('The game did not start')
   if (option('--steady')) {
     // The work of a frame every five seconds while the hero stands: how the browser's compiler gets on.
-    await run('bench.run("sector 45,45")')
+    for (const command of (option('--at') ?? 'sector 45,45').split(';')) await run(`bench.run(${JSON.stringify(command)})`)
     for (let i = 0; i < +option('--steady') / 5; i++) {
       await run('bench.start()')
       await pause(5000)

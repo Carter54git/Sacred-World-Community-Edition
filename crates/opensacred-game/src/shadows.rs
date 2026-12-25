@@ -28,7 +28,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use bevy::asset::{RenderAssetUsages, UntypedAssetId, embedded_asset};
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::primitives::Aabb;
+use bevy::camera::visibility::{NoAutoAabb, NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::camera::{
     CameraUpdateSystems, ClearColorConfig, MainPassResolutionOverride, RenderTarget, Viewport,
 };
@@ -44,6 +45,7 @@ use bevy::core_pipeline::upscaling::upscaling;
 use bevy::ecs::query::ROQueryItem;
 use bevy::ecs::system::SystemParamItem;
 use bevy::material::OpaqueRendererMethod;
+use bevy::math::{Affine3A, Vec3A, Vec3Swizzles as _};
 use bevy::mesh::skinning::SkinnedMesh;
 use bevy::mesh::{MeshTag, MeshVertexBufferLayoutRef};
 use bevy::pbr::{
@@ -171,6 +173,10 @@ pub struct NoShadow;
 /// the objects' draw lays dots in its place at the lowest ([`detail`]).
 #[derive(Component)]
 pub struct AtEveryDetail;
+
+/// The mesh whose shadow a [`Shadow`] or a [`MaskCopy`] draws, for its bounds ([`bound`]).
+#[derive(Component)]
+struct CopyOf(Entity);
 
 /// The copy of a model's mesh that draws its shadow into the [`ShadowMask`].
 #[derive(Component)]
@@ -746,8 +752,7 @@ pub fn cast(
             tag.clone(),
             *transform,
             ChildOf(parent.parent()),
-            // The flattened mesh reaches past the model's bounds, toward the back of the screen.
-            NoFrustumCulling,
+            (CopyOf(entity), EVERYWHERE, NoAutoAabb),
             Shadow,
         ));
         if let Some(skinned) = skinned {
@@ -763,13 +768,72 @@ pub fn cast(
             tag.clone(),
             *transform,
             ChildOf(parent.parent()),
-            NoFrustumCulling,
+            (CopyOf(entity), EVERYWHERE, NoAutoAabb),
             RenderLayers::layer(MASK_LAYER),
             MaskCopy,
         ));
         if let Some(skinned) = skinned {
             copy.insert(skinned.clone());
         }
+    }
+}
+
+/// The bounds of a copy whose mesh has none.
+const EVERYWHERE: Aabb = Aabb {
+    center: Vec3A::ZERO,
+    half_extents: Vec3A::splat(1e6),
+};
+
+/// How far a point's shadow lies along X and Z from its foot per unit of its height above the
+/// plane (`LEAN_X` and `LEAN_Z` of `shadows.wesl`).
+const LEAN: Vec2 = Vec2::new(0.036930, -0.670176);
+
+/// How far past its mesh's own shadow a soft edge may reach, in world units: `REACH` spreads of
+/// `SOFTNESS` of `shadows.wesl` along the screen, some twice as far along the ground, and to spare.
+const EDGE: f32 = 10.0;
+
+/// The box, in the space whose place in the world is `copy`, about the shadow on the plane at the
+/// height `ground` of the box `bounds` of the space `mesh`: a flattened box is the hull of its
+/// flattened corners.
+fn flattened(bounds: &Aabb, mesh: &Affine3A, ground: f32, copy: &Affine3A) -> Aabb {
+    let into = copy.inverse();
+    let corners = (0..8).flat_map(|corner| {
+        let sign = |bit: u8| if corner >> bit & 1 == 0 { -1.0 } else { 1.0 };
+        let at = bounds.center + bounds.half_extents * Vec3A::new(sign(0), sign(1), sign(2));
+        let at = mesh.transform_point3a(at);
+        let foot = at.xz() + LEAN * (at.y - ground);
+        [
+            Vec2::NEG_ONE,
+            Vec2::NEG_X + Vec2::Y,
+            Vec2::X + Vec2::NEG_Y,
+            Vec2::ONE,
+        ]
+        .map(|way| {
+            let edge = foot + way * EDGE;
+            into.transform_point3(Vec3::new(edge.x, ground, edge.y))
+        })
+    });
+    Aabb::enclosing(corners).unwrap_or(EVERYWHERE)
+}
+
+/// A mesh of a model that has bounds of its own.
+type Bounded = (Without<CopyOf>, Without<NoFrustumCulling>);
+
+/// Keeps the bounds of each shadow's copies about the shadow its mesh casts now, so that the
+/// cameras leave out those out of their view.
+fn bound(
+    grounds: Res<Grounds>,
+    meshes: Query<(&Aabb, &GlobalTransform), Bounded>,
+    mut copies: Query<(&CopyOf, &MeshTag, &GlobalTransform, &mut Aabb)>,
+) {
+    for (of, tag, at, mut bounds) in &mut copies {
+        let ground = usize::try_from(tag.value)
+            .ok()
+            .and_then(|slot| grounds.roots.get(slot));
+        *bounds = match (meshes.get(of.0), ground) {
+            (Ok((mesh, from)), Some(root)) => flattened(mesh, &from.affine(), root.y, &at.affine()),
+            _ => EVERYWHERE,
+        };
     }
 }
 
@@ -1898,7 +1962,13 @@ impl Plugin for ShadowsPlugin {
                     .in_set(Step::Shadows),
             )
             .add_systems(PostUpdate, follow_mask.before(CameraUpdateSystems))
-            .add_systems(PostUpdate, choose_level.after(CameraUpdateSystems));
+            .add_systems(PostUpdate, choose_level.after(CameraUpdateSystems))
+            .add_systems(
+                PostUpdate,
+                bound
+                    .after(VisibilitySystems::CalculateBounds)
+                    .before(VisibilitySystems::CheckVisibility),
+            );
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .init_resource::<LevelBindGroup>()
@@ -2128,6 +2198,37 @@ mod tests {
         // The blur reaches two spreads beyond the silhouette; the vertices move out of it on the
         // screen, in spreads (#2630).
         assert!(shader_constant(SHADER, "REACH") >= 2.0);
+    }
+
+    #[test]
+    fn a_shadows_bounds_hold_it() {
+        assert_eq!(LEAN.x, shader_constant(SHADER, "LEAN_X"));
+        assert_eq!(LEAN.y, shader_constant(SHADER, "LEAN_Z"));
+        let bounds = Aabb::from_min_max(Vec3::new(-10.0, 0.0, -5.0), Vec3::new(10.0, 80.0, 5.0));
+        let mesh = Affine3A::from_rotation_translation(
+            Quat::from_rotation_y(0.7),
+            Vec3::new(500.0, 40.0, -300.0),
+        );
+        let copy = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::from_rotation_x(0.3),
+            Vec3::new(480.0, 10.0, -310.0),
+        );
+        let shadow = flattened(&bounds, &mesh, 30.0, &copy);
+        // Each corner's shadow, and the edge about it, lies in the box of the copy's space.
+        for corner in [Vec3::new(-10.0, 0.0, 5.0), Vec3::new(10.0, 80.0, -5.0)] {
+            let at = mesh.transform_point3(corner);
+            let foot = Vec3::new(
+                at.x + LEAN.x * (at.y - 30.0) + EDGE * 0.9,
+                30.0,
+                at.z + LEAN.y * (at.y - 30.0) - EDGE * 0.9,
+            );
+            let local = copy.inverse().transform_point3a(foot.into());
+            let out = (local - shadow.center).abs() - shadow.half_extents;
+            assert!(out.max_element() < 1e-3, "{corner}: {out}");
+        }
+        // And it is no wider than the shadow asks: the model's height leans it some 54 units.
+        assert!(shadow.half_extents.max_element() < 60.0, "{shadow:?}");
     }
 
     #[test]

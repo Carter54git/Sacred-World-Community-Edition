@@ -15,7 +15,7 @@ use opensacred_rules::fight::{Rank, symbol_half_side, symbol_turn};
 
 use crate::fight::{Health, Ranked};
 use crate::frame::Playing;
-use crate::fx::{Effect, Orders, Quads, empty, particle_material, particle_texture};
+use crate::fx::{Effect, Orders, Quads, Views, empty, particle_material, particle_texture};
 use crate::game::{AppState, Data};
 use crate::hero::Body;
 use crate::iso;
@@ -87,7 +87,7 @@ fn show(
     looks: Query<&Look>,
     (data, assets, mut materials): (Option<Res<Data>>, Res<AssetServer>, ResMut<Materials>),
     (mut effects, mut meshes): (ResMut<Assets<Effect>>, ResMut<Assets<Mesh>>),
-    orders: Orders,
+    (orders, views): (Orders, Views),
 ) {
     let turn = symbol_turn(u64::try_from(time.elapsed().as_millis()).unwrap_or(0));
     let (sin, cos) = turn.sin_cos();
@@ -166,9 +166,7 @@ fn show(
         let mut quads = Quads::default();
         quads.push_corners(corners.map(point), corners.map(uv), RED);
         quads.in_order(orders.at(at.translation()), Vec3::ZERO);
-        if let Some(mut mesh) = meshes.get_mut(mesh) {
-            quads.into_mesh(&mut mesh);
-        }
+        views.lay(quads, &GlobalTransform::IDENTITY, &mut meshes, mesh);
     }
 }
 

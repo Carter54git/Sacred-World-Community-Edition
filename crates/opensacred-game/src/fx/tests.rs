@@ -996,3 +996,58 @@ fn crackle_starts_at_most_one_loop_per_fire_across_four_nearest_fires() {
     assert_eq!(unique, HashSet::from([f1, f2, f3, f4]));
     assert!(!unique.contains(&farthest));
 }
+
+#[test]
+fn a_mesh_is_laid_out_near_a_view_alone() {
+    let eye = GlobalTransform::from(iso::view_of(Vec3::ZERO));
+    let half = 200.0;
+    let mut projection = Projection::Orthographic(OrthographicProjection {
+        near: 0.5 * iso::DISTANCE,
+        far: 1.5 * iso::DISTANCE,
+        scaling_mode: bevy::camera::ScalingMode::Fixed {
+            width: 2.0 * half,
+            height: 2.0 * half,
+        },
+        ..OrthographicProjection::default_3d()
+    });
+    projection.update(2.0 * half, 2.0 * half);
+    let frustum = projection.compute_frustum(&eye);
+    let mut quads = Quads::default();
+    quads.push(Vec3::ZERO, 5.0, 0.0, (Vec2::ZERO, 1.0), [1.0; 4]);
+    let bounds = quads.bounds();
+    let seen = |right: f32| {
+        let at = GlobalTransform::from_translation(iso::right() * right);
+        near(&frustum, &bounds, &at.affine())
+    };
+    assert!(seen(0.0));
+    // Past the view's side, but within the margin that the camera may move by.
+    assert!(seen(half + NEAR_VIEW * 0.9));
+    assert!(!seen(half + NEAR_VIEW * 1.2));
+    assert!(!seen(-half - NEAR_VIEW * 1.2));
+    assert_eq!(Quads::default().bounds(), Aabb::default());
+}
+
+#[test]
+fn quads_already_in_a_mesh_are_not_laid_again() {
+    let mut app = looks_app();
+    let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(empty());
+    let one = |x: f32| {
+        let mut quads = Quads::default();
+        quads.push(Vec3::X * x, 5.0, 0.0, (Vec2::ZERO, 1.0), [1.0; 4]);
+        quads
+    };
+    let mut changes = |quads: Quads| {
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        quads.lay(&mut meshes, &handle);
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<AssetEvent<Mesh>>>()
+            .drain()
+            .filter(|event| matches!(event, AssetEvent::Modified { .. }))
+            .count()
+    };
+    assert_eq!(changes(Quads::default()), 0);
+    assert_eq!(changes(one(1.0)), 1);
+    assert_eq!(changes(one(1.0)), 0);
+    assert_eq!(changes(one(2.0)), 1);
+}

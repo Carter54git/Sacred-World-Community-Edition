@@ -672,9 +672,7 @@ fn blink(
             quads.append(own);
         }
     }
-    if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
-        quads.into_mesh(&mut mesh);
-    }
+    quads.lay(&mut meshes, &mesh.0);
 }
 
 /// The hidden stashes.

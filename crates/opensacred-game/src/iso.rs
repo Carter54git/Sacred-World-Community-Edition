@@ -215,6 +215,8 @@ pub fn camera(target: Vec3, zoom: f32) -> impl Bundle {
         DepthPrepass,
         projection(zoom),
         view_of(target),
+        // No light of Bevy's, the effects' being in the materials (`fx_lights`): one cluster.
+        bevy::light::cluster::ClusterConfig::Single,
     )
 }
 
@@ -278,8 +280,8 @@ pub fn untinted() -> impl Bundle {
         crate::srgb::Frame,
         projection(1.0),
         bevy::camera::visibility::RenderLayers::layer(UNTINTED),
-        // The few lights of its effects in one cluster, which the world's camera divides in its
-        // own (#2662, research #2637: some 0.2 ms a frame at 3,840 × 2,160).
+        // No light of Bevy's: one cluster (#2662, research #2637: some 0.2 ms a frame at
+        // 3,840 × 2,160).
         bevy::light::cluster::ClusterConfig::Single,
     )
 }

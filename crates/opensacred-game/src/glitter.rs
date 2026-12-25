@@ -164,9 +164,7 @@ fn glitters(
         }
     }
     for (handle, quads) in handles.0.iter().zip([coloured, grey]) {
-        if let Some(mut mesh) = meshes.get_mut(handle) {
-            quads.into_mesh(&mut mesh);
-        }
+        quads.lay(&mut meshes, handle);
     }
 }
 

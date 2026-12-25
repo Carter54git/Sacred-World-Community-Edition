@@ -139,7 +139,7 @@ pub fn bind_worn(
     children: Query<&Children>,
     names: Query<&Name>,
     items: Query<(), Carried>,
-    mut meshes: Query<&mut SkinnedMesh, Without<Bound>>,
+    mut meshes: Query<(&mut SkinnedMesh, Has<DynamicSkinnedMeshBounds>), Without<Bound>>,
 ) {
     let any_unbound = !meshes.is_empty();
     for (piece, by, spawned) in &worn {
@@ -172,7 +172,7 @@ pub fn bind_worn(
             }
         }
         for entity in skinned {
-            let Ok(mut mesh) = meshes.get_mut(entity) else {
+            let Ok((mut mesh, dynamic)) = meshes.get_mut(entity) else {
                 continue;
             };
             for joint in &mut mesh.joints {
@@ -184,7 +184,12 @@ pub fn bind_worn(
                     *joint = bone;
                 }
             }
-            commands.entity(entity).insert((Bound, NoFrustumCulling));
+            let mut mesh = commands.entity(entity);
+            mesh.insert(Bound);
+            // Bounds that follow the joints follow the wearer's bones; others stay the item's own.
+            if !dynamic {
+                mesh.insert(NoFrustumCulling);
+            }
         }
         if spawned {
             commands.entity(piece).insert(PieceBound);

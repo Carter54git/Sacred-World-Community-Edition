@@ -44,8 +44,9 @@
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::{Aabb, Frustum};
 use bevy::image::{ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
-use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology};
+use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::{
     ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
 };
@@ -113,7 +114,8 @@ pub struct Burning {
     fire: Arc<Fire>,
     system: System,
     dice: Rng,
-    meshes: Vec<Handle<Mesh>>,
+    /// Each layer's entity, whose bounds [`burn`] keeps, and its mesh.
+    layers: Vec<(Entity, Handle<Mesh>)>,
     /// A geyser's clock and its jet of its own, which the clock changes.
     geyser: Option<(Geyser, Fire)>,
     /// The level of its place, and how long until it may strike again ([`scald`]).
@@ -697,6 +699,55 @@ pub(crate) fn empty() -> Mesh {
     mesh
 }
 
+/// How far beyond the sides of a camera's view a mesh is still laid out ([`Views::near`]), in
+/// world units: more than the view moves in a frame, whose cameras [`Views`] knows as they were.
+const NEAR_VIEW: f32 = 100.0;
+
+/// What the world's cameras saw in the last frame.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct Views<'w, 's> {
+    frusta: Query<'w, 's, &'static Frustum, iso::Eye>,
+}
+
+impl Views<'_, '_> {
+    /// Whether `bounds`, about an entity at `at`, may come into a view in this frame: within
+    /// [`NEAR_VIEW`] of the sides of one. Always where the world has no camera.
+    pub(crate) fn near(&self, bounds: &Aabb, at: &GlobalTransform) -> bool {
+        self.frusta.is_empty()
+            || self
+                .frusta
+                .iter()
+                .any(|frustum| near(frustum, bounds, &at.affine()))
+    }
+
+    /// Lays `quads`, about an entity at `at`, into the mesh `handle` of `meshes`
+    /// ([`Quads::lay`]) where they may come into a view, and none where not.
+    pub(crate) fn lay(
+        &self,
+        quads: Quads,
+        at: &GlobalTransform,
+        meshes: &mut Assets<Mesh>,
+        handle: &Handle<Mesh>,
+    ) {
+        let quads = if self.near(&quads.bounds(), at) {
+            quads
+        } else {
+            Quads::default()
+        };
+        quads.lay(meshes, handle);
+    }
+}
+
+/// Whether the box `bounds` of the space `world` lies within [`NEAR_VIEW`] of the inside of each
+/// of the four sides of `frustum`, whatever its depth.
+fn near(frustum: &Frustum, bounds: &Aabb, world: &bevy::math::Affine3A) -> bool {
+    let centre = world.transform_point3a(bounds.center);
+    frustum.half_spaces.iter().take(4).all(|side| {
+        let reach = bounds.relative_radius(&side.normal(), &world.matrix3);
+        side.normal().dot(centre) + side.d() + reach + NEAR_VIEW > 0.0
+    })
+}
+
 /// Quads facing the camera, as the original's billboards (`0x761B00`), each of a centre about
 /// its entity, a half side in world units, an angle in the screen's plane, a square of the texture
 /// (its corner and its side, in shares of the texture) and a colour of the frame's values, which
@@ -1010,12 +1061,56 @@ impl Quads {
             .extend(other.indices.into_iter().map(|index| first + index));
     }
 
+    /// The box about the quads, an empty one at the origin for none.
+    pub(crate) fn bounds(&self) -> Aabb {
+        Aabb::enclosing(self.positions.iter().map(|&at| Vec3::from_array(at))).unwrap_or_default()
+    }
+
     /// Puts the quads into `mesh`; none put a quad of no size and no colour, which draws nothing,
     /// as the renderer warns of a mesh without vertices (#1203).
-    pub(crate) fn into_mesh(mut self, mesh: &mut Mesh) {
+    pub(crate) fn into_mesh(self, mesh: &mut Mesh) {
+        self.or_none().put(mesh);
+    }
+
+    /// Puts the quads into the mesh `handle` of `meshes` as [`Self::into_mesh`] does; a mesh that
+    /// holds them already is left alone, as the renderer uploads again each one borrowed mutably.
+    pub(crate) fn lay(self, meshes: &mut Assets<Mesh>, handle: &Handle<Mesh>) {
+        let quads = self.or_none();
+        if meshes.get(handle).is_some_and(|mesh| quads.fills(mesh)) {
+            return;
+        }
+        if let Some(mut mesh) = meshes.get_mut(handle) {
+            quads.put(&mut mesh);
+        }
+    }
+
+    /// The quads, or for none the one quad that draws nothing.
+    fn or_none(mut self) -> Self {
         if self.indices.is_empty() {
             self.push(Vec3::ZERO, 0.0, 0.0, (Vec2::ZERO, 0.0), [0.0; 4]);
         }
+        self
+    }
+
+    /// Whether `mesh` holds these very quads.
+    fn fills(&self, mesh: &Mesh) -> bool {
+        matches!(mesh.indices(), Some(Indices::U32(held)) if *held == self.indices)
+            && matches!(
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+                Some(VertexAttributeValues::Float32x3(held)) if *held == self.positions
+            )
+            && matches!(
+                mesh.attribute(Mesh::ATTRIBUTE_UV_0),
+                Some(VertexAttributeValues::Float32x2(held)) if *held == self.uvs
+            )
+            && matches!(
+                mesh.attribute(Mesh::ATTRIBUTE_COLOR),
+                Some(VertexAttributeValues::Float32x4(held)) if *held == self.colours
+            )
+    }
+
+    /// Puts the quads into `mesh` as they are.
+    fn put(self, mesh: &mut Mesh) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colours);
@@ -2124,20 +2219,22 @@ fn light(
                     continue;
                 };
                 let mesh = meshes.add(empty());
-                handles.push(mesh.clone());
                 // A system that the light at it does not tint keeps its colours by night: the
                 // camera after the night's pass draws it (#1191).
-                layers
+                let layer = layers
                     .spawn((
-                        Mesh3d(mesh),
+                        Mesh3d(mesh.clone()),
                         MeshMaterial3d(material),
                         Transform::default(),
-                        bevy::camera::visibility::NoFrustumCulling,
+                        Aabb::default(),
+                        bevy::camera::visibility::NoAutoAabb,
                     ))
                     .insert_if(
                         bevy::camera::visibility::RenderLayers::layer(iso::UNTINTED),
                         || !fire.tinted,
-                    );
+                    )
+                    .id();
+                handles.push((layer, mesh));
             }
         });
         let index = usize::try_from(entity.index_u32()).unwrap_or(0);
@@ -2149,7 +2246,7 @@ fn light(
             fire: fire.clone(),
             system: System::new(fire.count),
             dice,
-            meshes: handles,
+            layers: handles,
             geyser,
             level,
             cooldown: 0.0,
@@ -2174,7 +2271,8 @@ struct GeyserLatch(bool);
 
 /// Runs each fire's particles a frame on, carried by the renderer's wind (`0x76E2D0`), and lays
 /// its layers' quads out facing the camera; a geyser runs its clock first, its burst's sound at
-/// it, one of two at the rate's factor [`GEYSER_RATE`].
+/// it, one of two at the rate's factor [`GEYSER_RATE`]. Each layer takes its quads' bounds, by
+/// which the cameras leave it out, and its mesh is laid out only near a camera's view ([`Views`]).
 fn burn(
     (time, clock, preroll): (Res<Time>, Option<Res<crate::daynight::Clock>>, Res<Preroll>),
     mut fires: Query<(
@@ -2183,9 +2281,9 @@ fn burn(
         &GlobalTransform,
         Option<&crate::buildings::Layered>,
     )>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    (mut meshes, mut bounds): (ResMut<Assets<Mesh>>, Query<&mut Aabb>),
     (mut latch, mut sounds): (ResMut<GeyserLatch>, MessageWriter<crate::sfx::Play>),
-    orders: Orders,
+    (orders, views): (Orders, Views),
 ) {
     let dt = time.delta_secs().min(0.1);
     let wind = clock
@@ -2202,7 +2300,7 @@ fn burn(
             fire,
             system,
             dice,
-            meshes: layers,
+            layers,
             geyser,
             ..
         } = &mut *burning;
@@ -2232,19 +2330,22 @@ fn burn(
             system.emit(&fire.blocks, &blown, fire.count, dice);
         }
         let fire: &Fire = geyser.as_ref().map_or(fire.as_ref(), |(_, own)| own);
-        for (mut quads, handle) in drawn_quads(fire, system, layers.len())
+        for (mut quads, (layer, handle)) in drawn_quads(fire, system, layers.len())
             .into_iter()
             .zip(layers)
         {
-            let Some(mut mesh) = meshes.get_mut(handle) else {
-                continue;
-            };
             if over {
                 quads.ahead(crate::statics::LIST_4_FORWARD);
             } else {
                 quads.in_order(order, place);
             }
-            quads.into_mesh(&mut mesh);
+            let around = quads.bounds();
+            if let Ok(mut bounds) = bounds.get_mut(*layer) {
+                *bounds = around;
+            }
+            if views.near(&around, at) {
+                quads.lay(&mut meshes, handle);
+            }
         }
     }
 }

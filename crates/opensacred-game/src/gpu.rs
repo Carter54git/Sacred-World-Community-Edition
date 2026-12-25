@@ -225,6 +225,20 @@ impl Plugin for GpuPlugin {
             render_app.add_systems(RenderStartup, log_adapters);
         }
     }
+
+    /// Leaves the division of the lights into clusters to the processor in the browser: on the GPU
+    /// Bevy makes its buffers and bind groups again for each camera in each frame and reads one
+    /// back, which the browser's GPU process does not keep up with, for lights the game has none
+    /// of.
+    fn finish(&self, app: &mut App) {
+        if cfg!(target_arch = "wasm32")
+            && let Some(mut settings) = app
+                .world_mut()
+                .get_resource_mut::<bevy::light::cluster::GlobalClusterSettings>()
+        {
+            settings.gpu_clustering = None;
+        }
+    }
 }
 
 #[cfg(test)]

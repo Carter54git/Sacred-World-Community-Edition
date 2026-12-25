@@ -314,10 +314,10 @@ fn run(
         Query<&crate::models::OrderedWith>,
         Query<&InheritedVisibility>,
     ),
-    (mut dice, mut meshes, orders, preroll, mut laid): (
+    (mut dice, mut meshes, (orders, views), preroll, mut laid): (
         ResMut<Dice>,
         ResMut<Assets<Mesh>>,
-        crate::fx::Orders,
+        (crate::fx::Orders, crate::fx::Views),
         Res<crate::fx::Preroll>,
         BoneMeshes,
     ),
@@ -459,10 +459,8 @@ fn run(
             }
         }
         for (mut quads, mesh) in [glows, flare].into_iter().zip(&look.meshes) {
-            if let Some(mut mesh) = meshes.get_mut(mesh) {
-                quads.in_order(order, origin);
-                quads.into_mesh(&mut mesh);
-            }
+            quads.in_order(order, origin);
+            views.lay(quads, &global, &mut meshes, mesh);
         }
     }
 }

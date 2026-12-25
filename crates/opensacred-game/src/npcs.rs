@@ -62,7 +62,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::visibility::{DynamicSkinnedMeshBounds, NoFrustumCulling};
 use bevy::ecs::entity::MapEntities;
 use bevy::ecs::query::Or;
 use bevy::gltf::{Gltf, GltfNode};
