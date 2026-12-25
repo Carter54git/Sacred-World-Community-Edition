@@ -5,8 +5,7 @@
 //! Beside them, the hero's list of its hostile creatures, nearest first, which its look about
 //! makes anew every 0.3 s of the world's ticks ([`Nearest`]).
 
-use std::collections::HashMap;
-
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 pub use opensacred_rules::ways::{BIG, HOSTILE, constructed, flags_word};
 use opensacred_rules::{minds, ways};

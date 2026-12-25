@@ -1365,6 +1365,17 @@ pub fn build(
 #[path = "web_atlas.rs"]
 mod web_atlas;
 
+/// How a step of a sector's sprites went ([`WebSprites::step`]).
+#[cfg(target_arch = "wasm32")]
+pub(crate) enum Stepped {
+    /// They wait for their files or for the worker.
+    Waiting,
+    /// They came on.
+    On,
+    /// They are all in their pages.
+    Done,
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) struct WebSprites {
     atlas: Option<web_atlas::Job>,
@@ -1394,17 +1405,17 @@ impl WebSprites {
         }
     }
 
-    pub fn step(&mut self, dir: &Path, sprites: &Sprites, urgent: bool) -> Result<bool> {
+    pub fn step(&mut self, dir: &Path, sprites: &Sprites, urgent: bool) -> Result<Stepped> {
         if let Some(mut job) = self.atlas.take() {
             match job.step(urgent) {
-                Some(false) => {
+                Some(stepped @ (Stepped::Waiting | Stepped::On)) => {
                     self.atlas = Some(job);
-                    return Ok(false);
+                    return Ok(stepped);
                 }
-                Some(true) => {
+                Some(Stepped::Done) => {
                     self.assembled = std::mem::take(&mut job.assembled);
                     self.packed = std::mem::take(&mut job.packed);
-                    return Ok(true);
+                    return Ok(Stepped::Done);
                 }
                 None => {} // Untouched todo list permits normal decoding.
             }
@@ -1415,7 +1426,7 @@ impl WebSprites {
                 files::ready(dir.join(sprite_image(id, texture::EXTENSION))) && ready
             })
         {
-            return Ok(false);
+            return Ok(Stepped::Waiting);
         }
         let start = web_time::Instant::now();
         while let Some(id) = self.todo.pop() {
@@ -1424,14 +1435,14 @@ impl WebSprites {
                 .context("missing sprite")?;
             self.assembled.insert(id, read_sprite(dir, id, sprite)?);
             if start.elapsed().as_millis() >= 2 {
-                return Ok(false);
+                return Ok(Stepped::On);
             }
         }
         if self.pending.is_none() {
             let (plans, placed) = layout_pages(&self.assembled);
             self.pending = Some(plans.into_iter());
             self.packed.1 = placed;
-            return Ok(false);
+            return Ok(Stepped::On);
         }
         // Leave the next atlas and mesh construction for separate browser frames.
         if let Some(plan) = self.pending.as_mut().and_then(Iterator::next) {
@@ -1444,9 +1455,9 @@ impl WebSprites {
                 }
             }
             self.packed.0.push(pixels);
-            return Ok(false);
+            return Ok(Stepped::On);
         }
-        Ok(true)
+        Ok(Stepped::Done)
     }
 
     pub fn finish(self, shared: &crate::sectors::Shared, sector: &Sector) -> Result<Statics> {

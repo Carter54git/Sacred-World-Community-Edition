@@ -2816,16 +2816,24 @@ pub fn fall(
     }
 }
 
-/// Keeps the camera on the hero's point ([`seen_at`]).
+/// Keeps the camera on the hero's point ([`seen_at`]), or on the one it was on last while the view
+/// waits for the place that the hero arrives at ([`Streamer::view_waits`]).
 pub fn follow(
     bodies: Query<(&Transform, &Body, Has<crate::making::Leap>), Without<Camera>>,
     mut cameras: Query<&mut Transform, crate::iso::Eye<With<Camera>>>,
     heights: Res<Heights>,
+    streamer: Option<Res<Streamer>>,
+    mut last: Local<Option<Vec3>>,
 ) {
     let Some((hero, body, leaping)) = bodies.iter().next() else {
+        *last = None;
         return;
     };
-    let at = seen_at(hero.translation, leaping, body.level(), &heights);
+    let waits = streamer.is_some_and(|streamer| streamer.view_waits());
+    let at = last
+        .filter(|_| waits)
+        .unwrap_or_else(|| seen_at(hero.translation, leaping, body.level(), &heights));
+    *last = Some(at);
     for mut camera in &mut cameras {
         *camera = iso::view_of(at);
     }

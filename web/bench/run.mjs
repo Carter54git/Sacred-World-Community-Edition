@@ -1,7 +1,7 @@
 // Measures a build in a Chrome of its own, over the DevTools protocol: the route of frames.js,
 // then a CPU profile of the main thread by function. The display's refresh rate does not hold it.
 //
-// node web/bench/run.mjs <url of game.html> <chrome.exe> <empty profile dir> [--names <unstripped.wasm>] [--shot <out.png>] [--steady <seconds> [--passes]] [--skip <pass>] [--inject <script.js>] [--own] [--at <commands by ;>] [--cpu <out.cpuprofile>]
+// node web/bench/run.mjs <url of game.html> <chrome.exe> <empty profile dir> [--names <unstripped.wasm>] [--shot <out.png>] [--steady <seconds> [--passes]] [--skip <pass>] [--inject <script.js>] [--own] [--at <commands by ;>] [--trace <command> [--for <seconds>]] [--cpu <out.cpuprofile>]
 import {spawn} from 'node:child_process'
 import {readFileSync, writeFileSync} from 'node:fs'
 
@@ -173,6 +173,18 @@ try {
   await run('bench.run("new-game --class gladiator")')
   await pause(9000)
   if (!inWorld) throw Error('The game did not start')
+  if (option('--trace')) {
+    // The profile of a command and what follows it: `--trace "sector 45,45" --for 6`.
+    const seconds = +(option('--for') ?? 6)
+    for (const command of (option('--at') ?? '').split(';').filter(Boolean)) await run(`bench.run(${JSON.stringify(command)})`)
+    if (option('--at')) await pause(6000)
+    const watched = profileFor(seconds * 1000)
+    await run(`bench.start(); bench.run(${JSON.stringify(option('--trace'))})`)
+    await watched
+    console.log('traced', JSON.stringify(await run('bench.stop()')))
+    if (option('--inject')) console.log('injected', JSON.stringify(await run('globalThis.injected')))
+    throw null
+  }
   if (option('--steady')) {
     // The work of a frame every five seconds while the hero stands: how the browser's compiler gets on.
     for (const command of (option('--at') ?? 'sector 45,45').split(';')) await run(`bench.run(${JSON.stringify(command)})`)

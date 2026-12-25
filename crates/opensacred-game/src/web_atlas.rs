@@ -77,11 +77,11 @@ impl Job {
         })
     }
 
-    pub(super) fn step(&mut self, urgent: bool) -> Option<bool> {
+    pub(super) fn step(&mut self, urgent: bool) -> Option<Stepped> {
         let data = poll(self.token).ok()?;
         // A synchronous visible-sector build cannot wait for browser events.
         if data.is_null() {
-            return (!urgent).then_some(false);
+            return (!urgent).then_some(Stepped::Waiting);
         }
         let part = data.dyn_into::<js_sys::Uint8Array>().ok()?;
         let height = *self.heights.get(self.packed.0.len())?;
@@ -103,7 +103,11 @@ impl Job {
                 pixels: std::mem::take(&mut self.pixels),
             });
         }
-        Some(self.packed.0.len() == self.heights.len())
+        Some(if self.packed.0.len() == self.heights.len() {
+            Stepped::Done
+        } else {
+            Stepped::On
+        })
     }
 }
 

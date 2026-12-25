@@ -9,6 +9,7 @@
 //! whole of it again.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -42,6 +43,56 @@ pub struct SheetPool {
     held: HashMap<u32, Held>,
     free: Vec<u16>,
     pending: Vec<(u16, Arc<Rgba>)>,
+    /// The strips of the sprites' pages to write at the next extraction, the browser's alone.
+    strips: Vec<Strip>,
+}
+
+/// Rows of one mip level of an image of four bytes a texel, its levels one after another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    level: u32,
+    row: u32,
+    rows: u32,
+    width: u32,
+    /// Its bytes among the image's.
+    pub texels: Range<usize>,
+}
+
+/// The rows of the image of `size` from its byte `from`, one that begins a row, that take at most
+/// `budget` bytes, or one row, and lie in one level; `None` past its last level that has texels.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn part((width, height): (u32, u32), from: usize, budget: usize) -> Option<Part> {
+    let mut begins = 0;
+    let mut level = 0;
+    loop {
+        let (width, height) = (width.checked_shr(level)?, height.checked_shr(level)?);
+        let pitch = usize::try_from(width).ok()? * 4;
+        let bytes = pitch * usize::try_from(height).ok()?;
+        if bytes == 0 {
+            return None;
+        }
+        if from < begins + bytes {
+            let row = (from - begins) / pitch;
+            let left = usize::try_from(height).ok()? - row;
+            let rows = (budget / pitch).clamp(1, left);
+            return Some(Part {
+                level,
+                row: u32::try_from(row).ok()?,
+                rows: u32::try_from(rows).ok()?,
+                width,
+                texels: from..from + rows * pitch,
+            });
+        }
+        begins += bytes;
+        level += 1;
+    }
+}
+
+/// A part of an image to write, of the image's `texels`.
+struct Strip {
+    image: AssetId<Image>,
+    part: Part,
+    texels: Arc<Vec<u8>>,
 }
 
 /// A sheet in the pool: its layer and how many sectors take it.
@@ -77,7 +128,19 @@ impl SheetPool {
             held: HashMap::new(),
             free: (0..LAYERS).rev().collect(),
             pending: Vec::new(),
+            strips: Vec::new(),
         }
+    }
+
+    /// Writes `part` of `image`'s `texels` at the next extraction, as the browser does with the
+    /// sprites' pages (`sectors::Staged`).
+    #[cfg(target_arch = "wasm32")]
+    pub fn write(&mut self, image: AssetId<Image>, part: Part, texels: &Arc<Vec<u8>>) {
+        self.strips.push(Strip {
+            image,
+            part,
+            texels: Arc::clone(texels),
+        });
     }
 
     /// The pool's image, a 2D array of [`LAYERS`] layers.
@@ -167,6 +230,8 @@ fn padded(sheet: &Arc<Rgba>) -> Result<Arc<Rgba>> {
 struct Unwritten {
     image: Option<AssetId<Image>>,
     sheets: Vec<(u16, Arc<Rgba>)>,
+    /// The strips to write, in their order; one whose image has gone is dropped.
+    strips: Vec<Strip>,
 }
 
 /// Takes the pool's sheets to write into the render world.
@@ -177,14 +242,48 @@ fn extract(mut main: ResMut<MainWorld>, mut unwritten: ResMut<Unwritten>) {
     unwritten.image = Some(pool.image.id());
     let pending = std::mem::take(&mut pool.pending);
     unwritten.sheets.extend(pending);
+    unwritten.strips.append(&mut pool.strips);
 }
 
-/// Writes each sheet waiting into its layer of the pool's texture.
+/// Writes each sheet waiting into its layer of the pool's texture, and each strip into its image.
 fn write(
     mut unwritten: ResMut<Unwritten>,
     images: Res<RenderAssets<GpuImage>>,
     queue: Res<RenderQueue>,
 ) {
+    for Strip {
+        image,
+        part,
+        texels,
+    } in std::mem::take(&mut unwritten.strips)
+    {
+        let (Some(gpu), Some(bytes)) = (images.get(image), texels.get(part.texels)) else {
+            continue;
+        };
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &gpu.texture,
+                mip_level: part.level,
+                origin: Origin3d {
+                    x: 0,
+                    y: part.row,
+                    z: 0,
+                },
+                aspect: TextureAspect::All,
+            },
+            bytes,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * part.width),
+                rows_per_image: Some(part.rows),
+            },
+            Extent3d {
+                width: part.width,
+                height: part.rows,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
     let Some(gpu) = unwritten.image.and_then(|image| images.get(image)) else {
         return;
     };
@@ -263,6 +362,25 @@ mod tests {
         let (next, _) = pool.take(8, &one).unwrap();
         assert_eq!(next, layer);
         assert_eq!(pool.held(), 1);
+    }
+
+    #[test]
+    fn an_images_levels_are_written_whole_a_few_rows_at_a_time() {
+        // 8 × 4, 4 × 2 and 2 × 1 texels, and no level of no rows.
+        let bytes = 4 * (8 * 4 + 4 * 2 + 2);
+        for budget in [1, 32, 70, usize::MAX] {
+            let mut from = 0;
+            let mut rows = [0; 3];
+            while let Some(part) = part((8, 4), from, budget) {
+                assert_eq!(part.texels.start, from);
+                assert_eq!(part.width, 8 >> part.level);
+                assert_eq!(rows[part.level as usize], part.row);
+                assert!(part.rows == 1 || part.texels.len() <= budget);
+                rows[part.level as usize] += part.rows;
+                from = part.texels.end;
+            }
+            assert_eq!((from, rows), (bytes, [4, 2, 1]), "at {budget}");
+        }
     }
 
     #[test]

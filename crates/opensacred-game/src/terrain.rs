@@ -9,7 +9,7 @@
 //! each, where it sent an atlas of its composed stacks, 7.7 MB for the median sector and 20 to
 //! 30 MB on the overworld about the start.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use bevy::asset::{RenderAssetUsages, embedded_asset};
 use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology};
 use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::{
     App, Asset, Assets, Commands, Component, Entity, Handle, Image, Mesh, Mesh3d, MeshMaterial3d,
     On, Plugin, Query, Remove, ResMut, Resource, TypePath, Vec3, error,
@@ -35,13 +36,15 @@ use crate::parallel::{self, Spread};
 use crate::sheet_pool::SheetPool;
 use crate::{buildings, files, iso, liquids};
 
+mod cells;
+
 /// The corner heights of the cells of the loaded sectors, and of those read for the walkers'
 /// ways (`sectors::walkers_cells`), in world units, the drawn ground's and the heights the
 /// creatures stand at, and their natures (the high nibble of the ground byte, docs/02 §5.2), by
 /// global cell; a sector's go as it lies far from the hero (`sectors::forget_cells`).
 #[derive(Resource, Default)]
 pub struct Heights {
-    cells: HashMap<(u32, u32), LoadedCell>,
+    cells: cells::Cells,
     /// The inside layers of the loaded sectors.
     layers: HashMap<LayerKey, LoadedLayer>,
     /// The floors of the loaded sectors' buildings, from floor 1 up.
@@ -554,34 +557,26 @@ impl Heights {
                 self.open.insert(anchor);
             }
         }
-        for (index, cell) in sector.cells.iter().enumerate() {
-            let (Ok(row), Ok(column), Ok(side)) = (
-                u32::try_from(index / SIDE),
-                u32::try_from(index % SIDE),
-                u32::try_from(SIDE),
-            ) else {
-                continue;
-            };
-            let key = (sector.x * side + column, sector.y * side + row);
-            self.cells.insert(
-                key,
-                LoadedCell {
-                    heights: cell.heights.map(|h| iso::height(f32::from(h))),
-                    standing: cell.heights2.map(second_height),
-                    ground: cell.ground,
-                    nature: cell.ground >> 4,
-                    bed: liquids::liquid(cell).then_some(cell.heights),
-                    bridged: bridged(cell),
-                    flags: cell.flags,
-                    building: buildings::anchor(sector, index),
-                    walkable: walkable(cell.flags, cell.ground),
-                    flown_over: cell.ground & 0xF == FLOWN_OVER,
-                    wadable: opensacred_rules::arts::wades(cell.ground, cell.heights),
-                    entrance: cell.ground & 0xF == ENTRANCE
-                        && cell.flags & buildings::BUILDING_CELL != 0,
-                },
-            );
-        }
+        let cells = sector
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| LoadedCell {
+                heights: cell.heights.map(|h| iso::height(f32::from(h))),
+                standing: cell.heights2.map(second_height),
+                ground: cell.ground,
+                nature: cell.ground >> 4,
+                bed: liquids::liquid(cell).then_some(cell.heights),
+                bridged: bridged(cell),
+                flags: cell.flags,
+                building: buildings::anchor(sector, index),
+                walkable: walkable(cell.flags, cell.ground),
+                flown_over: cell.ground & 0xF == FLOWN_OVER,
+                wadable: opensacred_rules::arts::wades(cell.ground, cell.heights),
+                entrance: cell.ground & 0xF == ENTRANCE
+                    && cell.flags & buildings::BUILDING_CELL != 0,
+            });
+        self.cells.add((sector.x, sector.y), cells.collect());
     }
 
     /// The sectors whose cells it holds, each that [`Self::add`] put in and [`Self::remove`] did
@@ -602,11 +597,7 @@ impl Heights {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
-        for row in 0..side {
-            for column in 0..side {
-                self.cells.remove(&(x * side + column, y * side + row));
-            }
-        }
+        self.cells.remove((x, y));
         let its_layer = |&(lx, ly, _): &LayerKey| (lx, ly) == (x, y);
         // A building's anchor is a cell of the sector whose record holds its floors.
         let its_building = |&(ax, ay): &buildings::Anchor| (ax / side, ay / side) == (x, y);
@@ -694,19 +685,6 @@ impl Heights {
         }
     }
 
-    /// Whether global cell `cell` at `level` is loaded (in a loaded sector on ground, or within
-    /// the loaded inside layer's grid).
-    fn holds_at(&self, cell: (i32, i32), level: Level) -> bool {
-        match level {
-            None => self.holds(cell),
-            Some(key) => self
-                .layers
-                .get(&key)
-                .and_then(|layer| layer.spot(cell))
-                .is_some(),
-        }
-    }
-
     /// Whether `cell` on `level` carries static door flag bit 2 (`DOOR`, `0x4`; `0x636C55`–
     /// `0x636C7B`, docs/re/movement.md, "Which cells may be walked on").
     pub fn has_door_flag(&self, (cx, cy): (i32, i32), level: Level) -> bool {
@@ -753,16 +731,25 @@ impl Heights {
     /// decides directly (bypassing static nibble 1/2 and bit 3); otherwise the static cell test
     /// decides (the creatures and the chests that stop only some are `crowd`'s).
     pub fn walkable_on(&self, cell: (i32, i32), level: Level) -> bool {
-        if !self.holds_at(cell, level) {
+        // Asked for every cell that a way's search looks at: the cell is found once.
+        let walkable = match level {
+            None => {
+                let (Ok(cx), Ok(cy)) = (u32::try_from(cell.0), u32::try_from(cell.1)) else {
+                    return false;
+                };
+                self.cells.get(&(cx, cy)).map(|cell| cell.walkable)
+            }
+            Some(key) => self
+                .layers
+                .get(&key)
+                .and_then(|layer| layer.spot(cell))
+                .map(|spot| spot.walkable),
+        };
+        let Some(walkable) = walkable else {
             return false;
-        }
-        if self.occupied.contains(&(cell, level)) {
-            return false;
-        }
-        if self.opened.contains(&(cell, level)) {
-            return true;
-        }
-        self.walkable_at(cell, level)
+        };
+        !self.occupied.contains(&(cell, level))
+            && (walkable || self.opened.contains(&(cell, level)))
     }
 
     /// Whether the Daemon in her form of 1094 may step into a cell at a level that may not be
@@ -1433,7 +1420,7 @@ impl Heights {
             .cells
             .iter()
             .filter(|(_, loaded)| loaded.entrance)
-            .filter_map(|(&(x, y), _)| Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?)))
+            .filter_map(|((x, y), _)| Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?)))
             .filter(|&at| self.level_of(at) == Some(level) && walkable(at, Some(level)))
             .map(|at| (at, (Some(level), false)))
             .collect();

@@ -82,18 +82,65 @@ pub struct Built {
     statics: statics::Statics,
 }
 
+/// How long a frame of the browser works on the sectors of a place that the hero arrives at, which
+/// its one thread builds between the frames ([`Streamer::advance`]).
+#[cfg(target_arch = "wasm32")]
+const ARRIVAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+/// The sectors that the browser builds side by side for a hero that arrives, whose files it waits
+/// for together.
+#[cfg(target_arch = "wasm32")]
+const ARRIVAL_JOBS: usize = 4;
+/// [`UPLOAD_PER_FRAME`] while the hero arrives in the browser.
+const ARRIVAL_UPLOAD: usize = 8 << 20;
+
 /// The outcome of building a sector: `None` where the grid has no sector.
 type Building = Result<Option<Built>>;
 
 impl Built {
     /// Sends the sector's next tile sheets to the pool and adds its next textures to `images`,
-    /// ahead of its entities ([`stage`]); answers whether any was left, false once they are all in.
-    fn stage(&mut self, images: &mut Assets<Image>, pool: &mut SheetPool) -> bool {
-        let (bytes, taken) = self.ground.stage(pool, UPLOAD_PER_FRAME);
-        if bytes >= UPLOAD_PER_FRAME {
+    /// ahead of its entities ([`stage`]), `budget` bytes of them; answers whether any was left,
+    /// false once they are all in.
+    fn stage(&mut self, images: &mut Assets<Image>, pool: &mut SheetPool, budget: usize) -> bool {
+        let (bytes, taken) = self.ground.stage(pool, budget);
+        if bytes >= budget {
             return true;
         }
-        stage(self.statics.staged(), images, taken.then_some(bytes))
+        #[cfg(target_arch = "wasm32")]
+        {
+            let left = self.stage_strips(images, pool, budget - bytes);
+            taken || left
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        stage(
+            self.statics.staged(),
+            images,
+            taken.then_some(bytes),
+            budget,
+        )
+    }
+
+    /// As [`stage`], in the browser, whose graphics process stands still for a whole page of some
+    /// 20 MB: each page a strip at a time.
+    #[cfg(target_arch = "wasm32")]
+    fn stage_strips(
+        &mut self,
+        images: &mut Assets<Image>,
+        pool: &mut SheetPool,
+        budget: usize,
+    ) -> bool {
+        let mut written = 0;
+        let mut any = false;
+        for texture in self.statics.staged() {
+            if matches!(texture, Staged::Added(_)) {
+                continue;
+            }
+            any = true;
+            if written >= budget {
+                break;
+            }
+            written += texture.write(images, pool, budget - written);
+        }
+        any
     }
 
     /// Gives back to `pool` any tile sheets this sector already staged before it was discarded.
@@ -104,16 +151,17 @@ impl Built {
     }
 }
 
-/// Adds the next of `textures` not added yet to `images`, [`UPLOAD_PER_FRAME`] bytes of them and
-/// one more, counting the bytes `added` this frame already, if any; answers whether any was left
+/// Adds the next of `textures` not added yet to `images`, `budget` bytes of them and one more, counting the bytes `added` this frame already, if any; answers whether any was left
 /// to add.
+#[cfg(not(target_arch = "wasm32"))]
 fn stage<'a>(
     textures: impl Iterator<Item = &'a mut Staged>,
     images: &mut Assets<Image>,
     mut added: Option<usize>,
+    budget: usize,
 ) -> bool {
     for texture in textures {
-        if added.is_some_and(|added| added >= UPLOAD_PER_FRAME) {
+        if added.is_some_and(|added| added >= budget) {
             break;
         }
         if let Staged::Waiting(_) = texture {
@@ -127,11 +175,58 @@ fn stage<'a>(
 /// not yet: the render world uploads what is added in the frame it is added.
 pub enum Staged {
     Waiting(Image),
+    /// Its image added empty, its texels written up to the byte `written` (`sheet_pool::Strip`).
+    #[cfg(target_arch = "wasm32")]
+    Writing {
+        handle: Handle<Image>,
+        size: (u32, u32),
+        pixels: Arc<Vec<u8>>,
+        written: usize,
+    },
     Added(Handle<Image>),
 }
 
 impl Staged {
+    /// Writes its next `budget` bytes, a row of texels at the least, its image added to `images`
+    /// first; answers the bytes.
+    #[cfg(target_arch = "wasm32")]
+    fn write(&mut self, images: &mut Assets<Image>, pool: &mut SheetPool, budget: usize) -> usize {
+        if let Self::Waiting(image) = self {
+            let size = (image.width(), image.height());
+            let pixels = Arc::new(image.data.take().unwrap_or_default());
+            *self = Self::Writing {
+                handle: images.add(std::mem::take(image)),
+                size,
+                pixels,
+                written: 0,
+            };
+        }
+        let Self::Writing {
+            handle,
+            size,
+            pixels,
+            written,
+        } = self
+        else {
+            return 0;
+        };
+        let before = *written;
+        while *written - before < budget
+            && let Some(part) =
+                crate::sheet_pool::part(*size, *written, budget - (*written - before))
+        {
+            *written = part.texels.end;
+            pool.write(handle.id(), part, pixels);
+        }
+        let bytes = *written - before;
+        if *written >= pixels.len() || bytes == 0 {
+            *self = Self::Added(std::mem::take(handle));
+        }
+        bytes
+    }
+
     /// Adds it to `images` unless it is already; answers the bytes it added.
+    #[cfg(not(target_arch = "wasm32"))]
     fn add(&mut self, images: &mut Assets<Image>) -> usize {
         let Self::Waiting(image) = self else {
             return 0;
@@ -145,6 +240,8 @@ impl Staged {
     pub fn handle(self, images: &mut Assets<Image>) -> Handle<Image> {
         match self {
             Self::Waiting(image) => images.add(image),
+            #[cfg(target_arch = "wasm32")]
+            Self::Writing { handle, .. } => handle,
             Self::Added(handle) => handle,
         }
     }
@@ -185,6 +282,16 @@ pub fn build(
     }))
 }
 
+/// How a step of a sector's build in the browser went ([`Streamer::web_step`]).
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Went {
+    /// It waits for its files or for the worker.
+    Waiting,
+    /// It came on.
+    On,
+}
+
 /// WebAssembly tasks share the browser thread. Yield between chunks of
 /// offscreen work instead of decoding two entire sectors in one frame.
 #[cfg(target_arch = "wasm32")]
@@ -199,7 +306,7 @@ struct WebJob {
 #[derive(Resource)]
 pub struct Streamer {
     #[cfg(target_arch = "wasm32")]
-    job: Option<WebJob>,
+    jobs: Vec<WebJob>,
     #[cfg(target_arch = "wasm32")]
     decoded: terrain::Decoded,
     shared: Arc<Shared>,
@@ -211,6 +318,9 @@ pub struct Streamer {
     ready: Vec<((u32, u32), Built)>,
     /// Positions without a sector, or whose build failed: not tried again.
     missing: HashSet<(u32, u32)>,
+    /// Whether the view waits for the sectors of the place that the hero arrives at
+    /// ([`Self::view_waits`]).
+    view_waits: bool,
 }
 
 impl Streamer {
@@ -310,14 +420,22 @@ impl Streamer {
         Self {
             shared,
             #[cfg(target_arch = "wasm32")]
-            job: None,
+            jobs: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             decoded: terrain::Decoded::default(),
             loaded: BTreeMap::new(),
             building: HashMap::new(),
             ready: Vec::new(),
             missing: HashSet::new(),
+            view_waits: false,
         }
+    }
+
+    /// Whether the view stays on the place that the hero left until the sectors in view of the
+    /// one it arrives at are in, as in the browser, whose one thread takes many frames to build
+    /// them (docs/decisions/spawning.md, "The view waits at a teleport in the browser").
+    pub fn view_waits(&self) -> bool {
+        self.view_waits
     }
 
     /// How far what sector `at` draws reaches past its cells, as the world's index tells, else
@@ -337,16 +455,18 @@ impl Streamer {
         self.loaded.contains_key(&at) || self.missing.contains(&at)
     }
 
-    /// Starts building sector `at` in the background.
+    /// Brings the build of sector `at` a step on in the browser, begun if it was not: at once
+    /// whatever it waits for where a frame waits for it (`urgent`), else only with what is there.
+    /// Built, it is [`Self::ready`].
     #[cfg(target_arch = "wasm32")]
-    fn web_step(&mut self, at: (u32, u32), urgent: bool) -> Result<()> {
+    fn web_step(&mut self, at: (u32, u32), urgent: bool) -> Result<Went> {
         let shared = &self.shared;
-        if self.job.is_none() {
+        let Some(index) = self.jobs.iter().position(|job| job.at == at) else {
             if !urgent && !terrain::sector_ready(&shared.assets, &shared.world, at) {
-                return Ok(());
+                return Ok(Went::Waiting);
             }
             if let Some(sector) = terrain::read_sector(&shared.assets, &shared.world, at)? {
-                self.job = Some(WebJob {
+                self.jobs.push(WebJob {
                     at,
                     tiles: self.decoded.pending(&sector),
                     sprites: statics::WebSprites::new(at, &sector, &shared.sprites),
@@ -356,13 +476,13 @@ impl Streamer {
             } else {
                 self.missing.insert(at);
             }
-            return Ok(());
-        }
-        let job = self.job.as_mut().unwrap();
+            return Ok(Went::On);
+        };
+        let job = &mut self.jobs[index];
         let dir = shared.assets.join("world");
         if job.ground.is_none() {
             if !urgent && !self.decoded.ready(&dir, &shared.world, &job.tiles) {
-                return Ok(());
+                return Ok(Went::Waiting);
             }
             if self.decoded.warm(&dir, &shared.world, &mut job.tiles)? {
                 job.ground = Some(terrain::build(
@@ -373,25 +493,69 @@ impl Streamer {
                     &self.decoded,
                 )?);
             }
-            return Ok(());
+            return Ok(Went::On);
         }
-        if !job.sprites.step(&dir, &shared.sprites, urgent)? {
-            return Ok(());
+        match job.sprites.step(&dir, &shared.sprites, urgent)? {
+            statics::Stepped::Waiting => return Ok(Went::Waiting),
+            statics::Stepped::On => return Ok(Went::On),
+            statics::Stepped::Done => {}
         }
-        let job = self.job.take().unwrap();
+        let job = self.jobs.remove(index);
         let statics = job.sprites.finish(shared, &job.sector)?;
         self.ready.push((
             at,
             Built {
-                ground: job.ground.unwrap(),
+                ground: anyhow::Context::context(job.ground, "no ground")?,
                 liquids: liquids::build(&job.sector),
                 sector: job.sector,
                 statics,
             },
         ));
-        Ok(())
+        Ok(Went::On)
     }
 
+    /// [`Self::web_step`], a build that fails taken as [`Self::finish`] takes it.
+    #[cfg(target_arch = "wasm32")]
+    fn web_step_or_miss(&mut self, at: (u32, u32), urgent: bool) -> Went {
+        self.web_step(at, urgent).unwrap_or_else(|e| {
+            self.jobs.retain(|job| job.at != at);
+            self.finish(at, Err(e));
+            Went::On
+        })
+    }
+
+    /// Whether sector `at` is in place, or built and waiting to spawn.
+    #[cfg(target_arch = "wasm32")]
+    fn built(&self, at: (u32, u32)) -> bool {
+        self.holds(at) || self.ready.iter().any(|&(ready, _)| ready == at)
+    }
+
+    /// Brings the first [`ARRIVAL_JOBS`] of `wanted` not built yet on, in turns, for
+    /// [`ARRIVAL_BUDGET`] or until each waits for its files or the worker.
+    #[cfg(target_arch = "wasm32")]
+    fn advance(&mut self, wanted: &[(u32, u32)]) {
+        let started = Instant::now();
+        loop {
+            let turn: Vec<_> = wanted
+                .iter()
+                .copied()
+                .filter(|&at| !self.built(at))
+                .take(ARRIVAL_JOBS)
+                .collect();
+            let mut on = false;
+            for at in turn {
+                on |= self.web_step_or_miss(at, false) == Went::On;
+                if started.elapsed() >= ARRIVAL_BUDGET {
+                    return;
+                }
+            }
+            if !on {
+                return;
+            }
+        }
+    }
+
+    /// Starts building sector `at` in the background.
     fn start(&mut self, at: (u32, u32)) {
         let shared = Arc::clone(&self.shared);
         let task = AsyncComputeTaskPool::get().spawn(async move {
@@ -457,14 +621,9 @@ impl Streamer {
         // A camera move can bring a partially packed sector into view.
         // Consume its remaining work instead of decoding its assets twice.
         #[cfg(target_arch = "wasm32")]
-        if let Some(at) = self.job.as_ref().map(|job| job.at)
-            && wanted.contains(&at)
-        {
-            while self.job.is_some() {
-                if let Err(error) = self.web_step(at, true) {
-                    self.job = None;
-                    self.finish(at, Err(error));
-                }
+        for &at in &wanted {
+            while self.jobs.iter().any(|job| job.at == at) {
+                self.web_step_or_miss(at, true);
             }
         }
         let new: Vec<_> = wanted
@@ -807,7 +966,11 @@ pub fn stream(
     // and a walk never shows a sector missing.
     let at_once = streamer.at_once(point, view, fixed.is_some());
     let missing_visible = at_once.iter().any(|&at| !streamer.holds(at));
-    let whole = arriving || missing_visible;
+    // The browser's one thread would stand still for as long as it reads and builds them: the view
+    // waits on the place left instead, the new one's sectors coming in over the frames.
+    let over_frames = cfg!(target_arch = "wasm32") && fixed.is_none();
+    let arrives = over_frames && arriving && missing_visible;
+    let whole = (arriving && !over_frames) || (missing_visible && !arrives);
     if whole {
         let started = Instant::now();
         let waited = streamer.complete(&at_once);
@@ -832,8 +995,26 @@ pub fn stream(
         spawning = now;
         streamer.ready = later;
     }
+    if arrives {
+        // Those in view first.
+        streamer.ready.sort_by_key(|(at, _)| !at_once.contains(at));
+    }
+    let upload = if over_frames && arriving {
+        ARRIVAL_UPLOAD
+    } else {
+        UPLOAD_PER_FRAME
+    };
+    // What a sector that comes in at once has begun to write is written whole.
+    #[cfg(target_arch = "wasm32")]
+    for (_, built) in &mut spawning {
+        for texture in built.statics.staged() {
+            if matches!(texture, Staged::Writing { .. }) {
+                texture.write(&mut images, &mut pool, usize::MAX);
+            }
+        }
+    }
     if let Some((_, built)) = streamer.ready.first_mut()
-        && !built.stage(&mut images, &mut pool)
+        && !built.stage(&mut images, &mut pool, upload)
     {
         spawning.push(streamer.ready.remove(0));
     }
@@ -912,36 +1093,37 @@ pub fn stream(
         streamer.loaded.insert(at, entities);
     }
 
+    streamer.view_waits = arrives && at_once.iter().any(|&at| !streamer.holds(at));
+
     #[cfg(target_arch = "wasm32")]
-    if fixed.is_none() {
-        if streamer
-            .job
-            .as_ref()
-            .is_some_and(|j| streamer.holds(j.at) || !near.contains(&j.at))
-        {
-            streamer.job = None;
-        }
-        let next = streamer.job.as_ref().map(|j| j.at).or_else(|| {
-            // Warm the nearest edge first, rather than always starting in the
-            // northwest corner. Never change which sectors are active.
-            let side = iso::CELL * SIDE as f32;
-            let position = Vec2::new(point.x, point.z) / side;
-            around(here, LOAD_RADIUS)
-                .filter(|&at| !streamer.holds(at) && !streamer.ready.iter().any(|(p, _)| *p == at))
-                .min_by_key(|&(x, y)| {
-                    let corner = Vec2::new(x as f32, y as f32);
-                    let closest = position.clamp(corner, corner + Vec2::ONE);
-                    position.distance_squared(closest).to_bits()
-                })
+    if over_frames {
+        let mut jobs = std::mem::take(&mut streamer.jobs);
+        jobs.retain(|job| !streamer.holds(job.at) && near.contains(&job.at));
+        streamer.jobs = jobs;
+        // The nearest edge first, rather than the northwest corner. It never changes which
+        // sectors are active.
+        let side = iso::CELL * SIDE as f32;
+        let position = Vec2::new(point.x, point.z) / side;
+        let mut next: Vec<_> = around(here, LOAD_RADIUS)
+            .filter(|&at| !streamer.built(at))
+            .collect();
+        next.sort_by_key(|&(x, y)| {
+            let corner = Vec2::new(x as f32, y as f32);
+            let closest = position.clamp(corner, corner + Vec2::ONE);
+            position.distance_squared(closest).to_bits()
         });
-        // Nearest landings wait for settled() (all nine sectors). Once the
-        // visible set is ready, keep streaming even if the hero is still landing.
-        if !missing_visible
-            && let Some(at) = next
-            && let Err(e) = streamer.web_step(at, false)
-        {
-            streamer.job = None;
-            streamer.finish(at, Err(e));
+        if arrives {
+            // Those in view alone, the whole of the frame's time theirs.
+            next.retain(|at| at_once.contains(at));
+            streamer.advance(&next);
+        } else if arriving {
+            // Its landing may wait for the whole 3 × 3 (`hero::land`).
+            streamer.advance(&next);
+        } else if !missing_visible {
+            let begun = streamer.jobs.first().map(|job| job.at);
+            if let Some(at) = begun.or(next.first().copied()) {
+                streamer.web_step_or_miss(at, false);
+            }
         }
     }
     for at in warm_candidates(point, here, view, zoom, fixed.is_some(), |at| {
@@ -960,6 +1142,9 @@ pub fn stream(
             continue;
         }
         streamer.start(at);
+    }
+    if streamer.view_waits {
+        return;
     }
     let far: Vec<(u32, u32)> = streamer
         .loaded
@@ -1133,6 +1318,7 @@ pub fn walkers_cells(
     mut streamer: ResMut<Streamer>,
     mut heights: ResMut<Heights>,
     npcs: Option<Res<crate::npcs::Npcs>>,
+    #[cfg(target_arch = "wasm32")] fixed: Option<Res<Fixed>>,
     (bodies, hero): (Query<&Transform, With<Body>>, Option<Res<Hero>>),
     walkers: Query<
         (
@@ -1166,6 +1352,14 @@ pub fn walkers_cells(
         .filter(|&at| !streamer.missing.contains(&at) && !heights.holds(first_cell(at)))
         .collect();
     for at in wanted {
+        // The browser's frame does not wait for a file: the walkers take the cells for closed
+        // until it has come.
+        #[cfg(target_arch = "wasm32")]
+        if fixed.is_none()
+            && !terrain::sector_ready(&streamer.shared.assets, &streamer.shared.world, at)
+        {
+            continue;
+        }
         match terrain::read_sector(&streamer.shared.assets, &streamer.shared.world, at) {
             Ok(Some(sector)) => {
                 debug!("sectors: {},{}: its cells read for a walker", at.0, at.1);
@@ -1258,6 +1452,11 @@ pub fn forget_cells(
     }
 }
 
+/// Whether the view waits on the place that the hero left ([`Streamer::view_waits`]).
+fn view_waits(streamer: Option<Res<Streamer>>) -> bool {
+    streamer.is_some_and(|streamer| streamer.view_waits())
+}
+
 /// The sectors streamed in and out around the hero.
 pub struct SectorsPlugin;
 
@@ -1268,10 +1467,11 @@ impl Plugin for SectorsPlugin {
             (
                 // It takes in the sectors built, and starts their builds as the hero moves.
                 stream.in_set(crate::fixed_step::Builds),
-                end_idle.after(stream),
-                off_timer.after(stream),
+                // What stands about the place left stays while the view is still on it.
+                (end_idle, off_timer, forget_cells)
+                    .after(stream)
+                    .run_if(not(view_waits)),
                 walkers_cells.after(stream),
-                forget_cells.after(stream),
             )
                 .in_set(Step::Sectors),
         )
@@ -1729,12 +1929,27 @@ mod tests {
                 .count()
         };
         // The first frame adds 10 MiB, the one that passes the 8 crossing it.
-        assert!(stage(textures.iter_mut(), &mut images, None));
+        assert!(stage(
+            textures.iter_mut(),
+            &mut images,
+            None,
+            UPLOAD_PER_FRAME
+        ));
         assert_eq!(added(&textures), 2);
-        assert!(stage(textures.iter_mut(), &mut images, None));
+        assert!(stage(
+            textures.iter_mut(),
+            &mut images,
+            None,
+            UPLOAD_PER_FRAME
+        ));
         assert_eq!(added(&textures), 4);
         // All in: the sector comes in.
-        assert!(!stage(textures.iter_mut(), &mut images, None));
+        assert!(!stage(
+            textures.iter_mut(),
+            &mut images,
+            None,
+            UPLOAD_PER_FRAME
+        ));
         assert_eq!(images.len(), 4);
         // Its entities take the handles that went ahead.
         let first = textures.swap_remove(0);
@@ -1778,7 +1993,7 @@ mod tests {
                 ground: terrain::Ground::with_sheets(ids.iter().map(|&id| (id, sheet())).collect()),
                 statics: statics::Statics::default(),
             };
-            built.stage(images, pool);
+            built.stage(images, pool, UPLOAD_PER_FRAME);
             built
         };
         let far = make((10, 10), &[100, 101], &mut images, &mut pool);

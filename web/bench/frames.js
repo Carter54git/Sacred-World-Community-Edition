@@ -60,6 +60,8 @@ globalThis.bench = (() => {
       press('Enter', 'Enter')
       await pause(200)
       press('Backquote', '`')
+      // Closed and opened again in one frame, it would stay closed for the next command.
+      await pause(300)
     },
     // Runs `commands`, each [command, seconds measured after it]; answers the figures of each.
     async route(commands) {
