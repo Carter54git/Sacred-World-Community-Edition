@@ -47,16 +47,18 @@ class Handler(SimpleHTTPRequestHandler):
             return super().do_GET()
         file=self.server.archives.get(path)
         if file is None:return self.send_error(404)
-        match=re.fullmatch(r'bytes=(\d+)-(\d+)',self.headers.get('Range',''))
+        total=file.stat().st_size
+        # Without a range the whole archive: the menu copies it into the browser.
+        span=self.headers.get('Range')
+        match=re.fullmatch(r'bytes=(\d+)-(\d+)',span or f'bytes=0-{total-1}')
         if not match:return self.send_error(416)
         start,end=map(int,match.groups())
-        total=file.stat().st_size
         if not 0<=start<=end<total:return self.send_error(416)
-        self.send_response(206)
+        self.send_response(206 if span else 200)
         self.send_header('Content-Type','application/octet-stream')
         self.send_header('Accept-Ranges','bytes')
         self.send_header('Content-Length',str(end-start+1))
-        self.send_header('Content-Range',f'bytes {start}-{end}/{total}')
+        if span:self.send_header('Content-Range',f'bytes {start}-{end}/{total}')
         self.end_headers()
         with file.open('rb') as f:
             f.seek(start)

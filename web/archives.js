@@ -1,4 +1,4 @@
-import {stored} from './import.js'
+import {hold, stored} from './import.js'
 // The asset archives for the engine: the player's own ZIPs in the browser's private storage
 // (OPFS, `import.js`), else the local server's by byte ranges. The engine asks for bytes in three
 // ways: `sacredLoad` waits without holding the frame, `sacredReady` tells whether they are here
@@ -8,7 +8,8 @@ const BLOCK = 256 * 1024
 // 256 MB of the archives' bytes, the least recently used dropped first.
 const MOST = 1024
 export async function mount() {
-  const own = await stored().catch(error => { console.warn('The private storage:', error); return undefined })
+  // Held first: a copy under way in another tab ends before the archives are listed.
+  const own = await hold().then(stored).catch(error => { console.warn('The private storage:', error); return undefined })
   const files = own && new Map([...own.files].map(([name, file]) => ['assets/' + name, file]))
   const lengths = files
     ? new Map([...files].map(([name, file]) => [name, file.size]))

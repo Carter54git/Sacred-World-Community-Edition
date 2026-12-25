@@ -136,6 +136,17 @@ $('#settings').onclick=()=>{
   modal.close()
  }
 }
+// Why the game's files were not copied, in the player's words.
+function told(error){
+ const {kind,about={}}=error,gb=bytes=>(bytes/1e9).toFixed(1)+tr(' ГБ',' GB')
+ if(kind==='original')return tr('Это папка самой игры. Сначала преобразуйте её конвертером OpenSacred, затем выберите папку с готовыми архивами.','This is the original game. Convert it with the OpenSacred converter first, then choose the folder with the finished archives.')
+ if(kind==='lacking')return about.all?tr('В этой папке нет архивов игры. Выберите папку assets, которую создал конвертер.','This folder holds no game archives. Choose the assets folder made by the converter.'):tr('В папке не хватает файлов: ','The folder lacks: ')+about.names.join(', ')
+ if(kind==='damaged')return tr('Файл повреждён или скопирован не полностью: ','The file is damaged or incomplete: ')+about.name
+ if(kind==='room')return tr('Браузеру не хватает места на диске. Нужно ','The browser lacks disk space. Needed: ')+gb(about.needed)+(about.free===undefined?'':tr(', свободно ',', free: ')+gb(Math.max(0,about.free)))+(about.old?tr('. Прежняя копия цела; чтобы освободить место, сначала удалите её.','. The copy you have is untouched; delete it first to make room.'):'')
+ if(kind==='server')return tr('На этом сервере нет файлов игры. Выберите папку на своём компьютере.','This server has no game files. Choose a folder on your computer.')
+ if(kind==='busy')return tr('Файлы заняты: закройте вкладку с игрой или дождитесь конца копирования в другой вкладке.','The files are in use: close the tab with the game, or wait for the copy in another tab to end.')
+ return error.message
+}
 $('#files').onclick=async()=>{
  open(tr('Файлы игры','Game Files'))
  body.append($('#storage').content.cloneNode(true))
@@ -154,12 +165,13 @@ $('#files').onclick=async()=>{
   try{
    await work((done,total)=>{bar.max=total;bar.value=done;state.textContent=Math.floor(done/total*100)+'%'})
    await show()
-  }catch(error){state.textContent=error.message}
+  }catch(error){state.textContent=told(error)}
   bar.hidden=true
   buttons.forEach(button=>button.disabled=false)
   ready()
  }
- body.querySelector('.pick').onclick=()=>input.click()
+ // Emptied first: the same folder picked again would be no change.
+ body.querySelector('.pick').onclick=()=>{input.value='';input.click()}
  input.onchange=()=>input.files.length&&run(progress=>fromFolder(input.files,progress))
  body.querySelector('.server').onclick=()=>run(fromServer)
  body.querySelector('.drop').onclick=()=>confirm(tr('Удалить архивы игры из браузера? Сохранения останутся.','Delete the game archives from the browser? Saves stay.'))&&run(forget)
@@ -186,6 +198,7 @@ async function ready(){
  $('#play').disabled=!all||!navigator.gpu
 }
 ready().catch(report)
+import('./import.js').then(({sweep})=>sweep()).catch(error=>console.warn('What a broken copy left:',error.message))
 
 // Button strip from the three original pieces used by the character screen.
 const sheet=new Image()
