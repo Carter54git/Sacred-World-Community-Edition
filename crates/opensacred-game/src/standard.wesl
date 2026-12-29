@@ -180,10 +180,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
 @if(LIST_4) {
     world = nearest::further(world, LIST_4_FORWARD);
 }
+    // Zero coverage in `@builtin(sample_mask)` drops every sample without an early `discard`
+    // (`OpKill` in Naga's SPIR-V backend) before `pbr_input_from_standard_material`'s implicit-LOD
+    // texture sampling, while keeping `nearest_samples`'s `fwidth` in uniform control flow.
     out.samples = nearest_samples(in.position.xy, world);
-    if out.samples == 0u {
-        discard;
-    }
 }
     var input = in;
 @if(PARTICLES && VERTEX_COLORS) {
