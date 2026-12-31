@@ -8,172 +8,23 @@
 
 use super::*;
 
-/// Side assigned by `SetNPCState` tag `0x85` before any `0x08`/`0x0E` hostility tag (`0x46176A`,
-/// `0x48343C`; docs/re/netscript.md, "`SetNPCState`").
-pub(super) const RAISED_SIDE: u8 = 2;
+pub(super) use opensacred_rules::quests::npcs::{
+    NpcState as State, RAISED_SIDE, dialogue_table, dialogues_from_index, hire_of, rises_of, trade,
+};
 
-/// What a `SetNPCState` record changes in the creature its `01` names, of what the game keeps of a
-/// creature (`0x48BB40`, which reads the record's tags, and `0x461540`, which applies them;
-/// docs/re/netscript.md, "`SetNPCState`").
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct State {
-    /// Its level tag ([`LEVEL`]), the last; 0 for none.
-    pub(super) level: u32,
-    /// The flags word that its operand-less tags make (`ways::state_word`), 0 for none.
-    pub(super) word: u32,
-    /// The last of `0x08` (hostile) and `0x0E` (peaceful).
-    pub(super) hostile: Option<bool>,
-    /// The trades that its tags `0x23`, `0x24`, `0x25` and `0x64` give it ([`TRADES`]), and
-    /// whether `0x64` stamps its trader's dialogue.
-    pub(super) trades: u32,
-    pub(super) stamped: bool,
-    /// Its home (`0x4D`, `+0x2B9`): the cell `(x, y)` whose centre it goes home to and its floor
-    /// byte.
-    pub(super) home: Option<(u32, u32, u8)>,
-    /// The dialogue it gives the creature, by its name, or none where it takes its dialogue away:
-    /// the last of a dialogue's name (`0x09`) found in the dialogues' table at an index above 0,
-    /// or not, and of a dialogue's number (`0x0A`), which always takes it away (`0x476A05`; #1028).
-    pub(super) talk: Option<Option<String>>,
-    /// Its death's and sight functions, in their order: each `0x05`'s (`true`), which replaces
-    /// those the creature has, and `0x60`'s, which adds a sight function (`0x461FBC`, `0x46204B`;
-    /// #656, #1025).
-    pub(super) deaths: Vec<(bool, String)>,
-    /// Its heading in degrees (`0x03`), turned as `CreateNPC` turns it (`0x44DDC0`); its group
-    /// (`0x11`, `+0x249`, `0x4A9EF0`; [`script_group`]); and whether it joins a trader's stock
-    /// of horses (`0x63`, the list at `+0x79E8`), which takes its dialogue away (#658).
-    pub(super) heading: Option<f32>,
-    pub(super) group: Option<u32>,
-    pub(super) stocked: bool,
-    /// The trader whose stock it joins, by its script name (#2300).
-    pub(super) stock: Option<String>,
-    /// Whether it hires its creature as the hero's follower, or lets it go ([`hire_of`]; #657).
-    pub(super) hire: Option<crate::followers::Hire>,
-    /// Whether its `0x6B` sets `+0x2B7` bit `0x08`, above 0, or clears it, for 0 ([`RISES`]), which
-    /// keeps a dead follower of the hero to rise ([`RisesAgain`], #2459).
-    pub(super) rises: Option<bool>,
-    /// Whether its `0xA1` marks the creature a vision ([`VISION`]; `0x461540` sets the bit and
-    /// nothing of the record clears it).
-    pub(super) vision: bool,
-    /// Whether its `0x80` lets the creature's body go ([`RELEASES`]): the flags word's `0x2000`
-    /// cleared, its talk taken away, and a dead one's stamp put back so that its body vanishes a
-    /// second later (`bodies::Released`).
-    pub(super) releases: bool,
-    /// The seconds of the white butterflies that its `0x7F` shows over the creature's head
-    /// ([`BUTTERFLIES`]), the last of them above 0; none for none.
-    pub(super) butterflies: Option<u32>,
-    /// The spell given by its last `0x67` operand (`0x461F23`–`0x461F83`, [`stated_spell`]).
-    pub(super) spell: Option<Given>,
+/// Game-side application of a decoded [`State`] (`opensacred_rules::quests::npcs::NpcState`) onto
+/// `Placement` and `DeathFunctions` in the order of `0x461540`.
+pub(super) trait StateExt {
+    fn restate_flags(&self, placement: &mut Placement);
+    fn restate_placement(&self, placement: &mut Placement);
+    fn restate(&self, functions: &mut DeathFunctions);
+    fn apply(&self, placement: &mut Placement);
 }
 
-impl State {
-    /// The state of a `SetNPCState` of operands `ops`, its dialogues' names looked up in the
-    /// dialogues' table `dialogues` as it stands when the record runs (docs/decisions/netscript.md,
-    /// "Tag 0x0A always clears creature dialogues").
-    pub(super) fn of(ops: &[opensacred_data::netscript::Operand], dialogues: &[String]) -> Self {
-        let markers = ops
-            .iter()
-            .filter(|o| matches!(o.value, Value::Marker))
-            .map(|o| o.tag);
-        let mut state = Self {
-            level: level_tag(ops),
-            word: ways::state_word(markers),
-            group: script_group(ops),
-            hire: hire_of(ops),
-            rises: rises_of(ops),
-            vision: ops.iter().any(|op| op.tag == VISION),
-            ..Self::default()
-        };
-        // `0x7F` and `0x80` share one field (`+0x14C`, default 0; `0x48BCD2`, `0x48BCC6`):
-        // last wins, `0x80` writing -1.
-        let mut effect_14c: i32 = 0;
-        let mut spell_val: Option<i32> = None;
-        for op in ops {
-            match (op.tag, &op.value) {
-                (DIALOGUE, Value::Str(name)) => {
-                    let index = dialogues.iter().position(|d| d.eq_ignore_ascii_case(name));
-                    let found = index.filter(|&i| i > 0).and_then(|i| dialogues.get(i));
-                    state.talk = Some(found.cloned());
-                }
-                (DIALOGUE_NUMBER, _) => {
-                    state.talk = Some(None);
-                }
-                (0x08, Value::Marker) => state.hostile = Some(true),
-                (0x0E, Value::Marker) => state.hostile = Some(false),
-                (tag, Value::Marker) if trade(tag) != 0 => {
-                    state.trades |= trade(tag);
-                    state.stamped |= tag == STAMPED;
-                }
-                (HOME, Value::I32x3([x, y, floor])) => {
-                    if let (Ok(x), Ok(y)) = (u32::try_from(*x), u32::try_from(*y)) {
-                        state.home = Some((x, y, u8::try_from(*floor).unwrap_or(0)));
-                    }
-                }
-                (ON_DEATH, Value::Str(name)) => state.deaths.push((true, name.clone())),
-                (ON_SIGHT, Value::Str(name)) => state.deaths.push((false, name.clone())),
-                (0x03, Value::U16(degrees)) => state.heading = Some(f32::from(*degrees)),
-                (STOCK, Value::Str(name)) => {
-                    state.stocked = true;
-                    state.stock = trader_of(name);
-                }
-                (ART, Value::Str(name)) => spell_val = Some(script_spell(name)),
-                (BUTTERFLIES, Value::I32(n)) => effect_14c = *n,
-                (BUTTERFLIES, Value::U16(n)) => effect_14c = i32::from(*n),
-                (BUTTERFLIES, Value::U8(n)) => effect_14c = i32::from(*n),
-                (RELEASES, Value::Marker) => effect_14c = -1,
-                _ => {}
-            }
-        }
-        state.butterflies = u32::try_from(effect_14c).ok().filter(|&s| s > 0);
-        state.releases = effect_14c < 0;
-        state.spell = spell_val.and_then(stated_spell);
-        state
-    }
-
-    /// Whether it gives a creature made before what the game follows on one (`0x461540`): its
-    /// level (`0x1F`), flags word, trades (`0x23`–`0x25`, `0x64`), home (`0x4D`), hostility,
-    /// death's functions, heading, group, a trader's stock, a dialogue, a hire, its rise, a
-    /// vision's mark, body release (`0x80`), butterflies (`0x7F`) or spell (`0x67`).
-    pub(super) fn restates(&self) -> bool {
-        self.level > 0
-            || self.word != 0
-            || self.trades != 0
-            || self.stamped
-            || self.home.is_some()
-            || !self.deaths.is_empty()
-            || self.hostile.is_some()
-            || self.heading.is_some()
-            || self.group.is_some()
-            || self.stocked
-            || self.talk.is_some()
-            || self.hire.is_some()
-            || self.rises.is_some()
-            || self.vision
-            || self.releases
-            || self.butterflies.is_some()
-            || self.spell.is_some()
-    }
-
-    /// The dialogue it leaves a creature that had `talk`: its own, or none for a horse it stocks.
-    pub(super) fn talk_of(&self, talk: Option<String>) -> Option<String> {
-        let talk = self.talk.clone().unwrap_or(talk);
-        talk.filter(|_| !self.stocked)
-    }
-
-    /// The flags word it gives a creature of the word `old` that trades by `trades`, the word
-    /// its side is weighed by, and whether it takes the trades away: the mode `0x800` of a
-    /// trader takes its trades rather than standing in its word (`0x461540`).
-    pub(super) fn flags_of(&self, old: u32, trades: u32) -> (u32, u32, bool) {
-        let mut stated = self.word;
-        let untrades = stated & 0x800 != 0 && trades != 0;
-        if untrades {
-            stated &= !0x800;
-        }
-        (ways::stated_word(old, stated), stated, untrades)
-    }
-
+impl StateExt for State {
     /// Gives the placement of a creature made before its flags word and its side by its
     /// hostility, as [`Self::apply`] gives them to one made with it (#2426).
-    pub(super) fn restate_flags(&self, placement: &mut Placement) {
+    fn restate_flags(&self, placement: &mut Placement) {
         let (creature, _, word) = &mut placement.creature;
         let (flags, stated, untrades) = self.flags_of(*word, placement.trades);
         *word = flags;
@@ -192,8 +43,8 @@ impl State {
 
     /// Gives `placement` its home, heading, dialogue, rise, death's functions, sight function's
     /// bit, level, butterflies (`0x7F`), release (`0x80`), trades (`0x23`–`0x25`, `0x64`), stock,
-    /// group, vision mark and hire in the order of `0x461540` ([`Self::restates`]).
-    pub(super) fn restate_placement(&self, placement: &mut Placement) {
+    /// group, vision mark and hire in the order of `0x461540` ([`State::restates`]).
+    fn restate_placement(&self, placement: &mut Placement) {
         if let Some((x, y, floor)) = self.home {
             placement.home = Some((x, y));
             placement.home_layer = floor;
@@ -234,6 +85,8 @@ impl State {
         if self.stocked {
             placement.dialogue = false;
         }
+        // Each horse keeps its own trader link without unlinking the trader's previous horse
+        // (docs/decisions/interface.md, "Horse window of its own state").
         if self.stock.is_some() {
             placement.stock.clone_from(&self.stock);
         }
@@ -256,16 +109,10 @@ impl State {
         }
     }
 
-    /// Whether it gives its creature a sight function (`0x60`), which sets the flags word's
-    /// [`minds::SIGHT`] (`0x4620EA`, #2475).
-    pub(super) fn sights(&self) -> bool {
-        self.deaths.iter().any(|(replaces, _)| !replaces)
-    }
-
-    /// Gives `functions` its death's functions ([`Self::deaths`]): `0x05` replacements run before
+    /// Gives `functions` its death's functions ([`State::deaths`]): `0x05` replacements run before
     /// `0x60` sight additions (`0x461FBC`, `0x46204B`; docs/re/netscript.md, "`SetNPCState`"), so
     /// a `0x05` after a `0x60` in the same record does not wipe the sight function.
-    pub(super) fn restate(&self, functions: &mut DeathFunctions) {
+    fn restate(&self, functions: &mut DeathFunctions) {
         for (_, name) in self.deaths.iter().filter(|(replaces, _)| *replaces) {
             functions.set(name);
         }
@@ -277,41 +124,9 @@ impl State {
     /// Applies it to `placement`, in the order of `0x461540`: flags word and hostility
     /// ([`Self::restate_flags`]), then home, dialogue, level, butterflies/release, trades, stock,
     /// group, vision and hire ([`Self::restate_placement`]).
-    pub(super) fn apply(&self, placement: &mut Placement) {
+    fn apply(&self, placement: &mut Placement) {
         self.restate_flags(placement);
         self.restate_placement(placement);
-    }
-}
-
-/// The bits of `+0x200` of the trade that the tag `tag` gives ([`TRADES`]), 0 for none.
-pub(super) fn trade(tag: u8) -> u32 {
-    TRADES
-        .iter()
-        .find(|(traded, _)| *traded == tag)
-        .map_or(0, |&(_, bit)| bit)
-}
-
-/// The rise-again flag of the last `0x6B` operand in `ops` (`0x48BB40`, `0x461540`;
-/// docs/re/netscript.md, "`SetNPCState`"): `Some(true)` above 0, `Some(false)` for 0, and `None`
-/// when absent or negative (`-1` sentinel).
-pub(super) fn rises_of(ops: &[opensacred_data::netscript::Operand]) -> Option<bool> {
-    let mut value: i32 = -1;
-    for op in ops {
-        if op.tag != RISES {
-            continue;
-        }
-        match op.value {
-            Value::I32(n) => value = n,
-            Value::U16(n) => value = i32::from(n),
-            Value::U8(n) => value = i32::from(n),
-            Value::Marker => value = 0,
-            _ => {}
-        }
-    }
-    match value {
-        1.. => Some(true),
-        0 => Some(false),
-        _ => None,
     }
 }
 
@@ -395,70 +210,6 @@ pub(super) fn area_turn(
         }
         _ => None,
     })
-}
-
-/// What the tags of a `CreateNPC` or a `SetNPCState` of operands `ops` do about the hero's
-/// followers (#657, [`HIRES`]): the bit `0x100` hires, keeping it fighting with `0x200` (`0x4B`)
-/// and else of the flag 4 (`0x37`, `0x71`; `0x462A99`); without it, `0x400` lets it go
-/// (`0x462BB9`).
-pub(super) fn hire_of(
-    ops: &[opensacred_data::netscript::Operand],
-) -> Option<crate::followers::Hire> {
-    use crate::followers::Hire;
-    let bits = ops.iter().fold(0, |bits, op| {
-        match HIRES.iter().find(|(tag, ..)| *tag == op.tag) {
-            Some(&(_, sets, clears)) => bits & !clears | sets,
-            None => bits,
-        }
-    });
-    if bits & 0x100 != 0 {
-        Some(if bits & 0x200 != 0 {
-            Hire::Fights
-        } else {
-            Hire::Escorts
-        })
-    } else if bits & 0x400 != 0 {
-        Some(Hire::LetsGo)
-    } else {
-        None
-    }
-}
-
-/// The dialogues' table built from preloaded `Index::dialogues` `(name, icon)` pairs (`0x46F9B0`;
-/// docs/re/netscript.md, "The tree's load and its tables"): doubles the first entry with an empty
-/// name at index 0 so the n-th entry stands at index n.
-pub(super) fn dialogues_from_index(entries: &[(String, i32)]) -> (Vec<String>, Vec<i32>) {
-    let mut names = Vec::with_capacity(entries.len() + usize::from(!entries.is_empty()));
-    let mut icons = Vec::with_capacity(entries.len() + usize::from(!entries.is_empty()));
-    for (name, icon) in entries {
-        if names.is_empty() {
-            names.push(String::new());
-            icons.push(*icon);
-        }
-        names.push(name.clone());
-        icons.push(*icon);
-    }
-    (names, icons)
-}
-
-/// The dialogues' table of `records` by name, as the tree's load fills it before any record
-/// runs (`0x46F9B0`; docs/re/netscript.md, "The tree's load and its tables"): their entries of
-/// type 40 in their order, the first twice with the first copy's name cleared, so that the n-th
-/// entry is the index n and no name finds the index 0; and each entry's icon, its body's second
-/// value (`+0x48`, #1039).
-pub(super) fn dialogue_table(records: &[&Record]) -> (Vec<String>, Vec<i32>) {
-    let mut table = (Vec::new(), Vec::new());
-    for record in records {
-        if let Body::Dialog { name, values } = &record.body {
-            if table.0.is_empty() {
-                table.0.push(String::new());
-                table.1.push(values[1]);
-            }
-            table.0.push(name.clone());
-            table.1.push(values[1]);
-        }
-    }
-    table
 }
 
 /// Gives the first entry of `dialogues` of each name of `changes`, case aside, its icon in
@@ -685,6 +436,11 @@ impl GroupState {
 /// keep their text.
 pub(super) fn locate(records: &mut [Record], at: impl Fn(Option<&str>) -> Option<(i32, i32, i32)>) {
     for record in records.iter_mut() {
+        // `GroupGoto` (`0x49FC50`) distinguishes `CPOS:` (resolved as `0x20` with explicit floor)
+        // from literal `0x04` (which ignores its floor).
+        if record.kind == GROUP_GOTO {
+            continue;
+        }
         let Body::Operands(ops) = &mut record.body else {
             continue;
         };
@@ -1597,5 +1353,44 @@ mod tests {
         let equips: Vec<&Record> = equips.iter().collect();
         let equipped = npcs.equip_made(&equips, &HashMap::new()).unwrap();
         assert_eq!(equipped, [(1, Vec::new(), vec![1877])]);
+    }
+
+    #[test]
+    fn empty_stock_operand_leaves_dialogue_and_talk_intact() {
+        // docs/re/horses.md, "The stables and the horse traders" (`0x4624FC`): an empty `0x63`
+        // stock name does nothing and must not clear the creature's dialogue.
+        let empty = State::of(
+            &[Operand {
+                tag: STOCK,
+                value: Value::Str(String::new()),
+            }],
+            &[],
+        );
+        assert!(!empty.stocked);
+        assert!(empty.stock.is_none());
+        let mut placement = Placement {
+            dialogue: true,
+            talk: Some("res:talk".into()),
+            ..Placement::default()
+        };
+        empty.apply(&mut placement);
+        assert!(placement.dialogue);
+        assert_eq!(placement.talk.as_deref(), Some("res:talk"));
+        assert!(placement.stock.is_none());
+
+        // A non-empty trader name stocks the horse and clears its dialogue.
+        let stocked = State::of(
+            &[Operand {
+                tag: STOCK,
+                value: Value::Str("res:17319".into()),
+            }],
+            &[],
+        );
+        assert!(stocked.stocked);
+        assert_eq!(stocked.stock.as_deref(), Some("res:17319"));
+        stocked.apply(&mut placement);
+        assert!(!placement.dialogue);
+        assert!(placement.talk.is_none());
+        assert_eq!(placement.stock.as_deref(), Some("res:17319"));
     }
 }

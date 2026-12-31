@@ -34,6 +34,11 @@ impl Lists {
     pub fn members(&self, group: u32) -> &[Entity] {
         self.0.get(&group).map_or(&[], Vec::as_slice)
     }
+
+    /// Empties `group`'s list (`0x6AFD20`, called by `GroupGoto` `0x49FDC8` when over cap).
+    pub fn clear(&mut self, group: u32) {
+        self.0.remove(&group);
+    }
 }
 
 /// The groups whose lists hold a creature, its body too while it lies: one moved to another

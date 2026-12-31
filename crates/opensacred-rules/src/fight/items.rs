@@ -41,17 +41,31 @@ pub struct ItemValues {
     pub quality: u8,
     /// The difficulty that its maker made it on, plus one (`+0x04` bits 24–27, the top byte
     /// `0x11` to `0x15` that `0x5D5080` writes, #2807), by which its worth and its tooltip's icon
-    /// go; 0 for an item of its type's record, which keeps the record's.
+    /// go; populated from `(word(0x06) >> 8) & 0xF` in [`Self::of_record`], with 0 as the default
+    /// for records without difficulty bits or older saves.
     #[serde(default)]
     pub difficulty: u8,
+}
+
+impl ItemValues {
+    /// Whether this item record carries any non-zero attack, defence, damage, resistance, or
+    /// bonus slot (used to tell socketable quest items that grant stats, such as `5100`, `6076`
+    /// and `6089`, from empty ones such as `6075`, `6112` and `6113`).
+    pub fn has_combat_values(&self) -> bool {
+        self.attack != 0.0
+            || self.defence != 0.0
+            || self.damage.iter().any(|&[l, m]| l != 0.0 || m != 0.0)
+            || self.resistance.iter().any(|&r| r != 0.0)
+            || self.bonuses.iter().any(|b| b.effect & 0xFFFF != 0)
+    }
 }
 
 /// How many bonus slots an item's record has.
 pub const BONUSES: usize = 8;
 
-/// The balance's `LongivityCombatFactor`: the share of the survival bonus that the fight takes
-/// (`0xAD56B0`; docs/re/character.md).
-pub const LONGEVITY: f64 = 0.5;
+/// Default value of `Balance.bin`'s `LongivityCombatFactor` (`0xAD56B0`; docs/re/character.md),
+/// the share of the survival bonus that the fight takes when the balance omits it.
+pub const LONGEVITY: f32 = 0.5;
 
 /// The factor of the hero's level up to which a container's item maker rolls an item's level
 /// (`0x890CA4`, [`Rules::contained_level`]), the float a little below 1.05.
@@ -66,12 +80,19 @@ pub fn survival(minutes: u32) -> f64 {
     100.0 * (1.0 - 1.0 / (1.0 + (f64::from(minutes) - 1.0) / 120.0))
 }
 
+/// The share in per cent by which the survival bonus raises the local hero's damages after
+/// `minutes` played, with `factor` (`LongivityCombatFactor`, `0xAD56B0`) and its sets' part `set`
+/// (`set_bonuses::Stats::survival`, set 28's `10·D`): `factor·c + set`.
+pub fn survival_share(minutes: u32, set: f32, factor: f32) -> f64 {
+    f64::from(factor) * survival(minutes) + f64::from(set)
+}
+
 /// The factor by which the local hero's four damages, and its strikes' fixed ones, rise after
 /// `minutes` played (the attack record `0x56A50F`–`0x56A63D`, the strike's resolution
-/// `0x56C156`–`0x56C303`): `1 + (0.5·c + s)/100`, `c` the [`survival`] curve and `s` the sets'
-/// part (`set_bonuses::Stats::survival`, set 28's `10·D`).
-pub fn survival_raise(minutes: u32, set: f32) -> f64 {
-    1.0 + (LONGEVITY * survival(minutes) + f64::from(set)) / 100.0
+/// `0x56C156`–`0x56C303`): `1 + (factor·c + s)/100`, `factor` `LongivityCombatFactor`, `c` the
+/// [`survival`] curve and `s` the sets' part (`set_bonuses::Stats::survival`, set 28's `10·D`).
+pub fn survival_raise(minutes: u32, set: f32, factor: f32) -> f64 {
+    1.0 + survival_share(minutes, set, factor) / 100.0
 }
 
 /// Whether an item's bonus of the effect `effect` marks its wearer by the stats' `+0x2B7` bit
@@ -84,6 +105,16 @@ pub fn marks(effect: u32) -> bool {
         effect,
         840..=843 | 846 | 852..=859 | 861..=863 | 865..=867 | 869
     )
+}
+
+/// Whether any bonus slot of `items` admitted for a holder of `Creature.pak` type `holder`
+/// ([`Bonus::holds`]) carries one of the twenty marking effects ([`marks`], `0x57A5AC`), setting
+/// `+0x2B7` bit `0x40` so `0x570ED0` ([`item_effect`]) answers non-zero.
+pub fn is_marked(items: &[ItemValues], holder: u32) -> bool {
+    items
+        .iter()
+        .flat_map(|item| item.bonuses)
+        .any(|bonus| bonus.holds(holder) && marks(bonus.effect & 0xFFFF))
 }
 
 /// The items' bonus that makes their bearer and the animals foes (`0x360`, docs/re/fight.md,
@@ -101,14 +132,15 @@ pub fn of_no_opponents(condition: u16) -> bool {
     NO_OPPONENTS.contains(&condition.to_le_bytes()[0])
 }
 
-/// Whether the items `items` make their bearer a foe of the animals: one of their bonus slots of
-/// no class of opponents carries [`ANIMALS_FOE`], whatever its value (the stats' recomputation,
-/// `0x57A9AD`).
-pub fn foes_of_animals(items: &[ItemValues]) -> bool {
+/// Whether the items `items` make their bearer of `Creature.pak` type `holder` a foe of the
+/// animals: one of their bonus slots admitted for the holder ([`Bonus::holds`]) carries
+/// [`ANIMALS_FOE`], whatever its value (the stats' recomputation, `0x57A9AD`; docs/re/items.md,
+/// "The bonus slots in the values (`0x5796A0`)").
+pub fn foes_of_animals(items: &[ItemValues], holder: u32) -> bool {
     items
         .iter()
         .flat_map(|item| item.bonuses)
-        .any(|bonus| bonus.effect & 0xFFFF == ANIMALS_FOE && of_no_opponents(bonus.condition))
+        .any(|bonus| bonus.effect & 0xFFFF == ANIMALS_FOE && bonus.holds(holder))
 }
 
 /// The items' effects that slow the clock (docs/re/daynight.md, "The clock", #3496): 850 its
@@ -126,18 +158,31 @@ pub fn clock_rate(rate: f32) -> f32 {
     }
 }
 
-/// The clock's rates of the day and of the night that the local hero's items `items` of the
-/// stored attributes `attributes` give (the stats' recomputation `0x5796A0`): each 1.0
-/// (`0x579C58`–`0x579C6D`), then each of their bonus slots of no class of opponents of
-/// [`DAY_SLOWER`] takes a tenth of its value off the day's and of [`NIGHT_SLOWER`] off the
-/// night's, each through its setter ([`clock_rate`]; `0x57ABC4`, `0x57AB65`).
-pub fn clock_rates(items: &[ItemValues], attributes: [f32; 6]) -> [f32; 2] {
+/// The percentage by which a clock ticking at `rate` ([`clock_rate`]) extends day or night
+/// duration (`(1 / rate - 1) * 100`), or `None` when `rate` is effectively `1.0` (no change;
+/// docs/decisions/interface.md, "Bonus lines of what the code applies").
+pub fn clock_extension_percent(rate: f32) -> Option<f64> {
+    if (rate - 1.0).abs() < f32::EPSILON {
+        None
+    } else {
+        Some((1.0 / f64::from(rate) - 1.0) * 100.0)
+    }
+}
+
+/// The clock's rates of the day and of the night that the local hero of `Creature.pak` type
+/// `holder` gets from its items `items` and pre-item stored attributes `attributes` (the stats'
+/// recomputation `0x5796A0`; docs/re/items.md, "The bonus slots in the values (`0x5796A0`)"):
+/// each 1.0 (`0x579C58`–`0x579C6D`), then each of their bonus slots admitted for the holder
+/// ([`Bonus::holds`]) of [`DAY_SLOWER`] takes a tenth of its value off the day's and of
+/// [`NIGHT_SLOWER`] off the night's, each through its setter ([`clock_rate`]; `0x57ABC4`,
+/// `0x57AB65`).
+pub fn clock_rates(items: &[ItemValues], holder: u32, attributes: [f32; 6]) -> [f32; 2] {
     let a = attributes.map(whole);
     let rate = |effect: u32| {
         items
             .iter()
             .flat_map(|item| item.bonuses)
-            .filter(|bonus| bonus.effect & 0xFFFF == effect && of_no_opponents(bonus.condition))
+            .filter(|bonus| bonus.effect & 0xFFFF == effect && bonus.holds(holder))
             .fold(1.0, |rate, bonus| clock_rate(rate - 0.1 * bonus.value(a)))
     };
     [rate(DAY_SLOWER), rate(NIGHT_SLOWER)]
@@ -149,19 +194,19 @@ pub const LUCK: u32 = 840;
 /// killer earns more ([`items_experience`]).
 pub const EXPERIENCE: u32 = 843;
 
-/// The luck of the wearer of the items `items` of the stored attributes `attributes` before its
-/// sets raise it (`0x564A60`): 100 (the float at `0x890998`) plus their effect 840 of no
-/// opponent, truncated toward zero.
-pub fn items_luck(items: &[ItemValues], attributes: [f32; 6]) -> f32 {
-    (100.0 + item_effect(items, LUCK, attributes, None)).trunc()
+/// The luck of the wearer of type `holder` and items `items` of the stored attributes
+/// `attributes` before its sets raise it (`0x564A60`): 100 (the float at `0x890998`) plus their
+/// effect 840 of no opponent, truncated toward zero.
+pub fn items_luck(items: &[ItemValues], holder: u32, attributes: [f32; 6]) -> f32 {
+    (100.0 + item_effect(items, holder, LUCK, attributes, None)).trunc()
 }
 
-/// The share of a kill's base experience that the wearer of the items `items` of the stored
-/// attributes `attributes` earns more: their effect 843 of no opponent times 0.01
+/// The share of a kill's base experience that the wearer of type `holder` and items `items` of
+/// the stored attributes `attributes` earns more: their effect 843 of no opponent times 0.01
 /// (`0x57DBCE`–`0x57DBF3`, the float at `0x890CB0`), which [`experience_with`] takes among its
 /// `bonus`.
-pub fn items_experience(items: &[ItemValues], attributes: [f32; 6]) -> f32 {
-    item_effect(items, EXPERIENCE, attributes, None) * 0.01
+pub fn items_experience(items: &[ItemValues], holder: u32, attributes: [f32; 6]) -> f32 {
+    item_effect(items, holder, EXPERIENCE, attributes, None) * 0.01
 }
 
 /// The rare effects of the strike: the critical hit and the wounds' damage (#1779).
@@ -172,20 +217,24 @@ pub const WOUNDS: u32 = 867;
 /// appends for it (`0x5F23A0`).
 pub const RARE: [f32; 3] = [100.0, 100.0, 90.0];
 
-/// The value of the effect `effect` of the items `items` of a holder of the stored attributes
-/// `attributes` (`0x570ED0`; docs/re/items.md, "The bonus effects that the code reads", #3484):
-/// its bonus slots' values summed, each by the attribute that its effect's byte 2 names
+/// The value of the effect `effect` of the items `items` of a holder of `Creature.pak` type
+/// `holder` and stored attributes `attributes` (`0x570ED0`; docs/re/items.md, "The bonus effects
+/// that the code reads", #3484): returns `0.0` unless the holder is marked ([`is_marked`]); else
+/// sums the matching bonus slots' values, each by the attribute that its effect's byte 2 names
 /// (`0x568C40`), a slot whose condition names a class of opponents counted only against an
 /// opponent of that class (`against`: its side, `0x80` for one ranged or of the mark 8, `0x81`
 /// for one mounted, the attack record's test with no test of the holder's type), every slot
-/// without an opponent. The getter answers only while the holder is marked ([`marks`]), which an
-/// item of one of the rare effects always makes it.
+/// without an opponent.
 pub fn item_effect(
     items: &[ItemValues],
+    holder: u32,
     effect: u32,
     attributes: [f32; 6],
     against: Option<HurledAt>,
 ) -> f32 {
+    if !is_marked(items, holder) {
+        return 0.0;
+    }
     let a = attributes.map(whole);
     items
         .iter()
@@ -196,6 +245,19 @@ pub fn item_effect(
             of_no_opponents(bonus.condition) || against.is_none_or(|at| at.is_of(class))
         })
         .map(|bonus| bonus.value(a))
+        .sum()
+}
+
+/// The raw sum of effect 857 ([`OPEN_WOUNDS`]) across `items` (`0x534FAB`–`0x53514A`;
+/// docs/re/items.md, "Defects the community reports"): sums signed 16-bit `+0x6A` values for
+/// `(effect & 0xFFFF) == OPEN_WOUNDS` with no attribute scaling (`0x568C40`), no condition check
+/// (`+0x3A`), and no `+0x2B7` bit `0x40` marks check.
+pub fn open_wounds(items: &[ItemValues]) -> f32 {
+    items
+        .iter()
+        .flat_map(|item| item.bonuses)
+        .filter(|bonus| bonus.effect & 0xFFFF == OPEN_WOUNDS)
+        .map(|bonus| f32::from(bonus.value))
         .sum()
 }
 
@@ -321,10 +383,9 @@ pub fn painkiller_paid(current: u32, cost: u32) -> u32 {
 /// against a defender of the health `health` before it, `share` the difficulty's factor of its
 /// value (1 on bronze, `crate::drops::Difficulty::leech`) and `distance` the two creatures' ground
 /// distance (`0x5708D3`–`0x570A80`, #1366): `min(d, H)·v·share·0.01`, times
-/// `Leechfactor/(distance + 1300)` where the distance counts (`LeechWithDist`), else
-/// `Leechfactor/1300`, a factor below 0.01 making it 0 (the balance's `0x12C0` and `0x12C4`,
-/// which its file does not name, 1300 and 0.01 by its constructor, `0x5E2093`, `0x5E21C8`); 0
-/// where `v` is 0.
+/// `Leechfactor[0]/(distance + Leechfactor[1])` where the distance counts (`LeechWithDist`), else
+/// `Leechfactor[0]/Leechfactor[1]`, a factor below `Leechfactor[2]` making it 0 (defaults 1300,
+/// 1300, and 0.01 by `0x5E0710`, `0x5F1C24`); 0 where `v` is 0.
 pub fn leech(
     (damage, health): (u32, u32),
     (v, share): (f32, f32),
@@ -340,15 +401,15 @@ pub fn leech(
     } else {
         0.0
     };
-    let factor = rules.leech_factor / (distance + LEECH_DISTANCE);
-    if factor < LEECH_LEAST {
+    let [numerator, offset, least] = rules.leech_factor;
+    let factor = numerator / (distance + offset);
+    if factor < least {
         return 0.0;
     }
     factor * taken
 }
 
-/// The life leech's distance at which its factor halves, and the least factor that takes
-/// anything (the balance's `0x12C0` and `0x12C4`).
+/// Default distance offset (`+0x12C0`) and minimum factor (`+0x12C4`) of the `Leechfactor` row.
 pub(super) const LEECH_DISTANCE: f32 = 1_300.0;
 pub(super) const LEECH_LEAST: f32 = 0.01;
 
@@ -377,18 +438,13 @@ pub(super) fn whole_u32(x: f64) -> u32 {
 /// The modifier of the hero's sight on the maps' lens (the text 1130).
 pub(super) const FAR_SIGHT: u32 = 853;
 
-/// The world units by which the sight on the maps' lens of a hero holding `holds` grows
-/// (`0x6CE9B0`, `0x6CEA26`; docs/re/maps.md): 8 for each point of its items' modifier 853 over
-/// its slots, and its sets' (`set_bonuses::Stats::sight`, #1727).
-pub fn sight_bonus(holds: &Holds) -> f32 {
-    let far: f32 = holds
-        .items
-        .iter()
-        .flat_map(|item| item.bonuses)
-        .filter(|bonus| bonus.effect & 0xFFFF == FAR_SIGHT)
-        .map(|bonus| f32::from(bonus.value))
-        .sum();
-    8.0 * far + holds.sets.sight()
+/// The world units by which the sight on the maps' lens of a hero of `Creature.pak` type
+/// `holder` and stored attributes `attributes` holding `holds` grows (`0x6CE9B0`, `0x6CEA26`,
+/// through `0x570ED0`; docs/re/maps.md; docs/re/items.md, "The bonus effects that the code
+/// reads"): 8 for each point of its items' modifier 853 ([`item_effect`]), and its sets'
+/// (`set_bonuses::Stats::sight`, #1727).
+pub fn sight_bonus(holds: &Holds, holder: u32, attributes: [f32; 6]) -> f32 {
+    8.0 * item_effect(&holds.items, holder, FAR_SIGHT, attributes, None) + holds.sets.sight()
 }
 
 /// How many sockets an item's record has.
@@ -403,33 +459,87 @@ pub struct Listed {
     pub value: f32,
 }
 
-/// The hero's list of bonuses of the items `items` (`0x5796A0` at `0x57A42D`, sorted by
-/// `0x55E5E0`): each bonus slot's value added to the entry of its condition and effect word, else
-/// a new entry, the conditions of the effects 801 to 804 without their bits 13 and 14; the entries
-/// of the effect 0 left out, the rest by their effects, 800 to 999 first, then those from 1000,
-/// 600 to 799 and those below 200 (the effect's key 1800 more below 600, then 800 more below 800).
-pub fn listed_bonuses(items: &[ItemValues]) -> Vec<Listed> {
+/// Whether an effect ID is read through [`item_effect`] (`0x570ED0`) and therefore returns `0.0`
+/// unless the wearer is marked ([`is_marked`]).
+pub fn is_item_effect(effect: u32) -> bool {
+    matches!(
+        effect & 0xFFFF,
+        840..=843 | 846 | 852 | 853 | 855 | 856 | 858 | 859 | 861..=863 | 865..=868
+    )
+}
+
+/// Whether an effect ID filters by the bonus slot's opponent class (`0x568D70` / `Rare::of`):
+/// `801..=810` (with `805..=808` outside spell-only `0x2000`) and critical hit `859` (`CRITICAL`);
+/// every other [`is_item_effect`] caller passes `None` and applies against all foes once marked
+/// (docs/decisions/interface.md, "Bonus lines of what the code applies").
+pub fn reads_against_opponent(effect: u32) -> bool {
+    matches!(effect & 0xFFFF, 801..=810 | CRITICAL)
+}
+
+/// The hero's list of bonuses of the items `items` for a holder of `Creature.pak` type `holder`
+/// with pre-item `grown` attributes and post-item `combat` attributes (`0x5796A0` at `0x57A42D`,
+/// sorted by `0x55E5E0`, filtered by [`Bonus::admits`] and [`counts_against_class`], gating
+/// [`is_item_effect`] entries on [`is_marked`], evaluating attribute-scaled slots via
+/// [`Bonus::value`], and stripping unread opponent bytes on non-`859` [`item_effect`] slots;
+/// docs/decisions/interface.md, "Bonus lines of what the code applies"): the entries of the
+/// effect 0 (and non-`864` entries summing to `0.0`) left out, the rest by their effects, 800 to
+/// 999 first, then those from 1000, 600 to 799 and those below 200 (the effect's key 1800 more
+/// below 600, then 800 more below 800).
+pub fn listed_bonuses(
+    items: &[ItemValues],
+    holder: u32,
+    grown: [f32; 6],
+    combat: [f32; 6],
+) -> Vec<Listed> {
+    let marked = is_marked(items, holder);
+    let grown = grown.map(whole);
+    let combat = combat.map(whole);
     let mut list: Vec<Listed> = Vec::new();
-    for bonus in items.iter().flat_map(|item| item.bonuses) {
-        let condition = if (801..=804).contains(&(bonus.effect & 0xFFFF)) {
+    for bonus in items
+        .iter()
+        .flat_map(|item| item.bonuses)
+        .filter(|bonus| bonus.admits(holder))
+    {
+        let id = bonus.effect & 0xFFFF;
+        if id == 0 || !counts_against_class(bonus.condition, bonus.effect) {
+            continue;
+        }
+        if is_item_effect(id) && !marked {
+            continue;
+        }
+        let condition = if (801..=804).contains(&id) {
             bonus.condition & !0x6000
+        } else if is_item_effect(id) && id != CRITICAL {
+            bonus.condition & !0x00FF
         } else {
             bonus.condition
         };
-        let value = f32::from(bonus.value);
+        let attrs = if is_item_effect(id) || !of_no_opponents(bonus.condition) {
+            combat
+        } else {
+            grown
+        };
+        let raw = bonus.value(attrs);
+        let value = match id {
+            1..200 | 600..=798 | 811 | 812 | 815..=820 | 845 | 1000.. => raw.trunc(),
+            _ => raw,
+        };
         match list
             .iter_mut()
-            .find(|listed| listed.condition == condition && listed.effect == bonus.effect)
+            .find(|listed| listed.condition == condition && listed.effect == id)
         {
             Some(listed) => listed.value += value,
             None => list.push(Listed {
                 condition,
-                effect: bonus.effect,
+                effect: id,
                 value,
             }),
         }
     }
-    list.retain(|listed| listed.effect & 0xFFFF != 0);
+    list.retain(|listed| {
+        let id = listed.effect & 0xFFFF;
+        id != 0 && (id == ANIMALS_FOE || listed.value != 0.0)
+    });
     list.sort_by_key(|listed| {
         let mut key = listed.effect & 0xFFFF;
         if key < 600 {
@@ -443,15 +553,25 @@ pub fn listed_bonuses(items: &[ItemValues]) -> Vec<Listed> {
     list
 }
 
+/// Whether any bonus slot in `bonuses` marks an undead that its holder of type `holder` fights
+/// (`+0x2B7` bit `0x80`; `0x568D70` at `0x569095`, `0x56ACD0` at `0x56AE38`; docs/re/fight.md,
+/// "The undead that rise again", #3385): its condition's low byte is [`crate::undead::CLASS`] and
+/// its bits 8 to 11 admit `holder`, regardless of effect ID.
+pub fn bonuses_mark_undead(bonuses: &[Bonus], holder: u32) -> bool {
+    bonuses.iter().any(|bonus| {
+        bonus.condition.to_le_bytes()[0] == crate::undead::CLASS && bonus.admits(holder)
+    })
+}
+
 /// Whether the items `items` of a holder of the type `holder` mark an undead that it fights
 /// (`+0x2B7` bit `0x80`; `0x568D70` at `0x569095`, `0x56ACD0` at `0x56AE38`; docs/re/fight.md,
 /// "The undead that rise again", #3385): one of their bonus slots against the undead's class, its
 /// condition's low byte [`crate::undead::CLASS`], whose bits 8 to 11 admit the holder, whatever
 /// its effect.
 pub fn marks_undead(items: &[ItemValues], holder: u32) -> bool {
-    items.iter().flat_map(|item| item.bonuses).any(|bonus| {
-        bonus.condition.to_le_bytes()[0] == crate::undead::CLASS && bonus.admits(holder)
-    })
+    items
+        .iter()
+        .any(|item| bonuses_mark_undead(&item.bonuses, holder))
 }
 
 /// A bonus slot of an item's record (docs/re/items.md): its condition word (`+0x3A`), its effect
@@ -468,7 +588,7 @@ impl Bonus {
     /// Whether it counts in the values of a creature of type `holder` (`0x5796A0`): its
     /// condition's low byte 0 or 13, of no opponent's class, and its bits 8 to 11 0 or 7, or
     /// the holder's type (6 the Vampiress's both, 6 and 7; `0x568B30`).
-    pub(super) fn holds(self, holder: u32) -> bool {
+    pub fn holds(self, holder: u32) -> bool {
         of_no_opponents(self.condition) && self.admits(holder)
     }
 
@@ -501,6 +621,12 @@ impl Bonus {
         )]
         let product = product as f32;
         product * 0.01
+    }
+
+    /// Its value scaled by `attributes` (truncated toward zero into whole attributes, as
+    /// `0x568C40` reads the stats words `+0x10`…).
+    pub fn scaled_value(self, attributes: [f32; 6]) -> f32 {
+        self.value(attributes.map(whole))
     }
 }
 
@@ -561,6 +687,82 @@ pub struct AgainstClass {
 }
 
 impl AgainstClass {
+    /// Applies `Creature.pak`'s six opponent-class bonus slots (`0x43AD80`, `0x43ADC0`, `0x568D70`;
+    /// docs/re/items.md, "The slots against a class of opponents (`0x568D70`)"): matches
+    /// `bonus_class[i] == opponent_class` strictly and skips `[0, 0]`; kind 0 adds/subtracts
+    /// `val * 0.01` on damage multipliers (targets 1–4 / 9–12) and resistance factors (5–8 / 13–16);
+    /// kinds 8–14 (unarmed/melee, `!ranged`) add `val * stat * 0.0001` on targets 1–8; kind 15
+    /// (`ranged`) adds `val * 0.01` to all four damage multipliers; kinds 16–22 (`ranged`) add
+    /// `val * stat * 0.0001` on targets 1–4. Kinds 1–7 are overwritten in `0x568D70` and do nothing.
+    #[must_use]
+    pub fn with_creature_bonuses(
+        mut self,
+        base: &Base,
+        (attributes, level, ranged): ([f32; 6], u32, bool),
+        opponent_class: u8,
+    ) -> Self {
+        let ten_thousandth = f64::from(0.0001_f32);
+        let a = attributes.map(whole);
+        let stat = |offset: u8| -> f64 {
+            match offset {
+                0 => f64::from(a[0]),
+                1 => f64::from(a[1]),
+                2 => f64::from(a[3]),
+                3 => f64::from(a[4]),
+                4 => f64::from(a[2]),
+                5 => f64::from(a[5]),
+                6 => f64::from(level),
+                _ => 0.0,
+            }
+        };
+        for i in 0..6 {
+            if base.bonus_class[i] != opponent_class {
+                continue;
+            }
+            let [kind, target] = base.bonus[i];
+            let val = f64::from(base.bonus_value[i]);
+            match kind {
+                0 => {
+                    let delta = stored(val * HUNDREDTH);
+                    match target {
+                        1..=4 => self.multipliers[usize::from(target - 1)] += delta,
+                        5..=8 => self.resistance_factors[usize::from(target - 5)] += delta,
+                        9..=12 => self.multipliers[usize::from(target - 9)] -= delta,
+                        13..=16 => self.resistance_factors[usize::from(target - 13)] -= delta,
+                        _ => {}
+                    }
+                }
+                8..=14 if !ranged => {
+                    let delta = val * stat(kind - 8) * ten_thousandth;
+                    match target {
+                        1..=4 => {
+                            let slot = &mut self.multipliers[usize::from(target - 1)];
+                            *slot = stored(f64::from(*slot) + delta);
+                        }
+                        5..=8 => {
+                            let slot = &mut self.resistance_factors[usize::from(target - 5)];
+                            *slot = stored(f64::from(*slot) + delta);
+                        }
+                        _ => {}
+                    }
+                }
+                15 if ranged => {
+                    let delta = val * HUNDREDTH;
+                    for slot in &mut self.multipliers {
+                        *slot = stored(f64::from(*slot) + delta);
+                    }
+                }
+                16..=22 if ranged && (1..=4).contains(&target) => {
+                    let delta = val * stat(kind - 16) * ten_thousandth;
+                    let slot = &mut self.multipliers[usize::from(target - 1)];
+                    *slot = stored(f64::from(*slot) + delta);
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
     /// These slots with the purple potions' part in the record (`0x569A29`–`0x569D72`;
     /// docs/re/items.md, "The slots against a class of opponents (`0x568D70`)", #3483): a holder
     /// that bears the potions of the values `own` against an undead, `opponent_undead`, takes
@@ -591,16 +793,19 @@ impl AgainstClass {
 }
 
 /// Whether a bonus slot of the condition `condition` and the effect word `effect` counts anywhere
-/// (docs/re/items.md, "The slots against a class of opponents (`0x568D70`)", #3485): one of no
-/// class of opponents, its condition's low byte 0 or 13, wherever its effect is read; one against
-/// a class only in a strike's attack record, 801 to 810 but 805 to 808 of the spells' bit 13 alone
-/// ([`against_class`]), and in the rare effects' getter, 840 to 869 ([`item_effect`]).
+/// (docs/re/items.md, "The slots against a class of opponents (`0x568D70`)", #3485;
+/// docs/decisions/interface.md, "Bonus lines of what the code applies"): one of no class of
+/// opponents, its condition's low byte 0 or 13, wherever its effect is read; one against a class
+/// only in a strike's attack record, 801 to 810 but 805 to 808 of the spells' bit 13 alone
+/// ([`against_class`]), and in the rare effects' getter ([`is_item_effect`], [`item_effect`]),
+/// excluding `0x5796A0`-only effects such as `845`, `847`–`851`, `860` and `864` whose `Bonus::holds`
+/// check rejects opponent conditions.
 pub fn counts_against_class(condition: u16, effect: u32) -> bool {
     match effect & 0xFFFF {
         _ if of_no_opponents(condition) => true,
-        801..=804 | 809 | 810 | 840..=869 => true,
+        801..=804 | 809 | 810 => true,
         805..=808 => condition & 0x8000 != 0 || condition & 0x6000 != 0x2000,
-        _ => false,
+        id => is_item_effect(id),
     }
 }
 

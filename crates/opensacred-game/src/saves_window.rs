@@ -120,6 +120,8 @@ const DOWN: (u32, Vec2) = (289, Vec2::new(720.0, 635.0));
 const TRACK: u32 = 288;
 const THUMB: u32 = 286;
 const THUMB_RUN: (f32, f32) = (357.0, 613.0);
+/// Page step of `cUI_Scrollbar` on Page Up / Page Down (`0x752A60`).
+const SCROLL_PAGE: isize = 5;
 /// The buttons, at x 820, 92 × 32, their pieces (the middle stretched over the rectangle, the
 /// ends outside it, each as high as the rectangle, the images' 37 rows squeezed into its 32: seen
 /// on the original's frame at 1,024 × 768, its ends' gems 18 rows high about the row 302 of the
@@ -175,6 +177,22 @@ pub struct Listing {
     /// The selected row's name as typed into its field, none until a key types: the field shows
     /// the row's name or the placeholder until then, and the typing goes after it.
     typed: Option<String>,
+}
+
+#[cfg(test)]
+impl Listing {
+    /// An empty saves listing resource for modal-gating tests.
+    pub(crate) fn for_test() -> Self {
+        Self {
+            mode: Mode::Save,
+            quick: None,
+            saves: Vec::new(),
+            place: 0,
+            selected: 0,
+            pattern: String::new(),
+            typed: None,
+        }
+    }
 }
 
 /// The button under the cursor, whose word is lit: apart from the [`Listing`], whose change makes
@@ -321,14 +339,60 @@ impl Listing {
     /// One row up or down the list, the scroll bar's place within the list's length; the field
     /// shows its row again (`0x71D8A0`).
     fn scroll(&mut self, down: bool) {
+        self.page(if down { 1 } else { -1 });
+    }
+
+    /// Moves the scroll bar's place by `delta` rows (`0x752A60`), clamped within the list's
+    /// length, resetting the field to its row's own name.
+    fn page(&mut self, delta: isize) {
         let last = self.saves.len().saturating_sub(1);
-        self.place = if down {
-            (self.place + 1).min(last)
-        } else {
-            self.place.saturating_sub(1)
-        };
+        let next = self.place.saturating_add_signed(delta).min(last);
+        if next != self.place {
+            self.place = next;
+        }
         self.typed = None;
     }
+
+    /// Moves the scroll bar's place directly to `place` (`0x752A60`), clamped within the list's
+    /// length.
+    fn scroll_to(&mut self, place: usize) {
+        let last = self.saves.len().saturating_sub(1);
+        let next = place.min(last);
+        if next != self.place {
+            self.place = next;
+            self.typed = None;
+        }
+    }
+}
+
+/// The list position for vertical pointer coordinate `y` along the saves scrollbar track
+/// (`cUI_Scrollbar`, `0x752A60`, `0x7530C0`, `0x753430`).
+fn thumb_place(y: f32, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let run = (THUMB_RUN.1 - THUMB_RUN.0).max(1.0);
+    let share = ((y - THUMB_RUN.0) / run).clamp(0.0, 0.9999);
+    let count_f = f32::from(u16::try_from(count).unwrap_or(u16::MAX));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped share in [0, 1) times save count fits in usize"
+    )]
+    let index = (share * count_f).floor().max(0.0) as usize;
+    index.min(count - 1)
+}
+
+/// The interactive vertical track rectangle between the saves scrollbar's up and down arrows.
+fn track_rect(ui: &UiImages) -> Rect {
+    let up_size = ui.size(UP.0);
+    let width = up_size
+        .x
+        .max(ui.size(TRACK).x)
+        .max(ui.size(THUMB).x)
+        .max(16.0);
+    let top = UP.1.y + up_size.y;
+    Rect::from_corners(Vec2::new(UP.1.x, top), Vec2::new(UP.1.x + width, DOWN.1.y))
 }
 
 /// The places that the windows keep between their openings: the menus' and the game's (#1990).
@@ -363,7 +427,7 @@ struct Root;
 #[derive(Component)]
 struct Rows;
 #[derive(Component)]
-struct Question;
+pub(crate) struct Question;
 
 /// A question's answer and what it answers.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,7 +540,7 @@ fn spawn(
                         )],
                     ));
                 }
-                // The scroll bar's track between its arrows, and the arrows.
+                // The scroll bar's track between its arrows, and the arrows (`0x752A60`).
                 let up_size = ui.size(UP.0);
                 screen.spawn((
                     stretched(
@@ -530,10 +594,7 @@ fn spawn(
                     screen
                         .spawn((
                             button,
-                            word_node(Rect::from_corners(
-                                at - Vec2::new(0.0, BUTTON_RISE),
-                                at + BUTTON_SIZE - Vec2::new(0.0, BUTTON_RISE),
-                            )),
+                            word_node(Rect::from_corners(at, at + BUTTON_SIZE), BUTTON_RISE),
                             Pickable::default(),
                             children![(
                                 Text::new(word(texts, button.text())),
@@ -613,16 +674,13 @@ pub(crate) fn stretched(
 /// above the button's middle.
 const WORDS_HEIGHT: f32 = 20.0;
 
-/// The node of a button's word over `rect`, the button's rectangle moved up by its window's rise,
-/// which the cursor lights it in (`cUI_Button2`'s draw, `0x72B700`; docs/re/menus.md, "The
-/// buttons' words (`cUI_Button2`)"; docs/decisions/interface.md, "Texts placed by Bevy's
-/// layout"): the word centred across it, the top of its line ⌊h/2⌋ − 10 rows under the
-/// rectangle's top, where the original's word's rectangle starts. A line of [`WORDS`] pixels set
-/// from there stands its letters on the original's rows (measured: the capitals from 5 rows under
-/// that top, the feet on 18); centred on the button, it stood them two rows higher, over the
-/// saves' window's buttons' top edges.
-pub(crate) fn word_node(rect: Rect) -> Node {
-    let top = (rect.height() / 2.0).floor() - (WORDS_HEIGHT / 2.0).floor();
+/// The node of a text button over its unshifted clickable rectangle `rect`, raising only its word
+/// by `rise` (`cUI_Button2::input` `0x72B560` / `0x732420`, `cUI_Button2::draw` `0x72B700`;
+/// docs/re/menus.md, "The buttons' words (`cUI_Button2`)"; docs/decisions/interface.md, "Texts
+/// placed by Bevy's layout", "Text buttons light over their own rectangle"): the clickable and
+/// hover area stays on `rect`, while the label sits `⌊h/2⌋ − 10 − rise` rows under `rect`'s top.
+pub(crate) fn word_node(rect: Rect, rise: f32) -> Node {
+    let top = ((rect.height() / 2.0).floor() - (WORDS_HEIGHT / 2.0).floor() - rise).max(0.0);
     Node {
         justify_content: JustifyContent::Center,
         align_items: AlignItems::FlexStart,
@@ -1050,15 +1108,16 @@ fn pressed(
         listing.mode,
         line,
         &[
-            (yes, busy_dialog::OK_BESIDE, ("UI_NET_OK", "OK")),
-            (no, busy_dialog::CANCEL, ("UI_NET_CANCEL", "Cancel")),
+            (yes, busy_dialog::ok_beside(&ui), ("UI_NET_OK", "OK")),
+            (no, busy_dialog::cancel(&ui), ("UI_NET_CANCEL", "Cancel")),
         ],
     );
 }
 
 /// Spawns a busy dialog with `line` and `choices`, despawned when the active saves window exits
 /// (`Screen::Load` in the main menu; in a game [`busy_dialog::spawn`] already attaches
-/// `DespawnOnExit(Play::Paused)`).
+/// `DespawnOnExit(Play::Paused)`; docs/decisions/interface.md, "Action buttons fire on pointer
+/// release").
 fn spawn_question(
     commands: &mut Commands,
     ui: (&UiImages, &AssetServer, Option<&Texts>),
@@ -1107,7 +1166,7 @@ fn unreadable(
         ),
         &[(
             Answer::Load(false),
-            busy_dialog::OK_ALONE,
+            busy_dialog::ok_alone(&ui),
             ("UI_NET_CANCEL", "Cancel"),
         )],
     );
@@ -1175,6 +1234,8 @@ fn save_selected(world: &mut World) {
     let pending_picture = world
         .get_resource::<crate::save_picture::Taken>()
         .is_some_and(crate::save_picture::Taken::pending);
+    // Saving writes directly without the original's splash screen (docs/decisions/saves.md,
+    // "Saving splash screen omitted").
     if pending_picture || saves::saving(world) {
         saves::wait_for_picture(world, stem, name);
     } else if let Err(e) = saves::save_in(world, &stem, &name) {
@@ -1193,12 +1254,47 @@ fn selected_stem(world: &World) -> Option<String> {
         .map(|save| save.stem.clone())
 }
 
+/// Esc dismisses an open confirmation dialog ([`Question`]) as Cancel without leaving the saves
+/// window or toggling the pause (docs/decisions/interface.md, "Esc dismisses confirmation
+/// dialogs").
+fn question_keys(
+    mut commands: Commands,
+    mut keys: crate::controls::KeysMut,
+    questions: Query<Entity, With<Question>>,
+) {
+    if questions.is_empty() || !keys.take(crate::controls::Action::Back) {
+        return;
+    }
+    for question in &questions {
+        commands.entity(question).despawn();
+    }
+}
+
 /// Enter (`0x71D890`'s action 11): in a game, Save for a list's row whose name was typed and
-/// differs from its save's; else Load.
-fn keys(mut commands: Commands, keys: crate::controls::Keys, listing: Option<Res<Listing>>) {
-    let Some(listing) = listing else {
+/// differs from its save's; else Load. Also handles the scrollbar's Page Up / Page Down (±5),
+/// Home (0), and End (last) keys (`cUI_Scrollbar`, `0x752A60`).
+fn keys(
+    mut commands: Commands,
+    keys: crate::controls::Keys,
+    mut listing: Option<ResMut<Listing>>,
+    questions: Query<(), With<Question>>,
+    console: Option<Res<crate::console::Console>>,
+) {
+    let Some(listing) = listing.as_deref_mut() else {
         return;
     };
+    if questions.is_empty() && crate::console::closed(console) {
+        if keys.just_pressed(crate::controls::Action::PageUp) {
+            listing.page(-SCROLL_PAGE);
+        } else if keys.just_pressed(crate::controls::Action::PageDown) {
+            listing.page(SCROLL_PAGE);
+        } else if keys.just_pressed(crate::controls::Action::ScrollStart) {
+            listing.scroll_to(0);
+        } else if keys.just_pressed(crate::controls::Action::ScrollEnd) {
+            let last = listing.saves.len().saturating_sub(1);
+            listing.scroll_to(last);
+        }
+    }
     if !keys.just_pressed(crate::controls::Action::Confirm) {
         return;
     }
@@ -1214,19 +1310,65 @@ fn keys(mut commands: Commands, keys: crate::controls::Keys, listing: Option<Res
     }
 }
 
+/// Clicking or dragging on the saves scrollbar's vertical track or thumb moves the list to the
+/// pointer's share of the run (`cUI_Scrollbar`, `0x752A60`, `0x7530C0`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments, grouped"
+)]
+fn drag_scrollbar(
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    (pointer, ui_scale, windows, ui): (
+        Option<Res<crate::hud::Pointer>>,
+        Option<Res<UiScale>>,
+        Query<&Window>,
+        Option<Res<UiImages>>,
+    ),
+    questions: Query<(), With<Question>>,
+    mut listing: ResMut<Listing>,
+    mut dragging: Local<bool>,
+) {
+    let Some(buttons) = buttons.as_deref() else {
+        return;
+    };
+    if !questions.is_empty() || !buttons.pressed(MouseButton::Left) {
+        *dragging = false;
+        return;
+    }
+    let (Some(pointer), Some(ui_scale), Some(ui)) =
+        (pointer.as_deref(), ui_scale.as_deref(), ui.as_deref())
+    else {
+        return;
+    };
+    let Some(at) = crate::inventory::screen_point(pointer, ui_scale, &windows) else {
+        return;
+    };
+    if buttons.just_pressed(MouseButton::Left) && track_rect(ui).contains(at) {
+        *dragging = true;
+    }
+    if *dragging {
+        let next = thumb_place(at.y, listing.saves.len());
+        listing.scroll_to(next);
+    }
+}
+
 /// The keys typed into the selected row's name in a game (`0x737AC0`): its characters, and
 /// Backspace; the other keys of the game are taken from the systems after, the window's own
 /// (`[interface]`: Esc, Enter) and the tools' (`[tools]`: the console's among them, #2666) left,
 /// as the open console takes them. The tools' keys type nothing, and the open console takes
-/// every key from the name.
+/// every key from the name. Runs even while the window is closed so its `KeyboardInput` reader
+/// stays drained and the `S` key that opens the window does not type into the save name.
 fn typing(
     mut input: MessageReader<KeyboardInput>,
     mut keys: crate::controls::KeysMut,
     listing: Option<ResMut<Listing>>,
+    questions: Query<(), With<Question>>,
     (texts, console): (Option<Res<Texts>>, Option<Res<crate::console::Console>>),
 ) {
     let typing = listing.filter(|listing| listing.mode == Mode::Save);
-    let Some(mut listing) = typing.filter(|_| crate::console::closed(console)) else {
+    let Some(mut listing) =
+        typing.filter(|_| questions.is_empty() && crate::console::closed(console))
+    else {
         input.clear();
         return;
     };
@@ -1320,19 +1462,26 @@ impl Plugin for SavesWindowPlugin {
             .add_systems(OnEnter(Play::Paused), open_game)
             .add_systems(OnExit(Play::Paused), close_game)
             .add_systems(
+                OnExit(crate::game::AppState::InGame),
+                |mut asked: ResMut<Asked>| asked.0 = false,
+            )
+            .add_systems(
                 PreUpdate,
                 typing
                     .after(bevy::input::InputSystems)
-                    .before(crate::console::keys)
-                    .run_if(resource_exists::<Listing>),
+                    .before(crate::console::keys),
             )
             .add_systems(
                 Update,
                 (
+                    question_keys
+                        .before(crate::menu::MenuKeys)
+                        .before(crate::pause::toggle)
+                        .run_if(resource_exists::<Listing>),
                     s_key
                         .in_set(crate::frame::Menus)
                         .run_if(in_state(Play::Running)),
-                    (blink, keys, redraw, colour_words)
+                    (blink, keys, drag_scrollbar, redraw, colour_words)
                         .chain()
                         .run_if(resource_exists::<Listing>),
                 ),
@@ -1772,6 +1921,308 @@ mod tests {
         assert!(path.is_file());
         let archive = opensacred_data::archive::Archive::open(&path).unwrap();
         assert_eq!(archive.read("picture.png").unwrap().unwrap(), sample.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typing_is_ignored_while_a_confirmation_question_is_open() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin));
+        crate::frame::held_back(&mut app);
+        app.insert_resource(Listing {
+            mode: Mode::Save,
+            ..listing(1)
+        })
+        .add_systems(PreUpdate, typing.after(bevy::input::InputSystems));
+        app.update();
+
+        let question = app.world_mut().spawn(Question).id();
+        app.update();
+
+        let press_key = |app: &mut App, key_code: KeyCode, logical_key: Key, text: Option<&str>| {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                app.world_mut().write_message(KeyboardInput {
+                    key_code,
+                    logical_key: logical_key.clone(),
+                    state,
+                    text: text.map(Into::into),
+                    repeat: false,
+                    window: Entity::PLACEHOLDER,
+                });
+                app.update();
+            }
+        };
+
+        // Typing and Backspace do nothing while `Question` is open.
+        press_key(
+            &mut app,
+            KeyCode::KeyA,
+            Key::Character("a".into()),
+            Some("a"),
+        );
+        press_key(&mut app, KeyCode::Backspace, Key::Backspace, None);
+        assert_eq!(app.world().resource::<Listing>().typed, None);
+
+        // Once the confirmation dialog closes, typing works again.
+        app.world_mut().entity_mut(question).despawn();
+        app.update();
+        press_key(
+            &mut app,
+            KeyCode::KeyB,
+            Key::Character("b".into()),
+            Some("b"),
+        );
+        assert_eq!(
+            app.world().resource::<Listing>().typed,
+            Some("GAME01b".to_owned())
+        );
+    }
+
+    #[test]
+    fn word_node_keeps_clickable_rect_unshifted_and_raises_only_text_padding() {
+        let rect = Rect::from_corners(Vec2::new(820.0, 288.0), Vec2::new(912.0, 320.0));
+        let node = word_node(rect, BUTTON_RISE);
+        assert_eq!(node.left, Val::Px(820.0));
+        assert_eq!(node.top, Val::Px(288.0));
+        assert_eq!(node.width, Val::Px(92.0));
+        assert_eq!(node.height, Val::Px(32.0));
+        assert_eq!(node.padding.top, Val::Px(2.0));
+
+        let tall = Rect::from_corners(Vec2::new(604.0, 644.0), Vec2::new(699.0, 681.0));
+        let tall_node = word_node(tall, 3.0);
+        assert_eq!(tall_node.top, Val::Px(644.0));
+        assert_eq!(tall_node.height, Val::Px(37.0));
+        assert_eq!(tall_node.padding.top, Val::Px(5.0));
+    }
+
+    #[test]
+    fn scrollbar_track_click_drag_and_keys_move_the_saves_list() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .insert_resource(crate::controls::Controls::default())
+            .insert_resource(crate::hud::Pointer::default())
+            .insert_resource(UiScale(1.0))
+            .insert_resource(UiImages::for_test_entries(&[
+                (UP.0 as usize, [0, 0, 21, 21], [false; 2]),
+                (TRACK as usize, [0, 0, 21, 20], [false; 2]),
+                (THUMB as usize, [0, 0, 21, 21], [false; 2]),
+            ]))
+            .insert_resource(listing(20))
+            .add_systems(Update, (keys, drag_scrollbar).chain());
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+
+        // Keyboard PageDown (+5), PageUp (-5), End (19), Home (0).
+        for (key, expected) in [
+            (KeyCode::PageDown, 5),
+            (KeyCode::PageDown, 10),
+            (KeyCode::PageUp, 5),
+            (KeyCode::End, 19),
+            (KeyCode::Home, 0),
+        ] {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            assert_eq!(app.world().resource::<Listing>().place, expected, "{key:?}");
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+
+        // Track click near the middle of THUMB_RUN jumps place to 10; dragging down moves to 19.
+        let mid_y = (THUMB_RUN.0 + THUMB_RUN.1) / 2.0;
+        app.world_mut().resource_mut::<crate::hud::Pointer>().0 =
+            Some(Vec2::new(UP.1.x + 10.0, mid_y));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert_eq!(app.world().resource::<Listing>().place, 10);
+
+        // Keep button held (not just_pressed) and drag to the bottom of the track.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut().resource_mut::<crate::hud::Pointer>().0 =
+            Some(Vec2::new(UP.1.x + 10.0, THUMB_RUN.1));
+        app.update();
+        assert_eq!(app.world().resource::<Listing>().place, 19);
+    }
+
+    #[test]
+    fn esc_dismisses_saves_question_without_leaving_load_screen() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_resource::<UiImages>()
+        .init_resource::<Images>()
+        .init_resource::<Lit>()
+        .init_state::<AppState>()
+        .add_plugins((crate::menu::MenuPlugin, SavesWindowPlugin))
+        .add_message::<KeyboardInput>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<crate::game::Request>();
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<Screen>>()
+            .set(Screen::Load);
+        app.update();
+        app.insert_resource(listing(1));
+        app.world_mut().spawn(Question);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&Question>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&Question>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+        assert_eq!(*app.world().resource::<State<Screen>>().get(), Screen::Load);
+    }
+
+    #[test]
+    fn esc_dismisses_saves_question_without_unpausing_game() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_resource::<UiImages>()
+        .init_resource::<Images>()
+        .init_resource::<Lit>()
+        .insert_state(AppState::InGame)
+        .add_plugins((crate::pause::PausePlugin, SavesWindowPlugin))
+        .add_message::<KeyboardInput>()
+        .init_resource::<ButtonInput<KeyCode>>();
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<Play>>()
+            .set(Play::Paused);
+        app.update();
+        app.insert_resource(Listing {
+            mode: Mode::Save,
+            ..listing(1)
+        });
+        app.world_mut().spawn(Question);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&Question>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&Question>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+        assert_eq!(*app.world().resource::<State<Play>>().get(), Play::Paused);
+    }
+
+    #[test]
+    fn s_key_opening_saves_window_does_not_type_s_into_save_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "opensacred-saves-window-s-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (settings_file, _) =
+            crate::settings::SettingsFile::read(Some(dir.join("settings.toml")));
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_state::<AppState>()
+        .add_sub_state::<Screen>()
+        .init_resource::<Images>()
+        .init_resource::<UiImages>()
+        .insert_resource(settings_file);
+        crate::frame::held_back(&mut app);
+        app.add_plugins((crate::pause::PausePlugin, SavesWindowPlugin));
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::InGame);
+        app.update();
+        app.update();
+
+        let press_key = |app: &mut App, key_code: KeyCode, ch: &str| {
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Character(ch.into()),
+                state: ButtonState::Pressed,
+                text: Some(ch.into()),
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Character(ch.into()),
+                state: ButtonState::Released,
+                text: None,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+        };
+
+        // Opening the saves window with S must not append 's' into the selected row's name.
+        press_key(&mut app, KeyCode::KeyS, "s");
+        app.update();
+        assert_eq!(*app.world().resource::<State<Play>>().get(), Play::Paused);
+        assert_eq!(app.world().resource::<Listing>().typed, None);
+
+        // Subsequent keys type normally into the field.
+        press_key(&mut app, KeyCode::KeyA, "a");
+        assert_eq!(
+            app.world().resource::<Listing>().typed,
+            Some("<empty>a".to_owned())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

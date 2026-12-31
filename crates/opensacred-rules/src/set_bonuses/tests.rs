@@ -98,7 +98,7 @@ fn the_flags_and_the_filled_sets_bonuses() {
         0.0
     );
     assert!(
-        (crate::fight::survival_raise(121, 0.0) - 1.25).abs() < 1e-9,
+        (crate::fight::survival_raise(121, 0.0, crate::fight::LONGEVITY) - 1.25).abs() < 1e-9,
         "half of the curve's 50 after 121 minutes"
     );
     // Set 60's flag only while one of its pieces holds others in its three first sockets.
@@ -172,17 +172,36 @@ fn the_list_tells_the_bonuses_reached_as_they_are_applied() {
 
 #[test]
 fn the_whole_damage_and_the_survival_tell_their_shares() {
-    // Set 39 at 6: the whole damage's line none on bronze, +134 % on niobium.
+    // Set 39 at 6: snow alone on bronze, snow before whole damage (+134 %) on niobium.
     let worn = wearing(39, 6);
+    let bronze = told(39, &worn, Difficulty::Bronze, false);
+    assert!(bronze.contains(&Told::Snows));
     assert!(
-        !told(39, &worn, Difficulty::Bronze, false)
+        !bronze
             .iter()
             .any(|line| matches!(line, Told::WholeDamage(_)))
     );
+    let silver = told(39, &worn, Difficulty::Silver, false);
+    let snow_pos = silver
+        .iter()
+        .position(|line| matches!(line, Told::Snows))
+        .expect("set 39@6 emits Snows on Silver");
+    let damage_pos = silver
+        .iter()
+        .position(|line| matches!(line, Told::WholeDamage(share) if close(*share, 0.34)))
+        .expect("set 39@6 emits WholeDamage(0.34) on Silver");
+    assert!(snow_pos < damage_pos);
     assert!(matches!(
         told(39, &worn, Difficulty::Niobium, false).last(),
         Some(&Told::WholeDamage(share)) if close(share, 1.34)
     ));
+    // Set 41 at 6 (another WHOLE_DAMAGE bit, not SNOWS): no Snows line, WholeDamage above Bronze.
+    assert!(!told(41, &wearing(41, 6), Difficulty::Silver, false).contains(&Told::Snows));
+    assert!(
+        !told(41, &wearing(41, 6), Difficulty::Bronze, false)
+            .iter()
+            .any(|line| matches!(line, Told::WholeDamage(_)))
+    );
     // Set 28's survival bonus last, from the six pieces the stats add it at.
     assert!(matches!(
         told(28, &wearing(28, 6), Difficulty::Gold, false).last(),
@@ -445,32 +464,95 @@ fn the_pieces_in_sockets_count_and_fill_their_sets_sockets() {
     ]);
     assert_eq!(none.count(60), 4);
     assert!(!stats(&none, Difficulty::Bronze, false).binds());
-    // A fourth socket's piece counts, and takes nothing from the three.
+    // A fourth socket's piece counts toward the piece count, and sets bit 3 so the mask
+    // (`0xF`) fails sets 60–65's exact equality test with `FILLED` (7).
     let four = Worn::of_items([(
         (7000, 60),
         vec![(7002, 60), (7003, 60), (7004, 60), (7005, 60)],
     )]);
     assert_eq!(four.count(60), 5);
-    assert!(stats(&four, Difficulty::Bronze, false).binds());
+    assert!(!stats(&four, Difficulty::Bronze, false).binds());
+}
+
+#[test]
+fn every_implemented_set_flag_is_told() {
+    assert!(told(46, &wearing(46, 5), Difficulty::Bronze, false).contains(&Told::SendsAway));
+    assert!(told(56, &wearing(56, 7), Difficulty::Bronze, false).contains(&Told::NoPoison));
+    assert!(told(52, &wearing(52, 6), Difficulty::Bronze, false).contains(&Told::Uncaged(33)));
+    assert!(told(55, &wearing(55, 8), Difficulty::Bronze, false).contains(&Told::Steady(66)));
+    assert!(told(43, &wearing(43, 6), Difficulty::Bronze, false).contains(&Told::KeepsBoon));
+    assert!(told(27, &wearing(27, 6), Difficulty::Bronze, false).contains(&Told::MarksForFire));
+    assert!(told(31, &wearing(31, 5), Difficulty::Bronze, false).contains(&Told::MarksForFire));
+    assert!(told(32, &wearing(32, 7), Difficulty::Bronze, false).contains(&Told::KeepsSpring));
+    assert!(
+        told(42, &wearing(42, 5), Difficulty::Silver, false)
+            .iter()
+            .any(|line| matches!(line, Told::Stun(v) if close(*v, 0.05 * 1.34)))
+    );
+    // Every non-dead flag in TABLE emits a Told line on Silver (dead 0x2000 TIERSCHRECK and
+    // 0x200_0000 emitted via READERS::Exorcist excluded).
+    const DEAD_OR_READER: [u32; 2] = [0x2000, 0x200_0000];
+    for entry in TABLE {
+        let is_flag = match entry.gives {
+            Give::Flag(bit) | Give::FlagWhenFilled(bit) => !DEAD_OR_READER.contains(&bit),
+            Give::CreatureFlag(_) => true,
+            _ => false,
+        };
+        if !is_flag {
+            continue;
+        }
+        let filled = matches!(entry.gives, Give::FlagWhenFilled(_));
+        let before = wearing(entry.set, u32::from(entry.pieces - 1));
+        let before = if filled {
+            before.filled(entry.set)
+        } else {
+            before
+        };
+        let at = wearing(entry.set, u32::from(entry.pieces));
+        let at = if filled { at.filled(entry.set) } else { at };
+        let at_lines = told(entry.set, &at, Difficulty::Silver, false);
+        let before_lines = told(entry.set, &before, Difficulty::Silver, false);
+        let added = at_lines.len().saturating_sub(before_lines.len());
+        assert!(
+            added >= 1,
+            "flag entry {entry:?} added no Told line at {} pieces",
+            entry.pieces
+        );
+    }
+    // Dead flag 0x2000 on set 40 at 4 still emits no line.
+    assert_eq!(
+        told(40, &wearing(40, 4), Difficulty::Silver, false),
+        told(40, &wearing(40, 3), Difficulty::Silver, false)
+    );
 }
 
 #[test]
 fn set_42_raises_the_bites_by_day_and_every_art_by_night() {
+    use crate::arts::ArtBonus;
+
     // Four pieces on gold: 5 (3 to 7 from bronze to niobium).
     let day = stats(&wearing(42, 4), Difficulty::Gold, false);
-    assert_eq!(day.all_arts, 0);
     assert!(
-        (1030..=1037).all(|art| day.arts.contains(&(art, 5))),
+        !day.art_bonuses
+            .iter()
+            .any(|step| matches!(step, ArtBonus::All(_)))
+    );
+    assert!(
+        (1030..=1037).all(|art| day.art_bonuses.contains(&ArtBonus::Single(art, 5))),
         "{:?}",
-        day.arts
+        day.art_bonuses
     );
     let night = stats(&wearing(42, 4), Difficulty::Gold, true);
-    assert_eq!(night.all_arts, 5);
-    assert!(night.arts.is_empty(), "{:?}", night.arts);
+    assert_eq!(night.art_bonuses, [ArtBonus::All(5)]);
     // The list tells what applies.
     assert!(
         told(42, &wearing(42, 4), Difficulty::Gold, true).contains(&Told::Bonus(Bonus::AllArts(5)))
     );
+    // Two sets reaching `AllArts` (sets 19 at 5 and 42 at 4 by night on bronze) keep separate
+    // steps in ascending set order instead of pre-summing across sets (`0x5711F0`).
+    let both = Worn::of((1..=5).map(|i| (i, 19)).chain((6..=9).map(|i| (i, 42))));
+    let combined = stats(&both, Difficulty::Bronze, true);
+    assert_eq!(combined.art_bonuses, [ArtBonus::All(2), ArtBonus::All(3)]);
 }
 
 /// An item whose most damages are `most` and whose resistances are `resistance`.
@@ -651,14 +733,19 @@ fn sets_40_43_62_and_64_set_the_health_the_experience_and_the_cut_flags() {
     assert!(healthy.healthier());
     assert!(!stats(&wearing(40, 5), Difficulty::Niobium, false).healthier());
     assert!(told(40, &wearing(40, 6), Difficulty::Niobium, false).contains(&Told::Health(4)));
-    // Set 51 at 6: the speeds' cap 40 higher, on every difficulty (#4567).
+    // Set 51 at 6: lifts the pace/cast speed cap from 220 to 260, on every difficulty (#4567).
     for difficulty in [Difficulty::Bronze, Difficulty::Niobium] {
-        assert!(told(51, &wearing(51, 6), difficulty, false).contains(&Told::FasterCap(40.0)));
+        assert!(
+            told(51, &wearing(51, 6), difficulty, false).contains(&Told::FasterCap(
+                crate::fight::SPEED_MOST,
+                crate::fight::SPEED_MOST_FASTER,
+            ))
+        );
     }
     assert!(
         !told(51, &wearing(51, 5), Difficulty::Bronze, false)
             .iter()
-            .any(|told| matches!(told, Told::FasterCap(_)))
+            .any(|told| matches!(told, Told::FasterCap(..)))
     );
     // Sets 43 at 5 and 64 at 4: a kill's base times `0.06·D` more (`0x57DC05`).
     assert!(close(
@@ -889,4 +976,101 @@ fn told_scales_reader_bonuses_by_difficulty_factor() {
     assert!(
         told(61, &wearing(61, 4), Difficulty::Silver, false).contains(&Told::Exorcist(0.15 * d))
     );
+}
+
+#[test]
+fn told_deduplicates_non_stacking_stun_open_wounds_experienced_and_sight() {
+    let worn_of = |sets: &[(u8, u8)]| {
+        Worn::of(sets.iter().flat_map(|&(set, count)| {
+            (0..count).map(move |i| (u32::from(set) * 100 + u32::from(i), set))
+        }))
+    };
+    let has_stun = |s: &[Told]| s.iter().any(|t| matches!(t, Told::Stun(_)));
+    let has_wounds = |s: &[Told]| s.iter().any(|t| matches!(t, Told::OpenWounds(_)));
+    let has_exp = |s: &[Told]| s.iter().any(|t| matches!(t, Told::KillExperience(_)));
+    let has_sight = |s: &[Told]| s.iter().any(|t| matches!(t, Told::Sight(_)));
+
+    // Set 64 (3 pieces) supersedes Set 42 (5), Set 49 (4), and Set 50 (6) for STUNS.
+    for other in [(42, 5), (49, 4), (50, 6)] {
+        let both = worn_of(&[(64, 3), other]);
+        assert!(has_stun(&told(64, &both, Difficulty::Bronze, false)));
+        assert!(!has_stun(&told(other.0, &both, Difficulty::Bronze, false)));
+    }
+    // Set 49 (4 pieces) supersedes Set 50 (6) and Set 42 (5); Set 50 (6) supersedes Set 42 (5).
+    let s49_50 = worn_of(&[(49, 4), (50, 6)]);
+    assert!(has_stun(&told(49, &s49_50, Difficulty::Bronze, false)));
+    assert!(!has_stun(&told(50, &s49_50, Difficulty::Bronze, false)));
+    let s50_42 = worn_of(&[(50, 6), (42, 5)]);
+    assert!(has_stun(&told(50, &s50_42, Difficulty::Bronze, false)));
+    assert!(!has_stun(&told(42, &s50_42, Difficulty::Bronze, false)));
+    // Set 42 (5 pieces) alone still emits Stun; below threshold (4) does not.
+    assert!(has_stun(&told(
+        42,
+        &worn_of(&[(42, 5)]),
+        Difficulty::Bronze,
+        false
+    )));
+    assert!(!has_stun(&told(
+        42,
+        &worn_of(&[(42, 4)]),
+        Difficulty::Bronze,
+        false
+    )));
+    // Set 64 at 2 pieces does not supersede Set 49 at 4 pieces.
+    let s64_2_49 = worn_of(&[(64, 2), (49, 4)]);
+    assert!(has_stun(&told(49, &s64_2_49, Difficulty::Bronze, false)));
+    assert!(!has_stun(&told(64, &s64_2_49, Difficulty::Bronze, false)));
+    // Set 50 at 5 pieces (below its TABLE threshold 6) does not supersede Set 42 at 5.
+    let s50_5_42 = worn_of(&[(50, 5), (42, 5)]);
+    assert!(has_stun(&told(42, &s50_5_42, Difficulty::Bronze, false)));
+
+    // OpenWounds: Set 31 (5) + Set 60 (3) share block 10.0 -> emitted only on Set 31.
+    let ow = worn_of(&[(31, 5), (60, 3)]);
+    assert!(has_wounds(&told(31, &ow, Difficulty::Bronze, false)));
+    assert!(!has_wounds(&told(60, &ow, Difficulty::Bronze, false)));
+    // Set 60 (3) alone emits OpenWounds; Set 40 (2) + Set 60 (3) are distinct blocks so both emit.
+    assert!(has_wounds(&told(
+        60,
+        &worn_of(&[(60, 3)]),
+        Difficulty::Bronze,
+        false
+    )));
+    let ow_diff = worn_of(&[(40, 2), (60, 3)]);
+    assert!(has_wounds(&told(40, &ow_diff, Difficulty::Bronze, false)));
+    assert!(has_wounds(&told(60, &ow_diff, Difficulty::Bronze, false)));
+
+    // EXPERIENCED: Set 43 (5) + Set 64 (4) share the same flag bit -> emitted only on Set 43;
+    // a lower-numbered set with reached bonuses but no EXPERIENCED (Set 2 at 3) does not
+    // supersede Set 64.
+    let exp = worn_of(&[(43, 5), (64, 4)]);
+    assert!(has_exp(&told(43, &exp, Difficulty::Bronze, false)));
+    assert!(!has_exp(&told(64, &exp, Difficulty::Bronze, false)));
+    assert!(has_exp(&told(
+        64,
+        &worn_of(&[(2, 3), (64, 4)]),
+        Difficulty::Bronze,
+        false
+    )));
+
+    // Sight group 1: Set 52 (4) + Set 57 (6) share group 1 -> emitted only on Set 52; group 0
+    // (Set 29 at 3) is independent and still emits.
+    let sights = worn_of(&[(29, 3), (52, 4), (57, 6)]);
+    assert!(has_sight(&told(29, &sights, Difficulty::Bronze, false)));
+    assert!(has_sight(&told(52, &sights, Difficulty::Bronze, false)));
+    assert!(!has_sight(&told(57, &sights, Difficulty::Bronze, false)));
+}
+
+#[test]
+fn filled_socket_requirement_and_is_filled_cover_sets_60_to_65() {
+    for set in 60..=65 {
+        assert_eq!(filled_socket_requirement(set), Some((4, 3)), "set {set}");
+    }
+    for set in [0, 1, 23, 59, 66] {
+        assert_eq!(filled_socket_requirement(set), None, "set {set}");
+    }
+    let unfilled = Worn::of([(7688, 60)]);
+    assert!(!unfilled.is_filled(60));
+    let filled = unfilled.filled(60);
+    assert!(filled.is_filled(60));
+    assert!(!filled.is_filled(61));
 }

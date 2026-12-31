@@ -3,7 +3,8 @@
 //! and the class's builder), and the use's test of an item's classes, its weapon's kind and what
 //! it asks, the level, the attributes and a skill (`0x54ABE0`, `0x5BF810`, `0x5BEB30`). With
 //! them: the slot an item goes into, the slots' glow, the hands a weapon is held in and what a
-//! hireling's hands take (`0x6D6760`), and the armour switch (`0x43CA20`).
+//! hireling's hands take (`0x6D6760`), and the armour switch (`0x43CA20`). The Dwarf is also
+//! refused weapon kind 2 (docs/decisions/items.md, "Dwarf refused weapon kind 2").
 
 /// The slots of a creature's equipment (docs/re/equipment.md).
 pub const SLOTS: u8 = 19;
@@ -251,17 +252,22 @@ pub fn taker_key(creature: u32) -> u32 {
 }
 
 /// The group of an item's class's variants that the use's test takes (`0x43CA20`): none for a
-/// ring or an amulet (the categories 8 and 20), else the group of the index `group` (`+0x74`),
-/// none for the index 0.
-pub fn takers_of(category: u8, group: u16, groups: &[Vec<[u32; 2]>]) -> Option<Takers> {
+/// ring or an amulet (the categories 8 and 20), else the group matching `group` (`+0x74`), none
+/// for the index 0.
+pub fn takers_of(
+    category: u8,
+    group: u16,
+    groups: &[opensacred_data::tables::ArmourSwitch],
+) -> Option<Takers> {
     if matches!(category, 8 | 20) || group == 0 {
         return None;
     }
     // An index past the groups finds no taker (`0x43CA20` answers `0x7E60`).
     Some(
         groups
-            .get(usize::from(group))
-            .map_or_else(Takers::default, |pairs| Takers::of(pairs)),
+            .iter()
+            .find(|entry| entry.group == group)
+            .map_or_else(Takers::default, |entry| Takers::of(&entry.variants)),
     )
 }
 
@@ -363,10 +369,14 @@ pub fn class_bit(hero: u32) -> u32 {
     }
 }
 
+/// Default value of `Balance.bin`'s `MinLevelFactor` (`0xAD55AC`), used when the balance omits it.
+pub const MIN_LEVEL_FACTOR: f32 = 0.8;
+
 /// The level an item of the item's level `level` asks (`0x5D3AB0`, `0x5D4973`):
-/// `⌊max((level + 9)·0.8 − 8.5, 1)⌋` (docs/re/items.md, "The level an item asks", #1303).
-pub fn asked_level(level: u32) -> u32 {
-    let asked = ((f64::from(level) + 9.0) * 0.8 - 8.5).max(1.0);
+/// `⌊max((level + 9)·MinLevelFactor − 8.5, 1)⌋` (docs/re/items.md, "The level an item asks",
+/// #1303).
+pub fn asked_level(level: u32, min_level_factor: f32) -> u32 {
+    let asked = ((f64::from(level) + 9.0) * f64::from(min_level_factor) - 8.5).max(1.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -443,15 +453,16 @@ fn meets(wearer: &Wearer, asks: &Asks) -> bool {
 /// 1800 to 1804 take it with their classes' bits cleared, so that any of the type 32 and above
 /// takes them (`0x5BF810` at `0x5BF8D5`); else the creature's own, a
 /// hero's or that of a type of [`taker_bit`], none for another; `0x5BF810`), the weapons' kinds
-/// (the Dwarf not the kinds 4, 7 and 12 nor the bridles 29, the Daemon not 7, the kind 3 the
-/// Gladiator's and the Dwarf's alone). An item of some classes but not all that has a group of
-/// its class's variants (`0x43CA20`) is refused to a creature whose key ([`taker_key`]) the
-/// group does not list, and a creature of a key of 32 and above that it lists takes it whatever
-/// its classes, its variant its own (`0x5BF810`).
+/// (the Dwarf not the kinds 2, 4, 7 and 12 nor the bridles 29—kind 2 refused beside the
+/// original's 4, 7 and 12, docs/decisions/items.md, "Dwarf refused weapon kind 2"—the Daemon not
+/// 7, the kind 3 the Gladiator's and the Dwarf's alone). An item of some classes but not all
+/// that has a group of its class's variants (`0x43CA20`) is refused to a creature whose key
+/// ([`taker_key`]) the group does not list, and a creature of a key of 32 and above that it
+/// lists takes it whatever its classes, its variant its own (`0x5BF810`).
 pub fn class_allows(creature: u32, asks: &Asks) -> bool {
     let dwarf = creature == 8;
     let refused_kind = match asks.kind {
-        4 | 12 => dwarf,
+        2 | 4 | 12 => dwarf,
         7 => dwarf || creature == 9,
         3 => !(creature == 2 || dwarf),
         _ => false,
@@ -503,10 +514,26 @@ pub fn refusal(wearer: &Wearer, asks: &Asks) -> Option<Refusal> {
 }
 
 /// The slot that an item of the category `category` sent from the grid goes into (the UI event
-/// `0x2C` of the sub-kind 1, `0x6B6690`): the first of the window's slots 0 to 18 that takes it and
-/// is empty, else the first that takes it; none where none takes it.
+/// `0x2C` of the sub-kind 1, `0x6B6690`): the first of the slots 0 to 18 that takes it and is
+/// empty, else the first that takes it; none where none takes it.
 pub fn slot_for(category: u8, empty: impl Fn(u8) -> bool) -> Option<u8> {
     let taking: Vec<u8> = (0..SLOTS).filter(|&slot| takes(slot, category)).collect();
+    taking
+        .iter()
+        .copied()
+        .find(|&slot| empty(slot))
+        .or_else(|| taking.first().copied())
+}
+
+/// The slot of the hero class `creature`'s window ([`frames`]) that an item of `category` sent
+/// from the grid goes into (the UI event `0x2C` of sub-kind 1, `0x6B6690`): the first of that
+/// class's frames in slot order (`0..SLOTS`) that takes it and is `empty`, else the first of that
+/// class's frames that takes it; none where the window has no frame that takes it.
+pub fn slot_for_class(creature: u32, category: u8, empty: impl Fn(u8) -> bool) -> Option<u8> {
+    let shown = frames(creature);
+    let taking: Vec<u8> = (0..SLOTS)
+        .filter(|&slot| shown.iter().any(|frame| frame.slot == slot) && takes(slot, category))
+        .collect();
     taking
         .iter()
         .copied()
@@ -558,6 +585,24 @@ pub const TORCHES: [u32; 2] = [5632, 5633];
 /// the bows, the crossbows, the pistols and the muskets.
 const LEFT_KINDS: [u8; 4] = [BOW, CROSSBOW, GUNS[0], GUNS[1]];
 
+/// The hand slot `0x54ACC0` picks for an item of type `item`, category `category`
+/// (`items.pak +0x2E`) and weapon kind `kind` (`Weapon.pak +0x1E`): the left hand
+/// ([`LEFT_HAND`]) for a torch ([`TORCHES`]), a shield (`13`), a bow ([`BOW`]) or a crossbow
+/// ([`CROSSBOW`]); the right hand ([`RIGHT_HAND`]) for any other weapon (including one without a
+/// `Weapon.pak` record); none for any other category (docs/re/equipment.md, "The hand an item
+/// goes in").
+pub fn equip_hand(item: u32, category: u8, kind: Option<u8>) -> Option<u8> {
+    if TORCHES.contains(&item) {
+        return Some(LEFT_HAND);
+    }
+    match category {
+        SHIELD => Some(LEFT_HAND),
+        WEAPON if matches!(kind, Some(BOW | CROSSBOW)) => Some(LEFT_HAND),
+        WEAPON => Some(RIGHT_HAND),
+        _ => None,
+    }
+}
+
 /// The hand whose slot is the first of the 19 to take the item of the type `item`, of the
 /// category `category` and the weapon kind `kind` (`Weapon.pak +0x1E`), as `sdk_EQUIP` puts a
 /// follower's own item back on (`0x43EFC0`, `0x5563D0`): the left for a shield, a torch and a
@@ -571,10 +616,6 @@ pub fn first_hand(category: u8, kind: u8, item: u32) -> Option<u8> {
     }
 }
 
-/// The types held as two-handed weapons of the right hand whatever their kind, by their record's
-/// parent, else their own type (`0x5CEC00`, `0x5CECD0`).
-const BOTH_HANDS: [u32; 6] = [4067, 4068, 4069, 4070, 4071, 4072];
-
 /// How a creature holds an item: whether it goes into the right hand (`0x5CEC00`'s 2 and 3),
 /// else the left, and whether it takes both hands (`0x5CECD0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -584,19 +625,15 @@ pub struct Grip {
 }
 
 /// How a creature holds a weapon of the kind `kind` (`Weapon.pak +0x1E`) whose record's parent,
-/// else its own type, is `root` (`0x5CEC00`, `0x5CECD0`): the kinds 3, 7 and 12 in the left hand,
-/// the others in the right; the kinds 2, 3, 4, 7 and 12 and the types of [`BOTH_HANDS`] in both.
-/// A shield goes into the left hand alone (its grip 1, `0x6D6760`): [`Grip::default`].
+/// else its own type, is `root` (`0x5CEC00`, `0x5CECD0`; [`crate::sets::hands`],
+/// [`crate::sets::two_handed`]; docs/decisions/items.md, "Muskets held in both hands"): the kinds
+/// 3, 7 and 12 in the left hand, the others in the right; the kinds 2, 3, 4, 7, 12 and 14
+/// (muskets) and the fist weapons 4067 to 4072 in both. A shield goes into the left hand alone
+/// (its grip 1, `0x6D6760`): [`Grip::default`].
 pub fn grip(kind: u8, root: u32) -> Grip {
-    if BOTH_HANDS.contains(&root) {
-        return Grip {
-            right: true,
-            both: true,
-        };
-    }
     Grip {
-        right: !matches!(kind, 3 | 7 | 12),
-        both: matches!(kind, 2 | 3 | 4 | 7 | 12),
+        right: !matches!(crate::sets::hands(kind, root), crate::sets::Hands::Left),
+        both: crate::sets::two_handed(kind, root),
     }
 }
 
@@ -714,8 +751,8 @@ pub enum Switched {
     Variant(u32),
 }
 
-/// The creature type that the armour switch looks its pairs up by (`0x43CA20`, read 2026-11-08 for
-/// #2286): a few types folded onto another, the others as they are.
+/// The creature type that the armour switch looks its pairs up by (`0x43CA20`): a few types
+/// folded onto another, the others as they are.
 pub fn switch_type(creature: u32) -> u32 {
     match creature {
         7 => 6,
@@ -741,16 +778,16 @@ pub fn switch_type(creature: u32) -> u32 {
 pub fn armour_switch(
     creature: u32,
     (category, group): (u8, u16),
-    groups: &[Vec<[u32; 2]>],
+    groups: &[opensacred_data::tables::ArmourSwitch],
 ) -> Switched {
     if matches!(category, 8 | 20) || group == 0 {
         return Switched::Itself;
     }
-    let Some(pairs) = groups.get(usize::from(group)) else {
+    let Some(entry) = groups.iter().find(|entry| entry.group == group) else {
         return Switched::Nothing;
     };
     let creature = switch_type(creature);
-    match pairs.iter().find(|&&[kind, _]| kind == creature) {
+    match entry.variants.iter().find(|&&[kind, _]| kind == creature) {
         Some(_) if creature < 32 => Switched::Itself,
         Some(&[_, variant]) => Switched::Variant(variant),
         None => Switched::Nothing,
@@ -798,7 +835,18 @@ mod tests {
 
     #[test]
     fn the_armour_switch_gives_a_creatures_variant_or_nothing() {
-        let groups = vec![vec![], vec![[314, 4201], [4, 4202], [39, 4203], [5, 4204]]];
+        use opensacred_data::tables::ArmourSwitch;
+        // Lookups match by `ArmourSwitch::group`, not slice position.
+        let groups = vec![
+            ArmourSwitch {
+                group: 1,
+                variants: vec![[314, 4201], [4, 4202], [39, 4203], [5, 4204]],
+            },
+            ArmourSwitch {
+                group: 0,
+                variants: vec![],
+            },
+        ];
         // The soldiers 304 to 306 take the 314's, the 77 the 39's; the dark elves, folded onto
         // the 4, a type below 32, keep the item.
         assert_eq!(armour_switch(305, (6, 1), &groups), Switched::Variant(4201));
@@ -895,6 +943,34 @@ mod tests {
                 && may_use(&Wearer::of(8, 30), &three)
                 && !may_use(&Wearer::of(1, 30), &three)
         );
+        // The Dwarf is refused weapon kinds 2, 4, 7 and 12 (kind 2: #7135) and bridles (29),
+        // while keeping one-handed, kind-3 and gun kinds; other heroes and hirelings keep kind 2.
+        for kind in [2, 4, 7, 12] {
+            let refused = Asks { kind, ..sword };
+            assert!(!class_allows(8, &refused), "dwarf kind {kind}");
+            assert_eq!(refusal(&Wearer::of(8, 30), &refused), Some(Refusal::Class));
+        }
+        for kind in [0, 1, 3, 5, 6, 13, 14] {
+            let allowed = Asks { kind, ..sword };
+            assert!(class_allows(8, &allowed), "dwarf kind {kind}");
+        }
+        let kind_two = Asks {
+            item: 1726,
+            kind: 2,
+            ..sword
+        };
+        for creature in [1, 2, 3, 4, 5, 6, 7, 9, 77] {
+            assert!(
+                may_use(&Wearer::of(creature, 30), &kind_two),
+                "creature {creature} kind 2"
+            );
+        }
+        let bridle = Asks {
+            category: 29,
+            kind: 0,
+            ..sword
+        };
+        assert!(!class_allows(8, &bridle) && class_allows(1, &bridle));
         // No class at all.
         assert!(!may_use(
             &Wearer::of(1, 30),
@@ -944,9 +1020,17 @@ mod tests {
 
     #[test]
     fn an_items_class_variants_keep_it_to_their_takers() {
+        use opensacred_data::tables::ArmourSwitch;
+        // Out-of-order group keys ensure `takers_of` matches by `group` id rather than position.
         let groups = vec![
-            vec![[316, 3080], [5, 3100], [4, 3160]],
-            vec![[316, 3081], [5, 3101], [1, 3798], [39, 3150]],
+            ArmourSwitch {
+                group: 1,
+                variants: vec![[316, 3081], [5, 3101], [1, 3798], [39, 3150]],
+            },
+            ArmourSwitch {
+                group: 0,
+                variants: vec![[316, 3080], [5, 3100], [4, 3160]],
+            },
         ];
         // The Seraphim's and the Wood Elf's armour of the group 1.
         let armour = Asks {
@@ -1011,6 +1095,14 @@ mod tests {
                 both: true
             }
         );
+        // Muskets (weapon kind 14) are two-handed in the right hand.
+        assert_eq!(
+            grip(14, 1853),
+            Grip {
+                right: true,
+                both: true
+            }
+        );
         let one = Some(false);
         let two = Some(true);
         let at = |into, off| Some(Handing { into, off });
@@ -1066,9 +1158,10 @@ mod tests {
 
     #[test]
     fn the_level_asked_follows_the_items_level() {
-        assert_eq!(asked_level(30), 22);
-        assert_eq!(asked_level(8), 5);
-        assert_eq!(asked_level(1), 1);
+        assert_eq!(asked_level(30, MIN_LEVEL_FACTOR), 22);
+        assert_eq!(asked_level(8, MIN_LEVEL_FACTOR), 5);
+        assert_eq!(asked_level(1, MIN_LEVEL_FACTOR), 1);
+        assert_eq!(asked_level(31, 0.5), 11);
     }
 
     #[test]
@@ -1103,6 +1196,32 @@ mod tests {
         assert_eq!(slot_for(8, |slot| slot != 8), Some(9));
         assert_eq!(slot_for(8, |_| false), Some(8));
         assert_eq!(slot_for(9, |_| true), None);
+    }
+
+    #[test]
+    fn slot_for_class_skips_slots_absent_from_class_frames() {
+        // Seraphim (1) lacks gloves (4), greaves (16), and cannon (14), has wings (17).
+        assert_eq!(slot_for_class(1, 24, |_| true), None);
+        assert_eq!(slot_for_class(1, 24, |_| false), None);
+        assert_eq!(slot_for_class(1, 23, |_| true), None);
+        assert_eq!(slot_for_class(1, 33, |_| true), None);
+        assert_eq!(slot_for_class(1, 25, |_| true), Some(17));
+        // Gladiator (2) has gloves (4) and greaves (16), lacks wings (17).
+        assert_eq!(slot_for_class(2, 24, |_| true), Some(4));
+        assert_eq!(slot_for_class(2, 23, |_| false), Some(16));
+        assert_eq!(slot_for_class(2, 25, |_| true), None);
+        // Dwarf (8) lacks arms (5) and greaves (16), has cannon (14).
+        assert_eq!(slot_for_class(8, 22, |_| true), None);
+        assert_eq!(slot_for_class(8, 23, |_| true), None);
+        assert_eq!(slot_for_class(8, 33, |_| true), Some(14));
+        // Battle Mage (3) and Wood Elf (5) lack shoulders (15).
+        assert_eq!(slot_for_class(3, 21, |_| true), None);
+        assert_eq!(slot_for_class(5, 21, |_| true), None);
+        // A category no slot takes (potion, 9) returns None.
+        assert_eq!(slot_for_class(1, 9, |_| true), None);
+        // Rings (8): first empty shown ring slot, else first shown ring slot.
+        assert_eq!(slot_for_class(1, 8, |slot| slot != 8), Some(9));
+        assert_eq!(slot_for_class(1, 8, |_| false), Some(8));
     }
 
     #[test]
@@ -1255,5 +1374,26 @@ mod tests {
             glow(0, Some(&Asks { level: 5, ..helmet }), &Wearer::of(1, 1)),
             Glow::Red
         );
+    }
+
+    #[test]
+    fn equip_hand_routes_torches_shields_bows_and_crossbows_left() {
+        for torch in TORCHES {
+            assert_eq!(equip_hand(torch, WEAPON, Some(0)), Some(LEFT_HAND));
+            assert_eq!(equip_hand(torch, WEAPON, Some(1)), Some(LEFT_HAND));
+            assert_eq!(equip_hand(torch, 0, None), Some(LEFT_HAND));
+        }
+        assert_eq!(equip_hand(1200, SHIELD, None), Some(LEFT_HAND));
+        assert_eq!(equip_hand(1200, SHIELD, Some(0)), Some(LEFT_HAND));
+        assert_eq!(equip_hand(1732, WEAPON, Some(BOW)), Some(LEFT_HAND));
+        assert_eq!(equip_hand(1736, WEAPON, Some(CROSSBOW)), Some(LEFT_HAND));
+        // Guns (13, 14), melee kinds and recordless weapons go to the right hand (`0x54ACC0`).
+        assert_eq!(equip_hand(1856, WEAPON, Some(GUNS[0])), Some(RIGHT_HAND));
+        assert_eq!(equip_hand(1853, WEAPON, Some(GUNS[1])), Some(RIGHT_HAND));
+        assert_eq!(equip_hand(1729, WEAPON, Some(1)), Some(RIGHT_HAND));
+        assert_eq!(equip_hand(1729, WEAPON, None), Some(RIGHT_HAND));
+        // Non-hand categories take neither hand.
+        assert_eq!(equip_hand(900, 8, None), None);
+        assert_eq!(equip_hand(3005, 17, Some(BOW)), None);
     }
 }

@@ -1,7 +1,7 @@
 //! The creatures' drops (#415; docs/re/items.md, "Drops"): as an NPC dies, a hostile creature
 //! killed by the living hero asks the rules for its drops (`opensacred_rules::drops`), and each
 //! drop becomes its item's model with its texture (`items.pak +0x70`, `+0x08`), thrown from the
-//! creature's place at the height 60 and flying by the rules (`opensacred_rules::drops::Flight`)
+//! creature's place at the world's height 0 and flying by the rules (`opensacred_rules::drops::Flight`)
 //! until it lies on the ground, where it stays until the hero picks it up (`pickup`, #911),
 //! wherever the hero goes, as the original's (#2871; one in flight out of the loaded sectors
 //! lands at the height 0, docs/decisions/items.md, "A drop's flight out of the loaded
@@ -17,14 +17,18 @@
 //! merchants and the smith read too.
 
 use std::collections::HashMap;
+use std::ops::Deref;
 
 use anyhow::Result;
 use bevy::prelude::*;
 use bevy::tasks::futures::check_ready;
 use bevy::tasks::{AsyncComputeTaskPool, Task};
 use opensacred_rules::drops::{
-    self, Catalogue, Dead, Death, Dropped, Flight, Hero, Kill, Kind, Rules,
+    self, Dead, Death, Dropped, Flight, Hero, ItemRecord, ItemTables, ItemTablesInput, Kill, Kind,
+    PLAIN_KEY, RUNE_CATEGORY,
 };
+#[cfg(test)]
+use opensacred_rules::drops::{Catalogue, Rules};
 use opensacred_rules::spawning::Rng;
 
 use crate::fixed_step::HoldsSteps;
@@ -36,100 +40,40 @@ use crate::npcs::{Dies, Retexture};
 use crate::terrain::{Heights, Level};
 use crate::{ai, crowd, fight, iso, models, npcs, sectors};
 
-/// What the drops read: the balance's values, the item types to choose from, the templates that
-/// make the items, each item type's model and texture, relative to the asset directory, its size
-/// in the backpack's cells and its inventory's transform (#1268), and its category (#1269).
+/// What the drops read: the engine-free item tables ([`ItemTables`]) composed with each item
+/// type's rendering data (model, texture, backpack pose, bar-slot offset, ground glitter, and
+/// model glow effect).
 #[derive(Resource)]
 pub struct Tables {
-    rules: Rules,
-    catalogue: Catalogue,
-    templates: fight::Templates,
+    items: ItemTables,
     looks: HashMap<u32, (String, Option<String>)>,
-    sizes: HashMap<u32, (u8, u8)>,
     poses: HashMap<u32, Pose>,
     /// Where each type's model lies in a weapon set's slot of the bar, from the slot's corner
     /// (`0x434480`, #1347).
     in_slot: HashMap<u32, Vec2>,
-    categories: HashMap<u32, u8>,
-    /// The combat art that each rune teaches (`items.pak +0x6A`, `0x43AF10`; #1315).
-    rune_arts: HashMap<u32, u16>,
-    /// Each type's record's classes' bits (`+0x04`), weapon's kind (`+0x1E`) and values, which
-    /// the use's test asks (#1288).
-    records: HashMap<u32, (u32, u8, fight::ItemValues)>,
-    /// Each type's price, its record's `+0x08` (`Weapon.pak +0x88`), which a container's run of
-    /// items takes off its value (`0x4A0C42`; #1381).
-    prices: HashMap<u32, i64>,
     /// The types that glitter lying on the ground: their `items.pak` record's first word's bit
     /// 19, the byte `+0x02` bit 3 (`0x428460`; #1382, `glitter`).
     glittering: std::collections::HashSet<u32>,
-    /// Each weapon's record's parent (`Weapon.pak +0x24`) and each slot's effect of the second
-    /// model renderer (`Item::model_effect`'s kind), by which an item's model draws its own glows
-    /// (`own_glows`, #2091).
-    parents: HashMap<u32, u32>,
+    /// Each slot's effect of the second model renderer (`Item::model_effect`'s kind), by which an
+    /// item's model draws its own glows (`own_glows`, #2091).
     effects: HashMap<u32, u8>,
-    /// Each type's record's bytes `+0x14` to `+0x1B` as the file holds them: the level it asks,
-    /// the strength, the dexterity, the charisma and the endurance it asks, its own level, and its
-    /// skill and the skill's level, which the tooltip names (#1273).
-    requirements: HashMap<u32, [u8; 8]>,
-    /// The balance's prices of the items' values, by which a made item's worth goes (#1621).
-    worths: opensacred_rules::trade::worth::Prices,
-    /// The balance's lists of the weapon skills' weapons (its tail's sixth table), of which a
-    /// merchant offers one (#1618).
-    weapon_lists: Vec<(u32, Vec<u32>)>,
-    /// The `global.res` id of the name of each set's piece's set, by the piece's type (`sets.bin`,
-    /// its hash's low 31 bits; #1700).
-    set_names: HashMap<u32, u32>,
-    /// The number of each set's piece's set, by the piece's type (`sets.bin`'s byte 1, which the
-    /// loader `0x42C3E0` writes to the piece's `Weapon.pak +0x23`; #1727).
-    set_numbers: HashMap<u32, u8>,
-    /// The groups of the items' classes' variants (`bin/Rust.bin`, #1516), and each variant's
-    /// group, the last that lists it, as the loader gives it `+0x74` (`0x42FAB0`).
-    switches: Vec<Vec<[u32; 2]>>,
-    switch_of: HashMap<u32, u16>,
-    /// Each set's pieces' types by its number, in its record's order, which the list of the sets
-    /// worn names (`0x571710`'s text, #1670).
-    set_pieces: HashMap<u8, Vec<u32>>,
 }
 
-/// The classes' bits of a record's word `+0x04`, which a made item keeps of its type's (`0x5D5080`,
-/// docs/re/items.md).
-const CLASS_BITS: u32 = 0x00C0_003F;
+impl Deref for Tables {
+    type Target = ItemTables;
 
-/// The bits of a record's word `+0x04` of the difficulty plus one that a made item was made on
-/// (`0x5D5080`).
-const DIFFICULTY_BITS: u32 = 0x0F00_0000;
-
-/// The bits of a record's word `+0x04` that a made item holds of its own: the classes' and the bit
-/// `0x40`, no class (`opensacred_rules::fight::ItemValues::classes`).
-const OWN_CLASSES: u32 = CLASS_BITS | opensacred_rules::equipment::NO_CLASS;
-
-/// What a tooltip tells of an item's type (#1273): its record's word `+0x04` (its classes, its
-/// quality and its difficulty), its weapon's kind and its record's parent, the level it asks and
-/// its own (`+0x14`, `+0x19`, as the file holds them), its other requirements (the strength, the
-/// dexterity, the charisma, the endurance, the skill and its level) and its price.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Record {
-    pub word: u32,
-    pub kind: u8,
-    /// Its weapon's record's parent (`Weapon.pak +0x24`), 0 for none, by which a fist weapon of
-    /// a derived type is told ([`opensacred_rules::sets::grip_type`]).
-    pub parent: u32,
-    pub asked: u8,
-    pub level: u8,
-    pub requirements: [u8; 6],
-    pub price: i64,
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
 }
+
+/// Alias for [`ItemRecord`] kept for callers inside `opensacred-game`.
+pub(crate) type Record = ItemRecord;
 
 /// The bit of an `items.pak` record's byte `+0x02` of a type that glitters on the ground, its
 /// first word's bit 19 (`0x428460`).
 const GLITTERS: u8 = 0x08;
 
-/// The price of a type without a record (`0x5D3D36`).
-const DEFAULT_PRICE: i64 = 600;
-
-/// The combat arts' runes' category (`items.pak +0x2E`), whose items the hero carries weigh
-/// against a rune's drop (`0x5598B0`).
-const RUNE_CATEGORY: u8 = 28;
 /// `DROPRUNE`, a rune's drop's sound (docs/re/sound.md, "Items, gold and levels").
 const DROP_RUNE: u32 = 7028;
 
@@ -148,15 +92,7 @@ impl Tables {
     /// as a rune (none for 0), for the other modules' tests.
     #[cfg(test)]
     pub(crate) fn of_items(items: &[(u32, u8, u16)]) -> Self {
-        let templates = fight::Templates::new(&[], &[]);
-        Self {
-            rules: Rules::of(None),
-            catalogue: Catalogue::new(&[], &[], &[], &templates),
-            templates,
-            looks: HashMap::new(),
-            sizes: HashMap::new(),
-            poses: HashMap::new(),
-            in_slot: HashMap::new(),
+        let inner = ItemTables {
             categories: items
                 .iter()
                 .map(|&(item, category, _)| (item, category))
@@ -166,28 +102,114 @@ impl Tables {
                 .filter(|&&(.., art)| art != 0)
                 .map(|&(item, _, art)| (item, art))
                 .collect(),
-            records: HashMap::new(),
-            prices: HashMap::new(),
+            ..ItemTables::default()
+        };
+        Self {
+            items: inner,
+            looks: HashMap::new(),
+            poses: HashMap::new(),
+            in_slot: HashMap::new(),
             glittering: std::collections::HashSet::new(),
-            parents: HashMap::new(),
             effects: HashMap::new(),
-            requirements: HashMap::new(),
-            worths: opensacred_rules::trade::worth::Prices::of(None),
-            weapon_lists: Vec::new(),
-            set_names: HashMap::new(),
-            set_numbers: HashMap::new(),
-            switches: Vec::new(),
-            switch_of: HashMap::new(),
-            set_pieces: HashMap::new(),
         }
+    }
+
+    /// Forwards [`ItemTables::item_level`].
+    pub(crate) fn item_level(
+        &self,
+        dropped: &Dropped,
+        rules: &opensacred_rules::fight::Rules,
+    ) -> u32 {
+        self.items.item_level(dropped, rules)
+    }
+
+    /// Forwards [`ItemTables::asked_level`].
+    pub(crate) fn asked_level(
+        &self,
+        dropped: &Dropped,
+        rules: &opensacred_rules::fight::Rules,
+    ) -> u32 {
+        self.items.asked_level(dropped, rules)
+    }
+
+    /// Forwards [`ItemTables::record_of`].
+    pub(crate) fn record_of(&self, dropped: &Dropped) -> Record {
+        self.items.record_of(dropped)
+    }
+
+    /// Forwards [`ItemTables::set_name`].
+    pub(crate) fn set_name(&self, item: u32) -> Option<u32> {
+        self.items.set_name(item)
+    }
+
+    /// Forwards [`ItemTables::set_name_of`].
+    pub(crate) fn set_name_of(&self, set: u8) -> Option<u32> {
+        self.items.set_name_of(set)
+    }
+
+    /// Forwards [`ItemTables::set_of`].
+    pub(crate) fn set_of(&self, item: u32) -> Option<u8> {
+        self.items.set_of(item)
+    }
+
+    /// Forwards [`ItemTables::plain`].
+    pub(crate) fn plain(&self, item: u32) -> Option<Dropped> {
+        self.items.plain(item)
+    }
+
+    /// Sets each `(item, model)`'s model look, for tests that exercise [`Self::look`].
+    #[cfg(test)]
+    pub(crate) fn with_looks(mut self, looks: &[(u32, &str)]) -> Self {
+        for &(item, model) in looks {
+            self.looks.insert(item, (model.to_owned(), None));
+        }
+        self
+    }
+
+    /// Replaces the catalogue from `items`, for tests that exercise `catalogue()` directly.
+    #[cfg(test)]
+    pub(crate) fn with_catalogue(mut self, items: &[opensacred_data::tables::Item]) -> Self {
+        self.items.catalogue = Catalogue::new(items, &[], &[], &self.items.templates);
+        self
     }
 
     /// Sets each `(item, kind)`'s weapon kind (`Weapon.pak +0x1E`), for other modules' tests.
     #[cfg(test)]
     pub(crate) fn with_weapon_kinds(mut self, kinds: &[(u32, u8)]) -> Self {
         for &(item, kind) in kinds {
-            self.records
+            self.items
+                .records
                 .insert(item, (0, kind, fight::ItemValues::default()));
+        }
+        self
+    }
+
+    /// Sets each `(item, size)`'s backpack grid footprint (`0x428D60`), for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_sizes(mut self, sizes: &[(u32, (u8, u8))]) -> Self {
+        self.items.sizes.extend(sizes.iter().copied());
+        self
+    }
+
+    /// Sets each `(item, set)`'s set number (`Weapon.pak +0x23`), for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_sets(mut self, sets: &[(u32, u8)]) -> Self {
+        for &(item, set) in sets {
+            self.items.set_numbers.insert(item, set);
+        }
+        self
+    }
+
+    /// Sets each `(item, values)`'s base item values, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_record_values(mut self, values: &[(u32, fight::ItemValues)]) -> Self {
+        for &(item, item_values) in values {
+            let entry = self
+                .items
+                .records
+                .entry(item)
+                .or_insert_with(|| (0, 0, fight::ItemValues::default()));
+            entry.2 = item_values;
         }
         self
     }
@@ -196,9 +218,17 @@ impl Tables {
     #[cfg(test)]
     pub(crate) fn with_record_words(mut self, words: &[(u32, u32)]) -> Self {
         for &(item, word) in words {
-            self.records
+            self.items
+                .records
                 .insert(item, (word, 0, fight::ItemValues::default()));
         }
+        self
+    }
+
+    /// Marks `items` as glittering (`items.pak +0x38` bit `0x1000`), for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_glittering(mut self, items: impl IntoIterator<Item = u32>) -> Self {
+        self.glittering.extend(items);
         self
     }
 
@@ -206,8 +236,48 @@ impl Tables {
     #[cfg(test)]
     pub(crate) fn with_set_items(mut self, items: &[u32]) -> Self {
         for &item in items {
-            self.set_names.insert(item, 1);
+            self.items.set_names.insert(item, 1);
         }
+        self
+    }
+
+    /// Populates `set_names`, `set_hashes`, `set_numbers`, and `set_pieces` from `sets`, for
+    /// other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_item_sets(mut self, sets: &[opensacred_data::tables::ItemSet]) -> Self {
+        let (set_names, set_hashes, set_numbers, set_pieces) = ItemTables::set_maps(sets);
+        self.items.set_names.extend(set_names);
+        self.items.set_hashes.extend(set_hashes);
+        self.items.set_numbers.extend(set_numbers);
+        self.items.set_pieces.extend(set_pieces);
+        self
+    }
+
+    /// Marks each `item` as an element stone (`0x428680`), for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn with_element_stones(mut self, stones: &[u32]) -> Self {
+        self.items.element_stones.extend(stones.iter().copied());
+        self
+    }
+
+    /// Sets explicit `items.pak +0x20` name keys for unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_name_keys(mut self, keys: &[(u32, u32)]) -> Self {
+        self.items.name_keys.extend(keys.iter().copied());
+        self
+    }
+
+    /// Sets explicit `Weapon.pak +0x14..=+0x1B` requirement bytes for unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_requirements(mut self, reqs: &[(u32, [u8; 8])]) -> Self {
+        self.items.requirements.extend(reqs.iter().copied());
+        self
+    }
+
+    /// Sets explicit item prices for unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_prices(mut self, prices: &[(u32, i64)]) -> Self {
+        self.items.prices.extend(prices.iter().copied());
         self
     }
 
@@ -220,101 +290,40 @@ impl Tables {
         let sets = shared.tables.item_sets()?;
         let modifiers = shared.tables.weapon_modifiers()?;
         let balance = shared.tables.balance().ok();
-        let worths = opensacred_rules::trade::worth::Prices::of(balance);
-        let weapon_lists = balance
-            .map(|balance| {
-                balance
-                    .item_lists
-                    .iter()
-                    .map(|list| (list.key, list.items.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let templates = fight::Templates::new(modifiers, weapons).with_balance(balance);
         // The runes that the drops draw from (#1183), none from assets made before them.
-        let runes: Vec<u32> = shared
-            .tables
-            .runes()
-            .map(<[u32]>::to_vec)
-            .unwrap_or_else(|e| {
-                warn!("drops: {e}; no runes drop");
-                Vec::new()
-            });
-        let catalogue = Catalogue::new(items, weapons, sets, &templates).with_runes(runes);
-        let set_names = sets
-            .iter()
-            .flat_map(|set| {
-                set.items
-                    .into_iter()
-                    .filter(|&item| item != 0)
-                    .map(move |item| (item, set.hash & 0x7FFF_FFFF))
-            })
-            .collect();
+        let runes: &[u32] = shared.tables.runes().unwrap_or_else(|e| {
+            warn!("drops: {e}; no runes drop");
+            &[]
+        });
+        let type_names = shared.tables.type_names().unwrap_or_else(|e| {
+            warn!("drops: {e}; using items.pak model names");
+            &[]
+        });
         // The classes' variants (#1516), none from assets made before them.
-        let switches: Vec<Vec<[u32; 2]>> = shared
-            .tables
-            .armour_switches()
-            .map(<[Vec<[u32; 2]>]>::to_vec)
-            .unwrap_or_else(|e| {
+        let switches: &[opensacred_data::tables::ArmourSwitch] =
+            shared.tables.armour_switches().unwrap_or_else(|e| {
                 warn!("drops: {e}; no item has a class's variant");
-                Vec::new()
+                &[]
             });
-        let switch_of: HashMap<u32, u16> = switches
-            .iter()
-            .enumerate()
-            .flat_map(|(group, pairs)| {
-                let group = u16::try_from(group).unwrap_or(0);
-                pairs.iter().map(move |&[_, variant]| (variant, group))
-            })
-            .collect();
-        // Each type's group of the classes' variants, a fixed item's its root's (`0x43CA20`, as
-        // `Self::asks` finds it), which the drops' use's test asks (#3091).
-        let takers = weapons
-            .iter()
-            .filter_map(|weapon| {
-                let item = weapon.id;
-                let fixed = (2000..=2999).contains(&item) || (6500..=7999).contains(&item);
-                let switched = if fixed {
-                    catalogue.slot(item).unwrap_or(item)
-                } else {
-                    item
-                };
-                let group = switch_of.get(&switched).copied()?;
-                let category = catalogue.category(item)?;
-                let takers = opensacred_rules::equipment::takers_of(category, group, &switches)?;
-                Some((item, takers))
-            })
-            .collect();
-        let catalogue = catalogue.with_takers(takers);
-        let set_numbers = sets
-            .iter()
-            .filter(|set| set.bytes[1] != 0)
-            .flat_map(|set| {
-                set.items
-                    .into_iter()
-                    .filter(|&item| item != 0)
-                    .map(move |item| (item, set.bytes[1]))
-            })
-            .collect();
-        let set_pieces = sets
-            .iter()
-            .filter(|set| set.bytes[1] != 0)
-            .map(|set| {
-                let pieces = set.items.into_iter().filter(|&item| item != 0).collect();
-                (set.bytes[1], pieces)
-            })
-            .collect();
+        // The bosses' drops by their type (#2269), none from assets converted before them.
+        let boss_drops = shared.tables.boss_drops().unwrap_or_default();
+        let inner = ItemTables::new(ItemTablesInput {
+            items,
+            weapons,
+            sets,
+            modifiers,
+            balance,
+            runes,
+            type_names,
+            switches,
+            boss_drops,
+        });
         let models = npcs::model_files(assets)?;
         let textures = npcs::texture_files(assets)?;
         let glittering = items
             .iter()
             .filter(|item| item.subclass & GLITTERS != 0)
             .map(|item| item.slot)
-            .collect();
-        let parents = weapons
-            .iter()
-            .filter(|weapon| weapon.parent != 0)
-            .map(|weapon| (weapon.id, weapon.parent))
             .collect();
         let effects = items
             .iter()
@@ -331,88 +340,12 @@ impl Tables {
                 Some((item.slot, (model, texture)))
             })
             .collect();
-        // The items' sizes and poses in the backpack by their types' `Weapon.pak` records
-        // (`0x428D60`, `0x434270`).
-        let records: HashMap<u32, &opensacred_data::tables::Weapon> =
-            weapons.iter().map(|weapon| (weapon.id, weapon)).collect();
-        let sizes = items
+        let poses = weapons
             .iter()
-            .map(|item| {
-                let record = records
-                    .get(&item.slot)
-                    .map_or([0; 2], |weapon| [weapon.bytes_1c[0], weapon.bytes_1c[1]]);
-                let category = item.words_14[6].to_le_bytes()[2];
-                (
-                    item.slot,
-                    opensacred_rules::inventory::size(item.slot, record, category),
-                )
-            })
-            .collect();
-        // Each record's price its worth, as the client works it out anew as it loads the types
-        // (`0x5D3AB0` at `0x425B2C`, #1621): the file's but for 8 records.
-        let prices = records
-            .iter()
-            .map(|(&id, weapon)| {
-                let word = |k: usize| u32::from(weapon.words_84.get(k).copied().unwrap_or(0));
-                let values = fight::ItemValues::of_record(&weapon.words_84);
-                let item = opensacred_rules::trade::worth::Item {
-                    item: id,
-                    category: catalogue.category(id).unwrap_or(0),
-                    values: &values,
-                    flags: word(0) | word(1) << 16,
-                    price: i64::from(word(2) | word(3) << 16),
-                };
-                (id, opensacred_rules::trade::worth::worth(&worths, &item))
-            })
-            .collect();
-        // Each record's values at its template's scale (`0x42CA70`, after the chain of parents),
-        // by which the client works out its level as it loads the types (`0x5D3AB0` at
-        // `0x425AEB`, #2743) and the pace's slowing reads.
-        let used = records
-            .iter()
-            .map(|(&id, weapon)| {
-                let word = |k: usize| u32::from(weapon.words_84.get(k).copied().unwrap_or(0));
-                (
-                    id,
-                    (
-                        word(0) | word(1) << 16,
-                        weapon.bytes_1c[2],
-                        fight::ItemValues {
-                            scale: templates.scale(id),
-                            ..fight::ItemValues::of_record(&weapon.words_84)
-                        },
-                    ),
-                )
-            })
-            .collect();
-        let requirements = records
-            .iter()
-            .map(|(&id, weapon)| {
-                let bytes = |k: usize| weapon.words_84.get(k).copied().unwrap_or(0).to_le_bytes();
-                let [a, b] = bytes(8);
-                let [c, d] = bytes(9);
-                let [e, f] = bytes(10);
-                let [g, h] = bytes(11);
-                (id, [a, b, c, d, e, f, g, h])
-            })
-            .collect();
-        let rune_arts = items
-            .iter()
-            .filter_map(|item| {
-                let art = u16::try_from(item.words_58[4] >> 16).ok()?;
-                (art != 0).then_some((item.slot, art))
-            })
-            .collect();
-        let categories = items
-            .iter()
-            .map(|item| (item.slot, item.words_14[6].to_le_bytes()[2]))
-            .collect();
-        let poses = records
-            .iter()
-            .map(|(&id, weapon)| {
+            .map(|weapon| {
                 let [scale, a, b, c, first] = weapon.floats_00;
                 (
-                    id,
+                    weapon.id,
                     Pose {
                         scale,
                         turns: [a, b, c],
@@ -423,13 +356,13 @@ impl Tables {
             .collect();
         // A model in a weapon set's slot (`0x434480`): the record's cells' half sizes (`+0x1C`,
         // `+0x1D`, 16 pixels a cell) less its signed bytes `+0x14` and `+0x15`, and 2 and 5.
-        let in_slot = records
+        let in_slot = weapons
             .iter()
-            .map(|(&id, weapon)| {
+            .map(|weapon| {
                 let [width, height, ..] = weapon.bytes_1c;
                 let [x, y, ..] = weapon.bytes_14.map(|byte| f32::from(byte.cast_signed()));
                 (
-                    id,
+                    weapon.id,
                     Vec2::new(
                         f32::from(width) * 16.0 - x + 2.0,
                         f32::from(height) * 16.0 - y + 5.0,
@@ -438,29 +371,11 @@ impl Tables {
             })
             .collect();
         Ok(Self {
-            // The bosses' drops by their type (#2269), none from assets converted before them.
-            rules: Rules::of(balance)
-                .with_bosses(shared.tables.boss_drops().unwrap_or_default(), balance),
-            catalogue,
-            templates,
+            items: inner,
             looks,
-            sizes,
             poses,
             in_slot,
-            categories,
-            rune_arts,
-            records: used,
-            requirements,
-            worths,
-            set_names,
-            set_numbers,
-            switches,
-            switch_of,
-            set_pieces,
-            weapon_lists,
-            prices,
             glittering,
-            parents,
             effects,
         })
     }
@@ -469,17 +384,15 @@ impl Tables {
     /// that `texts` holds a text for (`opensacred_rules::drops::name`, `0x5C3130`; #1424): the
     /// words of its quality, its element, its class and its bonuses, else its family's.
     pub fn made_name(&self, texts: &Texts, dropped: &Dropped) -> Option<String> {
-        drops::name(
-            dropped,
-            (&self.rules, &self.catalogue, &self.templates),
-            |key| texts.named(key).is_some_and(|text| !text.is_empty()),
-        )
+        self.items.made_name(dropped, |key| {
+            texts.named(key).is_some_and(|t| !t.is_empty())
+        })
     }
 
     /// Whether an item of the type `item` glitters lying on the ground, by its derived type's
     /// root's record.
     pub fn glitters(&self, item: u32) -> bool {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
+        let slot = self.items.catalogue.slot(item).unwrap_or(item);
         self.glittering.contains(&item) || self.glittering.contains(&slot)
     }
 
@@ -487,365 +400,19 @@ impl Tables {
     /// (`opensacred_rules::particles::own_glows`, `0x5BEE90`): by its own weapon record's parent,
     /// and by the effect of its entry, its derived type's root's.
     pub fn own_glows(&self, item: u32) -> opensacred_rules::particles::OwnGlows {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
+        let slot = self.items.catalogue.slot(item).unwrap_or(item);
         opensacred_rules::particles::own_glows(
             item,
-            self.parents.get(&item).copied().unwrap_or(0),
+            self.items.parent(item),
             self.effects.get(&slot).copied(),
         )
-    }
-
-    /// The values of `dropped` of its own, its sockets' items' shares left out: its maker's where
-    /// it gave it some, else its type's record's, of its type's category.
-    pub fn own_values(&self, dropped: &Dropped) -> fight::ItemValues {
-        let slot = self.catalogue.slot(dropped.item).unwrap_or(dropped.item);
-        let record = self
-            .records
-            .get(&dropped.item)
-            .or_else(|| self.records.get(&slot))
-            .map(|&(_, _, values)| values)
-            .unwrap_or_default();
-        fight::ItemValues {
-            class: self.category(dropped.item),
-            ..dropped.values.unwrap_or(record)
-        }
-    }
-
-    /// An item of the type `item` that a creature held in its hand, its values `values` made at
-    /// its level `level` (`npcs::Arms`), as the cursor takes it off a hireling (#1771): of its
-    /// kind, at that level by the item maker's key 0 where it has values, else as its type is.
-    pub fn held_item(&self, item: u32, level: u32, values: Option<fight::ItemValues>) -> Dropped {
-        let made = values.is_some();
-        Dropped {
-            kind: self.catalogue.kind(item).unwrap_or(Kind::Other),
-            item,
-            level: if made { level.max(1) } else { 0 },
-            key: 0,
-            quality: if made { 14 } else { 0 },
-            amount: 1,
-            values,
-            named: None,
-            socketed: Vec::new(),
-            name_key: 0,
-            script: None,
-        }
-    }
-
-    /// An item of the type `item` as its type's record holds it, made by no item maker: a
-    /// script's item (#2743), as the commands `item --plain` and `wear` make one (#4110); none
-    /// where the tables know no such type.
-    pub fn plain(&self, item: u32) -> Option<Dropped> {
-        let known = self.catalogue.kind(item).is_some() || self.categories.contains_key(&item);
-        known.then(|| Dropped {
-            key: PLAIN_KEY,
-            ..self.held_item(item, 0, None)
-        })
-    }
-
-    /// The values of `dropped` that its wearer's fight takes (#1290): its own
-    /// ([`Self::own_values`]) with what the items in its sockets add (#1661, `0x5BFB60`).
-    pub fn values(&self, dropped: &Dropped) -> fight::ItemValues {
-        opensacred_rules::smith::with_sockets(&self.own_values(dropped), &dropped.socketed)
-    }
-
-    /// Puts `socket` into the next empty socket of `item` by a smith of tier `tier` (`0x5BFF60`,
-    /// #1661): `socket` given back where it is refused, `item`'s sockets all filled or `socket`
-    /// going into none.
-    pub fn fill(&self, item: &mut Dropped, socket: Dropped, tier: u8) -> Option<Dropped> {
-        let kinds = self.own_values(item).sockets;
-        let values = self.values(&socket);
-        let category = self.category(socket.item);
-        opensacred_rules::smith::fill(item, &kinds, (socket, values, category), tier)
-    }
-
-    /// How many sockets `dropped` has, of a kind other than 0 among its eight (`0x5BE9C0`).
-    pub fn sockets(&self, dropped: &Dropped) -> usize {
-        self.own_values(dropped)
-            .sockets
-            .iter()
-            .filter(|&&kind| kind != 0)
-            .count()
-    }
-
-    /// The highest level of the items in the sockets of `dropped`, each of its values as it went
-    /// in (`0x5D3AB0` with the item's object, which works them out anew of their records); 0
-    /// with its sockets empty. An item's level is at least it (#1661).
-    pub fn sockets_level(&self, dropped: &Dropped, rules: &opensacred_rules::fight::Rules) -> u32 {
-        dropped
-            .socketed
-            .iter()
-            .map(|socket| opensacred_rules::fight::item_level(&socket.values, rules))
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Whether the level of `dropped` and the level it asks are worked out of its values: a made
-    /// item's or one whose sockets hold items, else every type's that the client works out as it
-    /// loads the types (`opensacred_rules::equipment::worked_out`, #2743).
-    fn worked_out(&self, dropped: &Dropped) -> bool {
-        dropped.values.is_some()
-            || !dropped.socketed.is_empty()
-            || opensacred_rules::equipment::worked_out(dropped.item, self.category(dropped.item))
-    }
-
-    /// The level of `dropped`, its object's `+0x131` (its record's `+0x19`), which its tooltip
-    /// tells and the Dwarf's check of the smithing takes (`0x5C8E90`): a made item's by its own
-    /// values (`0x5D3AB0` at `0x5D56FA`), another's by its record's values at its template's
-    /// scale, as the client works them out as it loads the types (seen: the set 1's arm
-    /// protectors 4050 of the level 9, #1701; the sword 1712 of the level 30, #1709; the sword
-    /// 1764 of 29 and the shield 1202 of 10, #2743), a potion's, a book's and a gold pile's as its
-    /// file holds it; with its sockets filled, at least theirs (`0x5C0810`, #1661).
-    pub(crate) fn item_level(
-        &self,
-        dropped: &Dropped,
-        rules: &opensacred_rules::fight::Rules,
-    ) -> u32 {
-        let own = if self.worked_out(dropped) {
-            opensacred_rules::fight::item_level(&self.own_values(dropped), rules)
-        } else {
-            u32::from(self.record_of(dropped).level)
-        };
-        own.max(self.sockets_level(dropped, rules))
-    }
-
-    /// The level that `dropped` asks of the hero that would use it, its object's `+0x14`, which the
-    /// use's test weighs (`0x5BEB30`) and its tooltip tells, the one of the other (#2742): of its
-    /// level ([`Self::item_level`], `0x5D3AB0`, #1303; seen: the sword 1712 of the level 30 asked
-    /// 22, #1709; the sword 1764 asked 21 and the shield 1202 asked 6 where their files hold 5 and
-    /// 1, #2743), a potion's, a book's and a gold pile's as its file holds it.
-    pub(crate) fn asked_level(
-        &self,
-        dropped: &Dropped,
-        rules: &opensacred_rules::fight::Rules,
-    ) -> u32 {
-        if self.worked_out(dropped) {
-            opensacred_rules::equipment::asked_level(self.item_level(dropped, rules))
-        } else {
-            u32::from(self.record_of(dropped).asked)
-        }
-    }
-
-    /// What `dropped` asks of the hero that would use it (#1288): the classes' bits of its record
-    /// as the tooltip tells them, a made item's its maker's ([`Self::record_of`], #2266), its
-    /// type's weapon's kind, its category, the level it asks as its tooltip tells it
-    /// ([`Self::asked_level`], #2742), the attributes that its type's record asks, the skill that
-    /// the tooltip tells at its level (#2410), and the group of its class's variants (#1516), a
-    /// fixed item's (the types 2000 to 2999 and 6500 to 7999) its root's (`0x43CA20`).
-    pub fn asks(
-        &self,
-        dropped: &Dropped,
-        rules: &opensacred_rules::fight::Rules,
-    ) -> opensacred_rules::equipment::Asks {
-        let slot = self.catalogue.slot(dropped.item).unwrap_or(dropped.item);
-        let kind = self
-            .records
-            .get(&dropped.item)
-            .or_else(|| self.records.get(&slot))
-            .map_or(0, |&(_, kind, _)| kind);
-        let record = self.record_of(dropped);
-        let [strength, dexterity, charisma, endurance, ..] = self.record(dropped.item).requirements;
-        let [.., skill, skill_level] = record.requirements;
-        let fixed = (2000..=2999).contains(&dropped.item) || (6500..=7999).contains(&dropped.item);
-        let switched = if fixed { slot } else { dropped.item };
-        opensacred_rules::equipment::Asks {
-            item: dropped.item,
-            category: self.category(dropped.item),
-            kind,
-            classes: record.word,
-            level: self.asked_level(dropped, rules),
-            attributes: [strength, dexterity, charisma, endurance],
-            skill: [skill, skill_level],
-            takers: opensacred_rules::equipment::takers_of(
-                self.category(dropped.item),
-                self.switch_of.get(&switched).copied().unwrap_or(0),
-                &self.switches,
-            ),
-        }
-    }
-
-    /// The price of `dropped` that the trade goes by (`0x5BEC70`, #1621): its record's `+0x08`
-    /// ([`Self::worth`]) and its sockets' items' (#1661).
-    pub fn trade_price(&self, dropped: &Dropped) -> i64 {
-        let sockets: i64 = dropped
-            .socketed
-            .iter()
-            .map(|socket| self.trade_price(&socket.item))
-            .sum();
-        self.worth(dropped) + sockets
-    }
-
-    /// The worth of `dropped` that its record keeps (`+0x08`), which the smith's price takes
-    /// (`0x6A2B20`, #1662): the worth of its values with its sockets' (`0x5D3AB0` as the item
-    /// maker or the socket's filling `0x5C0810` calls it), a made item's quality its maker's
-    /// quality pass's (#2267) and its difficulty its maker's (#2807); its type's price otherwise,
-    /// its record's worth.
-    pub fn worth(&self, dropped: &Dropped) -> i64 {
-        let record = self.record(dropped.item);
-        if dropped.values.is_none() && dropped.socketed.is_empty() {
-            return record.price;
-        }
-        let values = self.values(dropped);
-        opensacred_rules::trade::worth::worth(
-            &self.worths,
-            &opensacred_rules::trade::worth::Item {
-                item: dropped.item,
-                category: self.category(dropped.item),
-                values: &values,
-                // A made item's quality as its maker's quality pass gave it (#2267), and the
-                // difficulty it was made on (#2807).
-                flags: (record.word & CLASS_BITS)
-                    | (u32::from(values.quality) << 16)
-                    | (u32::from(values.difficulty) << 24),
-                price: record.price,
-            },
-        )
-    }
-
-    /// The scale of the type `item`'s template, 0 without one, which the estimate of its level
-    /// takes (`fight::item_level`, #1701).
-    pub(crate) fn template_scale(&self, item: u32) -> u32 {
-        self.templates.scale(item)
-    }
-
-    /// The `global.res` id of the name of the set whose piece the type `item` is, none of a type
-    /// of no set (`SetName<n>`, the set's number `n` at its pieces' `Weapon.pak +0x23`; #1700).
-    pub(crate) fn set_name(&self, item: u32) -> Option<u32> {
-        self.set_names.get(&item).copied()
-    }
-
-    /// The number of the set whose piece `item` is, none for an item of no set (#1727).
-    pub(crate) fn set_of(&self, item: u32) -> Option<u8> {
-        self.set_numbers.get(&item).copied()
-    }
-
-    /// The types of the set `set`'s pieces, in its record's order, none of a set of no record
-    /// (#1670).
-    pub(crate) fn set_pieces(&self, set: u8) -> Vec<u32> {
-        self.set_pieces.get(&set).cloned().unwrap_or_default()
-    }
-
-    /// What a tooltip tells of `dropped`'s record, and what the use's test weighs (#2410): its
-    /// type's ([`Self::record`]) with a made item's own classes (the item's `+0x04` that its
-    /// maker worked out, #2266), the difficulty it was made on (its bits 24 to 27, #2807) and the
-    /// skill it asks of its own values (`+0x1A`, `+0x1B`: its record's, or what its maker's
-    /// triples wrote), as the original's tooltip (`0x5C12F0`,
-    /// `0x5C14C0`) and its test (`0x54ABE0`) read the item's own record at `+0x118`; the skill
-    /// with its level raised to the highest of its sockets' items' (`0x5BFF60`, #1661), and each
-    /// attribute it asks to the highest of theirs, as the tooltip merges their records into its
-    /// own (`0x5C4220`, #1691). The attributes' bytes that `0x5BFF60` raises too, `0x5D3AB0`
-    /// clears again as the filling ends (`0x5C0810`), and the level asked follows the levels
-    /// ([`Self::asks`]).
-    pub(crate) fn record_of(&self, dropped: &Dropped) -> Record {
-        let mut record = self.record(dropped.item);
-        if let Some(values) = dropped.values {
-            // An old save's value of none keeps its type's record's (#2266).
-            if values.classes != 0 {
-                record.word = (record.word & !OWN_CLASSES) | (values.classes & OWN_CLASSES);
-            }
-            if values.skill != [0, 0] {
-                [record.requirements[4], record.requirements[5]] = values.skill;
-            }
-            // The difficulty it was made on, whose icon its tooltip shows (#2807).
-            if values.difficulty != 0 {
-                record.word = (record.word & !DIFFICULTY_BITS)
-                    | (u32::from(values.difficulty) << 24 & DIFFICULTY_BITS);
-            }
-        }
-        for socket in &dropped.socketed {
-            let asked = self.record(socket.item.item).requirements;
-            for (own, other) in record.requirements.iter_mut().zip(asked).take(4) {
-                *own = (*own).max(other);
-            }
-            let [.., skill, level] = asked;
-            if level > record.requirements[5] {
-                record.requirements[4] = skill;
-                record.requirements[5] = level;
-            }
-        }
-        record
-    }
-
-    /// What a tooltip tells of the type `item`'s record, of its derived type's root (#1273).
-    pub(crate) fn record(&self, item: u32) -> Record {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
-        let of = |item: u32| {
-            let (word, kind, _) = self.records.get(&item)?;
-            let [
-                asked,
-                strength,
-                dexterity,
-                charisma,
-                endurance,
-                level,
-                skill,
-                skill_level,
-            ] = self.requirements.get(&item).copied().unwrap_or_default();
-            Some(Record {
-                word: *word,
-                kind: *kind,
-                parent: self.parents.get(&item).copied().unwrap_or(0),
-                asked,
-                level,
-                requirements: [strength, dexterity, charisma, endurance, skill, skill_level],
-                price: self.prices.get(&item).copied().unwrap_or_default(),
-            })
-        };
-        of(item).or_else(|| of(slot)).unwrap_or_default()
-    }
-
-    /// The category of an item of the type `item` (`items.pak +0x2E`, `0x426220`), of its derived
-    /// type's root; 0 for a type of none.
-    pub fn category(&self, item: u32) -> u8 {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
-        self.categories
-            .get(&item)
-            .or_else(|| self.categories.get(&slot))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// The combat art that a rune of the type `item` teaches, of its derived type's root
-    /// (`0x43AF10`); none for a type of no art.
-    pub fn rune_art(&self, item: u32) -> Option<u16> {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
-        self.rune_arts
-            .get(&item)
-            .or_else(|| self.rune_arts.get(&slot))
-            .copied()
-    }
-
-    /// The size in the backpack's cells of an item of the type `item` (`0x428D60`), of its
-    /// derived type's root (#596); 1 × 1 for a type of none.
-    pub fn size(&self, item: u32) -> (u8, u8) {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
-        self.sizes
-            .get(&item)
-            .or_else(|| self.sizes.get(&slot))
-            .copied()
-            .unwrap_or((1, 1))
-    }
-
-    /// The weapon's kind of an item of the type `item` (`Weapon.pak +0x1E`), by which its hands go
-    /// (`0x5CEC00`, #1349), of its derived type's root; 0 for a type of no record.
-    pub fn weapon_kind(&self, item: u32) -> u8 {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
-        self.records
-            .get(&item)
-            .or_else(|| self.records.get(&slot))
-            .map_or(0, |&(_, kind, _)| kind)
-    }
-
-    /// The type by which a weapon of the type `item` is told a fist weapon: its record's parent
-    /// where it has one, else `item` ([`opensacred_rules::sets::grip_type`]).
-    pub fn grip_type(&self, item: u32) -> u32 {
-        opensacred_rules::sets::grip_type(item, self.parents.get(&item).copied().unwrap_or(0))
     }
 
     /// Where the model of an item of the type `item` lies in a weapon set's slot of the bar, from
     /// the slot's corner (`0x434480`), of its derived type's root; the corner for a type of no
     /// record.
     pub fn in_slot(&self, item: u32) -> Vec2 {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
+        let slot = self.items.catalogue.slot(item).unwrap_or(item);
         self.in_slot
             .get(&item)
             .or_else(|| self.in_slot.get(&slot))
@@ -856,7 +423,7 @@ impl Tables {
     /// The model, the texture and the backpack's pose of an item of the type `item`, of its
     /// derived type's root.
     pub fn look(&self, item: u32) -> Option<(&str, Option<&str>, Pose)> {
-        let slot = self.catalogue.slot(item).unwrap_or(item);
+        let slot = self.items.catalogue.slot(item).unwrap_or(item);
         let (model, texture) = self.looks.get(&slot)?;
         let pose = self
             .poses
@@ -869,50 +436,14 @@ impl Tables {
             });
         Some((model.as_str(), texture.as_deref(), pose))
     }
-
-    /// The item types to choose from, which the creatures' weapons are chosen anew from too
-    /// (`npcs`, #1217).
-    pub(crate) fn catalogue(&self) -> &Catalogue {
-        &self.catalogue
-    }
-
-    /// The price of an item of type `item`, its record's (`+0x08`); 600, the default of
-    /// `0x5D3AB0`, for a type without a record.
-    pub(crate) fn price(&self, item: u32) -> i64 {
-        self.prices.get(&item).copied().unwrap_or(DEFAULT_PRICE)
-    }
-
-    /// The items' tables as a merchant's stock takes them (#1618): the catalogue, the templates
-    /// and the items' sizes, and the sockets' rules with the difficulty `difficulty` (#1660).
-    pub(crate) fn supply(
-        &self,
-        difficulty: drops::Difficulty,
-    ) -> opensacred_rules::trade::stock::Tables<'_, impl Fn(u32) -> (u8, u8) + '_> {
-        opensacred_rules::trade::stock::Tables {
-            catalogue: &self.catalogue,
-            templates: &self.templates,
-            size: |item| self.size(item),
-            sockets: self.rules.sockets(),
-            difficulty,
-        }
-    }
-
-    /// The balance's lists of the weapon skills' weapons, by their skills.
-    pub(crate) fn weapon_lists(&self) -> &[(u32, Vec<u32>)] {
-        &self.weapon_lists
-    }
-
-    /// The drops' balance's values, which the quests' rewards take too (`rewards`, #1386).
-    pub(crate) fn rules(&self) -> &Rules {
-        &self.rules
-    }
 }
 
 /// The tables being read, at the start, off the main thread.
 #[derive(Resource)]
 struct Reading(Task<Result<Tables>>);
 
-/// The rolls of the drops and their flights.
+/// The rolls of the drops and their flights, from the game's own generator rather than the C
+/// library's `rand()` (docs/decisions/items.md, "Drops rolled by the game's generator").
 #[derive(Resource)]
 pub(crate) struct Dice(pub(crate) Rng);
 
@@ -920,6 +451,9 @@ pub(crate) struct Dice(pub(crate) Rng);
 /// another creature makes one (#610, #1183).
 #[derive(Resource, Default)]
 struct LastJewel(drops::LastJewel);
+
+/// The survival counter's upper limit, in seconds (`0x424A60`).
+const SURVIVAL_CAP: f64 = 2_147_483.646;
 
 /// The survival counter, in seconds: the time the hero has stood in its fight stance since its
 /// last death, which the survival bonus, a kill's bonus, a container's key and the level of a
@@ -929,16 +463,20 @@ struct LastJewel(drops::LastJewel);
 /// the world's time whole, where the original adds each frame's milliseconds truncated
 /// (docs/decisions/fight.md, "Survival counter by the world's time").
 #[derive(Resource, Default)]
-pub(crate) struct Survival(f32);
+pub(crate) struct Survival(f64);
 
 impl Survival {
-    /// The counter of a save (`saves`), in seconds.
-    pub(crate) fn of(seconds: f32) -> Self {
-        Self(seconds)
+    /// The counter of a save (`saves`), in seconds, clamped to [`SURVIVAL_CAP`].
+    pub(crate) fn of(seconds: f64) -> Self {
+        Self(if seconds.is_finite() {
+            seconds.clamp(0.0, SURVIVAL_CAP)
+        } else {
+            0.0
+        })
     }
 
     /// The seconds counted, as a save keeps them.
-    pub(crate) fn seconds(&self) -> f32 {
+    pub(crate) fn seconds(&self) -> f64 {
         self.0
     }
 
@@ -964,11 +502,16 @@ impl Survival {
     }
 }
 
-/// A drop: what it is, and whether it rests on the ground.
+/// A drop: what it is, whether it rests on the ground, and the layer it lies on (`+0x21` /
+/// `0x53A170`).
 #[derive(Component, Clone, Debug)]
 pub struct Lying {
+    /// The dropped item's data.
     pub dropped: Dropped,
+    /// Whether the drop's flight has come to rest.
     pub resting: bool,
+    /// The terrain or building-floor layer the drop lies on (`None` for ground).
+    pub level: Level,
 }
 
 /// A drop in flight, the level it flies on, whether it stays upright, and whether it is the
@@ -986,6 +529,18 @@ impl Flying {
     /// The level it flies on, on which it lands.
     pub(crate) fn level(&self) -> Level {
         self.level
+    }
+
+    /// Whether the drop carries `+0xB0` bit `0x8000000` (a container throw's reachability mark).
+    #[cfg(test)]
+    pub(crate) fn is_marked(&self) -> bool {
+        self.marked
+    }
+
+    /// The arc destination on the ground, when flying along [`Flight::to_point`].
+    #[cfg(test)]
+    pub(crate) fn arc_to(&self) -> Option<[f32; 2]> {
+        self.flight.arc.map(|arc| arc.to)
     }
 }
 
@@ -1005,28 +560,44 @@ fn turn([x, y, z]: [f32; 3]) -> Quat {
     Quat::from_euler(EulerRot::YZX, z, y, x)
 }
 
-/// What the hero is to the drops, if it lives: its type, its level and its skills.
-fn hero_of(base: &fight::Base, health: &fight::Health, level: u32) -> Option<Hero> {
-    (health.current > 0).then(|| hero(base, level))
+/// What the hero is to the drops, if it lives: its type, its level and its effective skills
+/// (base plus worn item and set bonuses, `0x582450(skill, 0)`).
+fn hero_of(
+    base: &fight::Base,
+    health: &fight::Health,
+    level: u32,
+    holding: Option<&fight::Holding>,
+) -> Option<Hero> {
+    (health.current > 0).then(|| hero(base, level, holding))
 }
 
 /// What the hero of the values `base` at the level `level` is to the choice of an item's type:
-/// its type, its level and its skills.
-pub(crate) fn hero(base: &fight::Base, level: u32) -> Hero {
+/// its type, its level and its effective skills (`0x582450(skill, 0)` when `holding` is present,
+/// else base skills).
+pub(crate) fn hero(base: &fight::Base, level: u32, holding: Option<&fight::Holding>) -> Hero {
+    let skills = match holding {
+        Some(holding) => fight::hero_skills(base, level, &holding.0),
+        None => fight::skills(base, level, true),
+    };
     Hero {
         creature: base.id,
         level,
-        skills: fight::skills(base, level, true),
+        skills,
         ..Hero::default()
     }
 }
 
 /// Gives `hero` the runes it carries in `pack` and stores in the town `chest` (`0x5DEBC0`,
 /// `0x5DEC90`) and its arts' levels of `arts`, by which a rune's chance goes (`0x5598B0`,
-/// `0x5595A0`), and the types it wears.
+/// `0x5595A0`), and the types it wears across all worn slots including the active weapon-set hands
+/// (`sets`, slots 12–13; `0x55A8E7`–`0x55B2CB`).
 pub(crate) fn carrying(
     hero: &mut Hero,
-    (pack, chest): (&crate::pickup::Pack, Option<&crate::town_stash::Chest>),
+    (pack, chest, sets): (
+        &crate::pickup::Pack,
+        Option<&crate::town_stash::Chest>,
+        Option<&crate::sets::WeaponSets>,
+    ),
     arts: Option<&crate::arts::HeroArts>,
     tables: &Tables,
 ) {
@@ -1038,12 +609,20 @@ pub(crate) fn carrying(
         .count();
     hero.runes = u32::try_from(runes).unwrap_or(u32::MAX);
     hero.arts = arts.map_or(0, |arts| arts.arts.levels());
-    // The types it wears, which weigh the choice of a set's piece (#2268).
+    // The types it wears, including the active weapon-set hands, which weigh the choice of a set's
+    // piece (#2268).
+    let active_hands = sets
+        .and_then(|sets| sets.halves.get(sets.selected))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|dropped| dropped.item);
     hero.worn = pack
         .worn
         .iter()
         .flatten()
         .map(|(_, dropped)| dropped.item)
+        .chain(active_hands)
         .collect();
 }
 
@@ -1060,6 +639,19 @@ pub(crate) fn throw_to(
     lay(commands, (assets, tables), (flight, level, true), dropped);
 }
 
+/// Lays `dropped` at rest at `at` on `level` with no flight ([`Flight::laid`]) and unmarked
+/// (`marked = false`), as a script's `CreateObj` lays a random item at `CPOS:HERO` (`0x4863D4`,
+/// `0x45FF80`).
+pub(crate) fn lay_at(
+    commands: &mut Commands,
+    (assets, tables): (&AssetServer, &Tables),
+    (at, level): (Vec2, Level),
+    dropped: Dropped,
+) {
+    let flight = Flight::laid([at.x, at.y]);
+    lay(commands, (assets, tables), (flight, level, false), dropped);
+}
+
 /// Makes the item of a container's contents, `item` at `level` by the item maker's key `key`
 /// (`0x5D57C0` as `FillChest` calls it, `opensacred_rules::drops::contained`; #1381, #2858) on
 /// `difficulty`; none of a type the table does not hold. Gold, potions and runes come as their
@@ -1070,11 +662,24 @@ pub(crate) fn contained(
     (dice, difficulty): (&mut Dice, drops::Difficulty),
     (item, level, key): (u32, u32, u8),
 ) -> Option<Dropped> {
+    contained_with(tables, (&mut dice.0, difficulty), (item, level, key))
+}
+
+/// [`contained`] drawing from an arbitrary `dice` (such as a container's chest-seeded `Rng`,
+/// `0x4A0705`, `0x5D57C0`).
+pub(crate) fn contained_with(
+    tables: &Tables,
+    (dice, difficulty): (
+        &mut impl opensacred_rules::spawning::Dice,
+        drops::Difficulty,
+    ),
+    (item, level, key): (u32, u32, u8),
+) -> Option<Dropped> {
     drops::contained(
         (&tables.catalogue, &tables.templates),
         (tables.rules.sockets(), difficulty),
         (item, level, key),
-        &mut dice.0,
+        dice,
     )
 }
 
@@ -1084,9 +689,10 @@ pub(crate) fn contained(
 pub(crate) fn opener_bonus(
     tables: &Tables,
     played: &Survival,
+    holder: u32,
     (holding, combat): (Option<&fight::Holding>, Option<&fight::Combat>),
 ) -> Option<u32> {
-    let (luck, _) = luck_of(holding, combat);
+    let (luck, _) = luck_of(holder, holding, combat);
     tables.rules.opener_bonus(played.minutes(), luck)
 }
 
@@ -1133,15 +739,18 @@ pub(crate) fn lay_reward(
     Some(line)
 }
 
-/// Why a creature drops nothing as it dies (docs/re/items.md, "Who drops"), or `None` when it
-/// drops: not hostile to the hero, of the types 71 or 75; the hero dead.
-fn kept(mind: &ai::Mind, hero: Option<&Hero>) -> Option<&'static str> {
+/// Why a creature drops nothing as it dies (`0x533BA8`; docs/re/items.md, "Who drops"), or `None`
+/// when it drops: the hero dead, a player's companion (`+0x251` `1..=16`), not hostile to the
+/// hero, side 7 (`+0x1F0 == 7`), or of the types 71 or 75.
+fn kept(mind: &ai::Mind, follower: bool, hero: Option<&Hero>) -> Option<&'static str> {
     if hero.is_none() {
         Some("the hero is dead")
+    } else if follower {
+        Some("a player's companion")
     } else if !mind.hostile() {
         Some("not hostile to the hero")
-    } else if drops::never_drops(mind.creature) {
-        Some("of a type that drops nothing")
+    } else if drops::never_drops(mind.creature, mind.side, follower) {
+        Some("of a type or side that drops nothing")
     } else {
         None
     }
@@ -1180,25 +789,32 @@ pub(crate) fn attributes_of(combat: Option<&fight::Combat>) -> [f32; 6] {
     combat.map_or([0.0; 6], |combat| combat.0.attributes)
 }
 
-/// The luck of the hero of `holding` and `combat`, 100 plus its items' effect 840 raised by its
-/// sets in turn (`0x564A60`, `opensacred_rules::fight::items_luck`, `set_bonuses::Stats::luck`,
-/// #1727), and whether its kills drop set 22's potions.
-fn luck_of(holding: Option<&fight::Holding>, combat: Option<&fight::Combat>) -> (f32, bool) {
+/// The luck of the hero of type `holder`, `holding` and `combat`, 100 plus its items' effect 840
+/// raised by its sets in turn (`0x564A60`, `opensacred_rules::fight::items_luck`,
+/// `set_bonuses::Stats::luck`, #1727), and whether its kills drop set 22's potions.
+fn luck_of(
+    holder: u32,
+    holding: Option<&fight::Holding>,
+    combat: Option<&fight::Combat>,
+) -> (f32, bool) {
     holding.map_or((LUCK, false), |holding| {
-        let luck = opensacred_rules::fight::items_luck(&holding.0.items, attributes_of(combat));
+        let luck =
+            opensacred_rules::fight::items_luck(&holding.0.items, holder, attributes_of(combat));
         (holding.0.sets.luck(luck), holding.0.sets.potions())
     })
 }
 
-/// The alchemy of the hero of `holding` and `combat`, its items' effect 868, and the balance's
-/// parameters of it in `rules` (#1802); none without the hero's items or the rules.
+/// The alchemy of the hero of type `holder`, `holding` and `combat`, its items' effect 868, and
+/// the balance's parameters of it in `rules` (#1802); none without the hero's items or the rules.
 fn alchemy_of(
+    holder: u32,
     (holding, combat): (Option<&fight::Holding>, Option<&fight::Combat>),
     rules: Option<&fight::Rules>,
 ) -> Option<(f32, [f32; 3])> {
     let (holding, rules) = (holding?, rules?);
     let value = opensacred_rules::fight::item_effect(
         &holding.0.items,
+        holder,
         opensacred_rules::fight::ALCHEMY,
         attributes_of(combat),
         None,
@@ -1211,13 +827,15 @@ fn alchemy_of(
 type Killer = (u32, (f32, bool), Option<(f32, [f32; 3])>);
 
 /// Whether a player made the kill that `dies` tells, and the killer's values of its drops, of
-/// `heros` the hero's: the hero's own kill; else the kill of the hero's follower, hired or
-/// summoned, which the original drops for (the hero's list `+0x39C`, `0x4FC900`; seen, #2804) as no
-/// player's (no bonus of the survival counter or the luck) and of the follower's values, no greed
-/// and no alchemy, the local hero's set 22 still counted (`0x559CA9`); none where another creature
-/// killed it, which drops nothing (`0x533BA8`, #630).
+/// `heros` the hero's: the hero's own kill, or a non-player killer that counts as the local hero
+/// (`dies.drop_as_hero`, `0x533BA8`: effect 14 `+0x1F4` bit `0x40000` or type 71 on side 7); else
+/// the kill of the hero's follower, hired or summoned, which the original drops for (the hero's
+/// list `+0x39C`, `0x4FC900`; seen, #2804) as no player's (no bonus of the survival counter or the
+/// luck) and of the follower's values, no greed and no alchemy, the local hero's set 22 still
+/// counted (`0x559CA9`); none where another creature killed it, which drops nothing (`0x533BA8`,
+/// #630).
 fn killer(dies: &Dies, heros: Killer) -> Option<(bool, Killer)> {
-    if !dies.by_creature {
+    if !dies.by_creature || dies.drop_as_hero {
         Some((true, heros))
     } else if dies.by_follower {
         let (_, (_, potions), _) = heros;
@@ -1228,7 +846,8 @@ fn killer(dies: &Dies, heros: Killer) -> Option<(bool, Killer)> {
 }
 
 /// A creature's death as its drops take it: its type, class, level, worth and rank, the hero,
-/// the survival counter, its greed's `s` and its luck, on the game's difficulty.
+/// the survival counter in whole minutes (`0x5345B6`, `Survival::minutes`), its greed's `s` and
+/// its luck, on the game's difficulty.
 fn death(
     entity: Entity,
     mind: &ai::Mind,
@@ -1236,7 +855,7 @@ fn death(
     rank: fight::Rank,
     worth: &fight::Worth,
     hero: Hero,
-    (played, (treasure, (luck, potions), alchemy), difficulty): (f32, Killer, drops::Difficulty),
+    (minutes, (treasure, (luck, potions), alchemy), difficulty): (u32, Killer, drops::Difficulty),
 ) -> Death {
     Death {
         dead: Dead {
@@ -1246,10 +865,11 @@ fn death(
             level: health.level,
             worth: worth.0[1],
             rank,
+            is_player: false,
         },
         hero,
         kill: Kill {
-            minutes: played / 60.0,
+            minutes: f32::from(u16::try_from(minutes).unwrap_or(u16::MAX)),
             treasure,
             luck,
             potions,
@@ -1265,18 +885,28 @@ fn death(
 const DOLL: u32 = 3140;
 
 /// Throws the drops of a creature at `at`, on `level`: each its model, if it was converted, with
-/// its texture, at the throw's height and turn.
+/// its texture, at the throw's height and turn (`Flight::treasure` for a boss treasure's two keyed
+/// items, `Flight::thrown` for the rest).
 fn throw(
     commands: &mut Commands,
     assets: &AssetServer,
     tables: &Tables,
     dice: &mut Rng,
     (at, level): (Vec3, Level),
-    made: Vec<Dropped>,
+    made: Vec<drops::Thrown>,
 ) {
-    for dropped in made {
-        let flight = Flight::thrown(at.x, at.z, dice);
-        lay(commands, (assets, tables), (flight, level, false), dropped);
+    for thrown in made {
+        let flight = if thrown.treasure {
+            Flight::treasure(at.x, at.z, dice)
+        } else {
+            Flight::thrown(at.x, at.z, dice)
+        };
+        lay(
+            commands,
+            (assets, tables),
+            (flight, level, false),
+            thrown.dropped,
+        );
     }
 }
 
@@ -1298,6 +928,7 @@ pub(crate) fn hero_forced(
             level: hero.level,
             worth: 0,
             rank: fight::Rank::Common,
+            is_player: true,
         },
         hero: hero.clone(),
         kill: Kill::default(),
@@ -1312,12 +943,16 @@ pub(crate) fn hero_forced(
         &mut dice.0,
     );
     let types = made.iter().map(|dropped| dropped.item).collect();
+    let made = made
+        .into_iter()
+        .map(|dropped| drops::Thrown {
+            dropped,
+            treasure: false,
+        })
+        .collect();
     throw(commands, assets, tables, &mut dice.0, (at, level), made);
     types
 }
-
-/// The quality key of a plain item, of no pass (docs/re/items.md).
-const PLAIN_KEY: u8 = 16;
 
 /// Throws off a skeleton warrior's head (`opensacred_rules::undead::HEAD`) from `at` on `level`,
 /// the warrior of the level `grade` (`0x550580`, [`Flight::flung`]): a plain item of no level
@@ -1376,28 +1011,24 @@ pub(crate) fn throw_disarmed(
     tables: Option<Res<Tables>>,
     mut dice: ResMut<Dice>,
     assets: Res<AssetServer>,
-) {
-    let Some(tables) = tables else {
-        return;
-    };
-    let Some(mut dropped) = drops::thrown(
+) -> Option<Entity> {
+    let tables = tables?;
+    let mut dropped = drops::thrown(
         (&tables.catalogue, &tables.templates),
         (tables.rules.sockets(), drops::Difficulty::default()),
         (item, level, PLAIN_KEY, 1),
         &mut dice.0,
-    ) else {
-        return;
-    };
+    )?;
     if values.is_some() {
         dropped.values = values;
     }
     let flight = Flight::disarmed([at.x, at.z, at.y / up(1.0)], &mut dice.0);
-    lay(
+    Some(lay(
         &mut commands,
         (&assets, &tables),
         (flight, floor, false),
         dropped,
-    );
+    ))
 }
 
 /// Throws `dropped`, an item a creature wore, down from the point `at` on `floor`, as a disarmed
@@ -1451,14 +1082,18 @@ pub(crate) struct Jump(pub(crate) Entity);
 /// Starts the jump of each item that found no room ([`Jump`]): on its ground there on the hero's
 /// level, raised 40 to 70, straight up and spinning ([`Flight::jumped`]), marked as the hero's
 /// (`+0xB0` bit `0x8000000`), so that where it lands out of the hero's reach it is moved to the
-/// hero ([`fly`]). It jumps once a take, where the original's take runs again as the clip goes on
-/// and starts it anew (**hypothesis**, docs/re/items.md, "Without room").
+/// hero ([`fly`]). It jumps once per pick-up clip rather than restarting repeatedly while the
+/// clip plays (docs/decisions/items.md, "No-room item jumps once per pick-up clip").
 fn jump(
     mut commands: Commands,
     mut jumps: MessageReader<Jump>,
-    (heights, mut dice): (Option<Res<Heights>>, ResMut<Dice>),
+    (heights, buildings, mut dice): (
+        Option<Res<Heights>>,
+        Option<Res<crate::buildings::Buildings>>,
+        ResMut<Dice>,
+    ),
     heroes: Query<&Body>,
-    mut lying: Query<(&mut Lying, &Transform), Without<Flying>>,
+    mut lying: Query<(&mut Lying, &Transform)>,
 ) {
     let level = heroes.iter().next().and_then(Body::level);
     for &Jump(item) in jumps.read() {
@@ -1478,15 +1113,21 @@ fn jump(
             flight.at[2] - ground
         );
         lying.resting = false;
-        commands
-            .entity(item)
-            .remove::<models::Sinks>()
-            .insert(Flying {
-                flight,
-                level,
-                upright: drops::upright(lying.dropped.item),
-                marked: true,
-            });
+        lying.level = level;
+        let mut entity = commands.entity(item);
+        entity.remove::<models::Sinks>().insert(Flying {
+            flight,
+            level,
+            upright: drops::upright(lying.dropped.item),
+            marked: true,
+        });
+        if let Some(heights) = heights.as_deref() {
+            let layered = crate::buildings::Layered::at(heights, at.x, at.z, level);
+            let visibility = buildings
+                .as_deref()
+                .map_or(Visibility::Inherited, |b| layered.visibility(b));
+            entity.insert((layered, visibility));
+        }
     }
 }
 
@@ -1504,6 +1145,7 @@ fn lay(
     let lying = Lying {
         dropped,
         resting: false,
+        level,
     };
     let entity = put(commands, (assets, tables), transform, lying);
     commands.entity(entity).insert(Flying {
@@ -1527,7 +1169,14 @@ fn put(
 ) -> Entity {
     let item = lying.dropped.item;
     let resting = lying.resting;
-    let mut entity = commands.spawn((transform, lying, DespawnOnExit(AppState::InGame)));
+    let at = transform.translation;
+    let level = lying.level;
+    let mut entity = commands.spawn((
+        transform,
+        lying,
+        Visibility::default(),
+        DespawnOnExit(AppState::InGame),
+    ));
     // A derived type shows its root's model and texture, the items table's entry it holds
     // (#596).
     let slot = tables.catalogue.slot(item).unwrap_or(item);
@@ -1540,7 +1189,24 @@ fn put(
             entity.insert(Retexture::load(assets, texture));
         }
     }
-    entity.id()
+    let id = entity.id();
+    // Tracks the building floor it lies on (`0x62AE90`, `0x5FBA40`; docs/re/drawing.md,
+    // "Buildings: masks and layers") so closed roofs hide items on upper floors.
+    commands.queue(move |world: &mut World| {
+        let Some(heights) = world.get_resource::<Heights>() else {
+            return;
+        };
+        let layered = crate::buildings::Layered::at(heights, at.x, at.z, level);
+        let visibility = world
+            .get_resource::<crate::buildings::Buildings>()
+            .map_or(Visibility::Inherited, |buildings| {
+                layered.visibility(buildings)
+            });
+        if let Ok(mut entity) = world.get_entity_mut(id) {
+            entity.insert((layered, visibility));
+        }
+    });
+    id
 }
 
 /// A drop as a save keeps it (#1959; the original's object manager keeps the items lying,
@@ -1613,13 +1279,33 @@ fn lay_again(
         return;
     };
     commands.remove_resource::<Again>();
+    let mut skipped = 0usize;
     for (index, laid) in again.0.iter().enumerate() {
+        // Older saves may still contain non-working runes dropped by the converter
+        // (docs/decisions/items.md, "Non-working runes removed").
+        if !tables.catalogue().is_empty() && tables.catalogue().slot(laid.dropped.item).is_none() {
+            warn!(
+                "drops: skipping saved drop of unknown item {}",
+                laid.dropped.item
+            );
+            skipped += 1;
+            continue;
+        }
         let transform = Transform::from_translation(laid.at)
             .with_rotation(laid.turn)
             .with_scale(Vec3::splat(iso::MODEL_SCALE));
+        let level = match laid.flight {
+            Some((_, floor, _)) => heights
+                .as_deref()
+                .and_then(|heights| level_on(heights, laid.at, floor)),
+            None => heights
+                .as_deref()
+                .and_then(|heights| resting_level(heights, laid.at)),
+        };
         let lying = Lying {
             dropped: laid.dropped.clone(),
             resting: laid.flight.is_none(),
+            level,
         };
         let entity = put(&mut commands, (&assets, &tables), transform, lying);
         // Its name in the save's list, by which the save's orders find it (#3763).
@@ -1633,10 +1319,7 @@ fn lay_again(
                 .entity(entity)
                 .insert(crate::pickup::KeptUse(function.clone()));
         }
-        if let Some((flight, floor, marked)) = laid.flight {
-            let level = heights
-                .as_deref()
-                .and_then(|heights| level_on(heights, laid.at, floor));
+        if let Some((flight, _, marked)) = laid.flight {
             commands.entity(entity).insert(Flying {
                 flight,
                 level,
@@ -1645,7 +1328,10 @@ fn lay_again(
             });
         }
     }
-    info!("drops: the save's {} drops laid again", again.0.len());
+    info!(
+        "drops: the save's {} drops laid again",
+        again.0.len() - skipped
+    );
 }
 
 /// The level of the floor `floor` at `at`: the ground's for 0, else the floor of the building that
@@ -1655,28 +1341,46 @@ fn level_on(heights: &Heights, at: Vec3, floor: u8) -> Level {
         return None;
     }
     let cell = crate::paths::cell_of(at.x, at.z);
-    let floor = usize::from(floor);
-    heights
-        .building_on_floor(cell, floor)
-        .and_then(|building| heights.floor_level(building, floor))
+    heights.on_floor(cell, usize::from(floor))
+}
+
+/// Recovers a resting drop's layer from its saved height `at.y` when it lies on a building cell:
+/// picks the building floor (or ground) whose standing height is closest to `at.y`.
+fn resting_level(heights: &Heights, at: Vec3) -> Level {
+    let cell = crate::paths::cell_of(at.x, at.z);
+    let building = heights.building_at(cell)?;
+    let floors = heights.floor_count(building);
+    std::iter::once(None)
+        .chain((1..=floors).filter_map(|floor| heights.floor_level(building, floor).map(Some)))
+        .filter_map(|level| {
+            let standing = heights.standing(at.x, at.z, level)?;
+            Some((level, (standing - at.y).abs()))
+        })
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .and_then(|(level, _)| level)
 }
 
 /// Drops `dropped` off the cursor at the centre of the cell `cell` on `level`
-/// (`cEngine::dropItem`, `0x611620`): it rises from 60 over the ground on [`Flight::dropped`].
+/// (`cEngine::dropItem`, `0x611620`; docs/re/items.md, "On the ground"): it rises from 60 over
+/// the ground (`ground + 60`) on [`Flight::dropped`].
 pub(crate) fn drop_at(
     commands: &mut Commands,
-    (assets, tables, dice): (&AssetServer, &Tables, &mut Dice),
+    (assets, tables, heights, dice): (&AssetServer, &Tables, Option<&Heights>, &mut Dice),
     (cell, level): ((i32, i32), Level),
     dropped: Dropped,
 ) -> Entity {
     let at = crate::paths::centre(cell);
-    let flight = Flight::dropped(at.x, at.y, &mut dice.0);
+    let ground = heights
+        .and_then(|heights| heights.standing(at.x, at.y, level))
+        .unwrap_or(0.0)
+        / up(1.0);
+    let flight = Flight::dropped([at.x, at.y, ground], &mut dice.0);
     lay(commands, (assets, tables), (flight, level, false), dropped)
 }
 
 /// The line of the log of a creature's drops, a made item's sockets' kinds with it.
-fn listed(made: &[Dropped]) -> String {
-    made.iter()
+fn listed<'a>(made: impl IntoIterator<Item = &'a Dropped>) -> String {
+    made.into_iter()
         .map(|d| match d.kind {
             Kind::Gold => format!("gold {} x{}", d.item, d.amount),
             kind => {
@@ -1735,6 +1439,7 @@ fn dies(
         Option<&crowd::InTheWay>,
         &Dies,
         Option<&crate::spells::StandsIn>,
+        Has<crate::followers::Follower>,
     )>,
     heroes: Query<
         (
@@ -1746,15 +1451,16 @@ fn dies(
         (With<Body>, Without<Dies>),
     >,
     hero_arts: Option<Res<crate::arts::HeroArts>>,
-    scripted: Option<Res<crate::scripts::ScriptDrops>>,
-    (pack, chest, mut sounds, lying): (
+    scripted: Option<Res<crate::scripts::ScriptState>>,
+    (pack, chest, sets, mut sounds, lying): (
         Res<crate::pickup::Pack>,
         Option<Res<crate::town_stash::Chest>>,
+        Option<Res<crate::sets::WeaponSets>>,
         MessageWriter<crate::sfx::Play>,
         Query<&Lying>,
     ),
 ) {
-    let Ok((mind, health, rank, worth, transform, way, dies, stands_in)) =
+    let Ok((mind, health, rank, worth, transform, way, dies, stands_in, follower)) =
         creatures.get(died.entity)
     else {
         return;
@@ -1777,37 +1483,49 @@ fn dies(
         debug!("drops: {} drops nothing: it died suddenly", died.entity);
         return;
     }
+    let hero = heroes
+        .iter()
+        .next()
+        .and_then(|(base, health, _, (holding, _))| {
+            hero_of(base, health, experience.level, holding)
+        });
+    if let Some(why) = kept(mind, follower, hero.as_ref()) {
+        debug!("drops: {} drops nothing: {why}", died.entity);
+        return;
+    }
+    // `DropAll` (`0x533BA8`, `0x4E9900`): runs after the companion/hostility/side/spider/rising
+    // guards and before the killer check, throwing up to three held or worn items.
+    if tables.rules.drop_all(&mut dice.0) {
+        let entity = died.entity;
+        commands.queue(move |world: &mut World| {
+            for _ in 0..3 {
+                crate::npcs::disarm(world, entity);
+            }
+        });
+    }
     let treasure = heroes.iter().next().map_or(0, |(_, _, effects, _)| {
         treasure(effects, hero_arts.as_deref())
     });
     let luck = heroes
         .iter()
         .next()
-        .map_or((LUCK, false), |(.., (holding, combat))| {
-            luck_of(holding, combat)
+        .map_or((LUCK, false), |(base, _, _, (holding, combat))| {
+            luck_of(base.id, holding, combat)
         });
     let alchemy = heroes
         .iter()
         .next()
-        .and_then(|(.., held)| alchemy_of(held, rules.as_deref()));
+        .and_then(|(base, _, _, held)| alchemy_of(base.id, held, rules.as_deref()));
     let Some((by_player, killer)) = killer(dies, (treasure, luck, alchemy)) else {
         debug!("drops: {} drops nothing: a creature killed it", died.entity);
         return;
     };
-    let hero = heroes
-        .iter()
-        .next()
-        .and_then(|(base, health, ..)| hero_of(base, health, experience.level));
-    if let Some(why) = kept(mind, hero.as_ref()) {
-        debug!("drops: {} drops nothing: {why}", died.entity);
-        return;
-    }
     let Some(mut hero) = hero else {
         return;
     };
     carrying(
         &mut hero,
-        (&pack, chest.as_deref()),
+        (&pack, chest.as_deref(), sets.as_deref()),
         hero_arts.as_deref(),
         &tables,
     );
@@ -1819,19 +1537,20 @@ fn dies(
         worth,
         hero,
         (
-            played.0,
+            played.minutes(),
             killer,
             difficulty.map_or_else(Default::default, |difficulty| difficulty.0),
         ),
     );
     death.kill.by_player = by_player;
+    death.kill.killer = if by_player { None } else { dies.killed_by };
     // A doll lying in the world or carried keeps the Medusa and the troll from making another
     // (#2269; **hypothesis** that the object manager's scan counts the carried ones).
     death.doll = lying.iter().any(|lying| lying.dropped.item == DOLL)
         || pack.items.iter().any(|(_, dropped)| dropped.item == DOLL);
     // The scripts' drops of its type (`SetDrop`, #930).
     let scripted: Vec<(u32, u32)> = scripted
-        .map(|scripted| scripted.0.of(mind.creature).collect())
+        .map(|scripted| scripted.drops().of(mind.creature).collect())
         .unwrap_or_default();
     let (made, random_runes) = drops::drops_with_random_runes(
         &death,
@@ -1851,7 +1570,7 @@ fn dies(
             died.entity,
             mind.creature,
             health.level,
-            listed(&made)
+            listed(made.iter().map(|thrown| &thrown.dropped))
         );
     }
     // Only randomly rolled runes sound `DROPRUNE` (`0x559BF0` at `0x55A4BD`; #1167), never forced
@@ -1915,27 +1634,31 @@ fn piles_from_hits(
             &tables,
             &mut dice.0,
             (transform.translation, way.and_then(|way| way.level)),
-            vec![dropped],
+            vec![drops::Thrown {
+                dropped,
+                treasure: false,
+            }],
         );
     }
 }
 
 /// Flies each drop a frame on by the world's time, on the screen or off it (`0x44DFE0`;
-/// docs/decisions/items.md, "Drops fly by the world's time"): it rises and falls about where it
+/// docs/decisions/items.md, "Drops fly by the world's time", "A drop's flight out of the loaded
+/// sectors"): it rises and falls about where it
 /// was thrown, its velocity along the ground turning back at every frame as the original's
 /// (#478), and lies at the height a creature stands at there; the gold piles and the runes stay
 /// upright. The hero's marked item that lands out of its reach ([`out_of_reach`]) is moved to the
 /// hero's point (`0x44F4D0`: `0x5FC8B0`, then `0x5FCCB0` with the hero's place), so that the hero
 /// can pick it up; the original's network game leaves it where another player within 2,000 on its
 /// level reaches it.
-fn fly(
+pub(crate) fn fly(
     mut commands: Commands,
     time: Res<Time>,
-    (heights, crowd, passes): (
+    (heights, buildings): (
         Option<Res<Heights>>,
-        Option<Res<crowd::Crowd>>,
-        crate::hero::HeroPasses,
+        Option<Res<crate::buildings::Buildings>>,
     ),
+    (crowd, passes): (Option<Res<crowd::Crowd>>, crate::hero::HeroPasses),
     heroes: Query<(Entity, &Transform, &Body), Without<Flying>>,
     mut flying: Query<(Entity, &mut Flying, &mut Lying, &mut Transform)>,
 ) {
@@ -1950,7 +1673,9 @@ fn fly(
                 .standing(x, y, level)
                 .map_or(0.0, |height| height / up(1.0))
         };
-        flying.flight.step(dt, ground);
+        flying.flight.step(dt, ground, |x, y| {
+            heights.walkable_on(crate::paths::cell_of(x, y), level)
+        });
         transform.translation = world(flying.flight.at);
         transform.rotation = if flying.upright {
             Quat::IDENTITY
@@ -1959,17 +1684,19 @@ fn fly(
         };
         if flying.flight.resting {
             lying.resting = true;
+            lying.level = level;
             if flying.marked
                 && let Some((the_hero, hero, body)) = heroes.iter().next()
                 && {
                     let pass = passes.of(the_hero);
                     let hero_level = body.level();
-                    // Terrain/triggers alone on the item's cell (`0x4EBCA0`); creatures on the
-                    // line stop it per the hero's step rules (`0x44F6C6`).
+                    // Terrain/triggers alone on the item's cell on its own layer (`0x4EBCA0`,
+                    // `+0x2C`); creatures on the line stop it per the hero's step rules
+                    // (`0x44F6C6`).
                     out_of_reach(
                         hero.translation.xz(),
                         transform.translation.xz(),
-                        |cell| pass.open(&heights, cell, hero_level),
+                        |cell| pass.open(&heights, cell, level),
                         |cell| {
                             heights
                                 .straight_level(cell, hero_level)
@@ -1984,17 +1711,23 @@ fn fly(
                     lying.dropped.item, at.x, at.z
                 );
                 transform.translation = hero.translation;
+                lying.level = body.level();
             }
             let at = transform.translation;
             debug!(
                 "drops: {} lies at {:.0},{:.0},{:.0}",
                 lying.dropped.item, at.x, at.y, at.z
             );
-            // At rest, it sinks under a liquid's surface ([`put`], #3065).
+            // At rest, it sinks under a liquid's surface ([`put`], #3065), and carries the
+            // building layer of its landing cell (`0x5FCCB0`, `0x62AE90`).
+            let layered = crate::buildings::Layered::at(&heights, at.x, at.z, lying.level);
+            let visibility = buildings
+                .as_deref()
+                .map_or(Visibility::Inherited, |b| layered.visibility(b));
             commands
                 .entity(entity)
                 .remove::<Flying>()
-                .insert(models::Sinks);
+                .insert((models::Sinks, layered, visibility));
         }
     }
 }
@@ -2026,15 +1759,22 @@ fn survive(
     };
     let ranged = holding.is_some_and(|holding| holding.0.ranged);
     if nearest.found && nearest.distance < opensacred_rules::fight::in_fight_within(ranged) {
-        survival.0 += time.delta_secs();
+        survival.0 = (survival.0 + time.delta_secs_f64()).min(SURVIVAL_CAP);
     }
 }
 
-/// Clears the survival counter as the hero falls dead (`0x4246D0`, which counts the
-/// resurrection too, at the death of a player's hero, `0x5335F1`).
-fn clear(fallen: Query<(), Added<crate::hero::Fallen>>, mut survival: ResMut<Survival>) {
+/// Clears the survival counter and counts the hero's resurrection as the hero falls dead
+/// (`0x4246D0`, at the death of a player's hero, `0x5335F1`).
+fn clear(
+    fallen: Query<(), Added<crate::hero::Fallen>>,
+    mut survival: ResMut<Survival>,
+    mut tally: Option<ResMut<crate::statistics::Tally>>,
+) {
     if !fallen.is_empty() {
         survival.0 = 0.0;
+        if let Some(tally) = tally.as_deref_mut() {
+            tally.rose();
+        }
     }
 }
 
@@ -2149,9 +1889,56 @@ pub fn throw_item(
         &tables,
         &mut dice.0,
         request.at,
-        vec![dropped],
+        vec![drops::Thrown {
+            dropped,
+            treasure: false,
+        }],
     );
     Ok(line)
+}
+
+/// Builds an item of `item` for commands (`pack give`, `socket`, `use`): plain from the tables
+/// when `plain` is true, else rolled through `opensacred_rules::drops::thrown` at `level` (the
+/// hero's level by default) and quality pass `key`.
+pub(crate) fn make_item(
+    world: &mut World,
+    item: u32,
+    level: Option<u32>,
+    key: u8,
+    plain: bool,
+) -> Result<Dropped, String> {
+    let hero_level = world
+        .get_resource::<fight::Experience>()
+        .map_or(1, |experience| experience.level);
+    let difficulty = world
+        .get_resource::<crate::game::Difficulty>()
+        .map(|d| d.0)
+        .unwrap_or_default();
+    let level = level.unwrap_or(hero_level);
+    let mut state =
+        bevy::ecs::system::SystemState::<(Option<Res<Tables>>, Option<ResMut<Dice>>)>::new(world);
+    let (tables, mut dice) = state
+        .get_mut(world)
+        .map_err(|error| format!("item tables: {error}"))?;
+    let tables = tables.ok_or("the drops' tables are not read yet")?;
+    if plain {
+        return tables
+            .plain(item)
+            .ok_or_else(|| format!("item {item} is not in the items' table"));
+    }
+    let mut fallback = crate::seed::dice(1);
+    let rng = match dice.as_deref_mut() {
+        Some(dice) => &mut dice.0,
+        None => &mut fallback,
+    };
+    let amount = tables.rules.gold(level, rng);
+    drops::thrown(
+        (&tables.catalogue, &tables.templates),
+        (tables.rules.sockets(), difficulty),
+        (item, level, key, amount),
+        rng,
+    )
+    .ok_or_else(|| format!("item {item} is not in the items' table"))
 }
 
 /// Makes the hostile creature nearest the hero drop `times` times as if the hero killed it,
@@ -2185,6 +1972,7 @@ fn make_nearest(
             &fight::Worth,
             &Transform,
             Option<&crowd::InTheWay>,
+            Has<crate::followers::Follower>,
         ),
         Without<Dies>,
     >,
@@ -2200,8 +1988,8 @@ fn make_nearest(
 ) -> Result<String, String> {
     let tables = tables.ok_or("the drops' tables are not read")?;
     let (base, hero_health, at, (holding, combat)) = heroes.iter().next().ok_or("no hero")?;
-    let hero = hero_of(base, hero_health, experience.level);
-    let (entity, mind, health, rank, worth, transform, way) = creatures
+    let hero = hero_of(base, hero_health, experience.level, holding);
+    let (entity, mind, health, rank, worth, transform, way, follower) = creatures
         .iter()
         .filter(|(_, mind, ..)| mind.hostile())
         .min_by(|a, b| {
@@ -2209,11 +1997,12 @@ fn make_nearest(
             d(a.5).total_cmp(&d(b.5))
         })
         .ok_or("no hostile creature")?;
-    if let Some(why) = kept(mind, hero.as_ref()) {
+    if let Some(why) = kept(mind, follower, hero.as_ref()) {
         return Ok(format!("creature {} drops nothing: {why}", mind.creature));
     }
     let hero = hero.ok_or("the hero is dead")?;
     let difficulty = difficulty.map_or_else(Default::default, |difficulty| difficulty.0);
+    let hero_id = hero.creature;
     let death = death(
         entity,
         mind,
@@ -2221,17 +2010,24 @@ fn make_nearest(
         rank.0,
         worth,
         hero,
-        (played.0, (0, luck_of(holding, combat), None), difficulty),
+        (
+            played.minutes(),
+            (0, luck_of(hero_id, holding, combat), None),
+            difficulty,
+        ),
     );
     let mut made = Vec::new();
     for _ in 0..times.0 {
-        made.extend(drops::drops(
-            &death,
-            (&tables.rules, &tables.catalogue, &tables.templates),
-            &[],
-            &mut last.0,
-            &mut dice.0,
-        ));
+        made.extend(
+            drops::drops_with_random_runes(
+                &death,
+                (&tables.rules, &tables.catalogue, &tables.templates),
+                &[],
+                &mut last.0,
+                &mut dice.0,
+            )
+            .0,
+        );
     }
     let line = format!(
         "creature {} of level {} drops {} in {} deaths{}{}",
@@ -2240,7 +2036,7 @@ fn make_nearest(
         made.len(),
         times.0,
         if made.is_empty() { "" } else { ": " },
-        listed(&made)
+        listed(made.iter().map(|thrown| &thrown.dropped))
     );
     let level = way.and_then(|way| way.level);
     throw(
@@ -2278,6 +2074,9 @@ impl Plugin for DropsPlugin {
                 OnEnter(AppState::InGame),
                 |mut survival: ResMut<Survival>| survival.0 = 0.0,
             )
+            .add_systems(OnExit(AppState::InGame), |mut last: ResMut<LastJewel>| {
+                *last = LastJewel::default()
+            })
             .add_systems(
                 Update,
                 (survive, clear, jump, fly, piles_from_hits)
@@ -2301,6 +2100,7 @@ mod tests {
         let lying = |amount| Lying {
             dropped: drops::gold_pile(amount),
             resting: true,
+            level: None,
         };
         world.spawn((Transform::default(), lying(5)));
         world.spawn((Transform::default(), lying(9)));
@@ -2350,6 +2150,84 @@ mod tests {
         assert_eq!(world.resource::<Survival>().seconds(), 0.0);
     }
 
+    #[test]
+    fn hero_death_clears_survival_and_increments_tally_rises_once_before_respawn() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .init_resource::<crate::hero::GameSpeed>()
+            .init_resource::<crate::statistics::Tally>()
+            .insert_resource(Survival::of(34.0))
+            .insert_resource(crate::hero::Hero::new(
+                String::new(),
+                Default::default(),
+                Vec3::ZERO,
+            ));
+        let player = app
+            .world_mut()
+            .spawn((AnimationPlayer::default(), AnimationTransitions::new()))
+            .id();
+        app.insert_resource(crate::hero::Clips::played_by(player));
+        let hero = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                crate::hero::Body::standing(),
+                Dies::unkilled(),
+            ))
+            .id();
+        app.add_systems(Update, (crate::hero::fall, clear).chain());
+
+        // Death entry inserts `Fallen`; `clear` zeroes `Survival` and counts the rise at once.
+        app.update();
+        assert!(app.world().get::<crate::hero::Fallen>(hero).is_some());
+        assert_eq!(app.world().resource::<Survival>().seconds(), 0.0);
+        assert_eq!(app.world().resource::<crate::statistics::Tally>().rises, 1);
+
+        // While lying dead (`lain < LIES`), `rises` stays 1.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(2));
+        app.update();
+        assert!(app.world().get::<crate::hero::Fallen>(hero).is_some());
+        assert_eq!(app.world().resource::<crate::statistics::Tally>().rises, 1);
+
+        // Rising after `LIES` removes `Fallen` without incrementing `rises` a second time.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(4));
+        app.update();
+        assert!(app.world().get::<crate::hero::Fallen>(hero).is_none());
+        assert_eq!(app.world().resource::<crate::statistics::Tally>().rises, 1);
+    }
+
+    #[test]
+    fn survival_counter_accumulates_in_f64_past_f32_stall_and_caps_at_original_limit() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        let mut nearest = crate::crowd::Nearest::default();
+        nearest.found = true;
+        nearest.distance = 100.0;
+        world.insert_resource(nearest);
+        world.insert_resource(Survival::of(262_144.0));
+        world.spawn(crate::hero::Body::standing());
+
+        // At 262_144 s, `f32` stalls completely at 120 fps (`1/120 < 2^-6`); `f64` advances.
+        world
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f64(1.0 / 120.0));
+        world.run_system_once(survive).unwrap();
+        assert!(world.resource::<Survival>().seconds() > 262_144.0);
+
+        // Stepping past `0x424A60`'s upper bound caps cleanly at `SURVIVAL_CAP`.
+        world.insert_resource(Survival::of(SURVIVAL_CAP - 0.5));
+        world
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(2));
+        world.run_system_once(survive).unwrap();
+        assert_eq!(world.resource::<Survival>().seconds(), SURVIVAL_CAP);
+    }
+
     fn mind(creature: u32, flags: u32) -> ai::Mind {
         ai::Mind::new(
             Vec3::ZERO,
@@ -2375,37 +2253,28 @@ mod tests {
         words[5] = 1;
         words[6] = scale;
         let modifiers = [opensacred_data::tables::WeaponModifier {
+            id: 0,
             words,
             entries: Vec::new(),
         }];
-        let templates = fight::Templates::new(&modifiers, &[]);
+        let mut inner = ItemTables::new(ItemTablesInput {
+            modifiers: &modifiers,
+            ..ItemTablesInput::default()
+        });
         let values = fight::ItemValues {
-            scale: templates.scale(item),
+            scale: inner.templates.scale(item),
             ..values
         };
+        inner.categories.insert(item, category);
+        inner.records.insert(item, (word, 0, values));
+        inner.requirements.insert(item, bytes);
         Tables {
-            rules: Rules::of(None),
-            catalogue: Catalogue::new(&[], &[], &[], &templates),
-            templates,
+            items: inner,
             looks: HashMap::new(),
-            sizes: HashMap::new(),
             poses: HashMap::new(),
             in_slot: HashMap::new(),
-            categories: HashMap::from([(item, category)]),
-            rune_arts: HashMap::new(),
-            records: HashMap::from([(item, (word, 0, values))]),
-            prices: HashMap::new(),
             glittering: std::collections::HashSet::new(),
-            parents: HashMap::new(),
             effects: HashMap::new(),
-            requirements: HashMap::from([(item, bytes)]),
-            worths: opensacred_rules::trade::worth::Prices::of(None),
-            weapon_lists: Vec::new(),
-            set_names: HashMap::new(),
-            set_numbers: HashMap::new(),
-            switches: Vec::new(),
-            switch_of: HashMap::new(),
-            set_pieces: HashMap::new(),
         }
     }
 
@@ -2459,7 +2328,7 @@ mod tests {
             flight: None,
             kept_use: Some("Fass_gesoffen".into()),
         };
-        let flight = Flight::dropped(100.0, 30.0, &mut Rng::of(1, 2, 3));
+        let flight = Flight::dropped([100.0, 30.0, 0.0], &mut Rng::of(1, 2, 3));
         let flying = Laid {
             flight: Some((flight, 1, true)),
             ..lying.clone()
@@ -2477,16 +2346,29 @@ mod tests {
             level: 1,
             ..Hero::default()
         };
-        assert_eq!(kept(&mind(76, 0x1), Some(&hero)), None);
+        assert_eq!(kept(&mind(76, 0x1), false, Some(&hero)), None);
         assert_eq!(
-            kept(&mind(76, 0), Some(&hero)),
+            kept(&mind(76, 0), false, Some(&hero)),
             Some("not hostile to the hero")
         );
         assert_eq!(
-            kept(&mind(71, 0x1), Some(&hero)),
-            Some("of a type that drops nothing")
+            kept(&mind(71, 0x1), false, Some(&hero)),
+            Some("of a type or side that drops nothing")
         );
-        assert_eq!(kept(&mind(76, 0x1), None), Some("the hero is dead"));
+        // A player's companion (`Follower`) drops nothing even if hostile.
+        assert_eq!(
+            kept(&mind(76, 0x1), true, Some(&hero)),
+            Some("a player's companion")
+        );
+        // A provoked or turned creature on side 7 (guards) drops nothing (`0x533BA8`).
+        let mut guard = mind(274, 0x1);
+        guard.side = opensacred_rules::minds::SOLDIERS;
+        guard.turned = true;
+        assert_eq!(
+            kept(&guard, false, Some(&hero)),
+            Some("of a type or side that drops nothing")
+        );
+        assert_eq!(kept(&mind(76, 0x1), false, None), Some("the hero is dead"));
         // A dead hero is no hero to the drops.
         let base = fight::Base::default();
         let dead = fight::Health {
@@ -2494,7 +2376,51 @@ mod tests {
             most: 100,
             level: 1,
         };
-        assert!(hero_of(&base, &dead, 1).is_none());
+        assert!(hero_of(&base, &dead, 1, None).is_none());
+
+        // Worn item/set +Trading bonus is reflected in `drops::hero` and `Buyer::keys()`.
+        let mut trader_base = fight::Base::default();
+        trader_base.0.skills[2] = opensacred_rules::trade::TRADING;
+        trader_base.0.levels[2] = 1;
+        let mut item_vals = opensacred_rules::fight::ItemValues::default();
+        item_vals.bonuses[0] = opensacred_rules::fight::Bonus {
+            condition: 0,
+            effect: 599 + u32::from(opensacred_rules::trade::TRADING),
+            value: 6,
+        };
+        let mut holds = opensacred_rules::fight::Holds {
+            items: vec![item_vals],
+            ..opensacred_rules::fight::Holds::default()
+        };
+        holds
+            .sets
+            .skills
+            .push((opensacred_rules::trade::TRADING, 3));
+        let holding = fight::Holding(holds);
+        let with_bonus = super::hero(&trader_base, 9, Some(&holding));
+        assert!(
+            with_bonus
+                .skills
+                .contains(&(opensacred_rules::trade::TRADING, 10))
+        );
+        let buyer_with = opensacred_rules::trade::stock::Buyer {
+            hero: &with_bonus,
+            difficulty: opensacred_rules::drops::Difficulty::Bronze,
+            weapons: &[],
+        };
+        assert_eq!(buyer_with.keys(), (3, 12));
+        let without_bonus = super::hero(&trader_base, 9, None);
+        assert!(
+            without_bonus
+                .skills
+                .contains(&(opensacred_rules::trade::TRADING, 1))
+        );
+        let buyer_without = opensacred_rules::trade::stock::Buyer {
+            hero: &without_bonus,
+            difficulty: opensacred_rules::drops::Difficulty::Bronze,
+            weapons: &[],
+        };
+        assert_eq!(buyer_without.keys(), (0, 3));
     }
 
     #[test]
@@ -2509,6 +2435,10 @@ mod tests {
             killer(&by_follower, heros),
             Some((false, (0, (LUCK, true), None)))
         );
+        // An effect-14-turned killer or side-7 type-71 spider counts as the local hero (`0x533BA8`).
+        let mut as_hero = Dies::by_creature();
+        as_hero.drop_as_hero = true;
+        assert_eq!(killer(&as_hero, heros), Some((true, heros)));
         assert_eq!(killer(&Dies::by_creature(), heros), None);
         assert_eq!(killer(&Dies::unkilled(), heros), None);
     }
@@ -2532,6 +2462,7 @@ mod tests {
                 script: None,
             },
             resting: true,
+            level: None,
         };
         let near = nearest(
             Vec3::ZERO,
@@ -2555,7 +2486,7 @@ mod tests {
             [0; 8],
             0,
         );
-        tables.categories.insert(DAGGER, 5);
+        tables.items.categories.insert(DAGGER, 5);
         let dropped = |item, kind| Dropped {
             kind,
             item,
@@ -2577,10 +2508,19 @@ mod tests {
         chest.items.push((4, dropped(RUNE, Kind::Rune)));
         chest.items.push((5, dropped(DAGGER, Kind::Weapon)));
         let mut hero = Hero::default();
-        carrying(&mut hero, (&pack, None), None, &tables);
+        carrying(&mut hero, (&pack, None, None), None, &tables);
         assert_eq!(hero.runes, 1);
-        carrying(&mut hero, (&pack, Some(&chest)), None, &tables);
+        carrying(&mut hero, (&pack, Some(&chest), None), None, &tables);
         assert_eq!(hero.runes, 3);
+        let mut sets = crate::sets::WeaponSets::default();
+        sets.halves[0][0] = Some(dropped(4001, Kind::Armour));
+        sets.halves[0][1] = Some(dropped(1712, Kind::Weapon));
+        sets.halves[1][1] = Some(dropped(1853, Kind::Weapon));
+        carrying(&mut hero, (&pack, Some(&chest), Some(&sets)), None, &tables);
+        assert_eq!(hero.worn, vec![4001, 1712]);
+        sets.selected = 1;
+        carrying(&mut hero, (&pack, Some(&chest), Some(&sets)), None, &tables);
+        assert_eq!(hero.worn, vec![1853]);
     }
 
     #[test]
@@ -2643,6 +2583,7 @@ mod tests {
                     Lying {
                         dropped,
                         resting: false,
+                        level: None,
                     },
                     Transform::from_translation(item_pos),
                 ))
@@ -2657,5 +2598,743 @@ mod tests {
         // Hostiles across intermediate cells `(3, 0)` and `(3, 1)` (with `y = -1` unloaded so
         // `ways::straight` cannot route round a single isolated cell): item teleports to hero.
         assert!((run_case(&[(3, 0), (3, 1)]).x - hero_x).abs() < 1e-2);
+    }
+
+    #[test]
+    fn worth_defaults_recordless_book_to_600() {
+        let mut tables = tables_of((4097, 0, 16), fight::ItemValues::default(), [0; 8], 0);
+        tables.items.records.clear();
+        let book = Dropped {
+            kind: Kind::Other,
+            item: 4097,
+            level: 1,
+            key: 16,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        assert_eq!(tables.worth(&book), opensacred_rules::drops::DEFAULT_PRICE);
+    }
+
+    #[test]
+    fn record_of_clears_static_requirements_and_updates_quality_and_family_on_made_items() {
+        // Non-worked-out category (potion, category 9) keeps static requirements in both
+        // `record_of` and `asks`.
+        let rules = fight::Rules::default();
+        let potion_tables = tables_of(
+            (5171, 0x000F_0901, 9),
+            fight::ItemValues::default(),
+            [10, 20, 30, 40, 50, 12, 7, 15],
+            30,
+        );
+        let potion = potion_tables.held_item(5171, 0, None);
+        let potion_rec = potion_tables.record_of(&potion);
+        assert_eq!(potion_rec.requirements, [20, 30, 40, 50, 7, 15]);
+        assert_eq!(
+            potion_tables.asks(&potion, &rules).attributes,
+            [20, 30, 40, 50]
+        );
+
+        // Static Weapon.pak record (worked-out category 5) with non-zero requirements, quality 15,
+        // and family 9: `record_of` and `asks` both clear static attributes while keeping static
+        // skill, quality, and family on an unmade item.
+        let static_word = 0x000F_0901;
+        let tables = tables_of(
+            (1712, static_word, 5),
+            fight::ItemValues::default(),
+            [10, 20, 30, 40, 50, 12, 7, 15],
+            30,
+        );
+        let plain = tables.held_item(1712, 0, None);
+        let plain_rec = tables.record_of(&plain);
+        assert_eq!(plain_rec.requirements, [0, 0, 0, 0, 7, 15]);
+        assert_eq!(tables.asks(&plain, &rules).attributes, [0, 0, 0, 0]);
+        assert_eq!(tables.asks(&plain, &rules).skill, [7, 15]);
+        assert_eq!((plain_rec.word >> 8) & 0xFF, 9);
+        assert_eq!((plain_rec.word >> 16) & 0xF, 15);
+        // Types 1820 and 3268 also clear static skill id on worked-out items in `record_of`.
+        let cleared_tables = tables_of(
+            (1820, static_word, 5),
+            fight::ItemValues::default(),
+            [10, 20, 30, 40, 50, 12, 7, 15],
+            30,
+        );
+        let cleared = cleared_tables.held_item(1820, 0, None);
+        assert_eq!(cleared_tables.record_of(&cleared).requirements[4], 0);
+        assert_eq!(cleared_tables.asks(&cleared, &rules).skill[0], 0);
+        // Made item with `skill == [0, 0]` clears static requirements and takes quality/family
+        // from `values`.
+        let made_values = fight::ItemValues {
+            family: 31,
+            quality: 4,
+            skill: [0, 0],
+            ..fight::ItemValues::default()
+        };
+        let made = tables.held_item(1712, 10, Some(made_values));
+        assert_eq!(made.quality, 4);
+        let made_rec = tables.record_of(&made);
+        assert_eq!(made_rec.requirements, [0, 0, 0, 0, 0, 0]);
+        assert_eq!((made_rec.word >> 8) & 0xFF, 31);
+        assert_eq!((made_rec.word >> 16) & 0xF, 4);
+    }
+
+    #[test]
+    fn record_of_and_asks_recurse_into_made_socketed_items() {
+        let rules = fight::Rules::default();
+        let mut tables = Tables::of_items(&[(1712, 5, 0), (3500, 8, 0), (3501, 8, 0)]);
+        // Ring 3500 has no static skill; ring 3501 has static skill [7, 15].
+        tables
+            .items
+            .requirements
+            .insert(3500, [0, 0, 0, 0, 0, 1, 0, 0]);
+        tables
+            .items
+            .requirements
+            .insert(3501, [0, 0, 0, 0, 0, 1, 7, 15]);
+
+        // 1. Socketed made ring with `values.skill = [11, 5]` propagates into host `record_of` and
+        // `asks`.
+        let made_ring = Dropped {
+            kind: Kind::Other,
+            item: 3500,
+            level: 5,
+            key: 16,
+            quality: 1,
+            amount: 1,
+            values: Some(fight::ItemValues {
+                skill: [11, 5],
+                ..fight::ItemValues::default()
+            }),
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let mut sword = tables.held_item(1712, 10, Some(fight::ItemValues::default()));
+        sword.socketed.push(opensacred_rules::smith::Socketed {
+            item: made_ring,
+            values: fight::ItemValues::default(),
+            tier: 1,
+        });
+        assert_eq!(tables.record_of(&sword).requirements[4..6], [11, 5]);
+        assert_eq!(tables.asks(&sword, &rules).skill, [11, 5]);
+
+        // 2. Socketed made ring whose static skill `[7, 15]` was cleared to `[0, 0]` does not leak
+        // its static skill back onto the host.
+        let cleared_ring = Dropped {
+            kind: Kind::Other,
+            item: 3501,
+            level: 5,
+            key: 16,
+            quality: 1,
+            amount: 1,
+            values: Some(fight::ItemValues {
+                skill: [0, 0],
+                ..fight::ItemValues::default()
+            }),
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let mut sword_cleared = tables.held_item(1712, 10, Some(fight::ItemValues::default()));
+        sword_cleared
+            .socketed
+            .push(opensacred_rules::smith::Socketed {
+                item: cleared_ring,
+                values: fight::ItemValues::default(),
+                tier: 1,
+            });
+        assert_eq!(tables.record_of(&sword_cleared).requirements[4..6], [0, 0]);
+        assert_eq!(tables.asks(&sword_cleared, &rules).skill, [0, 0]);
+    }
+
+    #[test]
+    fn alchemy_of_requires_a_valid_marking_bonus_and_4053_is_recategorised_to_6() {
+        let rules = fight::Rules::default();
+        // Unmarked alchemy (868) alone yields 0.0.
+        let mut only_alchemy = fight::ItemValues::default();
+        only_alchemy.bonuses[0] = opensacred_rules::fight::Bonus {
+            condition: 0,
+            effect: opensacred_rules::fight::ALCHEMY,
+            value: 25,
+        };
+        let holding = fight::Holding(opensacred_rules::fight::Holds {
+            items: vec![only_alchemy],
+            ..Default::default()
+        });
+        assert_eq!(
+            alchemy_of(1, (Some(&holding), None), Some(&rules))
+                .unwrap()
+                .0,
+            0.0
+        );
+        // Opponent-classed or wrong-class 840 still leaves alchemy unmarked.
+        let mut bad_mark = only_alchemy;
+        bad_mark.bonuses[1] = opensacred_rules::fight::Bonus {
+            condition: 5,
+            effect: opensacred_rules::fight::LUCK,
+            value: 10,
+        };
+        bad_mark.bonuses[2] = opensacred_rules::fight::Bonus {
+            condition: 0x0200,
+            effect: opensacred_rules::fight::LUCK,
+            value: 10,
+        };
+        let bad_holding = fight::Holding(opensacred_rules::fight::Holds {
+            items: vec![bad_mark],
+            ..Default::default()
+        });
+        assert_eq!(
+            alchemy_of(1, (Some(&bad_holding), None), Some(&rules))
+                .unwrap()
+                .0,
+            0.0
+        );
+        // Matching-class non-opponent 840 marks alchemy so it returns 25.0.
+        let mut marked = bad_mark;
+        marked.bonuses[3] = opensacred_rules::fight::Bonus {
+            condition: 0x0100,
+            effect: opensacred_rules::fight::LUCK,
+            value: 10,
+        };
+        let good_holding = fight::Holding(opensacred_rules::fight::Holds {
+            items: vec![marked],
+            ..Default::default()
+        });
+        assert_eq!(
+            alchemy_of(1, (Some(&good_holding), None), Some(&rules))
+                .unwrap()
+                .0,
+            25.0
+        );
+
+        // Type 4053 (`gladarmor01.grn`) is recategorised from 21 to 6 in Tables::read & category.
+        let raw_4053 = opensacred_data::tables::Item {
+            slot: 4053,
+            kind: 2,
+            class: 0,
+            subclass: 0,
+            name: String::new(),
+            texture: 0,
+            sprite: 0,
+            byte_03: 0,
+            words_08: [0; 2],
+            words_14: [0, 0, 0, 0, 0, 0, 21 << 16, 0],
+            bytes_34: [0; 3],
+            byte_57: 0,
+            words_58: [0; 10],
+        };
+        let mut tables = tables_of((4053, 0, 21), fight::ItemValues::default(), [0; 8], 0);
+        assert_eq!(tables.category(4053), 6);
+        // Also verify Tables::read's fallback size uses category 6 (2x3) rather than 21 (2x2).
+        tables.items.sizes.insert(
+            4053,
+            opensacred_rules::inventory::size(
+                raw_4053.slot,
+                [0, 0],
+                opensacred_rules::drops::RECATEGORISED.1,
+            ),
+        );
+        assert_eq!(
+            tables.size(4053),
+            opensacred_rules::inventory::size(4053, [0, 0], 6)
+        );
+    }
+
+    #[test]
+    fn survival_minutes_truncates_and_jump_restarts_flying_item() {
+        // 1. `Survival(119.0)` truncates to whole minute `1.0` (`0x5345B6`), not `119.0 / 60.0`.
+        let survival = Survival::of(119.0);
+        assert_eq!(survival.minutes(), 1);
+        let mind = ai::Mind::new(Vec3::ZERO, 1, (false, false), None, [70.0, 180.0], (76, 2));
+        let health = fight::Health {
+            current: 1,
+            most: 1,
+            level: 5,
+        };
+        let d = death(
+            Entity::PLACEHOLDER,
+            &mind,
+            &health,
+            fight::Rank::Common,
+            &fight::Worth([10, 10]),
+            Hero::default(),
+            (
+                survival.minutes(),
+                (0, (LUCK, false), None),
+                drops::Difficulty::Bronze,
+            ),
+        );
+        assert_eq!(d.kill.minutes, 1.0);
+
+        // 2. `jump` restarts `Flight::jumped` even when the item already carries `Flying`.
+        let mut app = App::new();
+        app.insert_resource(Dice(Rng::of(1, 2, 3)))
+            .add_message::<Jump>()
+            .add_systems(Update, jump);
+        let mut existing = Flight::thrown(10.0, 20.0, &mut Rng::of(1, 2, 3));
+        existing.velocity = [50.0, -50.0, -25.0];
+        let item = app
+            .world_mut()
+            .spawn((
+                Lying {
+                    dropped: drops::gold_pile(10),
+                    resting: false,
+                    level: None,
+                },
+                Flying {
+                    flight: existing,
+                    level: None,
+                    upright: false,
+                    marked: false,
+                },
+                Transform::from_xyz(10.0, 0.0, 20.0),
+            ))
+            .id();
+        app.world_mut().write_message(Jump(item));
+        app.update();
+        let flying = app
+            .world()
+            .get::<Flying>(item)
+            .expect("item still flying after restarted jump");
+        assert_eq!(flying.flight.velocity, [0.0, 0.0, 100.0]);
+        assert!(flying.marked);
+    }
+
+    #[test]
+    fn item_level_sockets_level_and_asks_apply_0x5d3ab0_overrides() {
+        let mut custom_bal = opensacred_data::tables::Balance::default();
+        custom_bal
+            .variables
+            .push(opensacred_data::tables::BalanceVariable {
+                name: "MinLevelFactor".into(),
+                offset: 0,
+                value: opensacred_data::tables::BalanceValue::F32(1.5),
+            });
+        let high_rules = opensacred_rules::fight::Rules::of(Some(&custom_bal));
+        let default_rules = opensacred_rules::fight::Rules::of(None);
+
+        // 1. Category-28 rune forces level 1 in `item_level`, `asked_level` (even with
+        // MinLevelFactor = 1.5), and `sockets_level` when socketed into another item.
+        let high_vals = fight::ItemValues {
+            damage: [[80.0, 100.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+            scale: 50,
+            ..fight::ItemValues::default()
+        };
+        let mut tables = tables_of(
+            (5400, 0, RUNE_CATEGORY),
+            high_vals,
+            [20, 0, 0, 0, 0, 30, 0, 0],
+            50,
+        );
+        tables.items.categories.insert(1712, 5);
+        let rune = tables.held_item(5400, 0, None);
+        assert_eq!(tables.item_level(&rune, &high_rules), 1);
+        assert_eq!(tables.asked_level(&rune, &high_rules), 1);
+
+        let mut sword = tables.held_item(1712, 1, None);
+        sword.socketed.push(opensacred_rules::smith::Socketed {
+            item: rune.clone(),
+            values: high_vals,
+            tier: 1,
+        });
+        assert_eq!(tables.sockets_level(&sword, &default_rules), 1);
+
+        // 2. Worked-out items clear asked attributes (+0x15..+0x18), while potions keep theirs;
+        // types 1820 and 3268 also clear asked skill (+0x1A) while other weapons keep theirs.
+        let attrs_and_skill = [10, 20, 30, 40, 50, 12, 7, 15];
+        for special in [1820_u32, 3268] {
+            let t = tables_of((special, 0, 5), high_vals, attrs_and_skill, 50);
+            let dropped = t.held_item(special, 0, None);
+            let asks = t.asks(&dropped, &default_rules);
+            assert_eq!(asks.attributes, [0, 0, 0, 0]);
+            assert_eq!(asks.skill[0], 0);
+        }
+        let normal = tables_of((1712, 0, 5), high_vals, attrs_and_skill, 50);
+        let normal_asks = normal.asks(&normal.held_item(1712, 0, None), &default_rules);
+        assert_eq!(normal_asks.attributes, [0, 0, 0, 0]);
+        assert_eq!(normal_asks.skill, [7, 15]);
+
+        let potion = tables_of((5171, 0, 9), high_vals, attrs_and_skill, 50);
+        let potion_asks = potion.asks(&potion.held_item(5171, 0, None), &default_rules);
+        assert_eq!(potion_asks.attributes, [20, 30, 40, 50]);
+        assert_eq!(potion_asks.skill, [7, 15]);
+    }
+
+    #[test]
+    fn drop_all_throws_up_to_three_held_or_worn_items_on_death() {
+        let run = |drop_all_val: i32, by_creature: bool| -> Vec<u32> {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+            let mut bal = opensacred_data::tables::Balance::default();
+            bal.variables
+                .push(opensacred_data::tables::BalanceVariable {
+                    name: "DropAll".into(),
+                    offset: 0,
+                    value: opensacred_data::tables::BalanceValue::I32(drop_all_val),
+                });
+            let mut tables =
+                Tables::of_items(&[(1712, 5, 0), (1200, 13, 0), (4001, 6, 0), (4002, 17, 0)]);
+            tables.items.rules = Rules::of(Some(&bal));
+            let items = [
+                opensacred_data::tables::Item {
+                    slot: 1712,
+                    kind: 2,
+                    class: 0,
+                    subclass: 0,
+                    name: String::new(),
+                    texture: 0,
+                    sprite: 0,
+                    byte_03: 0,
+                    words_08: [0; 2],
+                    words_14: [0, 0, 0, 0, 0, 0, 5 << 16, 0],
+                    bytes_34: [0; 3],
+                    byte_57: 0,
+                    words_58: [0; 10],
+                },
+                opensacred_data::tables::Item {
+                    slot: 1200,
+                    kind: 2,
+                    class: 0,
+                    subclass: 0,
+                    name: String::new(),
+                    texture: 0,
+                    sprite: 0,
+                    byte_03: 0,
+                    words_08: [0; 2],
+                    words_14: [0, 0, 0, 0, 0, 0, 13 << 16, 0],
+                    bytes_34: [0; 3],
+                    byte_57: 0,
+                    words_58: [0; 10],
+                },
+                opensacred_data::tables::Item {
+                    slot: 4001,
+                    kind: 2,
+                    class: 0,
+                    subclass: 0,
+                    name: String::new(),
+                    texture: 0,
+                    sprite: 0,
+                    byte_03: 0,
+                    words_08: [0; 2],
+                    words_14: [0, 0, 0, 0, 0, 0, 6 << 16, 0],
+                    bytes_34: [0; 3],
+                    byte_57: 0,
+                    words_58: [0; 10],
+                },
+                opensacred_data::tables::Item {
+                    slot: 4002,
+                    kind: 2,
+                    class: 0,
+                    subclass: 0,
+                    name: String::new(),
+                    texture: 0,
+                    sprite: 0,
+                    byte_03: 0,
+                    words_08: [0; 2],
+                    words_14: [0, 0, 0, 0, 0, 0, 17 << 16, 0],
+                    bytes_34: [0; 3],
+                    byte_57: 0,
+                    words_58: [0; 10],
+                },
+            ];
+            tables.items.catalogue = Catalogue::new(&items, &[], &[], &tables.items.templates);
+            app.insert_resource(tables)
+                .insert_resource(Dice(Rng::of(1, 2, 3)))
+                .init_resource::<LastJewel>()
+                .init_resource::<Survival>()
+                .init_resource::<fight::Experience>()
+                .init_resource::<crate::pickup::Pack>()
+                .add_message::<crate::sfx::Play>()
+                .add_observer(dies);
+            // Spawn a living hero.
+            app.world_mut().spawn((
+                Body::standing(),
+                fight::Base::default(),
+                fight::Health {
+                    current: 100,
+                    most: 100,
+                    level: 5,
+                },
+            ));
+            // Spawn a hostile NPC holding right sword (1712), left shield (1200), armour (4001,
+            // slot 1) and helmet (4002, slot 0): 4 items total, so 3 disarm calls throw 1712, 1200,
+            // and 4001 while leaving 4002.
+            let npc = app
+                .world_mut()
+                .spawn((
+                    mind(76, 0x1),
+                    fight::Health {
+                        current: 0,
+                        most: 100,
+                        level: 5,
+                    },
+                    fight::Ranked(fight::Rank::Common),
+                    fight::Worth([10, 10]),
+                    Transform::from_xyz(100.0, 0.0, 100.0),
+                    GlobalTransform::from_xyz(100.0, 0.0, 100.0),
+                    crate::npcs::Arms::for_test(
+                        opensacred_rules::fight::Base::default(),
+                        &[(1712, 5, Some(1)), (1200, 13, None)],
+                        &[(4001, 6), (4002, 17)],
+                    ),
+                ))
+                .id();
+            let death_mark = if by_creature {
+                Dies::by_creature()
+            } else {
+                Dies::default()
+            };
+            app.world_mut().entity_mut(npc).insert(death_mark);
+            app.update();
+            let mut thrown: Vec<u32> = app
+                .world_mut()
+                .query::<&Lying>()
+                .iter(app.world())
+                .map(|lying| lying.dropped.item)
+                .collect();
+            thrown.sort_unstable();
+            thrown
+        };
+
+        // Default `DropAll = 0` (killed by creature so no normal drops): nothing thrown.
+        assert!(run(0, true).is_empty());
+        // `DropAll = 1001` fires BEFORE killer check: even when killed by another creature, throws
+        // slots 13 (1712), 12 (1200), and 1 (4001), leaving slot 0 (4002) untouched.
+        assert_eq!(run(1001, true), vec![1200, 1712, 4001]);
+    }
+
+    #[test]
+    fn dropped_items_on_building_floor_carry_layered_and_toggle_visibility() {
+        // docs/re/drawing.md, "Buildings: masks and layers" (`0x62AE90`, `0x5FBA40`, `0x5FCCB0`):
+        // items dropped on floor 1 carry `Layered` and `Visibility`, hiding while the building is
+        // in state `OUTSIDE` and showing when the hero enters floor 1 (`INSIDE`).
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(Heights::built_house())
+            .init_resource::<crate::buildings::Buildings>()
+            .insert_resource(Tables::of_items(&[]))
+            .insert_resource(Dice(crate::seed::dice(1)))
+            .add_systems(Update, (fly, crate::buildings::enter).chain());
+
+        let floor1 = app
+            .world()
+            .resource::<Heights>()
+            .on_floor((5, 5), 1)
+            .expect("built_house has floor 1 at (5, 5)");
+        let at = iso::ground(5.5, 5.5);
+        let item_entity = {
+            let assets = app.world().resource::<AssetServer>().clone();
+            let mut commands = app.world_mut().commands();
+            let tables = Tables::of_items(&[]);
+            let mut dice = Dice(crate::seed::dice(1));
+            let heights = Heights::built_house();
+            drop_at(
+                &mut commands,
+                (&assets, &tables, Some(&heights), &mut dice),
+                ((5, 5), Some(floor1)),
+                Dropped {
+                    kind: Kind::Other,
+                    item: 1,
+                    level: 1,
+                    key: 0,
+                    quality: 0,
+                    amount: 1,
+                    values: None,
+                    named: None,
+                    socketed: Vec::new(),
+                    name_key: 0,
+                    script: None,
+                },
+            )
+        };
+        app.world_mut().flush();
+
+        // Starts hidden while building state is OUTSIDE.
+        let layered = app
+            .world()
+            .get::<crate::buildings::Layered>(item_entity)
+            .copied()
+            .expect("dropped item has Layered");
+        assert_eq!(layered.building, Some((4, 4)));
+        assert_eq!(layered.layer, 1);
+        assert_eq!(
+            app.world().get::<Visibility>(item_entity).copied(),
+            Some(Visibility::Hidden)
+        );
+
+        // Hero standing outside keeps it hidden through `buildings::enter`.
+        let hero = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(iso::ground(1.5, 1.5)),
+                Body::standing(),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(item_entity).copied(),
+            Some(Visibility::Hidden)
+        );
+
+        // Hero enters floor 1: building flips to INSIDE and item becomes visible.
+        app.world_mut().entity_mut(hero).insert((
+            Transform::from_translation(at),
+            Body::standing_on(Some(floor1)),
+        ));
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(item_entity).copied(),
+            Some(Visibility::Inherited)
+        );
+    }
+
+    #[test]
+    fn eleven_piece_item_set_exposes_all_pieces_ignoring_bytes_zero_count() {
+        let pieces: Vec<u32> = (4001..=4011).collect();
+        let mut items = pieces.clone();
+        items.push(0);
+        let set = opensacred_data::tables::ItemSet {
+            slot: 66,
+            items,
+            hash: 0x8000_2345,
+            bytes: [5, 66, 0, 0],
+        };
+        let tables = Tables::of_items(&[]).with_item_sets(&[set]);
+        assert_eq!(tables.set_pieces(66), pieces.as_slice());
+        assert_eq!(tables.set_name_of(66), Some(0x2345));
+        for &piece in &pieces {
+            assert_eq!(tables.set_of(piece), Some(66));
+            assert_eq!(tables.set_name(piece), Some(0x2345));
+        }
+        assert_eq!(tables.set_of(0), None);
+    }
+
+    #[test]
+    fn lay_again_skips_saved_drops_missing_from_tables() {
+        let valid_item = opensacred_data::tables::Item {
+            slot: 5767,
+            kind: 34,
+            class: 1,
+            subclass: 8,
+            name: String::new(),
+            texture: 0,
+            sprite: 0,
+            byte_03: 0,
+            words_08: [0; 2],
+            words_14: [0, 0, 0, 0, 0, 0, 28 << 16, 0],
+            bytes_34: [0; 3],
+            byte_57: 0,
+            words_58: [0, 0, 0, 0, 1085 << 16, 0, 0, 0, 0, 0],
+        };
+        let make_laid = |item: u32| Laid {
+            dropped: Dropped {
+                kind: Kind::Rune,
+                item,
+                level: 1,
+                key: 0,
+                quality: 0,
+                amount: 1,
+                values: None,
+                named: None,
+                socketed: Vec::new(),
+                name_key: 0,
+                script: None,
+            },
+            at: Vec3::ZERO,
+            turn: Quat::IDENTITY,
+            kept_use: None,
+            flight: None,
+        };
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .insert_resource(Tables::of_items(&[]).with_catalogue(&[valid_item]))
+            .insert_resource(Again(vec![make_laid(5776), make_laid(5767)]))
+            .add_systems(Update, lay_again);
+        app.update();
+        let mut lying = app.world_mut().query::<(&Lying, &crate::names::Named)>();
+        let kept: Vec<(u32, crate::names::Id)> = lying
+            .iter(app.world())
+            .map(|(l, n)| (l.dropped.item, n.0))
+            .collect();
+        // 5776 (removed dead rune) is skipped; 5767 keeps its saved Drop(1) index.
+        assert_eq!(kept, vec![(5767, crate::names::Id::Drop(1))]);
+    }
+
+    #[test]
+    fn marked_landing_checks_open_cell_on_items_own_layer_not_hero_layer() {
+        // `0x4EBCA0` (#6790): marked landing tests the item's cell on its own layer (`+0x2C`),
+        // not on `hero_level`. When `(7, 5)` is occupied on `floor1` (`level`) yet open on ground
+        // (`hero_level == None`), the landing item is out of reach and moves to the hero on ground.
+        let mut heights = Heights::built_house();
+        let floor1 = heights
+            .on_floor((5, 5), 1)
+            .expect("built_house has floor 1 at (5, 5)");
+        heights.occupy((7, 5), Some(floor1));
+        assert!(!heights.walkable_on((7, 5), Some(floor1)));
+        assert!(heights.walkable_on((7, 5), None));
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(250),
+            ))
+            .insert_resource(heights)
+            .init_resource::<crate::buildings::Buildings>()
+            .add_systems(Update, fly);
+
+        let hero_at = iso::ground(8.5, 5.5);
+        app.world_mut()
+            .spawn((Transform::from_translation(hero_at), Body::standing()));
+
+        let land_at = iso::ground(7.5, 5.5);
+        let item = app
+            .world_mut()
+            .spawn((
+                Flying {
+                    flight: opensacred_rules::drops::Flight::to_point(
+                        [land_at.x, land_at.z],
+                        [land_at.x, land_at.z],
+                    ),
+                    level: Some(floor1),
+                    upright: false,
+                    marked: true,
+                },
+                Lying {
+                    dropped: Dropped {
+                        kind: Kind::Other,
+                        item: 1,
+                        level: 1,
+                        key: 0,
+                        quality: 0,
+                        amount: 1,
+                        values: None,
+                        named: None,
+                        socketed: Vec::new(),
+                        name_key: 0,
+                        script: None,
+                    },
+                    resting: false,
+                    level: Some(floor1),
+                },
+                Transform::from_translation(land_at),
+            ))
+            .id();
+
+        // Virtual time clamps each tick to 250 ms; five ticks cover the 0.9 s flight.
+        for _ in 0..5 {
+            app.update();
+        }
+
+        let lying = app.world().get::<Lying>(item).unwrap();
+        let transform = app.world().get::<Transform>(item).unwrap();
+        assert!(lying.resting);
+        assert_eq!(lying.level, None);
+        assert!((transform.translation - hero_at).length() < 1e-3);
     }
 }

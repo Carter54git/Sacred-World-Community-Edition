@@ -778,6 +778,7 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
                 points,
                 SaddleRate::Attack,
                 arts::RIDER_BLEND,
+                false,
             )
         })
     } else {
@@ -797,29 +798,41 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
                 points,
                 rate,
                 arts::saddle_blend(slot),
+                own.stand_in,
             ))
         })
     };
-    // The art's clip, or one of the attack's at random for the Seraphim's `Hardhit`.
-    let (node, clip, mut points) = match (action.node, &action.clip) {
-        _ if let Some((node, clip, points, ..)) = &saddle => (*node, clip.clone(), points.clone()),
+    // The art's clip, or the class's first attack clip four times in five, else one of the others
+    // (`0x5467A0(4)`).
+    let (node, clip, mut points, stand_in) = match (action.node, &action.clip) {
+        _ if let Some((node, clip, points, _, _, stand_in)) = &saddle => {
+            (*node, clip.clone(), points.clone(), *stand_in)
+        }
         // The Daemon's charge plays her running clip, her form's while it holds
         // (`0x5467A0(2)` at `0x51B68A`, #3887).
         _ if style == Style::Charge => {
             let (node, clip) = clips.running(hero::soaring(effects));
-            (node, clip, action.points.clone())
+            (node, clip, action.points.clone(), false)
         }
-        (Some(node), Some(clip)) => (node, clip.clone(), action.points.clone()),
+        (Some(node), Some(clip)) => (node, clip.clone(), action.points.clone(), action.stand_in),
         _ => {
-            let count = u32::try_from(clips.attacks.len()).unwrap_or(0);
-            let Some((node, clip, fractions)) = usize::try_from(dice.0.below(count))
-                .ok()
-                .and_then(|index| clips.attacks.get(index))
-            else {
+            let count = clips.attacks.len();
+            let index = if count < 2 {
+                0
+            } else {
+                let first = dice.0.unit();
+                opensacred_rules::minds::hero_attack(count, first, || dice.0.unit())
+            };
+            let Some((node, clip, fractions)) = clips.attacks.get(index) else {
                 end(commands);
                 return;
             };
-            (*node, clip.clone(), vec![fractions[0]])
+            (
+                *node,
+                clip.clone(),
+                vec![fractions[0]],
+                clips.attacks_stand_in,
+            )
         }
     };
     let length = animations
@@ -945,7 +958,8 @@ pub(super) fn order(around: &mut Around, parts: &mut Parts) {
         saddle.as_ref().map(|saddle| saddle.3),
         (clip_speed, cast_rate),
     );
-    let played = speed.0 * factors.of(&clip) * rate;
+    let factor = if stand_in { 1.0 } else { factors.of(&clip) };
+    let played = speed.0 * factor * rate;
     // Blended in over its executor's blend over that rate, not its motion's factor, at
     // most 0.2 s (`0x593320`; docs/re/arts.md, "The blends of the arts' clips").
     let blend = saddle.as_ref().map_or(action.blend, |saddle| saddle.4);

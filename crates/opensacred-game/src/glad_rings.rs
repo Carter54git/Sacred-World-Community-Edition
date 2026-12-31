@@ -10,7 +10,7 @@
 //! courage's rings under its wearer for as long as it holds, their light put at him at each
 //! renewal ([`keep`]).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     GLAD_RAYS_SEGMENTS, GLAD_RAYS_TEXTURE, GLAD_RINGS_HALF, GLAD_RINGS_TEXTURES, GladRings,
@@ -18,7 +18,9 @@ use opensacred_rules::particles::{
 
 use crate::effects::Effects;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, Resumes, empty, particle_texture, whole_material};
+use crate::fx::{
+    Effect, LaidApart, Orders, Quads, Resumes, empty, particle_texture, whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::{daynight, iso};
 
@@ -177,9 +179,12 @@ fn run(
     time: Res<Time>,
     mut rings: Query<(Entity, &mut Shown)>,
     (places, effects, mut lamps): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, Without<daynight::Light>>,
         Query<&Effects>,
-        Query<&mut Transform, (With<daynight::Light>, Without<Shown>)>,
+        Query<
+            (&mut Transform, &mut GlobalTransform),
+            (With<daynight::Light>, Without<Shown>, LaidApart),
+        >,
     ),
     mut meshes: ResMut<Assets<Mesh>>,
     orders: Orders,
@@ -199,8 +204,9 @@ fn run(
             shown.renews -= dt;
             if shown.renews <= 0.0 {
                 shown.renews += opensacred_rules::set_bonuses::KEPT_HELD;
-                if let Ok(mut lamp) = lamps.get_mut(shown.lamp) {
+                if let Ok((mut lamp, mut global)) = lamps.get_mut(shown.lamp) {
                     lamp.translation = root;
+                    *global = GlobalTransform::from_translation(root);
                 }
             }
         }
@@ -295,14 +301,21 @@ pub struct GladRingsPlugin;
 
 impl Plugin for GladRingsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Looks>().add_systems(
-            Update,
-            (show, run)
-                .chain()
-                .in_set(Playing)
-                .in_set(Unpaused)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Looks>()
+            .add_systems(
+                Update,
+                show.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 

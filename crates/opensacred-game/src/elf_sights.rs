@@ -9,7 +9,7 @@
 //! shooter's root, a horizontal ring of green glows through its left hand's third finger and a
 //! star at the hand, shrinking away (`opensacred_rules::particles::BowRundumRing`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     BowRundumRing, MULTI_SHOT_BONE, MULTI_SHOT_GREEN, MULTI_SHOT_HEAD, MULTI_SHOT_TEXTURES,
@@ -17,7 +17,9 @@ use opensacred_rules::particles::{
 };
 
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_texture, whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::spawning::Rng;
@@ -223,6 +225,7 @@ fn make_ring(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -233,18 +236,30 @@ fn make_ring(
 /// unturned, its glows and its star facing the camera, at the shooter's place in the order, each
 /// quad at its own depth from the root (`fx::Orders::borne_by`, #3458); it goes past its 1.3 s, or
 /// with its shooter.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn ring(
     mut commands: Commands,
     time: Res<Time>,
-    mut rings: Query<(Entity, &mut Ring, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    (mut meshes, orders): (ResMut<Assets<Mesh>>, Orders),
+    mut rings: Query<
+        (
+            Entity,
+            &mut Ring,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Ring>, Without<BoneMesh>)>,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let s = iso::MODEL_SCALE;
     let (across, depth) = iso::fx_axes();
     let frame = |[x, y, z]: [f32; 3]| (across * x + depth * y + Vec3::Y * z) * s;
     let whole = (Vec2::ZERO, 1.0);
-    for (entity, mut shown, mut transform) in &mut rings {
+    for (entity, mut shown, (mut transform, mut global), parts) in &mut rings {
         let shown = &mut *shown;
         let Ok(root) = places.get(shown.bearer).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
@@ -255,7 +270,7 @@ fn ring(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation = root;
+        crate::fx::lay(root, (&mut transform, &mut global), parts, &mut laid);
         let mut quads: [Quads; 2] = std::array::from_fn(|_| Quads::default());
         for (point, half) in shown.look.glows() {
             quads[0].push(frame(point), half * s, 0.0, whole, MULTI_SHOT_GREEN);
@@ -336,6 +351,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -355,29 +371,39 @@ fn make(
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut sights: Query<(Entity, &mut Shown, &mut Transform)>,
+    mut sights: Query<(Entity, &mut Shown, (&mut Transform, &mut GlobalTransform)), LaidApart>,
     (places, children, bones, worn): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    (mut meshes, mut dice): (ResMut<Assets<Mesh>>, ResMut<Dice>),
-    orders: Orders,
+    (mut meshes, mut dice, orders, mut laid): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Dice>,
+        Orders,
+        BoneMeshes,
+    ),
 ) {
     let dt = time.delta_secs();
     let s = iso::MODEL_SCALE;
     let (across, depth) = iso::fx_axes();
     let frame = |[x, y, z]: [f32; 3]| (across * x + depth * y + Vec3::Y * z) * s;
-    for (entity, mut shown, mut transform) in &mut sights {
+    for (entity, mut shown, (mut transform, mut global)) in &mut sights {
         let shown = &mut *shown;
         let Ok(place) = places.get(shown.bearer).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
             continue;
         };
-        transform.translation =
+        let origin =
             crate::making::bone(shown.bearer, &[MULTI_SHOT_BONE], &children, (&bones, &worn))
                 .unwrap_or(place);
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         shown.look.update(
             dt,
             crate::bolt_looks::models(transform.translation),
@@ -429,8 +455,17 @@ impl Plugin for ElfSightsPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, run, make_ring, ring)
+                (make, make_ring)
                     .chain()
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                (run, ring)
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

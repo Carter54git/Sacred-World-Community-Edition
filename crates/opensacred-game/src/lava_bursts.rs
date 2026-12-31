@@ -489,6 +489,10 @@ impl Plugin for LavaBurstsPlugin {
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                OnExit(AppState::InGame),
+                |mut cooldown: ResMut<Cooldown>| cooldown.0 = 0.0,
             );
     }
 }

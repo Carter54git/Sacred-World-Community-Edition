@@ -21,8 +21,8 @@ use crate::{iso, models, paths, shadows};
 
 /// How close to its target the hero stops.
 pub(crate) const ARRIVED: f32 = 4.0;
-/// The blend between the idle and the run clips (docs/decisions/motions.md, "Gaits' and
-/// stances' clips blended over 0.15 s").
+/// The blend between standing, stance, walk, run, halted stops and the Daemon's form clips
+/// (docs/decisions/motions.md, "Gaits' and stances' clips blended over 0.15 s").
 const BLEND: Duration = Duration::from_millis(150);
 
 /// How the hero moves when it moves.
@@ -80,6 +80,9 @@ pub struct ArtClipName {
     pub halved: bool,
     /// The blend its executor gives the player (`opensacred_rules::arts::ArtAction`).
     pub blend: f32,
+    /// Whether this clip is an `0x4118B0` stand-in (timed by `INVALID_MOTION` record 0, factor
+    /// `1.0`).
+    pub stand_in: bool,
 }
 
 /// An art's action's clip in the hero's graph: its node and clip, none for one of its attacks'.
@@ -94,6 +97,9 @@ pub struct ArtNode {
     pub cast: bool,
     pub halved: bool,
     pub blend: f32,
+    /// Whether this clip is an `0x4118B0` stand-in (factor `1.0`, not the stand-in clip's own
+    /// factor).
+    pub stand_in: bool,
 }
 
 /// A strike's clip in the hero's graph: its node, its clip and the fractions at which it hits.
@@ -110,6 +116,9 @@ pub struct Hero {
     /// The form's base walk and run speeds from `Creature.pak` (`+0x26`, `+0x28`), kept so
     /// [`Self::set_pace`] recomputes [`Self::speeds`] whenever [`Self::pace`] changes (#6119).
     base_speeds: [u16; 2],
+    /// Whether `0x5467A0` fell back from walk to run (`[0]`) or run to walk (`[1]`) for the
+    /// current form/weapon class (`crate::motions::gait_speeds`).
+    gait_fallbacks: [bool; 2],
     /// `Balance.bin`'s `GameSpeed` factor applied alongside [`Self::pace`] in [`Self::speeds`].
     game_speed: f32,
     /// The factor of its walk and run speeds and of their clips' rate, its pace's
@@ -121,9 +130,12 @@ pub struct Hero {
     pub run: String,
     /// The model's fight stance for what it holds, if it has one (`motions::Slots::stance`).
     pub stance: Option<String>,
-    /// The model's attack clips for what it holds (`motions::Slots::attacks`) and the fractions
-    /// of each at which it hits (`attack`).
+    /// The model's attack clips for what it holds (`motions::Slots::hero_attacks`) and the
+    /// fractions of each at which it hits (`attack`).
     pub attacks: Vec<(String, [f32; 2])>,
+    /// Whether [`Self::attacks`] are `0x4118B0` stand-in clips (factor `1.0`, not the stand-in
+    /// clip's own factor).
+    pub attacks_stand_in: bool,
     /// The model's shots of the bolts, the railgun's and the BFG's, and their hits' fractions
     /// (`forms::Clips::bolts`, #1371).
     pub bolts: [Option<(String, [f32; 2])>; 2],
@@ -168,6 +180,9 @@ pub struct Hero {
     /// The Daemon's clips in the form of 1094 (`forms::Clips::soaring`, #3887).
     pub soaring: Option<crate::forms::Soaring>,
     pub position: Vec3,
+    /// Initial screen heading in degrees, from the hero type's `Item::angle()` (`items.pak +0x57`,
+    /// `0x5FB530`, `0x5FB726`; docs/re/drawing.md, "The models' turn").
+    pub heading: f32,
     /// The floor it starts on at [`Self::position`], where the start script's `StartPosition`
     /// names one (45, `0x491B30`: the Vampiress's 2, #1017), and on which it rises before the
     /// scripts give it a home; else it lands as on any cell.
@@ -202,6 +217,7 @@ impl Hero {
         Self {
             speeds: [70.0, 180.0],
             base_speeds: [70, 180],
+            gait_fallbacks: [false; 2],
             game_speed: 1.0,
             pace: 1.0,
             model,
@@ -210,6 +226,7 @@ impl Hero {
             run,
             stance: None,
             attacks: Vec::new(),
+            attacks_stand_in: false,
             bolts: [None, None],
             arts: Vec::new(),
             held: Vec::new(),
@@ -228,6 +245,7 @@ impl Hero {
             talk: None,
             soaring: None,
             position,
+            heading: 90.0,
             floor: None,
             target: None,
             gait: Gait::Run,
@@ -252,8 +270,10 @@ impl Hero {
         self.size = form.size;
         self.model.clone_from(&form.model);
         [self.idle, self.walk, self.run] = form.clips.moving.clone();
+        self.gait_fallbacks = form.clips.gait_fallbacks;
         self.stance.clone_from(&form.clips.stance);
         self.attacks.clone_from(&form.clips.attacks);
+        self.attacks_stand_in = form.clips.attacks_stand_in;
         self.bolts.clone_from(&form.clips.bolts);
         self.arts.clone_from(&form.clips.arts);
         self.dying.clone_from(&form.clips.dying);
@@ -310,27 +330,50 @@ impl Hero {
         (!shown.is_empty()).then(|| crate::npcs::equipment(assets, &shown))
     }
 
+    /// Sets the hero's gait fallbacks (`[walk_runs, run_walks]`, `0x5467A0`) and recomputes
+    /// [`Self::speeds`].
+    pub(crate) fn set_gait_fallbacks(&mut self, gait_fallbacks: [bool; 2]) {
+        self.gait_fallbacks = gait_fallbacks;
+        let effective =
+            crate::motions::gait_speeds(self.base_speeds, gait_fallbacks[0], gait_fallbacks[1]);
+        self.speeds = effective.map(|s| f32::from(s) * self.pace * self.game_speed);
+    }
+
     /// Sets the hero's base walk/run speeds, `GameSpeed`, and `pace`, updating [`Self::speeds`]
     /// (`0x4F75F0`; docs/decisions/movement.md, "Walk and run speeds kept as floats").
     pub(crate) fn set_speeds(&mut self, base_speeds: [u16; 2], game_speed: f32, pace: f32) {
         self.base_speeds = base_speeds;
         self.game_speed = game_speed;
         self.pace = pace;
-        self.speeds = base_speeds.map(|s| f32::from(s) * pace * game_speed);
+        let effective = crate::motions::gait_speeds(
+            base_speeds,
+            self.gait_fallbacks[0],
+            self.gait_fallbacks[1],
+        );
+        self.speeds = effective.map(|s| f32::from(s) * pace * game_speed);
     }
 
     /// Updates [`Self::pace`] and recomputes [`Self::speeds`] from the stored base speeds and
     /// `GameSpeed` (`0x4F75F0`, #6119, #6118).
     pub(crate) fn set_pace(&mut self, pace: f32) {
         self.pace = pace;
-        self.speeds = self
-            .base_speeds
-            .map(|s| f32::from(s) * pace * self.game_speed);
+        let effective = crate::motions::gait_speeds(
+            self.base_speeds,
+            self.gait_fallbacks[0],
+            self.gait_fallbacks[1],
+        );
+        self.speeds = effective.map(|s| f32::from(s) * pace * self.game_speed);
     }
 
     /// The handle of the hero's glTF asset once loading, for on-demand script clips.
     pub(crate) fn gltf(&self) -> Option<&Handle<Gltf>> {
         self.gltf.as_ref()
+    }
+
+    /// Sets the hero's glTF asset handle for unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_gltf(&mut self, gltf: Handle<Gltf>) {
+        self.gltf = Some(gltf);
     }
 
     fn speed(&self) -> f32 {
@@ -419,7 +462,15 @@ pub struct Body {
     /// script's `Teleport` or its rise ([`Self::put`]), each of which carries its followers
     /// (`followers::keep`).
     engine_puts: u32,
+    /// Set by [`Self::put`] when teleporting the hero to [`FINALE_HERO_CELL`] (`(6300, 1425)`,
+    /// `sdk_ENGINE_TP` `0x54D9E3`–`0x54DBA5`) until `npcs::ensure_finale_shaddar` ensures Shaddar
+    /// (`res:17548`) stands at `(6287, 1437)` floor 0 with `GAMEFINALWIN81`.
+    finale_shaddar: bool,
 }
+
+/// Hero teleport cell that triggers `sdk_ENGINE_TP`'s Shaddar finale safeguard (`0x189C`, `0x591`;
+/// `0x54D9E3`–`0x54DBA5`; docs/re/objects.md).
+pub(crate) const FINALE_HERO_CELL: (i32, i32) = (6300, 1425);
 
 /// A hero that flies, for a test (the command `fly`, #526): it goes straight where it is sent,
 /// through walls and buildings and over water, on the ground's level, and goes nowhere else on its
@@ -463,6 +514,7 @@ impl Body {
             just_placed: false,
             placed: 0,
             engine_puts: 0,
+            finale_shaddar: false,
         }
     }
 
@@ -618,13 +670,19 @@ impl Body {
     }
 
     /// It has arrived, or can go no farther: its clip goes on to the second tick after (#640).
-    fn arrives(&mut self) {
+    pub(crate) fn arrives(&mut self) {
         self.target = None;
         self.course = None;
         self.steered_searched = false;
         if self.moving.is_some() {
             self.stopping = Some(STOPS);
         }
+    }
+
+    /// Whether it arrived and its gait clip still plays out through its stopping ticks.
+    #[cfg(test)]
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.is_some()
     }
 
     /// Puts it at `position` on the ground, going nowhere, as the object manager's put
@@ -691,12 +749,22 @@ impl Body {
     /// its home, going nowhere: it lands on the cell there as `arrival` says once the sectors
     /// about it are in ([`land`]), and its next step is tested, as after the engine's teleport
     /// (`sdk_ENGINE_TP`, `0x54D9D0`; docs/decisions/netscript.md, "Hero's script teleports land on
-    /// their cell").
+    /// their cell"). Teleporting to [`FINALE_HERO_CELL`] (`(6300, 1425)`) flags Shaddar's finale
+    /// safeguard (`0x54D9E3`–`0x54DBA5`; `npcs::ensure_finale_shaddar`).
     pub fn put(&mut self, transform: &mut Transform, position: Vec3, arrival: Arrival) {
+        let cell = paths::cell_of(position.x, position.z);
+        if cell == FINALE_HERO_CELL {
+            self.finale_shaddar = true;
+        }
         self.teleport(transform, position);
         self.engine_puts = self.engine_puts.wrapping_add(1);
-        self.landing = Some((paths::cell_of(position.x, position.z), arrival));
+        self.landing = Some((cell, arrival));
         self.just_placed = true;
+    }
+
+    /// Consumes the pending [`FINALE_HERO_CELL`] Shaddar safeguard flag set by [`Self::put`].
+    pub(crate) fn take_finale_shaddar(&mut self) -> bool {
+        std::mem::take(&mut self.finale_shaddar)
     }
 
     /// Whether its next step is tested as a placement's first ([`run`]), which a save keeps.
@@ -733,6 +801,9 @@ pub struct Clips {
     moving: [(Handle<AnimationClip>, AnimationNodeIndex); 2],
     /// The attack clips' nodes, the clips and the fractions at which they hit.
     pub attacks: Vec<Strike>,
+    /// Whether [`Self::attacks`] are `0x4118B0` stand-in clips (factor `1.0`, not the stand-in
+    /// clip's own factor).
+    pub attacks_stand_in: bool,
     /// The bolts' shots' nodes, clips and fractions, the railgun's and the BFG's (#1371).
     pub bolts: [Option<Strike>; 2],
     /// The arts' actions' clips (`making`, #509).
@@ -761,15 +832,16 @@ pub struct Clips {
     /// hands, #4203).
     carried: Option<(AnimationNodeIndex, Handle<AnimationClip>)>,
     /// The clips of slots that the scripts' `PlayAnim`s played on the hero, added to its graph as
-    /// they come (`0x4A2550`, `0x544B6A`).
-    scripted: std::collections::HashMap<u16, (AnimationNodeIndex, Handle<AnimationClip>)>,
+    /// they come (`0x4A2550`, `0x544B6A`), with whether each came from an `0x4118B0` stand-in.
+    scripted: std::collections::HashMap<u16, (AnimationNodeIndex, Handle<AnimationClip>, bool)>,
     /// The entity of the model's animation player.
     pub player: Option<Entity>,
 }
 
 impl Clips {
-    /// The node and clip of the motion slot `slot` on the hero's model in its graph, added on
-    /// first use (`0x4A2550`, `0x544B6A`); none where the model lacks the slot.
+    /// The node, clip and stand-in flag of the motion slot `slot` on the hero's model in its
+    /// graph, added on first use (`0x4A2550`, `0x544B6A`, `0x4118B0`, `0x593320`); none where
+    /// the model lacks the slot and any fallback.
     pub(crate) fn script_clip(
         &mut self,
         slot: u16,
@@ -777,15 +849,19 @@ impl Clips {
         gltf: &Handle<Gltf>,
         data: &crate::npcs::Npcs,
         (gltfs, graphs): (&Assets<Gltf>, &mut Assets<AnimationGraph>),
-    ) -> Option<(AnimationNodeIndex, Handle<AnimationClip>)> {
+    ) -> Option<(AnimationNodeIndex, Handle<AnimationClip>, bool)> {
         if let Some(scripted) = self.scripted.get(&slot) {
             return Some(scripted.clone());
         }
-        let name = data.slot_name(model, slot)?;
+        let (name, stand_in) = data.resolve_slot(model, slot)?;
         let handle = gltfs.get(gltf)?.named_animations.get(name)?.clone();
         let mut graph_asset = graphs.get_mut(&self.graph)?;
         let root = graph_asset.root;
-        let added = (graph_asset.add_clip(handle.clone(), 1.0, root), handle);
+        let added = (
+            graph_asset.add_clip(handle.clone(), 1.0, root),
+            handle,
+            stand_in,
+        );
         self.scripted.insert(slot, added.clone());
         Some(added)
     }
@@ -801,6 +877,7 @@ impl Clips {
             stance: None,
             moving: [(Handle::default(), node(1)), (Handle::default(), node(2))],
             attacks: Vec::new(),
+            attacks_stand_in: false,
             bolts: [None, None],
             arts: Vec::new(),
             dying: Vec::new(),
@@ -831,6 +908,18 @@ impl Clips {
         Some((self.player?, self.graph.clone(), self.hit.as_mut()?))
     }
 
+    /// Attaches an animation graph and idle node, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_graph(
+        mut self,
+        graph: Handle<AnimationGraph>,
+        idle: AnimationNodeIndex,
+    ) -> Self {
+        self.graph = graph;
+        self.idle = idle;
+        self
+    }
+
     /// Attaches a fight stance node and clip, for tests of arts that land into it.
     #[cfg(test)]
     pub(crate) fn with_stance(
@@ -842,6 +931,17 @@ impl Clips {
         self
     }
 
+    /// Attaches a riding idle/ride node and clip, for tests of mounted standing clips.
+    #[cfg(test)]
+    pub(crate) fn with_riding(
+        mut self,
+        node: AnimationNodeIndex,
+        clip: Handle<AnimationClip>,
+    ) -> Self {
+        self.riding[1] = Some((node, clip));
+        self
+    }
+
     /// The hero's fight stance node and clip (`motions::Slots::stance`), where the model has one.
     pub(crate) fn fight_stance(&self) -> Option<(AnimationNodeIndex, Handle<AnimationClip>)> {
         self.stance.clone()
@@ -850,6 +950,11 @@ impl Clips {
     /// Its graph, which a new model or new clips make anew ([`spawn`]).
     pub fn graph_id(&self) -> AssetId<AnimationGraph> {
         self.graph.id()
+    }
+
+    /// Its animation graph handle, for looking up a node's clip in [`crate::motions::Factors`].
+    pub(crate) fn graph(&self) -> &Handle<AnimationGraph> {
+        &self.graph
     }
 
     /// The node of `clip` among the clips that an art plays ([`Self::played`]), none where it
@@ -935,15 +1040,19 @@ impl Clips {
     }
 
     /// The clip the hero stands in, as [`run`] plays it: its stance while the last look found a
-    /// hostile near ([`in_fight`]), else idle; riding, its ride; in the Daemon's form, her form's
-    /// standing clip.
+    /// hostile near or a child shooed it ([`in_stance`]), else idle; riding, its ride; in the
+    /// Daemon's form, her form's standing clip.
     pub(crate) fn standing(
         &self,
         nearest: &crate::crowd::Nearest,
         holding: Option<&crate::fight::Holding>,
-        (riding, effects): (bool, Option<&crate::effects::Effects>),
+        (riding, effects, shooed): (bool, Option<&crate::effects::Effects>, bool),
     ) -> AnimationNodeIndex {
-        self.node(None, in_fight(nearest, holding), (riding, soaring(effects)))
+        self.node(
+            None,
+            in_stance(nearest, holding, shooed),
+            (riding, soaring(effects)),
+        )
     }
 
     /// The Daemon's form's standing clip's node, where the model has her form's clips (#3887).
@@ -1206,6 +1315,7 @@ pub fn spawn(
                 cast: art.cast,
                 halved: art.halved,
                 blend: art.blend,
+                stand_in: art.stand_in,
             })
             .collect();
         commands.insert_resource(Clips {
@@ -1218,6 +1328,7 @@ pub fn spawn(
                 .zip(&nodes[3 + stances..])
                 .map(|((clip, fractions), &node)| (node, clip, fractions))
                 .collect(),
+            attacks_stand_in: hero.attacks_stand_in,
             dying: dying_slots
                 .into_iter()
                 .zip(
@@ -1274,7 +1385,10 @@ pub fn spawn(
         }
         for (body, _) in &bodies {
             let mut body = commands.entity(body);
-            body.insert(Size(hero.size));
+            body.insert((
+                Size(hero.size),
+                crate::model_effects::ItemType(hero.creature),
+            ));
             if !kept {
                 body.insert(WorldAssetRoot(scene.clone()));
             }
@@ -1286,8 +1400,9 @@ pub fn spawn(
     }
     let mut body = commands.spawn((
         WorldAssetRoot(scene),
+        crate::model_effects::ItemType(hero.creature),
         Transform::from_translation(hero.position)
-            .with_rotation(facing(Vec3::new(1.0, 0.0, 1.0)))
+            .with_rotation(facing(crate::npcs::heading(hero.heading)))
             .with_scale(Vec3::splat(iso::MODEL_SCALE)),
         // The single player's hero, of id 1: it stops the others' steps (#157).
         crate::crowd::InTheWay::of(0, 0, None),
@@ -1316,6 +1431,7 @@ pub fn spawn(
             just_placed: false,
             placed: 0,
             engine_puts: 0,
+            finale_shaddar: false,
         },
         models::Ordered::default(),
         shadows::Casts,
@@ -1338,16 +1454,21 @@ pub fn spawn(
 }
 
 /// The rotation that turns a model facing +X in its bind pose, as `SERAPHIM.GRN` does (docs/02
-/// §4.5), toward `direction` on the ground.
+/// §4.5), toward `direction` on the ground; a zero vector turns it to face screen right (0°,
+/// `+FRAC_PI_4`, `0x44DBF0`; docs/re/drawing.md, "The models' turn").
 pub fn facing(direction: Vec3) -> Quat {
     if direction.xz().length_squared() < f32::EPSILON {
-        return Quat::from_rotation_y(-FRAC_PI_4);
+        return Quat::from_rotation_y(FRAC_PI_4);
     }
     Quat::from_rotation_y((-direction.z).atan2(direction.x))
 }
 
 /// Starts the idle clip on the model's animation player when the scene creates it; the players
 /// of other models (the NPCs') are not the hero's.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources as arguments"
+)]
 pub fn animate(
     mut commands: Commands,
     clips: Option<ResMut<Clips>>,
@@ -1355,11 +1476,18 @@ pub fn animate(
     parents: Query<&ChildOf>,
     bodies: Query<(), With<Body>>,
     mut ready: ResMut<Ready>,
-    speed: Res<GameSpeed>,
+    (speed, graphs, factors): (
+        Res<GameSpeed>,
+        Option<Res<Assets<AnimationGraph>>>,
+        Option<Res<crate::motions::Factors>>,
+    ),
 ) {
     let Some(mut clips) = clips else {
         return;
     };
+    let factor = factors.as_deref().map_or(1.0, |factors| {
+        factors.of_node(graphs.as_deref(), clips.graph(), clips.idle)
+    });
     for (entity, mut player) in &mut players {
         if !parents
             .iter_ancestors(entity)
@@ -1371,7 +1499,7 @@ pub fn animate(
         transitions
             .play(&mut player, clips.idle, Duration::ZERO)
             .repeat()
-            .set_speed(speed.0);
+            .set_speed(speed.0 * factor);
         commands
             .entity(entity)
             .insert((AnimationGraphHandle(clips.graph.clone()), transitions));
@@ -1501,14 +1629,18 @@ fn deafen(
 /// level, as the client picks it (`pick`), or the stair's or the teleport's cell that it stands
 /// for ([`clicked`]); where it picks none, the point of the cursor's line of sight at ground
 /// height 0 ([`order_target`]). A press orders it once; held past 0.4 s, [`steer_held`] orders it
-/// again at every tick while moving (`0x60F130`, #640). A [`Deaf`] hero takes none.
+/// again at every tick while moving (`0x60F130`, #640). A Shift-click (`Action::Walk`) on a lying
+/// item sends nothing (`0x6172C0`; docs/re/items.md, "The click"). A [`Deaf`] hero takes none.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments, its queries with their filters"
 )]
 pub fn steer(
-    buttons: Res<ButtonInput<MouseButton>>,
-    pointer: Res<crate::hud::Pointer>,
+    (buttons, keys): (Res<ButtonInput<MouseButton>>, crate::controls::Keys),
+    (pointer, under): (
+        Res<crate::hud::Pointer>,
+        Option<Res<crate::under_cursor::UnderCursor>>,
+    ),
     camera: Single<(&Camera, &GlobalTransform), crate::iso::Eye<With<Camera>>>,
     (heights, buildings, data): (
         Res<Heights>,
@@ -1516,10 +1648,19 @@ pub fn steer(
         Option<Res<crate::game::Data>>,
     ),
     aim: Res<crate::attack::Aim>,
+    (items, specials): (
+        Query<(), With<crate::drops::Lying>>,
+        Query<&crate::npcs::Special>,
+    ),
     mut bodies: Query<(&Transform, &mut Body), (Without<Dies>, Without<Deaf>)>,
 ) {
-    // A press that went to an attack does not steer (`attack::aim`).
-    if !buttons.just_pressed(MouseButton::Left) || aim.0 {
+    // A press that went to an attack does not steer (`attack::aim`); with Shift held, a click on a
+    // lying item or signpost sends nothing (`0x6172C0`).
+    let shift_on_item = keys.pressed(crate::controls::Action::Walk)
+        && under.as_deref().and_then(|under| under.0).is_some_and(|e| {
+            items.contains(e) || specials.get(e).is_ok_and(crate::npcs::Special::is_signpost)
+        });
+    if !buttons.just_pressed(MouseButton::Left) || aim.0 || shift_on_item {
         return;
     }
     let Some(cursor) = pointer.0 else {
@@ -1641,9 +1782,7 @@ pub fn land(
         if let Some(floor) = floor {
             let level = match floor {
                 None | Some(0) => None,
-                Some(floor) => heights
-                    .building_on_floor(cell, usize::from(floor))
-                    .and_then(|building| heights.floor_level(building, usize::from(floor))),
+                Some(floor) => heights.on_floor(cell, usize::from(floor)),
             };
             // Its floor's cell in, it lands at once rather than once every sector about it is:
             // the start's hero stands inside its building from the game's first frames, the
@@ -1717,38 +1856,42 @@ pub fn land(
 }
 
 /// How the hero tests step passability (`0x4F7E10`, `0x4EBCA0`, `0x54A6D0`): whether mounted,
-/// trampling, unseen, able to wade in Daemon form 1094, and holding a stamped `Popup` dialogue
-/// (`+0x245 > 0`, `0x5498F0`).
+/// trampling, riding boat `1879`, unseen, able to wade in Daemon form 1094, and holding a
+/// stamped `Popup` dialogue (`+0x245 > 0`, `0x5498F0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HeroPass {
     pub entity: Entity,
     pub riding: bool,
     pub charging: bool,
+    pub boat: bool,
     pub unseen: bool,
     pub wades: bool,
     pub popup_stamped: bool,
 }
 
 impl HeroPass {
-    /// Default unmounted hero passability (not riding, not trampling, not unseen, not wading, no
-    /// stamped `Popup` dialogue).
+    /// Default unmounted hero passability (not riding, not trampling, not boating, not unseen,
+    /// not wading, no stamped `Popup` dialogue).
     pub(crate) fn on_foot(entity: Entity) -> Self {
         Self {
             entity,
             riding: false,
             charging: false,
+            boat: false,
             unseen: false,
             wades: false,
             popup_stamped: false,
         }
     }
 
-    /// Builds [`HeroPass`] from the hero's components and whether its ridden horse tramples.
+    /// Builds [`HeroPass`] from the hero's components, whether its ridden mount tramples, and
+    /// whether it rides boat `1879` (`opensacred_rules::horses::BOAT`).
     pub(crate) fn of(
         entity: Entity,
         kind: Option<u32>,
-        (seat, charging, effects): (
+        (seat, charging, boat, effects): (
             Option<&crate::riding::Seat>,
+            bool,
             bool,
             Option<&crate::effects::Effects>,
         ),
@@ -1760,6 +1903,7 @@ impl HeroPass {
         ),
     ) -> Self {
         let riding = seat.is_some_and(|seat| seat.ridden().is_some());
+        let boat = riding && boat;
         let unseen = !riding && crate::ai::unseen_hero(kind, (unseen, holding), activity);
         // The Daemon in her form of 1094 wades on foot only (`0x4EBCA0` at `0x4EBD62`; a ridden
         // horse never wades).
@@ -1769,6 +1913,7 @@ impl HeroPass {
             entity,
             riding,
             charging,
+            boat,
             unseen,
             wades,
             popup_stamped,
@@ -1782,9 +1927,15 @@ impl HeroPass {
             return Self::on_foot(entity);
         };
         let seat = hero.get::<crate::riding::Seat>();
-        let charging = seat
-            .and_then(crate::riding::Seat::ridden)
-            .is_some_and(|horse| world.get::<crate::trample::Trampling>(horse).is_some());
+        let ridden = seat.and_then(crate::riding::Seat::ridden);
+        let charging =
+            ridden.is_some_and(|horse| world.get::<crate::trample::Trampling>(horse).is_some());
+        let boat = ridden.is_some_and(|horse| {
+            world.get::<crate::riding::Boat>(horse).is_some()
+                || world
+                    .get::<crate::ai::Mind>(horse)
+                    .is_some_and(|mind| mind.creature == opensacred_rules::horses::BOAT)
+        });
         let talking = hero.get::<crate::talk::Talking>();
         let activity = crate::ai::hero_activity(
             hero.contains::<crate::attack::Striking>(),
@@ -1797,7 +1948,7 @@ impl HeroPass {
         Self::of(
             entity,
             kind,
-            (seat, charging, hero.get::<crate::effects::Effects>()),
+            (seat, charging, boat, hero.get::<crate::effects::Effects>()),
             (
                 hero.get::<crate::spells::Unseen>(),
                 hero.get::<crate::fight::Holding>(),
@@ -1815,7 +1966,9 @@ impl HeroPass {
     /// Whether terrain and triggers at `(cell, level)` allow this hero to stand/step
     /// (`0x4EBCA0`, `0x4F7E10` rider bar).
     pub(crate) fn open(self, heights: &Heights, cell: paths::Cell, level: Level) -> bool {
-        (heights.walkable_on(cell, level) || (self.wades && heights.wadable_on(cell, level)))
+        (heights.walkable_on(cell, level)
+            || (self.wades && heights.wadable_on(cell, level))
+            || (self.boat && heights.boat_water_on(cell, level)))
             && !(self.riding && heights.barred_to_riders(cell, level))
     }
 
@@ -1888,7 +2041,7 @@ pub(crate) struct HeroPasses<'w, 's> {
         ),
         With<Body>,
     >,
-    tramplers: Query<'w, 's, (), With<crate::trample::Trampling>>,
+    mounts: Query<'w, 's, (Has<crate::trample::Trampling>, Has<crate::riding::Boat>)>,
 }
 
 impl HeroPasses<'_, '_> {
@@ -1900,15 +2053,16 @@ impl HeroPasses<'_, '_> {
         else {
             return HeroPass::on_foot(entity);
         };
-        let charging = seat
-            .and_then(crate::riding::Seat::ridden)
-            .is_some_and(|horse| self.tramplers.contains(horse));
+        let ridden = seat.and_then(crate::riding::Seat::ridden);
+        let (charging, boat) = ridden
+            .and_then(|horse| self.mounts.get(horse).ok())
+            .unwrap_or((false, false));
         let activity = crate::ai::hero_activity(striking, attack, making, playing, talking);
         let popup_stamped = talking.is_some_and(|talk| talk.is_hero_popup(entity));
         HeroPass::of(
             entity,
             kind,
-            (seat, charging, effects),
+            (seat, charging, boat, effects),
             (unseen, holding, activity, popup_stamped),
         )
     }
@@ -1969,11 +2123,15 @@ pub fn run(
     )>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     speed: Res<GameSpeed>,
-    tramplers: Query<(), With<crate::trample::Trampling>>,
+    mounts: Query<(
+        Has<crate::trample::Trampling>,
+        Option<&crate::ai::Mind>,
+        Option<&crate::fight::Combat>,
+    )>,
     (mut commands, doors, live, mut retry_rng, graphs, factors): (
         Commands,
         Res<crate::doors::ClosedDoors>,
-        Option<NonSend<crate::scripts::Live>>,
+        Option<Res<crate::scripts::ScriptState>>,
         Local<Option<opensacred_rules::spawning::Rng>>,
         Option<Res<Assets<AnimationGraph>>>,
         Option<Res<crate::motions::Factors>>,
@@ -2012,22 +2170,41 @@ pub fn run(
         {
             continue;
         }
-        // Riding, it goes at its horse's speeds, by no stair, teleport or entrance, and every
-        // creature stops it (`0x4F75F0`, `0x4F7E10`, `0x5FCCB0`; docs/decisions/movement.md,
-        // "Riding hero steers its horse").
-        let mount = seat.and_then(crate::riding::Seat::speeds);
-        let riding = mount.is_some();
+        // Riding, it goes at its horse's live speeds (`0x4F75F0`, `0x585070`) times `GameSpeed`,
+        // by no stair, teleport or entrance, and every creature stops it (`0x4F7E10`, `0x5FCCB0`;
+        // docs/decisions/movement.md, "Riding hero steers its horse").
+        let ridden = seat.and_then(crate::riding::Seat::ridden);
+        let riding = ridden.is_some();
+        let mount = ridden.and_then(|horse| {
+            let live = mounts
+                .get(horse)
+                .ok()
+                .and_then(|(_, mind, combat)| {
+                    mind.filter(|mind| combat.is_some() || mind.speed > 0.0 || mind.run > 0.0)
+                })
+                .map(|mind| [mind.speed * speed.0, mind.run * speed.0]);
+            live.or_else(|| {
+                seat.and_then(crate::riding::Seat::speeds)
+                    .map(|speeds| speeds.map(|s| s * speed.0))
+            })
+        });
         // Its horse trampling, no living creature stops its steps (`+0x2B7` bit `0x10`,
         // `trample`).
-        let charging = seat
-            .and_then(crate::riding::Seat::ridden)
-            .is_some_and(|horse| tramplers.contains(horse));
+        let (charging, boat) = ridden.and_then(|horse| mounts.get(horse).ok()).map_or(
+            (false, false),
+            |(trampling, mind, _)| {
+                (
+                    trampling,
+                    mind.is_some_and(|mind| mind.creature == opensacred_rules::horses::BOAT),
+                )
+            },
+        );
         let activity = crate::ai::hero_activity(striking, attack, ordering, making, talking);
         let popup_stamped = talking.is_some_and(|talk| talk.is_hero_popup(me));
         let pass = HeroPass::of(
             me,
             Some(hero.creature),
-            (seat, charging, effects),
+            (seat, charging, boat, effects),
             (unseen, holding, activity, popup_stamped),
         );
         let through = pass.through();
@@ -2040,6 +2217,7 @@ pub fn run(
         );
         let picking = picking || collects.is_some_and(crate::pickup::Collects::picks_up);
         let wades = pass.wades;
+        let boat = pass.boat;
         let mut moving = None;
         if body.unplaced
             && let Some(y) =
@@ -2136,6 +2314,7 @@ pub fn run(
                 let open = |cell, at| {
                     (heights.walkable_on(cell, at)
                         || (wades && heights.wadable_on(cell, at))
+                        || (boat && heights.boat_water_on(cell, at))
                         || (!riding && doors.at(cell, at).is_some()))
                         && !(riding && heights.barred_to_riders(cell, at))
                 };
@@ -2491,8 +2670,9 @@ pub fn run(
         if moving.is_none() && body.stopping.is_some() {
             moving = body.moving;
         }
-        // Hero action 7 plays slot 177 (`*_TALK_A`, blend 0.25 s) on foot while a talk is open
-        // (`0x52AB70`), falling back to the standing clip when mounted or lacking slot 177.
+        // Hero action 7 plays slot 177 (`*_TALK_A`, wanted blend 0.25 s, capped to 0.2 s by
+        // `0x593320`) on foot while a talk is open (`0x52AB70`), falling back to the standing
+        // clip when mounted or lacking slot 177.
         let clip_factor = |node| {
             factors.as_deref().map_or(1.0, |factors| {
                 factors.of_node(graphs.as_deref(), &clips.graph, node)
@@ -2508,8 +2688,9 @@ pub fn run(
             {
                 let talk_speed = speed.0 * clip_factor(talk_node);
                 if transitions.get_main_animation() != Some(talk_node) {
+                    let blend = opensacred_rules::arts::clip_blend(TALK_BLEND, 1.0);
                     transitions
-                        .play(&mut player, talk_node, Duration::from_secs_f32(TALK_BLEND))
+                        .play(&mut player, talk_node, Duration::from_secs_f32(blend))
                         .repeat()
                         .set_speed(talk_speed);
                 } else if let Some(active) = player.animation_mut(talk_node) {
@@ -2559,11 +2740,11 @@ pub fn run(
 /// Whether the hero's first step after a placement from `from` onto `cell` on `level` is refused
 /// (`0x593CE0`; docs/re/movement.md, "The first step after a placement"): onto a cell of a
 /// building's mass or a wall, a teleport or the stairs ([`Heights::refuses_placed`]), or one of a
-/// base trigger with functions in `from`'s sector ([`crate::scripts::Live::keyed`]), which then
+/// base trigger with functions in `from`'s sector ([`crate::scripts::ScriptState::keyed`]), which then
 /// runs nothing.
 fn first_step_refused(
     heights: &Heights,
-    live: Option<&crate::scripts::Live>,
+    live: Option<&crate::scripts::ScriptState>,
     from: (i32, i32),
     cell: (i32, i32),
     level: Level,
@@ -2587,6 +2768,8 @@ fn play_looped(
         RepeatAnimation::Forever
     };
     if !playing {
+        // Outgoing clip keeps its own speed during the fade (docs/decisions/motions.md, "Outgoing
+        // clip keeps its speed during a blend").
         transitions
             .play(player, node, BLEND)
             .set_repeat(loops)
@@ -2658,13 +2841,17 @@ impl Fallen {
 pub fn fall(
     mut commands: Commands,
     time: Res<Time>,
-    (hero, clips): (Res<Hero>, Option<Res<Clips>>),
-    (speed, mut pack, home, difficulty, mut tally): (
+    (hero, clips, graphs, factors): (
+        Res<Hero>,
+        Option<Res<Clips>>,
+        Option<Res<Assets<AnimationGraph>>>,
+        Option<Res<crate::motions::Factors>>,
+    ),
+    (speed, mut pack, home, difficulty): (
         Res<GameSpeed>,
         Option<ResMut<crate::pickup::Pack>>,
         Option<Res<crate::scripts::HeroHome>>,
         Option<Res<crate::game::Difficulty>>,
-        Option<ResMut<crate::statistics::Tally>>,
     ),
     (settings, gibs, mut dice): (
         Option<Res<crate::settings::Settings>>,
@@ -2687,6 +2874,11 @@ pub fn fall(
 ) {
     let Some(clips) = clips else {
         return;
+    };
+    let clip_factor = |node| {
+        factors.as_deref().map_or(1.0, |factors| {
+            factors.of_node(graphs.as_deref(), clips.graph(), node)
+        })
     };
     for (entity, mut transform, mut body, mut dies, fallen, (health, downed, seat)) in &mut bodies {
         let player = clips.player.and_then(|player| players.get_mut(player).ok());
@@ -2734,7 +2926,7 @@ pub fn fall(
                 info!("hero: the hero dies by its slot {slot}");
                 transitions
                     .play(&mut player, node, BLEND)
-                    .set_speed(speed.0);
+                    .set_speed(speed.0 * clip_factor(node));
             }
             info!("hero: the hero falls");
             continue;
@@ -2807,19 +2999,18 @@ pub fn fall(
             transitions
                 .play(&mut player, clips.idle, BLEND)
                 .repeat()
-                .set_speed(speed.0);
+                .set_speed(speed.0 * clip_factor(clips.idle));
         }
         body.moving = None;
-        // The statistics' resurrections (`0x4246D0`, #1611).
-        if let Some(tally) = tally.as_deref_mut() {
-            tally.rose();
-        }
         info!("hero: the hero rises again");
     }
 }
 
 /// Keeps the camera on the hero's point ([`seen_at`]), or on the one it was on last while the view
 /// waits for the place that the hero arrives at ([`Streamer::view_waits`]).
+/// It has no rim stop, follow lag, or equipment offset (docs/decisions/drawing.md, "Camera on the
+/// hero at the grid's rim"; docs/decisions/drawing.md, "Camera without the view's lag and
+/// offset").
 pub fn follow(
     bodies: Query<(&Transform, &Body, Has<crate::making::Leap>), Without<Camera>>,
     mut cameras: Query<&mut Transform, crate::iso::Eye<With<Camera>>>,
@@ -2903,1698 +3094,4 @@ impl Plugin for HeroPlugin {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_hero_who_dies_on_horseback_plays_the_death_on_horseback() {
-        // docs/re/horses.md, "Getting off and being thrown off": the rider's death plays 168,
-        // where the model has it, else 173; one on foot falls by 173 or 174.
-        use bevy::ecs::system::RunSystemOnce;
-        let node = AnimationNodeIndex::new;
-        for riding in [true, false] {
-            let mut world = World::new();
-            world.init_resource::<Time>();
-            world.init_resource::<GameSpeed>();
-            world.init_resource::<crate::npcs::DyingDice>();
-            world.insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO));
-            let player = world
-                .spawn((AnimationPlayer::default(), AnimationTransitions::new()))
-                .id();
-            let mut clips = Clips::played_by(player);
-            clips.dying = vec![
-                (opensacred_rules::undead::DYING_A, node(5)),
-                (opensacred_rules::horses::DEATH, node(6)),
-            ];
-            world.insert_resource(clips);
-            let horse = world.spawn_empty().id();
-            let hero = world
-                .spawn((Transform::default(), Body::standing(), Dies::unkilled()))
-                .id();
-            if riding {
-                world.entity_mut(hero).insert(crate::riding::Seat::Riding {
-                    horse,
-                    speeds: [0.0; 2],
-                    offset: Vec3::ZERO,
-                });
-            }
-            world.run_system_once(fall).unwrap();
-            let playing = world.get::<AnimationPlayer>(player).unwrap();
-            let (played, not) = if riding { (6, 5) } else { (5, 6) };
-            assert!(playing.animation(node(played)).is_some(), "{riding}");
-            assert!(playing.animation(node(not)).is_none(), "{riding}");
-        }
-    }
-
-    #[test]
-    fn a_hero_is_deaf_in_an_art_that_holds_the_bit_in_its_mounts_clip_and_held() {
-        // docs/re/ai.md, "The bit `0x10` of `+0x200`", what sets it and what clears it.
-        let mut app = App::new();
-        app.add_systems(Update, deafen);
-        let world = app.world_mut();
-        let foe = world.spawn_empty().id();
-        let making = |art| crate::making::Making {
-            art,
-            target: foe,
-            point: None,
-            level: None,
-        };
-        let playing = crate::making::Playing::stand_in(foe);
-        let backbreaker = world
-            .spawn((Body::standing(), making(1010), playing.clone()))
-            .id();
-        let thrown = world
-            .spawn((Body::standing(), making(1013), playing.clone()))
-            .id();
-        let ordered = world.spawn((Body::standing(), making(1010))).id();
-        let mounting = world
-            .spawn((
-                Body::standing(),
-                crate::riding::Seat::Mounting {
-                    horse: foe,
-                    left: 1.0,
-                },
-            ))
-            .id();
-        let getting_off = world
-            .spawn((
-                Body::standing(),
-                crate::riding::Seat::Dismounting { left: 1.0 },
-            ))
-            .id();
-        // Held by the stone or the cage, it loses the orders given under the hold (#5453).
-        let held = world
-            .spawn((Body::standing(), crate::hero_held::HeroHeld))
-            .id();
-        app.update();
-        let deaf = |app: &App, hero| app.world().get::<Deaf>(hero).is_some();
-        assert!(deaf(&app, backbreaker) && deaf(&app, mounting) && deaf(&app, getting_off));
-        assert!(deaf(&app, held));
-        // The Gladiator's throw sets no bit, nor an art not yet run.
-        assert!(!deaf(&app, thrown) && !deaf(&app, ordered));
-        // Its end hears again.
-        app.world_mut()
-            .entity_mut(backbreaker)
-            .remove::<crate::making::Playing>();
-        app.update();
-        assert!(!deaf(&app, backbreaker));
-    }
-
-    #[test]
-    fn the_view_stays_on_the_ground_under_a_leap() {
-        use opensacred_data::world::{Cell, SIDE, Sector};
-        let cell = Cell {
-            tile: 0,
-            overlays: Vec::new(),
-            heights: [0; 4],
-            light: [255; 4],
-            heights2: [0; 4],
-            offsets: [0; 2],
-            flags: 0,
-            ground: 0x40,
-        };
-        let mut heights = Heights::default();
-        heights.add(&Sector {
-            x: 0,
-            y: 0,
-            id: 0,
-            liquids: [0; 2],
-            cells: vec![cell; SIDE * SIDE],
-            statics: Vec::new(),
-            layers: Vec::new(),
-            buildings: Vec::new(),
-        });
-        let ground = heights.standing(100.0, 100.0, None).expect("the ground");
-        // In a leap the hero's model rises on its arc, the view's point not (#4219).
-        let flying = Vec3::new(100.0, ground + 40.0, 100.0);
-        assert_eq!(
-            seen_at(flying, true, None, &heights),
-            Vec3::new(100.0, ground, 100.0)
-        );
-        // Out of one, its place itself, a floor's height or a walk's between two heights.
-        assert_eq!(seen_at(flying, false, None, &heights), flying);
-    }
-
-    #[test]
-    fn a_queue_steers_a_body_short_of_its_target_only() {
-        let (far, leg) = (Vec3::new(5000.0, 0.0, 0.0), Vec3::new(1400.0, 0.0, 0.0));
-        let mut body = Body::standing();
-        body.target = Some(far);
-        let planned =
-            |to: Vec3| paths::Planned::new(to, to, paths::Course::Straight(Vec2::ZERO), Vec3::ZERO);
-        body.course = Some(planned(leg));
-        body.steer();
-        assert!(body.course.is_none());
-        // Its leg its target: its course kept.
-        body.course = Some(planned(far));
-        body.steer();
-        assert!(body.course.is_some());
-    }
-
-    #[test]
-    fn an_item_worn_takes_off_the_default_of_its_slot() {
-        let worn = |slot, model: &str| crate::npcs::Held::worn(slot, 0, model.to_owned(), None);
-        let models = |hero: &Hero| -> Vec<String> {
-            hero.shown().into_iter().map(|held| held.model).collect()
-        };
-        let mut hero = Hero::new(String::new(), Default::default(), Vec3::ZERO);
-        // The Seraphim's hair in the slot 0, her default.
-        hero.held = vec![worn(0, "hair")];
-        assert_eq!(models(&hero), ["hair"]);
-        // A helmet takes it off, an armour leaves it on; both off, it comes back.
-        hero.wears = vec![worn(0, "helmet"), worn(1, "armour")];
-        assert_eq!(models(&hero), ["helmet", "armour"]);
-        hero.wears = vec![worn(1, "armour")];
-        assert_eq!(models(&hero), ["hair", "armour"]);
-        hero.wears.clear();
-        assert_eq!(models(&hero), ["hair"]);
-        // A form that shows no items.
-        hero.bare = true;
-        assert!(models(&hero).is_empty());
-    }
-
-    #[test]
-    fn game_speed_is_the_balance_variable_of_its_name() {
-        let dir =
-            std::env::temp_dir().join(format!("opensacred-game-speed-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("tables")).unwrap();
-        let variable = |name: &str, value: f32| opensacred_data::tables::BalanceVariable {
-            name: name.to_owned(),
-            offset: 0,
-            value: opensacred_data::tables::BalanceValue::F32(value),
-        };
-        let balance = opensacred_data::tables::Balance {
-            variables: vec![variable("GameSpeed", 1.25)],
-            ..Default::default()
-        };
-        std::fs::write(
-            dir.join("tables").join(opensacred_data::tables::BALANCE),
-            ron::to_string(&balance).unwrap(),
-        )
-        .unwrap();
-        let speed = GameSpeed::read(&crate::tables::Tables::new(&dir)).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(speed.0, 1.25);
-    }
-
-    #[test]
-    fn a_stair_it_was_sent_to_ends_its_way() {
-        let stair = (1105, 991);
-        let centre = |(x, y): (i32, i32)| {
-            let ground = iso::ground(x as f32 + 0.5, y as f32 + 0.5);
-            Vec3::new(ground.x, 0.0, ground.z)
-        };
-        assert_eq!(paths::cell_of(centre(stair).x, centre(stair).z), stair);
-        assert!(sent_to_stair(Some(centre(stair)), stair));
-        assert!(!sent_to_stair(Some(centre((1110, 999))), stair));
-        assert!(!sent_to_stair(None, stair));
-    }
-
-    #[test]
-    fn a_hero_landed_in_a_wall_steps_out_to_its_first_walkable_neighbour() {
-        // Floor 3 of 17,11's tower about the landing (1135, 747), as the original's `cell-info`
-        // read it: the stair down at (1134, 747), the row above closed, the row below open.
-        let open = [
-            (1136, 747),
-            (1137, 747),
-            (1134, 748),
-            (1135, 748),
-            (1136, 748),
-        ];
-        let walkable = |cell| open.contains(&cell) || cell == (1134, 747);
-        let stair = |cell| cell == (1134, 747);
-        // The original's hero stood at (1136, 747) 0.16 s later.
-        assert_eq!(step_out((1135, 747), walkable, stair), Some((1136, 747)));
-        // Never onto a stair, which would take it away again.
-        assert_eq!(
-            step_out((1135, 747), |cell| cell == (1134, 747), stair),
-            None
-        );
-    }
-
-    #[test]
-    fn a_hero_keeps_its_last_steps_gait_as_it_stands() {
-        // `+0x1F8`, which its followers take (docs/re/ai.md, "Followers", "Moving").
-        use bevy::ecs::system::RunSystemOnce;
-
-        let mut world = World::new();
-        let mut time = Time::<()>::default();
-        time.advance_by(std::time::Duration::from_millis(100));
-        world.insert_resource(time);
-        world.init_resource::<crate::frame::WorldTick>();
-        world.insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO));
-        world.init_resource::<Heights>();
-        world.init_resource::<crate::crowd::Crowd>();
-        world.init_resource::<crate::crowd::Nearest>();
-        world.insert_resource(GameSpeed(1.0));
-        world.init_resource::<crate::doors::ClosedDoors>();
-        let hero = world
-            .spawn((Transform::default(), Body::standing(), Flies))
-            .id();
-        let mut step = |target: Option<Vec3>, gait: Gait| {
-            world.resource_mut::<Hero>().gait = gait;
-            world.get_mut::<Body>(hero).unwrap().target = target;
-            world.run_system_once(run).unwrap();
-            world.get::<Body>(hero).unwrap().gait()
-        };
-        let far = Some(Vec3::new(1_000.0, 0.0, 0.0));
-        assert_eq!(step(None, Gait::Walk), None);
-        assert_eq!(step(far, Gait::Run), Some(Gait::Run));
-        // Standing, it keeps it whatever Shift says now.
-        assert_eq!(step(None, Gait::Walk), Some(Gait::Run));
-        assert_eq!(step(far, Gait::Walk), Some(Gait::Walk));
-        assert_eq!(step(None, Gait::Run), Some(Gait::Walk));
-    }
-
-    /// Whether a hero whose model's scene holds an animation player (`player`), where the hero has
-    /// its clips (`clips`), is ready once the scene has spawned, before [`animate`] plays a clip.
-    fn ready_once_spawned(player: bool, clips: bool) -> bool {
-        let mut app = App::new();
-        app.add_plugins((
-            MinimalPlugins,
-            AssetPlugin::default(),
-            bevy::world_serialization::WorldSerializationPlugin,
-        ))
-        .register_type::<ChildOf>()
-        .register_type::<Children>()
-        .register_type::<AnimationPlayer>()
-        .init_resource::<Ready>()
-        .add_observer(still);
-        if clips {
-            app.insert_resource(Clips {
-                graph: Handle::default(),
-                idle: AnimationNodeIndex::new(0),
-                stance: None,
-                moving: [
-                    (Handle::default(), AnimationNodeIndex::new(1)),
-                    (Handle::default(), AnimationNodeIndex::new(2)),
-                ],
-                attacks: Vec::new(),
-                bolts: [None, None],
-                arts: Vec::new(),
-                dying: Vec::new(),
-                pickup: None,
-                riding: [None, None, None],
-                riding_attack: None,
-                knocked: None,
-                defend: None,
-                hit: None,
-                talk: None,
-                soaring: None,
-                carried: None,
-                scripted: std::collections::HashMap::new(),
-                player: None,
-            });
-        }
-        app.update();
-        let mut scene = World::new();
-        let root = scene.spawn_empty().id();
-        let mut armature = scene.spawn(ChildOf(root));
-        if player {
-            armature.insert(AnimationPlayer::default());
-        }
-        let scene = app
-            .world_mut()
-            .resource_mut::<Assets<bevy::world_serialization::WorldAsset>>()
-            .add(bevy::world_serialization::WorldAsset::new(scene));
-        app.world_mut()
-            .spawn((WorldAssetRoot(scene), Body::standing()));
-        app.update();
-        app.world().resource::<Ready>().0
-    }
-
-    #[test]
-    fn a_hero_with_nothing_to_play_is_ready_once_its_scene_spawns() {
-        // A model without animations (#538), or without the hero's clips.
-        assert!(ready_once_spawned(false, false));
-        assert!(ready_once_spawned(true, false));
-        assert!(ready_once_spawned(false, true));
-        // One that animates waits for its player to play the idle clip.
-        assert!(!ready_once_spawned(true, true));
-    }
-
-    #[test]
-    fn a_first_step_after_a_placement_is_refused_onto_a_wall_or_a_triggers_cell() {
-        // docs/re/movement.md, "The first step after a placement": onto a cell of the tests'
-        // house's mass it is refused, onto the grass not; with no scripts, no trigger refuses it.
-        let heights = Heights::house();
-        assert!(first_step_refused(&heights, None, (4, 5), (5, 5), None));
-        assert!(!first_step_refused(&heights, None, (1, 2), (2, 2), None));
-        assert!(!first_step_refused(
-            &heights,
-            None,
-            (4, 5),
-            (5, 5),
-            Some((0, 0, 1))
-        ));
-        // The object manager's put (the teleport spell's arrival, the Daemon's form ending, the
-        // Vampiress's dash) marks nothing; the engine's teleport (a command's, a script's
-        // `Teleport`, the rise) marks it, its first step then tested.
-        let mut body = Body::standing();
-        body.teleport(&mut Transform::default(), Vec3::ZERO);
-        assert!(!body.just_placed);
-        body.put(&mut Transform::default(), Vec3::ZERO, Arrival::Nearest);
-        assert!(body.just_placed);
-        // Nor does a later put of the object manager's clear it.
-        body.teleport(&mut Transform::default(), Vec3::ZERO);
-        assert!(body.just_placed);
-    }
-
-    #[test]
-    fn a_stop_plays_the_stance_of_its_own_loops_until_another_clip() {
-        // docs/re/effects.md, "The arts' streaks": the stop (`0x54E6D0`) plays its stance of the
-        // largest float's loops, the queued stance, the walk and the run 10,000 (#5218).
-        let node = AnimationNodeIndex::new;
-        let (stance, walk) = (node(1), node(2));
-        let loops = |player: &AnimationPlayer, node| {
-            player
-                .animation(node)
-                .map(bevy::animation::ActiveAnimation::repeat_mode)
-        };
-        let mut player = AnimationPlayer::default();
-        let mut transitions = AnimationTransitions::new();
-        let mut play = |player: &mut AnimationPlayer, node, playing, halted| {
-            play_looped((player, &mut transitions), node, (playing, halted), 1.0);
-        };
-        play(&mut player, stance, false, false);
-        assert_eq!(loops(&player, stance), Some(RepeatAnimation::Forever));
-        // Stopped standing in it, the stance takes the stop's loops where it is.
-        if let Some(stance) = player.animation_mut(stance) {
-            stance.seek_to(0.5);
-        }
-        play(&mut player, stance, true, true);
-        assert_eq!(
-            loops(&player, stance),
-            Some(RepeatAnimation::Count(STOP_LOOPS))
-        );
-        assert_eq!(
-            player
-                .animation(stance)
-                .map(bevy::animation::ActiveAnimation::seek_time),
-            Some(0.5)
-        );
-        // Played on, nothing changes; a walk, then the stance again, for ever.
-        play(&mut player, stance, true, false);
-        assert_eq!(
-            loops(&player, stance),
-            Some(RepeatAnimation::Count(STOP_LOOPS))
-        );
-        play(&mut player, walk, false, false);
-        play(&mut player, stance, false, false);
-        assert_eq!(loops(&player, stance), Some(RepeatAnimation::Forever));
-        // Stopped walking, the stance plays as the stop's.
-        play(&mut player, walk, false, false);
-        play(&mut player, stance, false, true);
-        assert_eq!(
-            loops(&player, stance),
-            Some(RepeatAnimation::Count(STOP_LOOPS))
-        );
-        // A stop's body waits for its stance until the system plays it.
-        let mut body = Body::standing();
-        body.halt();
-        assert!(body.halted);
-    }
-
-    #[test]
-    fn the_hero_stands_in_its_stance_only_when_near_a_hostile() {
-        let node = AnimationNodeIndex::new;
-        let clips = |stance| Clips {
-            graph: Handle::default(),
-            idle: node(1),
-            stance,
-            moving: [(Handle::default(), node(2)), (Handle::default(), node(3))],
-            attacks: Vec::new(),
-            bolts: [None, None],
-            arts: Vec::new(),
-            dying: Vec::new(),
-            pickup: None,
-            riding: [None, None, None],
-            riding_attack: None,
-            knocked: None,
-            defend: None,
-            hit: None,
-            talk: None,
-            soaring: None,
-            carried: None,
-            scripted: std::collections::HashMap::new(),
-            player: None,
-        };
-        let with = clips(Some((node(4), Handle::default())));
-        assert_eq!(with.node(None, true, (false, false)), node(4));
-        assert_eq!(with.node(None, false, (false, false)), node(1));
-        // Moving, its gait's clip; a model without a stance, its idle.
-        assert_eq!(with.node(Some(Gait::Run), true, (false, false)), node(3));
-        assert_eq!(clips(None).node(None, true, (false, false)), node(1));
-        // Soaring without the form's clips, its own.
-        assert_eq!(with.node(None, true, (false, true)), node(4));
-    }
-
-    #[test]
-    fn the_hero_takes_its_stance_by_its_look_or_by_a_shoo_until_its_next_look() {
-        // docs/re/ai.md, "Children and jugglers": a shoo sets the stance's bit with no hostile
-        // near, which the look sets within 350 of the nearest.
-        let mut nearest = crate::crowd::Nearest::default();
-        assert!(in_stance(&nearest, None, true));
-        assert!(!in_stance(&nearest, None, false));
-        nearest.found = true;
-        nearest.distance = 200.0;
-        assert!(in_stance(&nearest, None, false));
-        nearest.distance = 350.0;
-        assert!(!in_stance(&nearest, None, false));
-        assert!(in_stance(&nearest, None, true));
-    }
-
-    #[test]
-    fn the_daemon_soars_in_his_forms_clips_but_riding() {
-        let node = AnimationNodeIndex::new;
-        let mut clips = Clips {
-            graph: Handle::default(),
-            idle: node(1),
-            stance: Some((node(4), Handle::default())),
-            moving: [(Handle::default(), node(2)), (Handle::default(), node(3))],
-            attacks: Vec::new(),
-            bolts: [None, None],
-            arts: Vec::new(),
-            dying: Vec::new(),
-            pickup: None,
-            riding: [None, Some((node(9), Handle::default())), None],
-            riding_attack: None,
-            knocked: None,
-            defend: None,
-            hit: None,
-            talk: None,
-            soaring: Some(Soaring {
-                stand: node(5),
-                moving: (node(6), Handle::default()),
-                moving_name: "DAEM_ATTACK_SPECIAL05".to_owned(),
-                strike: (node(7), Handle::default(), [0.27, 0.0]),
-            }),
-            carried: None,
-            scripted: std::collections::HashMap::new(),
-            player: None,
-        };
-        // Standing, in a fight or not, his form's stance; moving at either gait, its move.
-        for fight in [false, true] {
-            assert_eq!(clips.node(None, fight, (false, true)), node(5));
-        }
-        for gait in [Gait::Walk, Gait::Run] {
-            assert_eq!(clips.node(Some(gait), false, (false, true)), node(6));
-        }
-        // Riding, the ride first; out of the form, his own.
-        assert_eq!(clips.node(None, false, (true, true)), node(9));
-        assert_eq!(clips.node(Some(Gait::Walk), false, (false, false)), node(2));
-        // The steps time the moving clip in play: the form's, by its name, while it holds
-        // (#3928), else the walk's or the run's, whose names the footsteps hold.
-        for gait in [Gait::Walk, Gait::Run] {
-            let (_, played, name) = clips.moving(gait, true);
-            assert_eq!((played, name), (node(6), Some("DAEM_ATTACK_SPECIAL05")));
-        }
-        assert_eq!(clips.moving(Gait::Walk, false).1, node(2));
-        assert_eq!(clips.moving(Gait::Run, false).1, node(3));
-        assert_eq!(clips.moving(Gait::Run, false).2, None);
-        // His charge runs by his running clip: his form's while it holds.
-        assert_eq!(clips.running(true).0, node(6));
-        assert_eq!(clips.running(false).0, node(3));
-        clips.soaring = None;
-        assert_eq!(clips.running(true).0, node(3));
-        // A model without the form's clips steps by its own walk.
-        assert_eq!(clips.moving(Gait::Walk, true).1, node(2));
-    }
-
-    #[test]
-    fn an_effect_50_makes_the_daemon_soar_whatever_its_key() {
-        use opensacred_rules::fight::Effect;
-        assert!(!soaring(None));
-        let mut effects = crate::effects::Effects::default();
-        assert!(!soaring(Some(&effects)));
-        let mut formed = Effect::new(opensacred_rules::arts::FORMED, 0.0);
-        formed.art = opensacred_rules::arts::DAEMON_FORM;
-        effects.add(formed, 10.0);
-        assert!(soaring(Some(&effects)));
-    }
-
-    #[test]
-    fn an_unseen_hero_is_stopped_by_creatures_while_riding_unless_trampling() {
-        // docs/re/horses.md, "The cells and the buildings" (`0x4F7E10`, #5921): mounted, the horse
-        // itself is tested and not the rider's invisibility, so an unseen mounted hero is blocked
-        // by creatures unless the horse is trampling.
-        use bevy::ecs::system::RunSystemOnce;
-        let step_x = |mounted: bool, trampling: bool| {
-            let mut world = World::new();
-            let mut time = Time::<()>::default();
-            time.advance_by(std::time::Duration::from_millis(100));
-            world.insert_resource(time);
-            world.init_resource::<crate::frame::WorldTick>();
-            let mut hero = Hero::new(String::new(), Default::default(), Vec3::ZERO);
-            hero.creature = 2;
-            world.insert_resource(hero);
-            world.insert_resource(Heights::row(&[0x40; 8]));
-            let mut crowd = crate::crowd::Crowd::default();
-            let blocker = world.spawn_empty().id();
-            crowd.add((2, 0), blocker, crate::crowd::InTheWay::of(0, 0, None));
-            world.insert_resource(crowd);
-            world.init_resource::<crate::crowd::Nearest>();
-            world.insert_resource(GameSpeed(1.0));
-            world.init_resource::<crate::doors::ClosedDoors>();
-            let start = iso::ground(1.5, 0.5);
-            let dest = iso::ground(3.5, 0.5);
-            let mut body = Body::standing();
-            body.target = Some(dest);
-            body.unplaced = false;
-            let entity = world
-                .spawn((
-                    Transform::from_translation(start),
-                    body,
-                    crate::spells::Unseen {
-                        after: 0.0,
-                        left: 10.0,
-                    },
-                ))
-                .id();
-            if mounted {
-                let mut horse = world.spawn_empty();
-                if trampling {
-                    horse.insert(crate::trample::Trampling::for_test());
-                }
-                let horse = horse.id();
-                world
-                    .entity_mut(entity)
-                    .insert(crate::riding::Seat::Riding {
-                        horse,
-                        speeds: [250.0, 250.0],
-                        offset: Vec3::ZERO,
-                    });
-            }
-            for _ in 0..10 {
-                world.run_system_once(run).unwrap();
-            }
-            world.get::<Transform>(entity).unwrap().translation.x
-        };
-        let blocker_x = iso::ground(2.0, 0.5).x;
-        // Unmounted unseen hero passes right through cell (2, 0) to cell 3.
-        assert!(step_x(false, false) > blocker_x + iso::CELL * 0.5);
-        // Mounted unseen hero (not trampling) is stopped before cell (2, 0).
-        assert!(step_x(true, false) < blocker_x);
-        // Mounted unseen hero whose horse is trampling passes through cell (2, 0).
-        assert!(step_x(true, true) > blocker_x + iso::CELL * 0.5);
-    }
-
-    #[test]
-    fn hero_on_floor_one_sent_within_25_cells_to_ground_exits_building() {
-        // docs/decisions/movement.md, "The search's goal on the ground" (#6122): a hero on floor 1
-        // ordered within 25 cells to an outdoor ground cell takes the building's exit with both
-        // `onto = None` and `onto = Some(floor1)`.
-        use bevy::ecs::system::RunSystemOnce;
-        let floor1 = Some((0, 0, 1));
-        let start = iso::ground(5.5, 5.5);
-        let outside = iso::ground(5.5, 9.5);
-        for onto in [None, Some(floor1)] {
-            let mut world = World::new();
-            let mut time = Time::<()>::default();
-            time.advance_by(std::time::Duration::from_millis(50));
-            world.insert_resource(time);
-            world.init_resource::<crate::frame::WorldTick>();
-            let mut hero = Hero::new(String::new(), Default::default(), Vec3::ZERO);
-            hero.speeds = [180.0, 260.0];
-            world.insert_resource(hero);
-            world.insert_resource(Heights::built_house());
-            world.init_resource::<crate::crowd::Crowd>();
-            world.init_resource::<crate::crowd::Nearest>();
-            world.insert_resource(GameSpeed(1.0));
-            world.init_resource::<crate::doors::ClosedDoors>();
-            let mut body = Body::standing();
-            body.level = floor1;
-            body.target = Some(outside);
-            body.onto = onto;
-            body.unplaced = false;
-            let entity = world.spawn((Transform::from_translation(start), body)).id();
-            for _ in 0..80 {
-                world.run_system_once(run).unwrap();
-                if world.get::<Body>(entity).unwrap().target.is_none() {
-                    break;
-                }
-            }
-            let body = world.get::<Body>(entity).unwrap();
-            let at = world.get::<Transform>(entity).unwrap().translation;
-            assert_eq!(body.level(), None, "onto={onto:?}");
-            assert!(
-                (at - outside).xz().length() <= ARRIVED,
-                "{at} onto={onto:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn hero_unreachable_walk_caches_failure_between_ticks() {
-        // #6111: an unreachable walk caches `Course::Unreachable` rather than leaving `course`
-        // `None` and repeating a full 64x64 BFS on every frame.
-        use bevy::ecs::system::RunSystemOnce;
-        let mut world = World::new();
-        let mut time = Time::<()>::default();
-        time.advance_by(std::time::Duration::from_millis(16));
-        world.insert_resource(time);
-        world.init_resource::<crate::frame::WorldTick>();
-        world.insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO));
-        // Solid wall across row 0..64 at x = 2 isolates cell (1, 0) from (5, 0) on row 0? Use
-        // a 3x3 ring of walls around (5, 5).
-        let mut sector = opensacred_data::world::Sector {
-            x: 0,
-            y: 0,
-            id: 0,
-            liquids: [0; 2],
-            cells: vec![
-                opensacred_data::world::Cell {
-                    tile: 0,
-                    overlays: Vec::new(),
-                    heights: [0; 4],
-                    light: [255; 4],
-                    heights2: [0; 4],
-                    offsets: [0; 2],
-                    flags: 0,
-                    ground: 0x40,
-                };
-                opensacred_data::world::SIDE * opensacred_data::world::SIDE
-            ],
-            statics: Vec::new(),
-            layers: Vec::new(),
-            buildings: Vec::new(),
-        };
-        for y in 4..=6 {
-            for x in 4..=6 {
-                if (x, y) != (5, 5) {
-                    sector.cells[y * opensacred_data::world::SIDE + x].ground = 0x41;
-                }
-            }
-        }
-        let mut heights = Heights::default();
-        heights.add(&sector);
-        world.insert_resource(heights);
-        world.init_resource::<crate::crowd::Crowd>();
-        world.init_resource::<crate::crowd::Nearest>();
-        world.insert_resource(GameSpeed(1.0));
-        world.init_resource::<crate::doors::ClosedDoors>();
-        let mut body = Body::standing();
-        body.target = Some(iso::ground(15.5, 5.5));
-        body.unplaced = false;
-        let entity = world
-            .spawn((Transform::from_translation(iso::ground(5.5, 5.5)), body))
-            .id();
-        world.run_system_once(run).unwrap();
-        let planned = world
-            .get::<Body>(entity)
-            .unwrap()
-            .course
-            .as_ref()
-            .expect("failed search stored as Unreachable");
-        assert!(planned.is_unreachable());
-    }
-
-    #[test]
-    fn mounted_hero_keeps_ground_level_cannot_wade_and_is_blocked_by_own_follower() {
-        use bevy::ecs::system::RunSystemOnce;
-        // 1. Mounted hero standing on a house entrance `(5, 6)` stays on ground (`None`), never
-        // transitions to floor 1.
-        let mut world = World::new();
-        let mut time = Time::<()>::default();
-        time.advance_by(std::time::Duration::from_millis(50));
-        world.insert_resource(time);
-        world.init_resource::<crate::frame::WorldTick>();
-        world.insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO));
-        world.insert_resource(Heights::built_house());
-        world.init_resource::<crate::crowd::Crowd>();
-        world.init_resource::<crate::crowd::Nearest>();
-        world.insert_resource(GameSpeed(1.0));
-        world.init_resource::<crate::doors::ClosedDoors>();
-        let horse = world.spawn_empty().id();
-        let mut body = Body::standing();
-        body.unplaced = false;
-        let entity = world
-            .spawn((
-                Transform::from_translation(iso::ground(5.5, 6.5)),
-                body,
-                crate::riding::Seat::Riding {
-                    horse,
-                    speeds: [200.0, 300.0],
-                    offset: Vec3::ZERO,
-                },
-            ))
-            .id();
-        world.run_system_once(run).unwrap();
-        assert_eq!(world.get::<Body>(entity).unwrap().level(), None);
-
-        // 2. Mounted Daemon in form 1094 cannot wade across low water (`0x92`), whereas on foot
-        // she crosses it.
-        let wade_x = |mounted: bool| {
-            let mut world = World::new();
-            let mut time = Time::<()>::default();
-            time.advance_by(std::time::Duration::from_millis(100));
-            world.insert_resource(time);
-            world.init_resource::<crate::frame::WorldTick>();
-            let mut hero = Hero::new(String::new(), Default::default(), Vec3::ZERO);
-            hero.creature = 9;
-            hero.speeds = [200.0, 250.0];
-            world.insert_resource(hero);
-            let mut sector = opensacred_data::world::Sector {
-                x: 0,
-                y: 0,
-                id: 0,
-                liquids: [0; 2],
-                cells: vec![
-                    opensacred_data::world::Cell {
-                        tile: 0,
-                        overlays: Vec::new(),
-                        heights: [0; 4],
-                        light: [255; 4],
-                        heights2: [0; 4],
-                        offsets: [0; 2],
-                        flags: 0,
-                        ground: 0x40,
-                    };
-                    opensacred_data::world::SIDE * opensacred_data::world::SIDE
-                ],
-                statics: Vec::new(),
-                layers: Vec::new(),
-                buildings: Vec::new(),
-            };
-            // A river of wadable water (`0x92`, corner heights 0 < 2) across columns 2 and 3.
-            for y in 0..opensacred_data::world::SIDE {
-                for x in [2, 3] {
-                    sector.cells[y * opensacred_data::world::SIDE + x].ground = 0x92;
-                }
-            }
-            let mut heights = Heights::default();
-            heights.add(&sector);
-            world.insert_resource(heights);
-            world.init_resource::<crate::crowd::Crowd>();
-            world.init_resource::<crate::crowd::Nearest>();
-            world.insert_resource(GameSpeed(1.0));
-            world.init_resource::<crate::doors::ClosedDoors>();
-            let mut effects = crate::effects::Effects::default();
-            effects.add(
-                opensacred_rules::fight::Effect {
-                    art: u32::from(opensacred_rules::arts::FORM),
-                    ..opensacred_rules::fight::Effect::new(50, 0.0)
-                },
-                30.0,
-            );
-            let mut body = Body::standing();
-            body.target = Some(iso::ground(4.5, 0.5));
-            body.unplaced = false;
-            let entity = world
-                .spawn((
-                    Transform::from_translation(iso::ground(1.5, 0.5)),
-                    body,
-                    effects,
-                ))
-                .id();
-            if mounted {
-                let horse = world.spawn_empty().id();
-                world
-                    .entity_mut(entity)
-                    .insert(crate::riding::Seat::Riding {
-                        horse,
-                        speeds: [250.0, 250.0],
-                        offset: Vec3::ZERO,
-                    });
-            }
-            for _ in 0..10 {
-                world.run_system_once(run).unwrap();
-            }
-            world.get::<Transform>(entity).unwrap().translation.x
-        };
-        let water_x = iso::ground(2.0, 0.5).x;
-        assert!(wade_x(false) > iso::ground(4.0, 0.5).x);
-        assert!(wade_x(true) < water_x);
-
-        // 3. Mounted hero is blocked by its own follower unless trampling.
-        let follower_x = |mounted: bool, trampling: bool| {
-            let mut world = World::new();
-            let mut time = Time::<()>::default();
-            time.advance_by(std::time::Duration::from_millis(100));
-            world.insert_resource(time);
-            world.init_resource::<crate::frame::WorldTick>();
-            let mut hero = Hero::new(String::new(), Default::default(), Vec3::ZERO);
-            hero.speeds = [250.0, 250.0];
-            world.insert_resource(hero);
-            world.insert_resource(Heights::row(&[0x40; 8]));
-            world.init_resource::<crate::crowd::Nearest>();
-            world.insert_resource(GameSpeed(1.0));
-            world.init_resource::<crate::doors::ClosedDoors>();
-            let mut body = Body::standing();
-            body.target = Some(iso::ground(3.5, 0.5));
-            body.unplaced = false;
-            let entity = world
-                .spawn((Transform::from_translation(iso::ground(1.5, 0.5)), body))
-                .id();
-            let follower = world.spawn_empty().id();
-            let mut crowd = crate::crowd::Crowd::default();
-            crowd.add((1, 0), entity, crate::crowd::InTheWay::of(0, 0, None));
-            crowd.spare(
-                (2, 0),
-                follower,
-                crate::crowd::InTheWay::of(0, 0x101, None),
-                Some(entity),
-            );
-            world.insert_resource(crowd);
-            if mounted {
-                let mut horse = world.spawn_empty();
-                if trampling {
-                    horse.insert(crate::trample::Trampling::for_test());
-                }
-                let horse = horse.id();
-                world
-                    .entity_mut(entity)
-                    .insert(crate::riding::Seat::Riding {
-                        horse,
-                        speeds: [250.0, 250.0],
-                        offset: Vec3::ZERO,
-                    });
-            }
-            for _ in 0..10 {
-                world.run_system_once(run).unwrap();
-            }
-            world.get::<Transform>(entity).unwrap().translation.x
-        };
-        let blocker_x = iso::ground(2.0, 0.5).x;
-        assert!(follower_x(false, false) > blocker_x + iso::CELL * 0.5);
-        assert!(follower_x(true, false) < blocker_x);
-        assert!(follower_x(true, true) > blocker_x + iso::CELL * 0.5);
-    }
-
-    #[test]
-    fn water_form_hero_stopped_by_hostile_during_cast_and_ctrl_attack_not_weapon_art_order() {
-        use bevy::ecs::system::RunSystemOnce;
-        #[derive(Clone, Copy)]
-        enum Mode {
-            SpellCast,
-            WeaponArtOrder,
-            CtrlAttack,
-        }
-        let step_x = |mode: Mode| {
-            let mut world = World::new();
-            let mut time = Time::<()>::default();
-            time.advance_by(std::time::Duration::from_millis(100));
-            world.insert_resource(time);
-            world.init_resource::<crate::frame::WorldTick>();
-            let mut hero = Hero::new(String::new(), Default::default(), Vec3::ZERO);
-            hero.creature = 3;
-            hero.speeds = [250.0, 250.0];
-            world.insert_resource(hero);
-            world.insert_resource(Heights::row(&[0x40; 8]));
-            let mut crowd = crate::crowd::Crowd::default();
-            let hostile = world.spawn_empty().id();
-            crowd.add(
-                (2, 0),
-                hostile,
-                crate::crowd::InTheWay::of(0, crate::crowd::flags_word([0x12]), None),
-            );
-            world.insert_resource(crowd);
-            world.init_resource::<crate::crowd::Nearest>();
-            world.insert_resource(GameSpeed(1.0));
-            world.init_resource::<crate::doors::ClosedDoors>();
-            let mut body = Body::standing();
-            body.target = Some(iso::ground(3.5, 0.5));
-            body.unplaced = false;
-            let entity = world
-                .spawn((
-                    Transform::from_translation(iso::ground(1.5, 0.5)),
-                    body,
-                    crate::spells::Unseen {
-                        after: 0.0,
-                        left: 10.0,
-                    },
-                ))
-                .id();
-            match mode {
-                Mode::SpellCast => {
-                    world.entity_mut(entity).insert(crate::making::Making {
-                        art: 5,
-                        target: hostile,
-                        point: None,
-                        level: None,
-                    });
-                }
-                Mode::WeaponArtOrder => {
-                    world.entity_mut(entity).insert(crate::making::Making {
-                        art: 1000,
-                        target: hostile,
-                        point: None,
-                        level: None,
-                    });
-                }
-                Mode::CtrlAttack => {
-                    world
-                        .entity_mut(entity)
-                        .insert(crate::attack::Attack::in_air(Vec3::ZERO));
-                }
-            }
-            for _ in 0..10 {
-                world.run_system_once(run).unwrap();
-            }
-            world.get::<Transform>(entity).unwrap().translation.x
-        };
-        let blocker_x = iso::ground(2.0, 0.5).x;
-        // Water form stays unseen during ordered weapon art (AI state 11), breaks on spell cast
-        // (AI state 6) and Ctrl-click attack (target == None).
-        assert!(step_x(Mode::WeaponArtOrder) > blocker_x + iso::CELL * 0.5);
-        assert!(step_x(Mode::SpellCast) < blocker_x);
-        assert!(step_x(Mode::CtrlAttack) < blocker_x);
-    }
-
-    #[test]
-    fn teleport_at_preserves_floor_two_and_marks_exit_transition() {
-        let heights = crate::terrain::tests::two_floors();
-        let (floor1, floor2) = (Some((0, 0, 1)), Some((0, 0, 2)));
-        let mut transform = Transform::from_translation(iso::ground(4.5, 5.5));
-        let mut body = Body::standing_on(floor2);
-        // Floor 2 -> another floor-2 cell preserves floor 2 and updates height to floor 2's lift.
-        body.teleport_at(&mut transform, iso::ground(6.5, 5.5), floor2, &heights);
-        assert_eq!(body.level(), floor2);
-        assert!(!body.just_placed());
-        assert_eq!(
-            transform.translation.y,
-            heights
-                .standing(transform.translation.x, transform.translation.z, floor2)
-                .unwrap()
-        );
-        // Floor 1 -> exit cell (5, 7) drops to ground and sets just_placed.
-        body.level = floor1;
-        body.teleport_at(&mut transform, iso::ground(5.5, 7.5), floor1, &heights);
-        assert_eq!(body.level(), None);
-        assert!(body.just_placed());
-    }
-
-    #[test]
-    fn hero_run_drops_off_building_switches_buildings_and_lifts_only_mass_nibbles() {
-        use bevy::ecs::system::RunSystemOnce;
-        use opensacred_data::world::{Building, Cell, Layer, LayerCell, SIDE, Sector};
-        let cell = |ground, flags, offsets| Cell {
-            tile: 0,
-            overlays: Vec::new(),
-            heights: [0; 4],
-            light: [255; 4],
-            heights2: [0; 4],
-            offsets,
-            flags,
-            ground,
-        };
-        let mut cells = vec![cell(0x40, 0, [0, 0]); SIDE * SIDE];
-        // Building A anchored at (4, 4), 2 floors:
-        // (4, 4) bit-3 nibble-0 (no lift), (5, 4) bit-2 nibble-1 (lifts), (5, 5) nibble-1.
-        cells[4 * SIDE + 4] = cell(0xD0, 0x1 | 0x8, [0, 0]);
-        cells[4 * SIDE + 5] = cell(0xD1, 0x1 | 0x4, [-1, 0]);
-        cells[5 * SIDE + 5] = cell(0xD1, 0x1, [-1, -1]);
-        // Adjacent building B anchored at (6, 4), 1 floor only.
-        cells[4 * SIDE + 6] = cell(0xD1, 0x1, [0, 0]);
-        cells[5 * SIDE + 6] = cell(0xD1, 0x1, [0, -1]);
-        let open = |x, width| Layer {
-            x,
-            y: 4,
-            width,
-            height: 2,
-            cells: vec![
-                LayerCell {
-                    heights2: [0; 4],
-                    offsets: [0; 2],
-                    flags: 0,
-                    ground: 0xD0,
-                };
-                usize::try_from(width * 2).unwrap()
-            ],
-        };
-        let make_heights = || {
-            let mut h = Heights::default();
-            h.add(&Sector {
-                x: 0,
-                y: 0,
-                id: 0,
-                liquids: [0; 2],
-                cells: cells.clone(),
-                statics: Vec::new(),
-                layers: vec![open(4, 2), open(4, 2), open(6, 1)],
-                buildings: vec![
-                    Building {
-                        cell: u16::try_from(4 * SIDE + 4).unwrap(),
-                        floors: vec![1, 2],
-                        heights: vec![0, 112],
-                        open: false,
-                    },
-                    Building {
-                        cell: u16::try_from(4 * SIDE + 6).unwrap(),
-                        floors: vec![3],
-                        heights: vec![0],
-                        open: false,
-                    },
-                ],
-            });
-            h
-        };
-        let resolve = |at_cell: (i32, i32), start_level: Level| {
-            let mut world = World::new();
-            let mut time = Time::<()>::default();
-            time.advance_by(std::time::Duration::from_millis(16));
-            world.insert_resource(time);
-            world.init_resource::<crate::frame::WorldTick>();
-            world.insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO));
-            world.insert_resource(make_heights());
-            world.init_resource::<crate::crowd::Crowd>();
-            world.init_resource::<crate::crowd::Nearest>();
-            world.insert_resource(GameSpeed(1.0));
-            world.init_resource::<crate::doors::ClosedDoors>();
-            let mut body = Body::standing_on(start_level);
-            body.unplaced = false;
-            let pos = iso::ground(at_cell.0 as f32 + 0.5, at_cell.1 as f32 + 0.5);
-            let entity = world.spawn((Transform::from_translation(pos), body)).id();
-            world.run_system_once(run).unwrap();
-            world.get::<Body>(entity).unwrap().level()
-        };
-        let (a1, a2, b1) = (Some((0, 0, 1)), Some((0, 0, 2)), Some((0, 0, 3)));
-        // Bit-3 nibble-0 stays on ground; bit-2 nibble-1 lifts onto A floor 1.
-        assert_eq!(resolve((4, 4), None), None);
-        assert_eq!(resolve((5, 4), None), a1);
-        // Floor 1 over non-building cell (2, 4) drops to ground without an exit.
-        assert_eq!(resolve((2, 4), a1), None);
-        // A floor 1 over adjacent B switches to B floor 1; A floor 2 drops to ground.
-        assert_eq!(resolve((6, 5), a1), b1);
-        assert_eq!(resolve((6, 5), a2), None);
-    }
-
-    #[test]
-    fn order_target_and_steer_fall_back_to_ground_height_zero_and_remap_treppe_stairs() {
-        use bevy::ecs::system::RunSystemOnce;
-        let heights = Heights::row(&[0x40; 10]);
-        let buildings = crate::buildings::Buildings::default();
-        let tables = crate::tables::Tables::with_stairs(&[((2, 0, 0), [7, 0])]);
-        let sight = |x: f32, y: f32, height: f32| {
-            let point = iso::ground(x, y).with_y(height);
-            let forward = iso::forward();
-            Ray3d::new(point - forward * 5_000.0, Dir3::new(forward).unwrap())
-        };
-        // (1) Unwalkable / off-sector ray with hero at y = 200.0 on floor 1 falls back to y = 0.0
-        // and ground floor `None`.
-        let miss_ray = sight(200.5, 200.5, 0.0);
-        let (miss_point, miss_level) = order_target(
-            miss_ray,
-            &heights,
-            &buildings,
-            Some(&tables),
-            (200.0, Some((0, 0, 1))),
-        );
-        assert_eq!(miss_level, None);
-        assert!(miss_point.y.abs() < 1e-3, "{miss_point:?}");
-        let expected_miss = crate::pick::at_height(miss_ray, 0.0);
-        assert!((miss_point - expected_miss).length() < 1e-3);
-        // (2) Picking a `treppe.bin` key cell (2, 0, floor 0) remaps to (7, 0)'s centre.
-        let hit_ray = sight(2.5, 0.5, 0.0);
-        let (remapped, remapped_level) =
-            order_target(hit_ray, &heights, &buildings, Some(&tables), (0.0, None));
-        assert_eq!(remapped_level, None);
-        assert_eq!(paths::cell_of(remapped.x, remapped.z), (7, 0));
-        // (3) `Body::send_onto(miss_point, miss_level)` followed by `take_orders` orders
-        // `onto = Some(None)` (explicit ground floor), not `onto = None` (keep floor 1).
-        let mut world = World::new();
-        let mut body = Body::standing_on(Some((0, 0, 1)));
-        body.send_onto(miss_point, miss_level);
-        assert_eq!(body.order.map(|(_, onto, _)| onto), Some(Some(None)));
-        let entity = world.spawn(body).id();
-        world.run_system_once(take_orders).unwrap();
-        assert_eq!(world.get::<Body>(entity).unwrap().onto(), Some(None));
-    }
-
-    #[test]
-    fn hero_on_closed_cell_cannot_step_into_adjacent_wall() {
-        // #6133: dropping `walkable(from)` prevents a hero standing on a closed cell from
-        // stepping directly into an adjacent wall cell.
-        use bevy::ecs::system::RunSystemOnce;
-
-        let heights = Heights::row(&[0x41, 0x41, 0x40]);
-        let mut world = World::new();
-        let mut time = Time::<()>::default();
-        time.advance_by(std::time::Duration::from_millis(50));
-        world.insert_resource(time);
-        world.init_resource::<crate::frame::WorldTick>();
-        world.insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO));
-        world.insert_resource(heights);
-        world.init_resource::<crate::crowd::Crowd>();
-        world.init_resource::<crate::crowd::Nearest>();
-        world.insert_resource(GameSpeed(1.0));
-        world.init_resource::<crate::doors::ClosedDoors>();
-        let start = paths::centre((0, 0)).lerp(paths::centre((1, 0)), 0.48);
-        let start = Vec3::new(start.x, 0.0, start.y);
-        let goal = paths::centre((1, 0));
-        let mut body = Body::standing();
-        body.unplaced = false;
-        body.target = Some(Vec3::new(goal.x, 0.0, goal.y));
-        let hero = world.spawn((Transform::from_translation(start), body)).id();
-        world.run_system_once(run).unwrap();
-        let after = world.get::<Transform>(hero).unwrap().translation;
-        assert_eq!(paths::cell_of(after.x, after.z), (0, 0));
-    }
-
-    #[test]
-    fn first_step_guard_survives_zero_delta_and_clears_orders_on_refusal() {
-        // #6134: (1) `just_placed` is preserved across `dt == 0.0` frames; (2) refusal
-        // (`0x54E6D0(1, 0)`) clears pending `Attack`/`Making`/`Picks` orders and halts the hero.
-        use bevy::ecs::system::RunSystemOnce;
-
-        let heights = Heights::row(&[0x40, 0x40, 0x43]);
-        let mut world = World::new();
-        world.insert_resource(Time::<()>::default());
-        world.init_resource::<crate::frame::WorldTick>();
-        world.insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO));
-        world.insert_resource(heights);
-        world.init_resource::<crate::crowd::Crowd>();
-        world.init_resource::<crate::crowd::Nearest>();
-        world.insert_resource(GameSpeed(1.0));
-        world.init_resource::<crate::doors::ClosedDoors>();
-        let dummy = world.spawn_empty().id();
-        let from = paths::centre((1, 0)).lerp(paths::centre((2, 0)), 0.48);
-        let from = Vec3::new(from.x, 0.0, from.y);
-        let beyond = paths::centre((2, 0));
-        let mut body = Body::standing();
-        body.unplaced = false;
-        body.just_placed = true;
-        body.target = Some(Vec3::new(beyond.x, 0.0, beyond.y));
-        let hero = world
-            .spawn((
-                Transform::from_translation(from),
-                body,
-                crate::attack::Attack::in_air(Vec3::ZERO),
-                crate::making::Making {
-                    art: 1,
-                    target: dummy,
-                    point: None,
-                    level: None,
-                },
-                crate::pickup::Picks::of(dummy),
-            ))
-            .id();
-        // Frame with dt == 0.0 must not consume `just_placed`.
-        world.run_system_once(run).unwrap();
-        assert!(world.get::<Body>(hero).unwrap().just_placed);
-        assert!(world.get::<crate::attack::Attack>(hero).is_some());
-        // Next frame steps into teleport cell (2, 0): refused, halting and clearing orders.
-        world
-            .resource_mut::<Time<()>>()
-            .advance_by(std::time::Duration::from_millis(50));
-        world.run_system_once(run).unwrap();
-        let body = world.get::<Body>(hero).unwrap();
-        assert!(!body.just_placed);
-        assert!(body.halted);
-        assert!(body.target.is_none());
-        assert!(world.get::<crate::attack::Attack>(hero).is_none());
-        assert!(world.get::<crate::making::Making>(hero).is_none());
-        assert!(world.get::<crate::pickup::Picks>(hero).is_none());
-    }
-
-    #[test]
-    fn daemon_form_1094_leg_selects_wadable_water_beyond_25_cells() {
-        // #6129: `hero::run` passes `open` (not `heights.walkable_on`) to `paths::leg`, so a
-        // Daemon in form 1094 sent > 25 cells across wadable water (`0x92`) picks a wadable leg
-        // cell around `k = 27` instead of collapsing to `k = 2`.
-        use bevy::ecs::system::RunSystemOnce;
-
-        let mut sector = opensacred_data::world::Sector {
-            x: 0,
-            y: 0,
-            id: 0,
-            liquids: [0; 2],
-            cells: vec![
-                opensacred_data::world::Cell {
-                    tile: 0,
-                    overlays: Vec::new(),
-                    heights: [0; 4],
-                    light: [255; 4],
-                    heights2: [0; 4],
-                    offsets: [0; 2],
-                    flags: 0,
-                    ground: 0x40,
-                };
-                opensacred_data::world::SIDE * opensacred_data::world::SIDE
-            ],
-            statics: Vec::new(),
-            layers: Vec::new(),
-            buildings: Vec::new(),
-        };
-        for y in 0..opensacred_data::world::SIDE {
-            for x in 4..=42 {
-                sector.cells[y * opensacred_data::world::SIDE + x].ground = 0x92;
-            }
-        }
-        let mut heights = Heights::default();
-        heights.add(&sector);
-        let mut world = World::new();
-        let mut time = Time::<()>::default();
-        time.advance_by(std::time::Duration::from_millis(16));
-        world.insert_resource(time);
-        world.init_resource::<crate::frame::WorldTick>();
-        let mut hero_res = Hero::new(String::new(), Default::default(), Vec3::ZERO);
-        hero_res.creature = 9;
-        world.insert_resource(hero_res);
-        world.insert_resource(heights);
-        world.init_resource::<crate::crowd::Crowd>();
-        world.init_resource::<crate::crowd::Nearest>();
-        world.insert_resource(GameSpeed(1.0));
-        world.init_resource::<crate::doors::ClosedDoors>();
-        let mut effects = crate::effects::Effects::default();
-        effects.add(
-            opensacred_rules::fight::Effect {
-                art: u32::from(opensacred_rules::arts::FORM),
-                ..opensacred_rules::fight::Effect::new(50, 0.0)
-            },
-            30.0,
-        );
-        let mut body = Body::standing();
-        body.unplaced = false;
-        body.target = Some(iso::ground(40.5, 5.5));
-        let entity = world
-            .spawn((
-                Transform::from_translation(iso::ground(2.5, 5.5)),
-                body,
-                effects,
-            ))
-            .id();
-        world.run_system_once(run).unwrap();
-        let course = world
-            .get::<Body>(entity)
-            .unwrap()
-            .course
-            .as_ref()
-            .expect("planned course");
-        let leg_cell = paths::cell_of(course.leg.x, course.leg.z);
-        assert!(
-            leg_cell.0 >= 25,
-            "expected wadable leg >= 25, got {leg_cell:?}"
-        );
-    }
-
-    #[test]
-    fn hero_sent_to_closed_cell_stops_at_beside_centre_not_border() {
-        // #6130: sending the hero to a closed cell on the same floor stops at `beside`'s centre
-        // without stepping toward the closed cell's border (both approaching from afar and
-        // already standing adjacent).
-        let mut sector = opensacred_data::world::Sector {
-            x: 0,
-            y: 0,
-            id: 0,
-            liquids: [0; 2],
-            cells: vec![
-                opensacred_data::world::Cell {
-                    tile: 0,
-                    overlays: Vec::new(),
-                    heights: [0; 4],
-                    light: [255; 4],
-                    heights2: [0; 4],
-                    offsets: [0; 2],
-                    flags: 0,
-                    ground: 0x40,
-                };
-                opensacred_data::world::SIDE * opensacred_data::world::SIDE
-            ],
-            statics: Vec::new(),
-            layers: Vec::new(),
-            buildings: Vec::new(),
-        };
-        sector.cells[5 * opensacred_data::world::SIDE + 6].ground = 0x41;
-        let mut heights = Heights::default();
-        heights.add(&sector);
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-                std::time::Duration::from_millis(16),
-            ))
-            .insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO))
-            .insert_resource(heights)
-            .init_resource::<crate::crowd::Crowd>()
-            .init_resource::<crate::crowd::Nearest>()
-            .insert_resource(GameSpeed(1.0))
-            .init_resource::<crate::doors::ClosedDoors>()
-            .init_resource::<crate::frame::WorldTick>()
-            .add_systems(
-                Update,
-                (
-                    |time: Res<Time>, mut tick: ResMut<crate::frame::WorldTick>| {
-                        tick.gather(time.delta_secs());
-                    },
-                    run,
-                )
-                    .chain(),
-            );
-        let closed_target = iso::ground(6.5, 5.5);
-        let mut body = Body::standing();
-        body.unplaced = false;
-        body.target = Some(closed_target);
-        let hero = app
-            .world_mut()
-            .spawn((Transform::from_translation(iso::ground(2.5, 5.5)), body))
-            .id();
-        let beside_centre = iso::ground(5.5, 5.5);
-        for _ in 0..200 {
-            app.update();
-            if app.world().get::<Body>(hero).unwrap().target.is_none() {
-                break;
-            }
-        }
-        assert!(app.world().get::<Body>(hero).unwrap().target.is_none());
-        let final_pos = app.world().get::<Transform>(hero).unwrap().translation;
-        assert!(
-            (final_pos - beside_centre).xz().length() <= ARRIVED,
-            "expected stop at beside centre {beside_centre:?}, got {final_pos:?}"
-        );
-        // Ordering again from already-beside cell stops without stepping toward the closed cell.
-        let before = final_pos;
-        app.world_mut().get_mut::<Body>(hero).unwrap().target = Some(closed_target);
-        app.world_mut().get_mut::<Body>(hero).unwrap().course = None;
-        app.update();
-        assert!(app.world().get::<Body>(hero).unwrap().target.is_none());
-        assert_eq!(
-            app.world().get::<Transform>(hero).unwrap().translation,
-            before
-        );
-    }
-
-    #[test]
-    fn steer_held_gates_on_moving_and_ticks_after_take_orders() {
-        // #6144: (1) holding Left > 0.4 s while standing (`moving == None`) posts no walk order;
-        // (2) holding Left > 0.4 s while moving posts no order on non-tick frames and leaves
-        // `body.ordered() == true` after `take_orders` on tick frames.
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-                std::time::Duration::from_millis(250),
-            ))
-            .insert_resource(Heights::row(&[0x40; 10]))
-            .init_resource::<crate::buildings::Buildings>()
-            .init_resource::<crate::attack::Aim>()
-            .init_resource::<crate::frame::WorldTick>()
-            .insert_resource(crate::hud::Pointer(Some(Vec2::new(400.0, 300.0))))
-            .init_resource::<ButtonInput<MouseButton>>()
-            .add_systems(
-                Update,
-                (take_orders.run_if(crate::frame::ticked), steer_held).chain(),
-            );
-        let projection = Projection::Orthographic(OrthographicProjection::default_3d());
-        let mut camera = Camera::default();
-        camera.computed.clip_from_view = projection.get_clip_from_view();
-        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
-            physical_size: UVec2::new(800, 600),
-            scale_factor: 1.0,
-        });
-        app.world_mut().spawn((
-            Camera3d::default(),
-            camera,
-            GlobalTransform::from(
-                Transform::from_xyz(100.0, 1_000.0, 100.0)
-                    .looking_at(Vec3::new(100.0, 0.0, 100.0), Vec3::Z),
-            ),
-        ));
-        let mut body = Body::standing();
-        body.unplaced = false;
-        let hero = app
-            .world_mut()
-            .spawn((Transform::from_translation(iso::ground(1.5, 0.5)), body))
-            .id();
-        // Press Left on frame 1 (clears `just_pressed` afterwards so `pressed` holds without it).
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear_just_pressed(MouseButton::Left);
-        // Advance past HELD (0.4 s) on a tick frame while standing (`moving == None`): no order.
-        app.world_mut()
-            .resource_mut::<crate::frame::WorldTick>()
-            .seconds = Some(0.1);
-        app.update();
-        app.update();
-        assert!(!app.world().get::<Body>(hero).unwrap().ordered());
-        // Now mark hero moving (`moving == Some(Gait::Run)`): non-tick frame posts no order.
-        app.world_mut().get_mut::<Body>(hero).unwrap().moving = Some(Gait::Run);
-        app.world_mut()
-            .resource_mut::<crate::frame::WorldTick>()
-            .seconds = None;
-        app.update();
-        assert!(!app.world().get::<Body>(hero).unwrap().ordered());
-        // Tick frame: `take_orders` runs first, then `steer_held` posts so `ordered()` stays true.
-        app.world_mut()
-            .resource_mut::<crate::frame::WorldTick>()
-            .seconds = Some(0.1);
-        app.update();
-        assert!(app.world().get::<Body>(hero).unwrap().ordered());
-    }
-
-    #[test]
-    fn fast_multi_cell_step_blocks_at_wall_and_stops_at_transition_centre() {
-        // #6154 (`0x5961F5`, `0x596340`): a multi-cell frame step neither jumps over a 1-cell
-        // wall nor skips past a teleport/floor-change cell, stopping at the transition's centre.
-        use bevy::ecs::system::RunSystemOnce;
-
-        let run_step = |row: &[u8]| {
-            let heights = Heights::row(row);
-            let mut world = World::new();
-            let mut time = Time::<()>::default();
-            time.advance_by(std::time::Duration::from_millis(250));
-            world.insert_resource(time);
-            world.init_resource::<crate::frame::WorldTick>();
-            let mut hero_res = Hero::new(String::new(), Default::default(), Vec3::ZERO);
-            hero_res.speeds = [1_000.0, 1_000.0];
-            world.insert_resource(hero_res);
-            world.insert_resource(heights);
-            world.init_resource::<crate::crowd::Crowd>();
-            world.init_resource::<crate::crowd::Nearest>();
-            world.insert_resource(GameSpeed(1.0));
-            world.init_resource::<crate::doors::ClosedDoors>();
-            let start = iso::ground(0.5, 0.5);
-            let goal = iso::ground(4.5, 0.5);
-            let mut body = Body::standing();
-            body.unplaced = false;
-            body.target = Some(goal);
-            body.course = Some(paths::Planned::new(
-                goal,
-                goal,
-                paths::Course::Straight(start.xz()),
-                start,
-            ));
-            let hero = world.spawn((Transform::from_translation(start), body)).id();
-            world.run_system_once(run).unwrap();
-            world.get::<Transform>(hero).unwrap().translation
-        };
-
-        // 1-cell wall at (2, 0) blocks a >2-cell step toward (4, 0).
-        let blocked = run_step(&[0x40, 0x40, 0x41, 0x40, 0x40]);
-        assert_eq!(paths::cell_of(blocked.x, blocked.z), (0, 0));
-
-        // Teleport nibble 3 at (2, 0) stops the step at (2, 0)'s centre instead of jumping past it.
-        let stopped = run_step(&[0x40, 0x40, 0x43, 0x40, 0x40]);
-        assert_eq!(paths::cell_of(stopped.x, stopped.z), (2, 0));
-        let centre = paths::centre((2, 0));
-        assert!((stopped.xz() - centre).length() < 0.01, "{stopped:?}");
-    }
-
-    #[test]
-    fn steer_preserves_searched_window_mode_and_recomputes_leg() {
-        // #6148: `Body::steer()` clears `course` so `paths::leg` recomputes toward a far target,
-        // while preserving `Planned::searched()` so a 3+-cell course forces window search
-        // (`Course::Way`, never `Course::Straight`) even on clear open ground.
-        let mut heights = Heights::default();
-        heights.add(&opensacred_data::world::Sector {
-            x: 0,
-            y: 0,
-            id: 0,
-            liquids: [0; 2],
-            cells: vec![
-                opensacred_data::world::Cell {
-                    tile: 0,
-                    overlays: Vec::new(),
-                    heights: [0; 4],
-                    light: [255; 4],
-                    heights2: [0; 4],
-                    offsets: [0; 2],
-                    flags: 0,
-                    ground: 0x40,
-                };
-                opensacred_data::world::SIDE * opensacred_data::world::SIDE
-            ],
-            statics: Vec::new(),
-            layers: Vec::new(),
-            buildings: Vec::new(),
-        });
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-                std::time::Duration::from_millis(16),
-            ))
-            .insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO))
-            .insert_resource(heights)
-            .init_resource::<crate::crowd::Crowd>()
-            .init_resource::<crate::crowd::Nearest>()
-            .insert_resource(GameSpeed(1.0))
-            .init_resource::<crate::doors::ClosedDoors>()
-            .init_resource::<crate::frame::WorldTick>()
-            .add_systems(Update, run);
-        let start = iso::ground(5.5, 5.5);
-        let old_leg = iso::ground(20.5, 5.5);
-        let far_target = iso::ground(50.5, 5.5);
-        let s = (None, 0, false);
-        let searched = paths::Planned::new(
-            old_leg,
-            old_leg,
-            paths::Course::Way(vec![((5, 5), s), ((6, 5), s), ((7, 5), s)], None),
-            start,
-        );
-        assert!(searched.searched());
-        let mut body = Body::standing();
-        body.unplaced = false;
-        body.target = Some(far_target);
-        body.course = Some(searched);
-        body.steer();
-        assert!(body.course.is_none());
-        let hero = app
-            .world_mut()
-            .spawn((Transform::from_translation(start), body))
-            .id();
-        app.update();
-        let planned = app
-            .world()
-            .get::<Body>(hero)
-            .unwrap()
-            .course
-            .as_ref()
-            .expect("replanned course");
-        assert!(
-            matches!(planned.course, paths::Course::Way(..)),
-            "expected window search Course::Way after steering a searched course, got {:?}",
-            planned.course
-        );
-        assert!(
-            (planned.sought - old_leg).xz().length() > iso::CELL,
-            "expected paths::leg to recompute beyond old_leg {old_leg:?}, got {:?}",
-            planned.sought
-        );
-        // Steering a straight course keeps `line = true` and yields `Course::Straight`.
-        {
-            let mut body = app.world_mut().get_mut::<Body>(hero).unwrap();
-            body.course = Some(paths::Planned::new(
-                old_leg,
-                old_leg,
-                paths::Course::Straight(start.xz()),
-                start,
-            ));
-            body.steer();
-        }
-        app.update();
-        let straight = app
-            .world()
-            .get::<Body>(hero)
-            .unwrap()
-            .course
-            .as_ref()
-            .expect("straight course");
-        assert!(
-            matches!(straight.course, paths::Course::Straight(..)),
-            "expected Course::Straight after steering a straight course, got {:?}",
-            straight.course
-        );
-    }
-
-    #[test]
-    fn popup_stamped_hero_is_blocked_by_peaceful_creatures_only_and_clip_speed_takes_motion_factor()
-    {
-        // `0x4F7E10`: hero with open own-dialogue `Talking` (`Popup`, `creature == hero`, `+0x245 > 0`)
-        // is blocked by peaceful live non-big non-critter creatures, still not by category-4
-        // objects, while a click talk (`creature != hero`) leaves peaceful creatures passable.
-        let mut world = World::new();
-        let npc = world.spawn_empty().id();
-        let guard = world.spawn_empty().id();
-        let barrel = world.spawn_empty().id();
-        let hero = world.spawn(Body::standing()).id();
-        let mut crowd = crate::crowd::Crowd::default();
-        crowd.add((1, 1), guard, crate::crowd::InTheWay::of(0, 0, None));
-        crowd.add((2, 1), barrel, crate::crowd::InTheWay::object(None));
-        let heights = Heights::house();
-        let open_cell = (5, 9);
-        crowd.add(open_cell, guard, crate::crowd::InTheWay::of(0, 0, None));
-        crowd.add((6, 9), barrel, crate::crowd::InTheWay::object(None));
-
-        // Click talk on an NPC does not stamp `+0x245` on the hero.
-        world
-            .entity_mut(hero)
-            .insert(crate::talk::Talking::with(npc, true));
-        let click_pass = HeroPass::from_world(&world, hero);
-        assert!(!click_pass.popup_stamped);
-        assert!(click_pass.passes(&heights, Some(&crowd), open_cell, None));
-
-        // Open hero `Popup` (`creature == hero`) stamps `+0x245` on the hero.
-        world
-            .entity_mut(hero)
-            .insert(crate::talk::Talking::with(hero, true));
-        let popup_pass = HeroPass::from_world(&world, hero);
-        assert!(popup_pass.popup_stamped);
-        assert!(!popup_pass.passes(&heights, Some(&crowd), open_cell, None));
-        assert!(popup_pass.passes(&heights, Some(&crowd), (6, 9), None));
-
-        // `0x413610`: `hero::run` multiplies clip speed by `motions::Factors`.
-        let mut app = App::new();
-        app.add_plugins((
-            MinimalPlugins,
-            bevy::asset::AssetPlugin::default(),
-            bevy::animation::AnimationPlugin,
-        ))
-        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_millis(16),
-        ))
-        .insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO))
-        .insert_resource(Heights::house())
-        .init_resource::<crate::crowd::Crowd>()
-        .init_resource::<crate::crowd::Nearest>()
-        .insert_resource(GameSpeed(1.25))
-        .init_resource::<crate::doors::ClosedDoors>()
-        .init_resource::<crate::frame::WorldTick>()
-        .init_resource::<crate::motions::Factors>()
-        .add_systems(Update, run);
-        let mut idle_clip = AnimationClip::default();
-        idle_clip.set_duration(1.0);
-        let idle_handle = app
-            .world_mut()
-            .resource_mut::<Assets<AnimationClip>>()
-            .add(idle_clip);
-        app.world_mut()
-            .resource_mut::<crate::motions::Factors>()
-            .insert_for_test(idle_handle.id(), 1.2);
-        let mut graph = AnimationGraph::new();
-        let root = graph.root;
-        let idle_node = graph.add_clip(idle_handle.clone(), 1.0, root);
-        let graph_handle = app
-            .world_mut()
-            .resource_mut::<Assets<AnimationGraph>>()
-            .add(graph);
-        let player = app
-            .world_mut()
-            .spawn((
-                AnimationPlayer::default(),
-                AnimationTransitions::new(),
-                AnimationGraphHandle(graph_handle.clone()),
-            ))
-            .id();
-        let mut clips = Clips::played_by(player);
-        clips.graph = graph_handle;
-        clips.idle = idle_node;
-        app.insert_resource(clips);
-        let mut body = Body::standing();
-        body.unplaced = false;
-        app.world_mut()
-            .spawn((Transform::from_translation(iso::ground(5.5, 9.5)), body));
-        app.update();
-        let played_speed = app
-            .world()
-            .get::<AnimationPlayer>(player)
-            .and_then(|p| p.animation(idle_node))
-            .map(bevy::animation::ActiveAnimation::speed)
-            .unwrap_or_default();
-        assert!(
-            (played_speed - 1.5).abs() < 1e-5,
-            "expected 1.25 * 1.2 = 1.5, got {played_speed}"
-        );
-    }
-}
+mod tests;

@@ -52,6 +52,8 @@ const LEAN_X: f32 = 0.036930;
 const LEAN_Z: f32 = -0.670176;
 /// The part of its own depth that a model keeps (`models.wesl`).
 const SQUEEZE: f32 = 0.01;
+/// The part of its own depth that a model keeps on an upper storey's floor (`models.wesl`).
+const ON_FLOOR_SQUEEZE: f32 = 0.002;
 /// How far behind the plane the shadow lies, in units of the model's own depth: the model's
 /// soles, on the plane, cover it, as the original draws a model over its shadow.
 const BEHIND: f32 = 1.0;
@@ -79,8 +81,9 @@ struct Flattened {
     @location(0) @interpolate(flat) anchor: vec4<f32>,
     /// The height of the shadow's plane.
     @location(1) @interpolate(flat) ground: f32,
-    /// How far back the model's place lies under a liquid's surface.
-    @location(2) @interpolate(flat) sunk: f32,
+    /// The model's floor record (`floors[tag]`): upper-storey plane (`x`, `y`, `w > 0.5`) or
+    /// sunk offset under a liquid's surface (`z`).
+    @location(2) @interpolate(flat) storey: vec4<f32>,
     /// Its caster's number in the mask: the slot of its anchors, plus one.
     @location(3) @interpolate(flat) caster: u32,
 };
@@ -96,12 +99,12 @@ struct Plane {
     caster: u32,
     anchor: vec4<f32>,
     ground: f32,
-    sunk: f32,
+    storey: vec4<f32>,
 };
 
 /// The shadow that `in` draws, its caster's number as the mask holds it.
 fn plane_of(in: Flattened) -> Plane {
-    return Plane(in.caster & 0xFFFFu, in.anchor, in.ground, in.sunk);
+    return Plane(in.caster & 0xFFFFu, in.anchor, in.ground, in.storey);
 }
 
 @if(MORPH_TARGETS)
@@ -149,7 +152,7 @@ fn vertex(vertex_no_morph: Vertex) -> Flattened {
     var out: Flattened;
     out.ground = grounds[tag].y;
     out.anchor = anchors[tag];
-    out.sunk = floors[tag].z;
+    out.storey = floors[tag];
     out.caster = tag + 1u;
     out.position = position_world_to_clip(flatten(world.xyz, out.ground));
 @if(SOFT_EDGES)
@@ -190,23 +193,43 @@ fn outward(clip: vec4<f32>, own: Plane) -> vec4<f32> {
     return vec4(clip.xy + vec2(away.x, -away.y) * 2.0 / view.viewport.zw * clip.w, clip.zw);
 }
 
-/// The depth of the plane at height `ground` in the pixel row `row`, from the row alone: every
-/// triangle of a shadow over a pixel gives it the same depth to the bit, and the first one drawn
-/// there keeps the others out, as the original's stencil does (`0x643470`, state `0x10000`).
+/// The depth no further back than which a shadow point at `world` of a caster standing on an
+/// upper storey's floor lies, matching `models.wesl`'s `on_floor`: over the floor's opaque plane
+/// and strictly behind the model's own soles (`own - BEHIND`).
+fn on_floor(world: vec3<f32>, storey: vec4<f32>, own: f32) -> f32 {
+    let back = view.world_from_view[2].xyz;
+    let plane = world + back * ((storey.x - world.y) / back.y);
+    let under = vec3(plane.x, 0.0, plane.z) - back * storey.y;
+    return order::depth(vec4(under, 0.0), ON_FLOOR_SQUEEZE * own);
+}
+
+/// The depth of the plane at height `ground` at the screen pixel `pixel`; shadows disable depth
+/// writes (`shadows::ShadowMaterial`) and merge coverage via `Rg8Unorm` `Max` blending instead of
+/// the original's stencil (`0x643470`, state `0x10000`; docs/decisions/drawing.md, "Models'
+/// shadows by coverage, not stencil").
 /// The model's own depth of that point, as the models' shader takes it, squeezed, at the model's
-/// place, `sunk` units further back under a liquid's surface.
-fn plane_depth(row: f32, anchor: vec4<f32>, ground: f32, sunk: f32) -> f32 {
+/// place, `storey.z` units further back under a liquid's surface, and clamped no further back
+/// than the upper storey's floor plane when `storey.w > 0.5` (`models.wesl`'s `on_floor`).
+fn plane_depth(pixel: vec2<f32>, anchor: vec4<f32>, ground: f32, storey: vec4<f32>) -> f32 {
+    let right = view.world_from_view[0].xyz;
     let up = view.world_from_view[1].xyz;
     let back = view.world_from_view[2].xyz;
-    // The row's height in the view, in world units: the projection is orthographic.
-    let ndc = 1.0 - 2.0 * (row - view.viewport.y) / view.viewport.w;
-    let along = (ndc - view.clip_from_view[3][1]) / view.clip_from_view[1][1];
+    // The pixel's height in the view, in world units: the projection is orthographic.
+    let ndc_y = 1.0 - 2.0 * (pixel.y - view.viewport.y) / view.viewport.w;
+    let along = (ndc_y - view.clip_from_view[3][1]) / view.clip_from_view[1][1];
     // How far in front of the camera the row's lines of sight meet the plane: the camera's right
     // is level, so the column does not matter.
     let ahead = (view.world_position.y + up.y * along - ground) / back.y;
     let own = dot(view.world_position - anchor.xyz, back) - ahead;
-    let place = vec4(vec3(anchor.x, 0.0, anchor.z) - back * sunk, anchor.w);
-    return order::depth(place, SQUEEZE * (own - BEHIND));
+    let place = vec4(vec3(anchor.x, 0.0, anchor.z) - back * storey.z, anchor.w);
+    var depth = order::depth(place, SQUEEZE * (own - BEHIND));
+    if storey.w > 0.5 {
+        let ndc_x = 2.0 * (pixel.x - view.viewport.x) / view.viewport.z - 1.0;
+        let across = (ndc_x - view.clip_from_view[3][0]) / view.clip_from_view[0][0];
+        let world = view.world_position + right * across + up * along - back * ahead;
+        depth = max(depth, on_floor(world, storey, own - BEHIND));
+    }
+    return depth;
 }
 
 /// The caster of the nearest shadow at the mask's pixel `texel`, 0 where none lies.
@@ -217,11 +240,11 @@ fn caster_of(texel: vec4<f32>) -> u32 {
     return u32(round(texel.g * 255.0)) | (u32(round(texel.b * 255.0)) << 8u);
 }
 
-/// Whether the shadow of `caster` in the pixel row `row` is of the shadow `own`'s mask: one for
-/// its own silhouette or a nearer or equal-depth shadow's (such as a mounted rider and horse,
+/// Whether the shadow of `caster` at the screen pixel `pixel` is of the shadow `own`'s mask: one
+/// for its own silhouette or a nearer or equal-depth shadow's (such as a mounted rider and horse,
 /// #5905), none for a shadow strictly behind its plane, or for 0, none. `ours` is the precomputed
-/// `plane_depth` of `own` on `row`.
-fn counts(caster: u32, row: f32, own: Plane, ours: f32) -> f32 {
+/// `plane_depth` of `own` at `pixel`.
+fn counts(caster: u32, pixel: vec2<f32>, own: Plane, ours: f32) -> f32 {
     if caster == 0u {
         return 0.0;
     }
@@ -229,7 +252,7 @@ fn counts(caster: u32, row: f32, own: Plane, ours: f32) -> f32 {
         return 1.0;
     }
     let tag = caster - 1u;
-    let theirs = plane_depth(row, anchors[tag], grounds[tag].y, floors[tag].z);
+    let theirs = plane_depth(pixel, anchors[tag], grounds[tag].y, floors[tag]);
     return select(0.0, 1.0, theirs >= ours);
 }
 
@@ -243,7 +266,7 @@ fn counts(caster: u32, row: f32, own: Plane, ours: f32) -> f32 {
 /// lighter ring shows about a nearer creature's shadow that it runs on under.
 fn covered(at: vec2<f32>, own: Plane) -> f32 {
     let size = vec2<i32>(textureDimensions(shadow_mask));
-    let row = at.y * view.viewport.w + view.viewport.y;
+    let pixel_pos = at * view.viewport.zw + view.viewport.xy;
     let place = at * vec2<f32>(size) - 0.5;
     let corner = vec2<i32>(floor(place));
     let part = place - floor(place);
@@ -267,10 +290,10 @@ fn covered(at: vec2<f32>, own: Plane) -> f32 {
             share += weight;
         } else {
             if !has_ours {
-                ours = plane_depth(row, own.anchor, own.ground, own.sunk);
+                ours = plane_depth(pixel_pos, own.anchor, own.ground, own.storey);
                 has_ours = true;
             }
-            share += weight * counts(caster, row, own, ours);
+            share += weight * counts(caster, pixel_pos, own, ours);
         }
     }
     return share;
@@ -285,7 +308,7 @@ fn covered_on(at: vec2<f32>, own: Plane, level: u32) -> f32 {
         return covered(at, own);
     }
     let size = vec2<i32>(textureDimensions(shadow_level));
-    let row = at.y * view.viewport.w + view.viewport.y;
+    let pixel_pos = at * view.viewport.zw + view.viewport.xy;
     let place = at * vec2<f32>(textureDimensions(shadow_mask)) / f32(1u << level) - 0.5;
     let corner = vec2<i32>(floor(place));
     let part = place - floor(place);
@@ -308,10 +331,10 @@ fn covered_on(at: vec2<f32>, own: Plane, level: u32) -> f32 {
                 mine += f32(texel.z);
             } else {
                 if !has_ours {
-                    ours = plane_depth(row, own.anchor, own.ground, own.sunk);
+                    ours = plane_depth(pixel_pos, own.anchor, own.ground, own.storey);
                     has_ours = true;
                 }
-                mine += f32(texel.z) * counts(texel.x, row, own, ours);
+                mine += f32(texel.z) * counts(texel.x, pixel_pos, own, ours);
             }
         }
         if texel.y != 0u {
@@ -319,10 +342,10 @@ fn covered_on(at: vec2<f32>, own: Plane, level: u32) -> f32 {
                 mine += f32(texel.w);
             } else {
                 if !has_ours {
-                    ours = plane_depth(row, own.anchor, own.ground, own.sunk);
+                    ours = plane_depth(pixel_pos, own.anchor, own.ground, own.storey);
                     has_ours = true;
                 }
-                mine += f32(texel.w) * counts(texel.y, row, own, ours);
+                mine += f32(texel.w) * counts(texel.y, pixel_pos, own, ours);
             }
         }
         share += weight * mine / WHOLE;
@@ -402,7 +425,7 @@ fn fragment(in: Flattened) -> Shade {
     }
     let wet = soft.z > 0.5;
     out.colour = vec4(select(share, 0.0, wet), select(0.0, share, wet), 0.0, 0.0);
-    out.depth = plane_depth(in.position.y, in.anchor, in.ground, in.sunk);
+    out.depth = plane_depth(in.position.xy, in.anchor, in.ground, in.storey);
     return out;
 }
 
@@ -414,7 +437,7 @@ fn mask(in: Flattened) -> Shade {
     var out: Shade;
     let caster = in.caster & 0xFFFFu;
     out.colour = vec4(1.0, f32(caster & 0xFFu) / 255.0, f32(caster >> 8u) / 255.0, 1.0);
-    out.depth = plane_depth(in.position.y, in.anchor, in.ground, in.sunk);
+    out.depth = plane_depth(in.position.xy, in.anchor, in.ground, in.storey);
     return out;
 }
 
@@ -427,5 +450,5 @@ fn depth_only(in: Flattened) -> @builtin(frag_depth) f32 {
     if soft.x > 0.5 && coverage(in.position.xy, plane_of(in)) < 0.5 / 255.0 {
         discard;
     }
-    return plane_depth(in.position.y, in.anchor, in.ground, in.sunk);
+    return plane_depth(in.position.xy, in.anchor, in.ground, in.storey);
 }

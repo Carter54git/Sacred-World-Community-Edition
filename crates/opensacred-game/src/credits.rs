@@ -1,10 +1,11 @@
-//! The credits of the main menu's Extras (#2929; docs/re/menus.md, "The credits"): the main
+//! The credits of the main menu's Extras (#2929; docs/re/menus.md, "The credits";
+//! docs/decisions/interface.md, "Action buttons fire on pointer release"): the main
 //! menu's state 3 (`cUI_MainMenu +0x154`), its picture and water with no items, the lines of
 //! `credits2.txt` (`0x715F10`) climbing over them from the screen's foot at 50 pixels a second in
 //! the font 3, centred, 25 pixels apart, a heading white and a name `0xFFFFFF80`, each line's
 //! text the game's text its key names, empty where none (`0x7128D0`); once the lines and four
 //! more have passed the screen's top the Extras come back, as a click on the Cancel button at the
-//! bottom right (`+0x18C`, images 280 to 282) or Esc brings them at once (`0x7125B0`).
+//! bottom right (`+0x18C`, images 280 to 282, `0x7125B0`) or Esc (`0x712410`) brings them at once.
 
 use bevy::picking::events::{PointerClick, PointerOut, PointerOver};
 use bevy::picking::pointer::PointerButton;
@@ -14,8 +15,9 @@ use crate::bar::{self, UiImages};
 use crate::fixed_step::LoadTracked as _;
 use crate::game::FONT;
 use crate::lines::Texts;
-use crate::menu::{SCREEN, Screen};
+use crate::menu::{MainMenu, SCREEN, Screen};
 use crate::saves_window::{lettering, stretched, word_node};
+use crate::ui_tree::UiName;
 
 /// The credits' file among the converted assets: `Sacred.exe` reads `credits2.txt` alone
 /// (docs/02 §11).
@@ -36,12 +38,10 @@ const DROP: f32 = 2.0;
 /// The colours of a heading (`TYPE`) and of a name (`SUB`) (`0x715F10`: -1 and `0xFFFFFF80`).
 const HEADING: u32 = 0xFFFF_FFFF;
 const NAME: u32 = 0xFFFF_FF80;
-/// The Cancel button: its middle's corner and size (image 281's width twice, its height), its
-/// pieces, its word's size and how far up its word's rectangle is raised, as the options window's
-/// buttons (`0x715DFA`, `0x715ED6`; `saves_window::word_node`), and its word's colours, white and
-/// `0xFFFFFF80` under the cursor.
+/// The Cancel button: its middle's corner (`0x715DFA`), its pieces (`2 × w(281)` by `h(281)`),
+/// its word's size and how far up its word's rectangle is raised (`0x715ED6`;
+/// `saves_window::word_node`), and its word's colours, white and `0xFFFFFF80` under the cursor.
 const CANCEL_AT: Vec2 = Vec2::new(844.0, 704.0);
-const CANCEL_SIZE: Vec2 = Vec2::new(76.0, 37.0);
 const BUTTON: [u32; 3] = [280, 281, 282];
 const WORDS: f32 = 20.0;
 const RISE: f32 = 3.0;
@@ -113,12 +113,14 @@ struct Column;
 #[derive(Component)]
 struct Cancel;
 
-/// The credits' lines over the main menu's picture, and the Cancel button.
+/// The credits' lines over the main menu's picture, and the Cancel button
+/// (docs/decisions/interface.md, "Credits' Cancel silent off the credits page").
 fn show(
     mut commands: Commands,
     (assets, ui, texts): (Res<AssetServer>, Option<Res<UiImages>>, Option<Res<Texts>>),
+    main_menu: Query<Entity, With<MainMenu>>,
 ) {
-    let lines = crate::files::read_to_string(FILE)
+    let lines = crate::files::read_to_string(crate::files::path(FILE))
         .map(|text| parse(&text))
         .unwrap_or_else(|e| {
             warn!("credits: reading {FILE}: {e}");
@@ -137,83 +139,104 @@ fn show(
             .to_owned()
     };
     let words = text("UI_CANCEL");
-    commands
-        .spawn((
-            DespawnOnExit(Screen::Credits),
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            GlobalZIndex(1),
-            Pickable::IGNORE,
-        ))
-        .with_children(|root| {
-            root.spawn((
+    let spawn_contents = |picture: &mut ChildSpawnerCommands| {
+        picture
+            .spawn((
+                DespawnOnExit(Screen::Credits),
                 Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
                     width: Val::Px(SCREEN.x),
                     height: Val::Px(SCREEN.y),
-                    flex_shrink: 0.0,
                     overflow: Overflow::clip(),
                     ..default()
                 },
                 Pickable::IGNORE,
             ))
-            .with_children(|picture| {
-                picture
-                    .spawn((
-                        Column,
-                        Node {
-                            flex_direction: FlexDirection::Column,
-                            ..bar::placed(Vec2::new(0.0, START), Vec2::new(SCREEN.x, 0.0))
-                        },
-                        Pickable::IGNORE,
-                    ))
-                    .with_children(|column| {
-                        for line in &lines {
-                            let (words, colour) = match line {
-                                Line::Heading(key) => (text(key), HEADING),
-                                Line::Name(key) => (text(key), NAME),
-                                Line::Empty => (String::new(), HEADING),
-                            };
-                            column.spawn((
-                                Node {
-                                    width: Val::Px(SCREEN.x),
-                                    height: Val::Px(LINE),
-                                    flex_shrink: 0.0,
-                                    justify_content: JustifyContent::Center,
-                                    padding: UiRect::top(Val::Px(DROP)),
-                                    ..default()
-                                },
+            .with_children(|clip| {
+                clip.spawn((
+                    Column,
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        ..bar::placed(Vec2::new(0.0, START), Vec2::new(SCREEN.x, 0.0))
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(|column| {
+                    for line in &lines {
+                        let (words, colour) = match line {
+                            Line::Heading(key) => (text(key), HEADING),
+                            Line::Name(key) => (text(key), NAME),
+                            Line::Empty => (String::new(), HEADING),
+                        };
+                        column.spawn((
+                            Node {
+                                width: Val::Px(SCREEN.x),
+                                height: Val::Px(LINE),
+                                flex_shrink: 0.0,
+                                justify_content: JustifyContent::Center,
+                                padding: UiRect::top(Val::Px(DROP)),
+                                ..default()
+                            },
+                            Pickable::IGNORE,
+                            children![(
+                                Text::new(words),
+                                lettering(&font, SIZE),
+                                TextLayout::no_wrap(),
+                                TextColor(crate::tooltip::argb(colour)),
                                 Pickable::IGNORE,
-                                children![(
-                                    Text::new(words),
-                                    lettering(&font, SIZE),
-                                    TextLayout::no_wrap(),
-                                    TextColor(crate::tooltip::argb(colour)),
-                                    Pickable::IGNORE,
-                                )],
-                            ));
-                        }
-                    });
-                if let Some(ui) = ui.as_deref() {
-                    cancel(picture, (ui, &assets, &font), words);
-                }
+                            )],
+                        ));
+                    }
+                });
             });
-        });
+        if let Some(ui) = ui.as_deref() {
+            cancel(picture, (ui, &assets, &font), words);
+        }
+    };
+    if let Ok(menu_entity) = main_menu.single() {
+        commands.entity(menu_entity).with_children(spawn_contents);
+    } else {
+        commands
+            .spawn((
+                DespawnOnExit(Screen::Credits),
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                GlobalZIndex(1),
+                Pickable::IGNORE,
+            ))
+            .with_children(|root| {
+                root.spawn((
+                    Node {
+                        width: Val::Px(SCREEN.x),
+                        height: Val::Px(SCREEN.y),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(spawn_contents);
+            });
+    }
 }
 
 /// The Cancel button: its pieces, the middle stretched over its size, and its word, which a click
-/// presses.
+/// presses (docs/decisions/interface.md, "Credits' Cancel silent off the credits page").
 fn cancel(
     picture: &mut ChildSpawnerCommands,
     (ui, assets, font): (&UiImages, &AssetServer, &Handle<Font>),
     words: String,
 ) {
     let [left, middle, right] = BUTTON;
+    let cancel_size = crate::busy_dialog::button_size(ui, 2.0);
     picture.spawn((
+        DespawnOnExit(Screen::Credits),
         bar::piece(
             ui,
             assets,
@@ -224,25 +247,26 @@ fn cancel(
         Pickable::IGNORE,
     ));
     picture.spawn((
-        stretched((ui, assets), middle, CANCEL_AT, CANCEL_SIZE),
+        DespawnOnExit(Screen::Credits),
+        stretched((ui, assets), middle, CANCEL_AT, cancel_size),
         Pickable::IGNORE,
     ));
     picture.spawn((
+        DespawnOnExit(Screen::Credits),
         bar::piece(
             ui,
             assets,
             right,
-            CANCEL_AT + Vec2::new(CANCEL_SIZE.x, 0.0),
+            CANCEL_AT + Vec2::new(cancel_size.x, 0.0),
             Vec2::ZERO,
         ),
         Pickable::IGNORE,
     ));
     picture
         .spawn((
-            word_node(Rect::from_corners(
-                CANCEL_AT - Vec2::new(0.0, RISE),
-                CANCEL_AT + CANCEL_SIZE - Vec2::new(0.0, RISE),
-            )),
+            DespawnOnExit(Screen::Credits),
+            UiName::aliased("DEFAULT_BUTTON", "cancel"),
+            word_node(Rect::from_corners(CANCEL_AT, CANCEL_AT + cancel_size), RISE),
             Pickable::default(),
             children![(
                 Cancel,
@@ -301,7 +325,10 @@ pub struct CreditsPlugin;
 impl Plugin for CreditsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Shown>()
-            .add_systems(OnEnter(Screen::Credits), show)
+            .add_systems(
+                OnEnter(Screen::Credits),
+                show.after(crate::menu::MainScreen),
+            )
             .add_systems(Update, climb.run_if(in_state(Screen::Credits)));
     }
 }
@@ -336,5 +363,130 @@ mod tests {
         // No line ends after four lines' height.
         assert!(ended(-100.5, 0));
         assert!(!ended(-100.0, 0));
+    }
+
+    #[test]
+    fn credits_reads_layered_file_and_parents_cancel_under_ui_mainmenu() {
+        use bevy::picking::events::Pointer as PickingPointer;
+        use bevy::picking::pointer::{Location, PointerId};
+
+        let dir =
+            std::env::temp_dir().join(format!("opensacred-credits-layered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file_path = dir.join(FILE);
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        std::fs::write(&file_path, "TYPE = CRED_HEAD\nSUB = CRED_NAME\nNEWLINE\n").unwrap();
+        crate::files::init(&dir).unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_state::<crate::game::AppState>()
+        .add_plugins((crate::menu::MenuPlugin, CreditsPlugin))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<crate::game::Request>()
+        .insert_resource(UiImages::for_test_entries(&[
+            (280, [0, 0, 45, 37], [false; 2]),
+            (281, [0, 0, 38, 37], [false; 2]),
+            (282, [0, 0, 46, 37], [false; 2]),
+        ]))
+        .add_message::<crate::sfx::Play>();
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<Screen>>()
+            .set(Screen::Credits);
+        app.update();
+
+        assert_eq!(app.world().resource::<Shown>().count, 3);
+        let menu_root = app
+            .world_mut()
+            .query_filtered::<Entity, With<MainMenu>>()
+            .single(app.world())
+            .expect("UI_MAINMENU spawned");
+        let (cancel_entity, cancel_name, cancel_node, cancel_parent) = app
+            .world_mut()
+            .query::<(Entity, &UiName, &Node, &ChildOf)>()
+            .iter(app.world())
+            .find(|(_, name, ..)| name.name == "DEFAULT_BUTTON")
+            .expect("credits Cancel spawned with UiName DEFAULT_BUTTON");
+        assert_eq!(cancel_name.alias, Some("cancel"));
+        assert_eq!(cancel_parent.parent(), menu_root);
+        assert_eq!(cancel_node.left, Val::Px(844.0));
+        assert_eq!(cancel_node.top, Val::Px(704.0));
+        assert_eq!(cancel_node.width, Val::Px(76.0));
+        assert_eq!(cancel_node.height, Val::Px(37.0));
+
+        let location = Location {
+            target: bevy::camera::NormalizedRenderTarget::None {
+                width: 1024,
+                height: 768,
+            },
+            position: Vec2::ZERO,
+        };
+        let pointer = PickingPointer::new(PointerId::Mouse, location);
+        let hit = bevy::picking::backend::HitData::new(Entity::PLACEHOLDER, 0.0, None, None);
+        app.world_mut().trigger(PointerClick {
+            entity: cancel_entity,
+            pointer,
+            button: PointerButton::Primary,
+            hit,
+            duration: std::time::Duration::ZERO,
+            count: 1,
+        });
+        app.update();
+        assert_eq!(
+            *app.world().resource::<State<Screen>>().get(),
+            Screen::Extras
+        );
+        let sounds: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<crate::sfx::Play>>()
+            .drain()
+            .collect();
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].sound, crate::sfx::Of::Id(crate::inventory::CLICK));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credits_cancel_scales_with_ui_images_281() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_state::<crate::game::AppState>()
+        .add_sub_state::<Screen>()
+        .add_plugins(CreditsPlugin)
+        .insert_resource(UiImages::for_test_entries(&[
+            (280, [0, 0, 45, 44], [false; 2]),
+            (281, [0, 0, 50, 44], [false; 2]),
+            (282, [0, 0, 46, 44], [false; 2]),
+        ]));
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<Screen>>()
+            .set(Screen::Credits);
+        app.update();
+        let node = app
+            .world_mut()
+            .query::<(&UiName, &Node)>()
+            .iter(app.world())
+            .find(|(name, _)| name.name == "DEFAULT_BUTTON")
+            .map(|(_, node)| node)
+            .expect("credits Cancel spawned");
+        assert_eq!(node.width, Val::Px(100.0));
+        assert_eq!(node.height, Val::Px(44.0));
     }
 }

@@ -6,12 +6,14 @@
 //! spell's second value at its level. The ball lies at its bearer's place in the original's order
 //! of drawing, each quad at its own depth from the root (`fx::Orders::borne_by`, #2220, #3458).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, maglite_slices};
 
 use crate::frame::Playing;
-use crate::fx::{Effect, Orders, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    BoneMesh, Effect, LaidApart, Orders, Quads, empty, particle_material, particle_texture,
+};
 use crate::game::{AppState, Data};
 use crate::{daynight, iso};
 
@@ -115,6 +117,7 @@ fn show(
             Visibility::default(),
             NoFrustumCulling,
             RenderLayers::layer(iso::UNTINTED),
+            BoneMesh,
             ChildOf(entity),
         ));
         if let Some(material) = material {
@@ -161,9 +164,22 @@ fn ball() -> Quads {
 /// and lays the ball at its bearer's place in the order, each quad at its own depth from the root,
 /// as its system follows the bearer (the flag `0x200`), or at its object's place without one
 /// (#2220, #3458).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn keep(
-    shown: Query<(&Shown, &GlobalTransform)>,
-    mut balls: Query<&mut Transform>,
+    shown: Query<(&Shown, &GlobalTransform), Without<BoneMesh>>,
+    mut balls: Query<
+        (&mut Transform, &mut GlobalTransform),
+        (
+            With<BoneMesh>,
+            Without<Shown>,
+            Without<crate::models::Ordered>,
+            Without<Camera3d>,
+            Without<Name>,
+        ),
+    >,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
@@ -175,19 +191,21 @@ fn keep(
         let head = shown
             .bearer
             .and_then(|bearer| crate::making::bone(bearer, &HEAD, &children, (&bones, &worn)));
-        let Ok(mut at) = balls.get_mut(shown.ball) else {
+        let Ok((mut at, mut global)) = balls.get_mut(shown.ball) else {
             continue;
         };
         if let Some(head) = head {
             at.translation = head - place.translation();
         }
+        let origin = place.translation() + at.translation;
+        *global = GlobalTransform::from_translation(origin);
         let order = match shown.bearer {
             Some(bearer) => orders.borne_by(bearer),
             None => orders.at(place.translation()),
         };
         if let Some(mut mesh) = meshes.get_mut(&shown.mesh) {
             let mut quads = ball();
-            quads.in_order(order, place.translation() + at.translation);
+            quads.in_order(order, origin);
             quads.into_mesh(&mut mesh);
         }
     }
@@ -195,14 +213,25 @@ fn keep(
 
 /// Keeps each light's lamp on its object's place on the ground, and puts it out as its object
 /// goes.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their filters"
+)]
 fn follow(
     mut commands: Commands,
-    mut lamps: Query<(Entity, &Lamp, &mut Transform)>,
-    shown: Query<&GlobalTransform, With<Shown>>,
+    mut lamps: Query<
+        (Entity, &Lamp, &mut Transform, &mut GlobalTransform),
+        (Without<Shown>, LaidApart),
+    >,
+    shown: Query<&GlobalTransform, (With<Shown>, Without<Lamp>)>,
 ) {
-    for (lamp, &Lamp(of), mut transform) in &mut lamps {
+    for (lamp, &Lamp(of), mut transform, mut global) in &mut lamps {
         match shown.get(of) {
-            Ok(place) => transform.translation = place.translation().with_y(0.0),
+            Ok(place) => {
+                let ground = place.translation().with_y(0.0);
+                transform.translation = ground;
+                *global = GlobalTransform::from_translation(ground);
+            }
             Err(_) => commands.entity(lamp).despawn(),
         }
     }
@@ -213,13 +242,20 @@ pub struct MagicLightsPlugin;
 
 impl Plugin for MagicLightsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Made>().add_systems(
-            Update,
-            (show, keep, follow)
-                .chain()
-                .in_set(Playing)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Made>()
+            .add_systems(
+                Update,
+                show.in_set(Playing).run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                (keep, follow)
+                    .chain()
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 

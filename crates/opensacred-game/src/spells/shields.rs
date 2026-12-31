@@ -7,7 +7,8 @@ use super::*;
 
 /// A spell's effects waiting for its object's clock, the stone skin's, the quickening's, the
 /// shield wall's or the crusader's strength's: what is left of it in the world's seconds, and
-/// the skin its action 6 asks with them, if any, for its seconds (`skins`).
+/// the skin its action 6 asks with them, if any, for its seconds (`skins`;
+/// docs/decisions/spawning.md, "Following effects go with their bearers").
 #[derive(Component, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Shielding {
     pub(super) left: f32,
@@ -111,7 +112,8 @@ pub(crate) fn give(commands: &mut Commands, bearer: Entity, given: Vec<(Effect, 
 }
 
 /// Runs each waiting spell's clock ([`Shielding`]) and gives its effects as it passes (its
-/// system's update and the action 6).
+/// system's update and the action 6; docs/decisions/spawning.md, "Following effects go with their
+/// bearers").
 pub(super) fn shield(
     time: Res<Time>,
     mut commands: Commands,

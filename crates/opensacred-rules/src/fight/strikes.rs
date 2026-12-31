@@ -5,6 +5,197 @@
 
 use super::*;
 
+/// The kind of a hit's record (`+0x14`; docs/re/fight.md, "The strikes' kinds"), which the
+/// resolution `0x56B130` asks for the hit's roll and the thrown item's damages.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    /// 0: the attack action's plain hit, a creature's melee, a plain arrow, a gun's shot, the
+    /// spells', the traps' and the effects' objects, the effects' ticks, the trample's knocks, the
+    /// Vampiress's bite 1030 and her 1032 at its landing and the Dwarf's cannon 1087; the plain
+    /// hit's roll (`0x56C0C7`).
+    #[default]
+    Plain,
+    /// 1: a combat art's strike of an executor's, a bow art's arrow at its hit, the Daemon's blast
+    /// 1168 and the horse's strike at a big creature; the arts' roll, or none with no art in play
+    /// (`0x56BF84`).
+    Art,
+    /// 2: the blow of a creature that the Dwarf's 1083 throws, at what it meets (`0x44F17A`).
+    Flung,
+    /// 3: a thrown item's (the Gladiator's 1013, a creature's dagger, `0x44E53F`), its own
+    /// damages taking the place of the four that the attacker's record rolled (`0x56BC81`), so
+    /// that they take neither the record's raises (the survival's, `0x56A50F`) nor the fixed
+    /// damages' (`0x56C156`).
+    Hurled([f32; 4]),
+    /// `0xFF`: set 58's kill of a creature that would flee its bearer (`0x4E10DA`).
+    StruckDown,
+}
+
+impl Kind {
+    /// The thrown item's own damages of a record of the kind 3 ([`Kind::Hurled`]).
+    pub fn hurled(self) -> Option<[f32; 4]> {
+        match self {
+            Self::Hurled(damages) => Some(damages),
+            _ => None,
+        }
+    }
+
+    /// Whether a death by it marks the struck one: its record's kind is not 0 (`0x532AF5`).
+    pub fn marks(self) -> bool {
+        self != Self::Plain
+    }
+}
+
+/// The second word of a hit's record (`+0x18`; docs/re/fight.md, "The strikes' kinds").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Word {
+    /// 0: a strike of no effect's tick.
+    #[default]
+    None,
+    /// 17: an effect's tick, the poison's own strike (`0x5607C3`; #1354), which meets no
+    /// resistance (`0x56B6AA`), leeches nothing (`0x5708DA`) and poisons no more (`0x56DFB3`).
+    Tick,
+    /// 18: the Daemon's burn 62's own strike (`0x56387E`), which meets resistances (`0x56B6AA`
+    /// skips 17 alone) and triggers neither poison 30 (`0x56DFBF`) nor sets 27 and 31's effect 38
+    /// (`0x56E093`).
+    Burn,
+    /// `0xFF`, beside the kind `0xFF` ([`Kind::StruckDown`], `0x4E10DA`).
+    StruckDown,
+}
+
+impl Word {
+    /// Whether it is an effect's tick, of the second word 17 ([`Word::Tick`]).
+    pub fn ticks(self) -> bool {
+        self == Self::Tick
+    }
+
+    /// Whether its second word is 17 ([`Word::Tick`]) or 18 ([`Word::Burn`]), both skipped by
+    /// poison 30 (`0x56DFB3`, `0x56DFBF`) and sets 27 and 31's effect 38 (`0x56E08A`, `0x56E093`).
+    pub fn skips_dot_triggers(self) -> bool {
+        matches!(self, Self::Tick | Self::Burn)
+    }
+}
+
+/// How a hit's roll is asked (`0x56B130`; docs/re/fight.md, "A strike's resolution").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// It lands without a roll.
+    Sure,
+    /// The plain hit's roll (`0x56C0C7`).
+    Plain,
+    /// The arts' roll of the art's level in play (`0x56BF84`).
+    Art(u32),
+}
+
+/// Fixed damages of a strike where at least one truncated component is non-zero (`0x56B939`):
+/// fixed damages that all truncate to 0 resolve as the attacker's own strike (`0x56B1B9`, #1856).
+pub fn fixed_damages(fixed: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    fixed.filter(|damages| damages.iter().any(|damage| damage.trunc() != 0.0))
+}
+
+/// Whether a strike's record carries a weapon (category 5) for stun weighing (`0x56D47C`,
+/// `0x56D4D1`–`0x56D678`; docs/re/fight.md, "The rare effects"): hurled items always carry one,
+/// flung creatures never do, and plain/art/struck-down hits carry one when the striker `wields` a
+/// weapon and the hit is neither an object's strike, nor a tick, nor fixed damages.
+pub fn carries_weapon(
+    kind: Kind,
+    word: Word,
+    fixed: Option<[f32; 4]>,
+    object: bool,
+    wields: bool,
+) -> bool {
+    match kind {
+        Kind::Hurled(_) => true,
+        Kind::Flung => false,
+        Kind::Plain | Kind::Art | Kind::StruckDown => {
+            wields && !object && !word.ticks() && fixed_damages(fixed).is_none()
+        }
+    }
+}
+
+/// How a hit's roll is asked (`0x56B130`): sure for fixed damages (`0x56B939`), plain hit roll
+/// for [`Kind::Plain`] (`0x56C0C7`), art hit roll for any other kind with an `art` level in play,
+/// else sure (`0x56BF84`).
+pub fn landing(kind: Kind, fixed: Option<[f32; 4]>, art: Option<u32>) -> Landing {
+    if fixed_damages(fixed).is_some() {
+        return Landing::Sure;
+    }
+    match (kind, art) {
+        (Kind::Plain, _) => Landing::Plain,
+        (_, Some(level)) => Landing::Art(level),
+        (_, None) => Landing::Sure,
+    }
+}
+
+/// Whether a hit qualifies as a melee strike that can trigger the Disarming skill (`0x4EA702`).
+pub fn is_melee_disarm_strike(
+    kind: Kind,
+    word: Word,
+    fixed: Option<[f32; 4]>,
+    ranged: bool,
+    object: bool,
+) -> bool {
+    !ranged
+        && !object
+        && !word.skips_dot_triggers()
+        && fixed_damages(fixed).is_none()
+        && matches!(kind, Kind::Plain | Kind::Art)
+}
+
+/// Applies per-hit defender resistance adjustments before rolling damage:
+/// - poison ticks (`ticks == true`) meet no resistance (`0x56B6AA`, `0x56B929`; docs/re/fight.md,
+///   "The poison", #3482);
+/// - the Dwarf's steel (`pierces > 0`) scales physical resistance by `100 / pierces` (`0x56C723`).
+pub fn adjust_defender_resistances(
+    resistance: &mut [f32; KINDS],
+    ticks: bool,
+    pierces: Option<f32>,
+) {
+    if ticks {
+        *resistance = [0.0; KINDS];
+    }
+    if let Some(pierces) = pierces.filter(|&value| value > 0.0) {
+        resistance[0] *= 100.0 / pierces;
+    }
+}
+
+/// Whether a creature takes another for a foe (`0x548F60`, `0x423580`; docs/re/fight.md,
+/// "Sides"), each given as whether it stands on the heroes' side (a hero or a horse the hero
+/// rides) and its [`crate::minds::Mind`]: hero-side vs creature by hostility to heroes, creature
+/// vs creature by `hostile_to` XOR whether either is turned, hero-side vs hero-side never, and
+/// always when either is neither hero-side nor a creature.
+pub fn foe(
+    striker: (bool, Option<&crate::minds::Mind>),
+    struck: (bool, Option<&crate::minds::Mind>),
+) -> bool {
+    match (striker, struck) {
+        ((true, _), (true, _)) => false,
+        ((true, _), (false, Some(creature))) | ((false, Some(creature)), (true, _)) => {
+            creature.hostile()
+        }
+        ((false, Some(one)), (false, Some(other))) => {
+            one.hostile_to(other) != (one.turned || other.turned)
+        }
+        _ => true,
+    }
+}
+
+/// Whether the caster of a spell's object or the shooter of a bolt, given as [`foe`] takes it,
+/// is still in the world: a hero, or a creature with a mind (`0x5AB4ED`–`0x5AB508`;
+/// docs/re/arts.md, "The objects' systems").
+pub fn caster_here(caster: (bool, Option<&crate::minds::Mind>)) -> bool {
+    caster.0 || caster.1.is_some()
+}
+
+/// Whether a spell's object or a bolt strikes `target`, of the caster `caster`, each given as
+/// [`foe`] takes it (`0x5AB490` by `0x548F30`; docs/re/arts.md, "The objects' systems"): none
+/// when the caster is gone ([`caster_here`]).
+pub fn object_strikes(
+    caster: (bool, Option<&crate::minds::Mind>),
+    target: (bool, Option<&crate::minds::Mind>),
+) -> bool {
+    caster_here(caster) && foe(caster, target)
+}
+
 /// What a strike's resolution (`0x56B130`) takes besides its two sides' values.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Blow {
@@ -609,24 +800,74 @@ pub fn poisons(landed: &Landed, rng: &mut impl Dice) -> Option<Poison> {
 }
 
 /// The effect that a strike of a wearer of sets 27 or 31 gives its defender, and that the
-/// Daemon's breath's fires spare (`0x26`, `0x5539D0`; docs/re/arts.md, "The Daemon's", #3438).
+/// Daemon's breath's fires spare (`0x26`, `0x5539D0`; docs/re/sets.md, "Sets 27 and 31's burn
+/// (effect 38)", docs/re/arts.md, "The Daemon's", #3438).
 pub const SPARED_BY_FIRE: u32 = 38;
-/// The most seconds of the effect 38 (`0x56E0B1`–`0x56E158`).
+/// The effect 38's duration terms (`0x56E087`–`0x56E158`): knee `10.0_f32` (`0x89076C`), slope
+/// above it `0.5_f32` (`0x890670`), cap `20.0_f32` (`0x890798`), whole-value factor `5.0`
+/// (`0x890754`), and burn-rate share `0.1_f32` (`0x890D9C`).
+pub(super) const SPARED_KNEE: f32 = 10.0;
+pub(super) const SPARED_HALF: f32 = 0.5;
 pub(super) const SPARED_MOST: f32 = 20.0;
+pub(super) const SPARED_WHOLE: f64 = 5.0;
+pub(super) const SPARED_VALUE_SHARE: f32 = 0.1;
 
-/// The seconds of the effect 38 that a strike which landed gives its defender from an attacker
-/// that marks for the fires (`crate::set_bonuses::Stats::marks_for_fire`; `0x56E0A4`, the hits
-/// of the kinds 17 and 18 the caller's to leave out): where the fire's damage as rolled `f` passes
-/// the defender's fire resistance `r`, `f/r` seconds, at most 20 (**estimate**: the seen effects
-/// lasted 3.7 to 4.3 s of a fire of 26 to 31 against 7.09, and 1.84 s of a burn's 13; the code's
-/// share not read further), 20 against a resistance of 0; none where `f` does not pass `r`.
-pub fn spared_by_fire(landed: &Landed) -> Option<f32> {
-    let (fire, resistance) = (landed.rolled[FIRE_KIND], landed.resistance[FIRE_KIND]);
+/// Effect 38 as a fire strike of sets 27 or 31 gives it ([`spared_by_fire`]): its whole value,
+/// its burn rate per second ([`poison_tick`]), its seconds, and what it has gathered toward its
+/// first fire tick (`Effect::art`, `+0x1C`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spared {
+    /// Whole value `⌊5·r⌋` (`0x56E087`–`0x56E158`), clamped to `u16::MAX`.
+    pub whole: i32,
+    /// Fire damage per second `fire_after_res · 0.1` (`0x56E087`–`0x56E158`).
+    pub value: f32,
+    /// Duration in seconds (`r`, or `min(0.5·r + 10, 20)` above 10; `0x56E087`–`0x56E158`).
+    pub seconds: f32,
+    /// Initial tick accumulator `⌊r⌋` (`0x56E087`–`0x56E158`), `0xEFFF` from `0x10000`
+    /// (`0x582D6F`–`0x582D91`).
+    pub gathered: u32,
+}
+
+/// The effect 38 that a strike which landed gives its defender from an attacker wearing sets 27
+/// at 6 or 31 at 5 (`crate::set_bonuses::Stats::marks_for_fire`; `0x56E087`–`0x56E158`,
+/// docs/re/sets.md, "Sets 27 and 31's burn (effect 38)"; hits with second word 17 or 18 are the
+/// caller's to skip): where pre-resistance fire `f` strictly exceeds fire resistance `r`, let
+/// `share = f / r`; `seconds` is `share` up to [`SPARED_KNEE`], else
+/// `(share · 0.5 + 10.0).min(20.0)`; `value` is `fire_after_res · 0.1`; `whole` is `⌊5·share⌋`;
+/// `gathered` is `⌊share⌋` (`0xEFFF` from `0x10000`). Against non-positive resistance, caps at
+/// [`SPARED_MOST`], `u16::MAX`, and `0xEFFF`.
+pub fn spared_by_fire(landed: &Landed) -> Option<Spared> {
+    let (fire, resistance, through) = (
+        landed.rolled[FIRE_KIND],
+        landed.resistance[FIRE_KIND],
+        landed.through[FIRE_KIND],
+    );
     if fire <= resistance {
         return None;
     }
-    // A resistance of 0 or below makes the share infinite, held at the most.
-    Some((fire / resistance.max(0.0)).min(SPARED_MOST))
+    let value = stored(f64::from(through) * f64::from(SPARED_VALUE_SHARE));
+    if resistance <= 0.0 {
+        return Some(Spared {
+            whole: i32::from(u16::MAX),
+            value,
+            seconds: SPARED_MOST,
+            gathered: 0xEFFF,
+        });
+    }
+    let share = f64::from(fire) / f64::from(resistance);
+    let raw = stored(share);
+    let seconds = if raw > SPARED_KNEE {
+        (raw * SPARED_HALF + SPARED_KNEE).min(SPARED_MOST)
+    } else {
+        raw
+    };
+    let key = whole_f64(share);
+    Some(Spared {
+        whole: i32::from(u16::try_from(whole_f64(share * SPARED_WHOLE)).unwrap_or(u16::MAX)),
+        value,
+        seconds,
+        gathered: if key < 0x1_0000 { key } else { 0xEFFF },
+    })
 }
 
 /// A poison as a strike gives it ([`poisons`]): the effect 30's whole value, by which it slows
@@ -747,6 +988,35 @@ pub fn caging_chance(value: f32) -> f32 {
     to_f32(u32::try_from(faces).unwrap_or(CRITICAL_FACES)) / to_f32(CRITICAL_FACES)
 }
 
+/// Skill id of Disarming (`0x4EA702`, `0x582450(23, 0)`).
+pub const DISARMING_SKILL: u8 = 23;
+/// Skill id of Weapon Lore (`0x4EA702`, `0x582450(2, 0)`).
+pub const WEAPON_LORE_SKILL: u8 = 2;
+/// Faces of the melee disarming roll (`rand() % 10000`, `0x4EA702`).
+pub const DISARM_ROLL_FACES: u32 = 10_000;
+/// Maximum melee disarming chance (`min(9999, ...)`, `0x4EA702`).
+pub const DISARM_MAX_CHANCE: u32 = 9_999;
+
+/// Melee disarming chance out of [`DISARM_ROLL_FACES`] (`0x4EA702`; docs/re/objects.md,
+/// "Making creatures, kills and drops"):
+/// `min(9999, trunc((attacker_disarming * 1.1f) / (target_weapon_lore + 1.0f) * 100.0f))`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "non-negative ratio clamped to 0..=9999 before truncation"
+)]
+pub fn melee_disarm_chance(attacker_disarming: u8, target_weapon_lore: u8) -> u32 {
+    let raw = ((f32::from(attacker_disarming) * 1.1_f32)
+        / (f32::from(target_weapon_lore) + 1.0_f32)
+        * 100.0_f32) as u32;
+    raw.min(DISARM_MAX_CHANCE)
+}
+
+/// Whether `roll` triggers melee disarming (`(roll % 10000) < chance`, `0x4EA702`).
+pub fn melee_disarms(attacker_disarming: u8, target_weapon_lore: u8, roll: u32) -> bool {
+    (roll % DISARM_ROLL_FACES) < melee_disarm_chance(attacker_disarming, target_weapon_lore)
+}
+
 /// The items' effect of the terror (`SCHRECKEN_NEU`, `0x354`), by which the hero's look kills
 /// the weak hostile creatures at once ([`Rules::terror_threshold`], [`terrifies`]).
 pub const TERROR: u32 = 852;
@@ -771,6 +1041,8 @@ pub fn disarmed(combat: Combat) -> Combat {
     Combat {
         attack: combat.attack * 0.2,
         defence: combat.defence * 0.333_333_34,
+        attack_base: combat.attack_base * 0.2,
+        defence_base: combat.defence_base * 0.333_333_34,
         resistance,
         attributes,
         ..combat
@@ -1080,5 +1352,312 @@ pub fn scaled(total: f32, factor: f32) -> f32 {
         total * factor
     } else {
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fire_passing_its_resistance_marks_for_the_fires_by_its_share() {
+        let landed = |fire, resistance, through| Landed {
+            rolled: [0.0, fire, 0.0, 0.0],
+            resistance: [0.0, resistance, 0.0, 0.0],
+            through: [0.0, through, 0.0, 0.0],
+            ..Landed::default()
+        };
+        // As seen (docs/re/evidence/arts.md): 26..=31 against 7.09 with 20..=25 through gives
+        // whole 18..=21, value 2.0..=2.5, 3.67..=4.37 s, gathered 3..=4; small fire's 13 ->
+        // whole 9, value 0.85, 1.83 s, gathered 1.
+        let low = spared_by_fire(&landed(26.0, 7.09, 20.0)).expect("marks");
+        assert_eq!((low.whole, low.gathered), (18, 3));
+        assert!((low.value - 2.0).abs() < 1e-6);
+        assert!((low.seconds - (26.0 / 7.09)).abs() < 1e-4);
+        let high = spared_by_fire(&landed(31.0, 7.09, 25.0)).expect("marks");
+        assert_eq!((high.whole, high.gathered), (21, 4));
+        assert!((high.value - 2.5).abs() < 1e-6);
+        assert!((high.seconds - (31.0 / 7.09)).abs() < 1e-4);
+        let small = spared_by_fire(&landed(13.0, 7.09, 8.5)).expect("marks");
+        assert_eq!((small.whole, small.gathered), (9, 1));
+        assert!((small.value - 0.85).abs() < 1e-5);
+        assert!((small.seconds - (13.0 / 7.09)).abs() < 1e-4);
+        // Boundary at knee 10.0 (`> 10.0` takes `0.5 * r + 10.0`, capped at 20.0).
+        let at_knee = spared_by_fire(&landed(100.0, 10.0, 50.0)).expect("at knee");
+        assert_eq!(
+            (at_knee.whole, at_knee.gathered, at_knee.seconds),
+            (50, 10, 10.0)
+        );
+        let over_knee = spared_by_fire(&landed(160.0, 10.0, 80.0)).expect("over knee");
+        assert_eq!(
+            (over_knee.whole, over_knee.gathered, over_knee.seconds),
+            (80, 16, 18.0)
+        );
+        let capped = spared_by_fire(&landed(300.0, 10.0, 120.0)).expect("capped");
+        assert_eq!(
+            (capped.whole, capped.gathered, capped.seconds),
+            (150, 30, 20.0)
+        );
+        assert!((capped.value - 12.0).abs() < 1e-5);
+        // Large ratios clamp whole to 0xFFFF and gathered to 0xEFFF (from 0x10000).
+        let huge = spared_by_fire(&landed(70_000.0, 1.0, 500.0)).expect("huge");
+        assert_eq!(
+            (huge.whole, huge.gathered, huge.seconds),
+            (0xFFFF, 0xEFFF, 20.0)
+        );
+        let exact_cap = spared_by_fire(&landed(65_536.0, 1.0, 100.0)).expect("65536");
+        assert_eq!(exact_cap.gathered, 0xEFFF);
+        let below_cap = spared_by_fire(&landed(65_535.0, 1.0, 100.0)).expect("65535");
+        assert_eq!(below_cap.gathered, 65_535);
+        // Non-positive resistance caps cleanly at 20 s, 0xFFFF, 0xEFFF with `through * 0.1`.
+        let zero_res = spared_by_fire(&landed(5.0, 0.0, 5.0)).expect("zero res");
+        assert_eq!(
+            (zero_res.whole, zero_res.gathered, zero_res.seconds),
+            (0xFFFF, 0xEFFF, 20.0)
+        );
+        assert!((zero_res.value - 0.5).abs() < 1e-6);
+        let neg_res = spared_by_fire(&landed(5.0, -2.0, 5.0)).expect("neg res");
+        assert_eq!(
+            (neg_res.whole, neg_res.gathered, neg_res.seconds),
+            (0xFFFF, 0xEFFF, 20.0)
+        );
+        // None where fire does not strictly exceed resistance.
+        assert_eq!(spared_by_fire(&landed(7.0, 7.0, 7.0)), None);
+        assert_eq!(spared_by_fire(&landed(3.0, 7.0, 3.0)), None);
+    }
+
+    #[test]
+    fn melee_disarm_chance_matches_0x4ea702_and_roll_boundaries() {
+        assert_eq!(melee_disarm_chance(0, 0), 0);
+        assert_eq!(melee_disarm_chance(1, 0), 110);
+        assert_eq!(melee_disarm_chance(1, 1), 55);
+        assert_eq!(melee_disarm_chance(10, 0), 1100);
+        assert_eq!(melee_disarm_chance(10, 10), 100);
+        assert_eq!(melee_disarm_chance(90, 0), 9900);
+        assert_eq!(melee_disarm_chance(91, 0), DISARM_MAX_CHANCE);
+        assert_eq!(melee_disarm_chance(255, 0), DISARM_MAX_CHANCE);
+
+        assert!(!melee_disarms(0, 0, 0));
+        assert!(melee_disarms(10, 10, 99));
+        assert!(!melee_disarms(10, 10, 100));
+        assert!(melee_disarms(10, 10, DISARM_ROLL_FACES + 99));
+        assert!(!melee_disarms(10, 10, DISARM_ROLL_FACES + 100));
+    }
+
+    #[test]
+    fn strike_kind_word_landing_carries_weapon_and_disarm_predicates() {
+        assert_eq!(Kind::Plain.hurled(), None);
+        assert_eq!(Kind::Art.hurled(), None);
+        assert_eq!(Kind::Flung.hurled(), None);
+        assert_eq!(Kind::StruckDown.hurled(), None);
+        assert_eq!(
+            Kind::Hurled([1.0, 2.0, 3.0, 4.0]).hurled(),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
+
+        assert!(!Kind::Plain.marks());
+        assert!(Kind::Art.marks());
+        assert!(Kind::Flung.marks());
+        assert!(Kind::StruckDown.marks());
+
+        assert!(!Word::None.ticks());
+        assert!(Word::Tick.ticks());
+        assert!(!Word::Burn.ticks());
+        assert!(!Word::StruckDown.ticks());
+
+        assert!(!Word::None.skips_dot_triggers());
+        assert!(Word::Tick.skips_dot_triggers());
+        assert!(Word::Burn.skips_dot_triggers());
+        assert!(!Word::StruckDown.skips_dot_triggers());
+
+        // `fixed_damages` rejects all-fractional (<1) sums and keeps any truncated non-zero.
+        assert_eq!(fixed_damages(None), None);
+        assert_eq!(fixed_damages(Some([0.9, -0.9, 0.0, 0.5])), None);
+        assert_eq!(
+            fixed_damages(Some([0.0, 1.0, 0.0, 0.0])),
+            Some([0.0, 1.0, 0.0, 0.0])
+        );
+
+        // `carries_weapon`
+        assert!(carries_weapon(
+            Kind::Hurled([5.0; 4]),
+            Word::Tick,
+            Some([1.0; 4]),
+            true,
+            false
+        ));
+        assert!(!carries_weapon(Kind::Flung, Word::None, None, false, true));
+        assert!(carries_weapon(Kind::Plain, Word::None, None, false, true));
+        assert!(carries_weapon(
+            Kind::Art,
+            Word::Burn,
+            Some([0.5; 4]),
+            false,
+            true
+        ));
+        assert!(!carries_weapon(Kind::Plain, Word::None, None, false, false));
+        assert!(!carries_weapon(Kind::Plain, Word::None, None, true, true));
+        assert!(!carries_weapon(Kind::Plain, Word::Tick, None, false, true));
+        assert!(!carries_weapon(
+            Kind::Plain,
+            Word::None,
+            Some([2.0, 0.0, 0.0, 0.0]),
+            false,
+            true
+        ));
+
+        // `landing`
+        assert_eq!(
+            landing(Kind::Plain, Some([3.0, 0.0, 0.0, 0.0]), Some(5)),
+            Landing::Sure
+        );
+        assert_eq!(
+            landing(Kind::Plain, Some([0.5, 0.0, 0.0, 0.0]), Some(5)),
+            Landing::Plain
+        );
+        assert_eq!(landing(Kind::Art, None, Some(4)), Landing::Art(4));
+        assert_eq!(landing(Kind::Art, None, None), Landing::Sure);
+        assert_eq!(landing(Kind::Flung, None, Some(2)), Landing::Art(2));
+
+        // `is_melee_disarm_strike`
+        assert!(is_melee_disarm_strike(
+            Kind::Plain,
+            Word::None,
+            None,
+            false,
+            false
+        ));
+        assert!(is_melee_disarm_strike(
+            Kind::Art,
+            Word::None,
+            Some([0.2; 4]),
+            false,
+            false
+        ));
+        assert!(!is_melee_disarm_strike(
+            Kind::Plain,
+            Word::None,
+            None,
+            true,
+            false
+        ));
+        assert!(!is_melee_disarm_strike(
+            Kind::Plain,
+            Word::None,
+            None,
+            false,
+            true
+        ));
+        assert!(!is_melee_disarm_strike(
+            Kind::Plain,
+            Word::Tick,
+            None,
+            false,
+            false
+        ));
+        assert!(!is_melee_disarm_strike(
+            Kind::Plain,
+            Word::Burn,
+            None,
+            false,
+            false
+        ));
+        assert!(!is_melee_disarm_strike(
+            Kind::Plain,
+            Word::None,
+            Some([1.0, 0.0, 0.0, 0.0]),
+            false,
+            false
+        ));
+        assert!(!is_melee_disarm_strike(
+            Kind::Flung,
+            Word::None,
+            None,
+            false,
+            false
+        ));
+        assert!(!is_melee_disarm_strike(
+            Kind::Hurled([2.0; 4]),
+            Word::None,
+            None,
+            false,
+            false
+        ));
+        assert!(!is_melee_disarm_strike(
+            Kind::StruckDown,
+            Word::None,
+            None,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn adjust_defender_resistances_zeros_on_tick_and_pierces_physical_only_when_positive() {
+        let mut res = [80.0, 40.0, 20.0, 10.0];
+        adjust_defender_resistances(&mut res, false, Some(200.0));
+        assert_eq!(res, [40.0, 40.0, 20.0, 10.0]);
+
+        let mut zero_pierce = [80.0, 40.0, 20.0, 10.0];
+        adjust_defender_resistances(&mut zero_pierce, false, Some(0.0));
+        assert_eq!(zero_pierce, [80.0, 40.0, 20.0, 10.0]);
+
+        let mut neg_pierce = [80.0, 40.0, 20.0, 10.0];
+        adjust_defender_resistances(&mut neg_pierce, false, Some(-50.0));
+        assert_eq!(neg_pierce, [80.0, 40.0, 20.0, 10.0]);
+
+        let mut ticked = [80.0, 40.0, 20.0, 10.0];
+        adjust_defender_resistances(&mut ticked, true, Some(200.0));
+        assert_eq!(ticked, [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn foe_caster_here_and_object_strikes_follow_side_and_turned_rules() {
+        use crate::minds::{Mind, Spot};
+
+        let make = |side: u8, turned: bool| {
+            let mut mind = Mind::new(
+                Spot::new(0.0, 0.0),
+                0,
+                (false, false),
+                None,
+                [100.0, 200.0],
+                (100, 1),
+            );
+            mind.side = side;
+            mind.turned = turned;
+            mind
+        };
+        let enemy = make(2, false);
+        let ally = make(1, false);
+        let turned_enemy = make(2, true);
+        let turned_ally = make(1, true);
+
+        // Hero-side never foes hero-side.
+        assert!(!foe((true, None), (true, None)));
+        // Hero-side vs creature follows `hostile()` (both directions).
+        assert!(foe((true, None), (false, Some(&enemy))));
+        assert!(foe((false, Some(&enemy)), (true, None)));
+        assert!(!foe((true, None), (false, Some(&ally))));
+        assert!(!foe((false, Some(&ally)), (true, None)));
+        // Creature vs creature: `hostile_to` XOR `(one.turned || other.turned)`.
+        assert!(foe((false, Some(&enemy)), (false, Some(&ally))));
+        assert!(!foe((false, Some(&enemy)), (false, Some(&enemy))));
+        assert!(foe((false, Some(&turned_enemy)), (false, Some(&enemy))));
+        assert!(foe((false, Some(&enemy)), (false, Some(&turned_enemy))));
+        assert!(!foe((false, Some(&turned_enemy)), (false, Some(&ally))));
+        assert!(!foe((false, Some(&enemy)), (false, Some(&turned_ally))));
+        // Non-creature fallback is always true.
+        assert!(foe((false, None), (true, None)));
+        assert!(foe((true, None), (false, None)));
+        assert!(foe((false, None), (false, None)));
+
+        assert!(caster_here((true, None)));
+        assert!(caster_here((false, Some(&enemy))));
+        assert!(!caster_here((false, None)));
+
+        assert!(object_strikes((true, None), (false, Some(&enemy))));
+        assert!(!object_strikes((true, None), (false, Some(&ally))));
+        assert!(!object_strikes((false, None), (false, Some(&enemy))));
     }
 }

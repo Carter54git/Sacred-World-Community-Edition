@@ -10,8 +10,8 @@
 //! (`HellgateHead`). The threads, the rings and the eyes are untinted by the night, the head's
 //! smoke tinted; none lights the world.
 //!
-//! The rings are drawn in their particles' order of birth (docs/decisions/drawing.md, "Hell gate
-//! down's particles in the order of their births").
+//! The rings are drawn in their particles' order of birth (docs/decisions/drawing.md, "A system's
+//! particles drawn in the order of their births").
 //!
 //! A signal to a gate down does nothing, where the original takes it for its event again (its
 //! point unwritten, its loop started twice; docs/decisions/drawing.md, "A hell gate down not

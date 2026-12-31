@@ -79,9 +79,11 @@ pub fn vectors<const N: usize, const M: usize>(
 }
 
 /// Keyframes of a rotation curve whose control quaternions `map` takes to glTF's frame (a
-/// linear map); `None` for a curve without keys. Also returns the number of keys at which the
-/// original curve jumps: where the hemisphere turn of one span differs from the next one's, the
-/// spans meet at different rotations, and the glTF curve follows the later span.
+/// linear map); `None` for a curve without keys (docs/decisions/models.md, "Rotation curves as
+/// cubic splines"). Also returns the number of keys at which the original curve jumps: where the
+/// hemisphere turn of one span differs from the next one's, the spans meet at different rotations,
+/// and the glTF curve follows the later span (docs/decisions/models.md, "Hemisphere turns follow
+/// the later span").
 pub fn rotations(
     curve: &Curve<4>,
     map: impl Fn(&[f32; 4]) -> [f64; 4],
@@ -160,7 +162,8 @@ pub fn rotations(
 }
 
 /// How far, in degrees, the glTF spline of a rotation may stray from the original curve before
-/// a span gets a keyframe in its middle.
+/// a span gets a keyframe in its middle (docs/decisions/models.md, "Rotation curves as cubic
+/// splines").
 const ROTATION_TOLERANCE: f64 = 1e-3;
 /// Most halvings of a span: 2⁸ pieces.
 const MAX_HALVINGS: u32 = 8;
@@ -257,7 +260,8 @@ const IDENTITY: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 /// A symmetric scale/shear matrix `SS = U · diag(scale) · Uᵀ` with `U` a rotation, given as the
 /// unit quaternion `rotation`. glTF scales along a node's own axes only, so a bone with shear
 /// becomes two nodes: one with the bone's translation, the rotation `R · U` and `scale`, and
-/// under it the bone's own node turned by `Uᵀ`; together they make `T · R · SS` exactly.
+/// under it the bone's own node turned by `Uᵀ`; together they make `T · R · SS` exactly
+/// (docs/decisions/models.md, "Sheared bones as two nodes").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shear {
     pub rotation: [f64; 4],
@@ -342,10 +346,10 @@ pub struct ShearKeyframes {
     pub inner_rotation: Keyframes<4>,
 }
 
-/// Keyframes of a sheared track (see [`Shear`]), sampled at the keys of both curves and at least
-/// every [`SHEAR_STEP`]; glTF interpolates between the samples linearly. `map_rotation` and
-/// `map_scale_shear` take the keys to glTF's frame and must be linear. `None` if either curve
-/// has no keys.
+/// Keyframes of a sheared track (see [`Shear`]; docs/decisions/models.md, "Sheared bones as
+/// two nodes"), sampled at the keys of both curves and at least every [`SHEAR_STEP`]; glTF
+/// interpolates between the samples linearly. `map_rotation` and `map_scale_shear` take the keys
+/// to glTF's frame and must be linear. `None` if either curve has no keys.
 pub fn sheared(
     rotation: &Curve<4>,
     scale_shear: &Curve<9>,

@@ -9,6 +9,54 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// A record's operand as script evaluation sees it: the translator's values (`opensacred-convert`'s
+/// `luau`), shared between `opensacred-scripts` and `opensacred-rules`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Nil,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    /// A tuple, or the values of a tag that repeats.
+    List(Vec<Operand>),
+    /// A record's operands by their tags (`_01`, `_2A`).
+    Tags(BTreeMap<String, Operand>),
+}
+
+/// Expands `+Var(NAME)` in `name` with `var` (`ConstructVar` `0x460720`, from `0x472C4D` and
+/// `0x4751C4`; docs/re/netscript.md, "Operand reader `FUN_00472BC0`"): each `+Var(NAME)` (case
+/// aside) becomes the decimal value when `var` answers `Some(value)` and empty when `None`
+/// (`0x460851`–`0x46092A`); a bare `+` without `Var(` is stripped (`0x46092C`–`0x46095B`), and
+/// an unclosed `+Var(` stays as written (docs/decisions/netscript.md, "Unclosed +Var( left as
+/// written").
+pub fn expand(name: &str, mut var: impl FnMut(&str) -> Option<i32>) -> String {
+    const MARK: &str = "var(";
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some((before, after_plus)) = rest.split_once('+') {
+        out.push_str(before);
+        if after_plus
+            .get(..MARK.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MARK))
+        {
+            let after = &after_plus[MARK.len()..];
+            let Some((var_name, tail)) = after.split_once(')') else {
+                out.push('+');
+                out.push_str(after_plus);
+                return out;
+            };
+            if let Some(value) = var(var_name) {
+                out.push_str(&value.to_string());
+            }
+            rest = tail;
+        } else {
+            rest = after_plus;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The index of a tree's functions, `index.ron` in its directory: for each name the functions of
 /// that name in the tree's order, a name that several share (the quests' `ToDo:-1.1`, 1,986
 /// functions of 142 names in a campaign tree) by each of them (the client's lookup by name,
@@ -101,9 +149,10 @@ pub const ORDER: &str = "order";
 /// calls keep it ([`ORDER`]): `SetNPCState` (3, `0x48BB40`, `0x7F`/`0x80` sharing `+0x14C`),
 /// `SetBaseTrigger` (4, `0x4819A0`, mixed `0x0C`/`0x04` corners), `SetTriggerState` (49,
 /// `0x4968A0`, state markers and `0x0B`), `Attack` (92, `0x4A2B40`, whose first `0x01` or
-/// `0x11` is the attacker and the next the target; #1835), and `AutoSave` (121, `0x4AC740`,
-/// `0x16`/`0x1D`/`0x1E` last read).
-pub const ORDERED: [u16; 5] = [3, 4, 49, 92, 121];
+/// `0x11` is the attacker and the next the target; #1835), `AutoSave` (121, `0x4AC740`,
+/// `0x16`/`0x1D`/`0x1E` last read), and `MachVersteck` (140, `0x4B0C00`, `0x01`/`0x1D`/`0x1E`
+/// sharing its 5 name slots).
+pub const ORDERED: [u16; 6] = [3, 4, 49, 92, 121, 140];
 
 /// The record type of the dialogues' table's entries, whose call is [`DIALOG_ENTRY`].
 pub const DIALOG: u16 = 40;
@@ -282,6 +331,7 @@ mod tests {
         assert_eq!(all.get(&125).map(String::as_str), Some("prize"));
         assert_eq!(all.get(&DIALOG).map(String::as_str), Some(DIALOG_ENTRY));
         assert!(ORDERED.contains(&121));
+        assert!(ORDERED.contains(&140));
         assert!(differing_calls(&all, &all).is_empty());
     }
 
@@ -300,5 +350,19 @@ mod tests {
                 (999, None, Some("new_call")),
             ]
         );
+    }
+
+    #[test]
+    fn expand_substitutes_var_drops_unset_and_keeps_unclosed() {
+        let lookup = |k: &str| match k {
+            "GNr" => Some(11),
+            "Neg" => Some(-3),
+            _ => None,
+        };
+        assert_eq!(expand("plain", lookup), "plain");
+        assert_eq!(expand("grab_+Var(GNr)_end", lookup), "grab_11_end");
+        assert_eq!(expand("a_+VAR(Neg)_+var(Missing)!", lookup), "a_-3_!");
+        assert_eq!(expand("a+b+Var(GNr)", lookup), "ab11");
+        assert_eq!(expand("head+Var(Unclosed", lookup), "head+Var(Unclosed");
     }
 }

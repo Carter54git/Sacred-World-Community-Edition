@@ -494,10 +494,10 @@ pub fn knock_plays_hit_clip(strength: f32) -> bool {
 pub const KNOCKBACK_SPEED: f32 = 400.0;
 pub const KNOCKBACK_STEP: f32 = 0.3;
 
-/// How long an art's clip blends in, in seconds, `blend` the blend its executor gives the
-/// player and `rate` the rate it plays at, neither the game's speed nor its motion's own factor
-/// in it (neither divides the blend):
-/// the blend over the rate, at most 0.2 s, on the clock of the clips (`0x593320`; docs/re/motions.md,
+/// How long a clip blends in, in seconds, `blend` the blend its caller gives the player and
+/// `rate` the rate it plays at times the creature's effect-15 time factor (`+0x2C9`), with
+/// neither the game's speed nor its motion's own factor in it (neither divides the blend): the
+/// blend over the rate, at most 0.2 s, on the clock of the clips (`0x593320`; docs/re/motions.md,
 /// "The player"); 0.0375 s for the Gladiator's 1003 at 0.15 and the rate 4.
 pub fn clip_blend(blend: f32, rate: f32) -> f32 {
     (blend / rate.max(f32::EPSILON)).min(LONGEST_BLEND)

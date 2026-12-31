@@ -552,12 +552,13 @@ def staged_poses(port, creature, clip, frames):
         time.sleep(0.02)
 
 
-def run(game, assets, out, types, frames):
+def run(game, assets, out, types, frames, coverage=None):
     """Starts the game, writes each type's listing and poses into `out`, and quits."""
     os.makedirs(out, exist_ok=True)
     port = free_port()
     command = [game, '--hidden', '--mute', '--remote', str(port), '--assets', assets, '--settings',
-               os.path.join(out, 'settings.toml'), '--log-file', os.path.join(out, 'game.log')]
+               os.path.join(out, 'settings.toml'), '--log-file', os.path.join(out, 'game.log'),
+               *remote.coverage_args(coverage)]
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         remote.wait(port, TIMEOUT, lambda state: state.get('state') == 'menu', 'the main menu')
@@ -619,12 +620,13 @@ def main():
                         help="the converted assets: the checkout's, or the main checkout's from a worktree")
     parser.add_argument('--game-dir', default=default_game_dir(),
                         help="the original Sacred installation, to compare open wraps against the original GRNs")
+    parser.add_argument('--coverage', help='merge content coverage into this RON file (--coverage FILE)')
     parser.add_argument('--no-run', action='store_true',
                         help="check the poses that an earlier call left under --out, the game not started")
     args = parser.parse_args()
     types = {int(n) for n in args.types.split(',') if n} if args.types else None
     if not args.no_run:
-        run(args.game, os.path.abspath(args.assets), args.out, types, args.frames)
+        run(args.game, os.path.abspath(args.assets), args.out, types, args.frames, coverage=args.coverage)
     records = read(args.out, types)
     original = OriginalWraps(args.game_dir) if args.game_dir and os.path.isdir(args.game_dir) else None
     failures, clips, shared = [], 0, 0
@@ -640,6 +642,12 @@ def main():
             for rule, what in check(listed, record['clips'].get(listed['name']), lookup):
                 failures.append(f"FAIL {creature} {listed['name']} {rule}: {what}\n  again: {again(creature)}")
                 print(failures[-1], flush=True)
+    errors, warnings = remote.audit_logs(remote.read_log_file(os.path.join(args.out, 'game.log')))
+    for line in remote.format_log_audit([], warnings):
+        print(line, flush=True)
+    for err in errors:
+        failures.append(f'FAIL log: {remote.format_log_record(err)}')
+        print(failures[-1], flush=True)
     print(f'\n{len(records)} types, {shared} of them as an earlier one, {clips} clips: {len(failures)} failures')
     return 1 if failures else 0
 

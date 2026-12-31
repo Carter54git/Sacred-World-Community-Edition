@@ -80,6 +80,9 @@ fn the_guns_ranges_and_fall_offs_are_the_balances() {
         ..Balance::default()
     };
     let rules = Rules::at(Some(&balance), Difficulty::Bronze);
+    assert_eq!(rules.gun_range_falloff(PISTOLS_FAMILY), Some((100.0, 1.0)));
+    assert_eq!(rules.gun_range_falloff(MUSKETS_FAMILY), Some((200.0, 3.0)));
+    assert_eq!(rules.gun_range_falloff(0), None);
     // 100/(100·1 + 100) and 200/(0·3 + 200) at 200; 200/(100·3 + 200) at 300.
     assert_eq!(
         rules.gun_falloff(

@@ -9,7 +9,8 @@ struct Night {
     /// The original's screen pixels per unit of the texture coordinates across and down, and 1
     /// in a dungeon.
     scale: vec4<f32>,
-    /// The light sources: texture coordinates, and radius in the original's pixels.
+    /// The light sources: texture coordinates, and radius in the original's pixels
+    /// (docs/decisions/drawing.md, "Night as a pass over the frame").
     lights: array<vec4<f32>, 32>,
 };
 

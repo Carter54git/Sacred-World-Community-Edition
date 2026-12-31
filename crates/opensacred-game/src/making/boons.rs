@@ -17,6 +17,8 @@ pub(super) fn boon(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         commands,
         speed,
         rules,
+        factors,
+        graphs,
         creatures,
         points,
         ..
@@ -222,10 +224,11 @@ pub(super) fn boon(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 && let Some(node) = clips.soaring_stand()
             {
                 let blend = arts::clip_blend(FORM_BLEND, 1.0);
+                let factor = factors.of_node(Some(&**graphs), clips.graph(), node);
                 transitions
                     .play(player, node, Duration::from_secs_f32(blend))
                     .repeat()
-                    .set_speed(speed.0);
+                    .set_speed(speed.0 * factor);
             }
             playing.stance = arts::stance_at_act(making.art).or(Some(0));
         }

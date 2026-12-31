@@ -3,7 +3,7 @@
 Read from the GOG `Sacred.exe` 2.28.
 Distances are in world units, 53.66563 a cell.
 Status: **confirmed** on the code unless marked otherwise.
-Implemented in `opensacred-game` (`ai`, `ai/behaviours`, `ai/houses`, `ai/partners`, `ai/pursuit`, `ai/struck`, `attack`, `backbreaker`, `bolts`, `command`, `creature_arts`, `creature_casts`, `creature_casts/hero_spells`, `creature_casts/pseudo`, `creature_casts/summons`, `crowd`, `debug`, `effects`, `fight`, `flight`, `followers`, `groups`, `hero`, `hero_held`, `knock_down`, `lines`, `making`, `making/flights`, `mercenaries`, `npcs/records`, `npcs/running`, `npcs/tests/standing`, `npcs/walking`, `pickup`, `riding`, `spells`, `spider_leaps`) and `opensacred-rules` (`arts/wood_elf`, `casts`, `drops`, `equipment`, `fight/rules`, `fight/strikes`, `horses`, `minds`, `quests`, `ways`) (generated from the code's citations of this note).
+Implemented in `opensacred-game` (`ai`, `ai/behaviours`, `ai/houses`, `ai/partners`, `ai/pursuit`, `ai/struck`, `ai/tests/combat`, `attack`, `backbreaker`, `bolts`, `command`, `creature_arts`, `creature_casts`, `creature_casts/hero_spells`, `creature_casts/pseudo`, `creature_casts/summons`, `crowd`, `debug`, `effects`, `fight`, `flight`, `followers`, `groups`, `hero`, `hero_held`, `knock_down`, `lines`, `making`, `making/flights`, `mercenaries`, `npcs/arms`, `npcs/kept`, `npcs/running`, `npcs/tests/standing`, `npcs/walking`, `pickup`, `riding`, `spells`, `spider_leaps`) and `opensacred-rules` (`arts/wood_elf`, `casts`, `drops`, `equipment`, `fight/rules`, `fight/strikes`, `horses`, `minds`, `minds/casting`, `minds/idle`, `minds/pursue`, `minds/senses`, `minds/tests/behaviour`, `minds/tests/casters`, `minds/tests/combat`, `minds/tests/pursuit`, `quests`, `quests/npcs`, `ways`) (generated from the code's citations of this note).
 
 ## Two states
 
@@ -25,7 +25,7 @@ So it is the original's own pause that hands the world that time, as much as the
 Where it comes from (**confirmed** by code and **seen**, below): the creatures' update is not called while the world stands, though the ticks go on, and its first call after the resume takes the time of every tick since its last call, the pause's ticks among them; it holds that time to at most 0.3 s (`0x537DB1` to `0x537DC5`, the float at `0x8907E4`, written over its own argument) before the regeneration's call (`0x562730` from `0x5395D2`) and everything after it, so that the resume's tick hands the regeneration 0.3 s where a tick hands 0.1 to 0.117 s, some 0.18 to 0.2 s more, and a pause shorter than about 0.3 s less a tick hands its whole length; what the update does with the time before that hold is not read.
 **Seen**: through a pause the ticks went on every 6 or 7 frames and no update or regeneration of the Dwarf's was called; at the first tick after each resume his update took the sum of the ticks since his last, and his regeneration 0.300 s (docs/re/evidence/ai.md, "A pause's resume: the Dwarf's update and regeneration traced").
 **Seen**: the hero's update came every 100 or 117 ms, its argument 0.1 or 0.117, every 6 or 7 frames at 60 a second, and the creatures' regeneration's accumulators changed at each reset of `0xAD6EFC` alone (docs/re/evidence/ai.md, "The hero's update and the regeneration's accumulators against the ticks").
-Which call of `0x60F130` (`sdk_SACRED_KERNEL_GET`, `0x809170`) reaches the updates is not read.
+`0x60F130` reaches `cCreature::update` (`0x5375C0`) through its world-tick timer pass `0x640B10(0)` at `0x60F173`, which dispatches each active creature's timer virtual `+0x04` (`0x891184`), not through `0x809170` (docs/re/movement.md, "The active sectors"; docs/re/effects.md, "Each frame"; docs/re/objects.md, "The render thread's frame").
 **Seen**: every change of a goblin's action `+0x150` and of its AI's state `+0xFC` fell on a tick, its strikes' starts and ends among them, while its position changed at every frame as it walked (docs/re/evidence/ai.md, "A goblin's states and place against the ticks").
 So the creatures decide, and take their chances, on the tick; they move and their clips play at every frame.
 **Seen**: each of 29 changes of the hero's AI's and action's states in her attacks fell on a tick, the hit 4 ticks into the strike (docs/re/evidence/ai.md, "The hero's attack's states against the ticks").
@@ -152,7 +152,7 @@ The creatures of the last two rows come at the hero only once a blow gives them 
 | the type 53 | `0x544EEA`, `0x54605A` | a creature of the type 53 (not read further) |
 | the summoning | `0x5B46BF` in `0x5B4680` | the summoned, before the hire's mask `0xEFF62000` clears it ("Followers") |
 | the event 7 | `0x52FCB8` | a player's hero, at its own left click's order |
-| the event `0x214` | `0x531D88` | the creature that a disarming blow (`0x4E9900` at `0x4EA7D0`) sends it 2 s later through the kernel (`0x4EA7E7`–`0x4EA855`), taking the AI's state 13 with the thrown item its target (**hypothesis**: the disarmed one) |
+| the event `0x214` | `0x531D88` in `0x531D23` | sent by a melee disarm (`0x4E9900` at `0x4EA7D0`, slot 12 or 13) from the disarmed target to itself 2,000 ms later via the kernel (`0x4EA7DD`–`0x4EA855`, **confirmed**): moves slot 13 to empty slot 12 (AI state 13 sub-state 4), or sets `+0x1F4` bit 0 and enters AI state 13 sub-state 0 with thrown item `+0x18` as target `+0x104` |
 | the AI's states 12 and 13 | `0x4EAB3A`, `0x4EAC32` | the whole word 1, after `0x200` at `0x4EAAB3` (not read further; docs/re/items.md, "The automatic pick-up (the AI's state 12)") |
 
 `0x56F25E` gives a creature the bits `0x201` and the side of the stats' owner (not read further).
@@ -818,7 +818,7 @@ So an ordinary townsperson: in 26 rolls one partner, one animal, one partner and
 
 ### Times
 
-The dusk is 20:20 to 22:20 (`0x41BB50`), the night 22:20 to 03:20 (`0x41BAB0`, docs/re/daynight.md); the dawn counts as the day here.
+The dusk is 20:20 to 22:20 (`0x41BB50`), the night is 22:21 to 03:19 (`0x41BAB0`, `t < 200` or `t > 1340`; docs/re/daynight.md, "The phases"); the dawn counts as the day here.
 
 ## Groups
 
@@ -2100,7 +2100,7 @@ Any other press with a potion held (the category 9) uses it (`0x54AA80`, the fol
   - With a dagger there it marks it (`+0xB0` bit 8, a thrown item that strikes players alone, `0x4D94AF`), turns to its target (`0x4D94E1`) and throws it at its target's place by the art 1013, the local hero the order's target (`+0x100`, `+0x110`), and 2 to 4 more after in a volley (`+0x2B3` `R(2, 4)`, `+0x2B4` 250; `0x4D94B6`–`0x4D9598`), answering 1.
     The order is the AI's state 11, its sub-state 0 and `+0x120` `0x3F5` (`0x4D9521`–`0x4D9531`), with `+0x12B` 2, the mode set and the count 10 (`0x4D9547`–`0x4D954E`), its deadline renewed the same way (`0x4D9571`–`0x4D9578`).
   - So a boss's first dagger is made at one decision and thrown at a later one, its deadline passed again and its coin 0 again; Tuktuk, untested by the deadline, throws at its next decision whose coin is 0.
-  - The runner `0x4FE870`, at each end of the throw's action while `+0x2B3` lasts, makes a fresh dagger in its empty hand and counts down.
+  - The runner `0x4FE870`, at each end of the throw's action while `+0x2B3` lasts, makes a fresh dagger 1712 in its empty hand (with `0x5D5080`'s ninth argument `rand() % 4 + 1` at `0x4FEEC8`, **confirmed**; docs/re/items.md, "The item maker `0x5D5080`") and counts down.
   - Else it runs to `3·r` about its target at `R(0, 360)` degrees on its own floor, the mode set and the count 15, at a run (`+0x1F8` 2) with the stop mode 0 within 20 (`+0x174`, `+0x176`), and writes the sub-state 6 (`0x4D959D`–`0x4D966F`).
   A plain one in a group counts the other members whose action is the strike (3) or the action of the arts of its own class (8, the table `0x9555AC` by `0x5500D0`), along the group's list (`0x4D8C8A`–`0x4D8D99`).
   - At the second it runs to a point at `R(0, 360)` degrees about its target (`+0x104`), at `⌊3·r/2⌋`, `r` the reach of the minimummy and that second member (`0x4DBC60`), on its target's floor, by the goblins' tail `0x4DB628` (`0x4D8EB3`–`0x4D8F44`).

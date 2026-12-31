@@ -564,3 +564,42 @@ fn a_new_games_quests_are_told_from_none_and_a_loaded_ones_from_what_it_holds() 
     );
     assert_eq!(from(Some((1, seen(&[], &[]))), 2, (false, false)), None);
 }
+
+#[test]
+fn skills_held_and_active_sets_emit_events_for_coverage() {
+    let mut app = app();
+    app.insert_resource(State::new(AppState::InGame))
+        .insert_resource(Pack::default())
+        .insert_resource(HeroArts {
+            arts: opensacred_rules::arts::Arts::default(),
+            kind: 1,
+            tables: std::sync::Arc::new(opensacred_data::tables::Arts::default()),
+            skills: vec![(2, 1)],
+            shortening: opensacred_rules::arts::Shortening::default(),
+            combo_uses: None,
+            speeds: opensacred_rules::arts::Speeds::default(),
+        });
+    let hero = app
+        .world_mut()
+        .spawn((Body::standing(), crate::fight::Holding::default()))
+        .id();
+    app.world_mut()
+        .resource_mut::<Events>()
+        .turn(&[Kind::Skill, Kind::Item], true);
+    app.update();
+    // Learning a new skill and activating a 2-piece set emit `skill/held` and `item/set`.
+    app.world_mut()
+        .resource_mut::<HeroArts>()
+        .skills
+        .push((7, 3));
+    app.world_mut()
+        .get_mut::<crate::fight::Holding>(hero)
+        .unwrap()
+        .0
+        .sets
+        .worn = opensacred_rules::set_bonuses::Worn::of([(100, 4), (101, 4)]);
+    app.update();
+    let records = records_after(&app, 0);
+    assert!(records.contains(&json!({ "kind": "skill", "name": "held", "skill": 7, "level": 3 })));
+    assert!(records.contains(&json!({ "kind": "item", "name": "set", "set": 4, "pieces": 2 })));
+}

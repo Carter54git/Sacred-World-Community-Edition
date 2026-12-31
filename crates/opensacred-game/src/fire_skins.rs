@@ -8,7 +8,7 @@
 //! spiral is blue, of `PARTICLE_FIRE09` (`+0xA9`).
 //! Its bearer's skin of lava is `skins`'.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, System, fire_circle, fire_skin};
 use opensacred_rules::spawning::Rng;
@@ -16,7 +16,8 @@ use opensacred_rules::spawning::Rng;
 use crate::bolt_looks::models;
 use crate::frame::Playing;
 use crate::fx::{
-    Effect, InOrder, Orders, Quads, blend_material, empty, particle_texture, whole_material,
+    Effect, InOrder, LaidApart, Orders, Quads, blend_material, empty, particle_texture,
+    whole_material,
 };
 use crate::game::{AppState, Data};
 use crate::{daynight, iso};
@@ -281,6 +282,7 @@ fn show(
 /// out and it goes, its lamp with it.
 #[expect(
     clippy::too_many_arguments,
+    clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments"
 )]
 fn burn(
@@ -288,8 +290,11 @@ fn burn(
     time: Res<Time>,
     looks: Res<Looks>,
     mut skins: Query<(Entity, &mut Skin)>,
-    objects: Query<&GlobalTransform, With<Look>>,
-    mut lamps: Query<&mut Transform, With<daynight::Light>>,
+    objects: Query<&GlobalTransform, (With<Look>, Without<daynight::Light>)>,
+    mut lamps: Query<
+        (&mut Transform, &mut GlobalTransform),
+        (With<daynight::Light>, Without<Look>, LaidApart),
+    >,
     mut meshes: ResMut<Assets<Mesh>>,
     orders: Orders,
 ) {
@@ -331,8 +336,10 @@ fn burn(
             commands.entity(entity).despawn();
             continue;
         }
-        if let Ok(mut lamp) = lamps.get_mut(skin.lamp) {
-            lamp.translation = skin.place.with_y(0.0);
+        if let Ok((mut lamp, mut global)) = lamps.get_mut(skin.lamp) {
+            let origin = skin.place.with_y(0.0);
+            lamp.translation = origin;
+            *global = GlobalTransform::from_translation(origin);
         }
         if let Some(mut mesh) = meshes.get_mut(&skin.parts[0]) {
             let mut flames = crate::breath::wall_quads(fire, &skin.flames);
@@ -373,13 +380,18 @@ pub struct FireSkinsPlugin;
 
 impl Plugin for FireSkinsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Looks>().add_systems(
-            Update,
-            (show, burn)
-                .chain()
-                .in_set(Playing)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Looks>()
+            .add_systems(
+                Update,
+                show.in_set(Playing).run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                burn.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 

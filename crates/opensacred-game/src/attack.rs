@@ -55,7 +55,9 @@ enum Phase {
     Ordered,
     /// Deciding (the sub-state 0, or 6 after a strike that did not chain).
     Deciding,
-    /// Coming on to the band (the sub-state 1), its move ending in it.
+    /// Coming on to the band (the sub-state 1 into 2, `0x4E2066`–`0x4E210A`): its move stops
+    /// between ticks only nearer than the reach (`0x5987E8`, keeping its gait clip until the
+    /// tick), and at the first tick in the band it strikes at once (`0x4E4536`–`0x4E46C0`).
     ComesOn,
     /// In the band, turned to its target (the sub-state 2): it strikes at the next tick.
     InBand,
@@ -362,17 +364,18 @@ pub(crate) fn aim(
     camera: Single<(&Camera, &GlobalTransform), crate::iso::Eye<With<Camera>>>,
     mut aim: ResMut<Aim>,
     // A creature of a dialogue is spoken to, hostile or not (`0x53A170`, `crate::talk`).
-    (creatures, under): (
+    (creatures, under, ridden): (
         Query<
             (&Mind, &Health),
             (
                 Without<Dies>,
                 Without<crate::npcs::Talk>,
-                // A ridden horse gives way to its rider (docs/re/cursor.md).
+                // A ridden horse redirects to its non-hero rider below (docs/re/cursor.md).
                 Without<crate::riding::Ridden>,
             ),
         >,
         Res<crate::under_cursor::UnderCursor>,
+        Query<&crate::riding::Ridden>,
     ),
     mut heroes: Query<
         (
@@ -403,7 +406,16 @@ pub(crate) fn aim(
     let Ok(ray) = camera.viewport_to_world(view, cursor) else {
         return;
     };
-    let picked = under.0.filter(|&entity| {
+    // Clicking a mounted foe's horse (or its Alt label) redirects to its non-hero rider
+    // (`0x611E70`; docs/re/cursor.md, "The chooser's tests, in order (`0x611E70`)").
+    let target = under.0.map(|entity| {
+        ridden
+            .get(entity)
+            .ok()
+            .filter(|ridden| !heroes.contains(ridden.rider))
+            .map_or(entity, |ridden| ridden.rider)
+    });
+    let picked = target.filter(|&entity| {
         creatures
             .get(entity)
             .is_ok_and(|(mind, health)| mind.hostile() && health.current > 0)
@@ -433,11 +445,21 @@ pub(crate) fn aim(
             goes_on: false,
         };
         match (aim.0, attack) {
-            // A click on the same target goes on with its attack, which spoke at its first
-            // strike (the original's sub-state 1 anew, `0x4E4CF0`).
+            // A click on a foe while an attack is already under way updates its target without
+            // resetting the AI's sub-state (`0x52FD8F`–`0x52FDE3`; docs/re/fight.md, "From the
+            // AI's states 4 and 8"), and on the same target keeps that its first strike spoke.
             (true, Some(mut attack)) => {
                 let spoke = attack.spoke && attack.target == next.target;
-                *attack = Attack { spoke, ..next };
+                let phase = if !next.at_once && !attack.at_once && attack.special.is_none() {
+                    attack.phase
+                } else {
+                    next.phase
+                };
+                *attack = Attack {
+                    spoke,
+                    phase,
+                    ..next
+                };
             }
             (true, None) => {
                 let mut hero = commands.entity(hero);
@@ -512,9 +534,10 @@ fn gun_strike(
 /// The hero's attack (the AI's state 4 for a hero, docs/re/fight.md), deciding at the world's
 /// ticks ([`Phase`], #617): the click's order taken at a tick, it decides at the next, but a
 /// strike in the air, which strikes at the first tick ([`Attack::in_the_air`]); farther
-/// than its band from its target it runs to it, after it as it moves, its move ending in the band
-/// at any frame; in the band, or at once, it stops and turns to the target, and at the next tick
-/// strikes: one of its attack clips, its first four times in five (`minds::hero_attack`), once,
+/// than its band from its target it runs to it, after it as it moves, its move ending between
+/// ticks only nearer than its reach while keeping its gait clip (`0x5987E8`) and striking at once
+/// at the first tick in its band (`0x4E4536`–`0x4E46C0`); deciding in the band, it stops and turns
+/// to the target, and at the next tick strikes: one of its attack clips, its first four times in five (`minds::hero_attack`), once,
 /// at the game's speed, which hits at the first tick past the clip's fractions (0.5 for a first of 0; a second where there is one) when the
 /// target is then within 1.5 times the reach, its strikes at an even pace; a shot's arrow leaves
 /// the bow at the frame its clip reaches its share for it (`minds::loose_at`), or its motion's
@@ -675,8 +698,8 @@ fn engage(
         // The class of what it holds and its hits' share of a strike (`0x4EA1F0`, `0x4EA3F0`).
         let class = holding.map_or(0, |holding| holding.0.class);
         let share = holding.map_or(1.0, |holding| holding.0.share());
-        // From the saddle it strikes as its horse's size reaches (#2302), by its own clip
-        // (docs/re/horses.md, "Fighting from horseback").
+        // From the saddle it strikes by its own clip (`0x5467A0`; docs/re/horses.md,
+        // "Fighting from horseback").
         let riding = seat.is_some_and(|seat| seat.ridden().is_some());
         // The type of the horse it rides, which a shot's turn of it reads.
         let mount = seat
@@ -684,13 +707,10 @@ fn engage(
             .and_then(|horse| targets.get(horse).ok())
             .and_then(|(_, _, mind, _)| mind)
             .map_or(0, |mind| mind.creature);
-        // The reach of the hero and its target, by their sizes (`0x4DBC60`, #642).
+        // The reach of the hero and its target, by their own sizes (`0x4DBC60`, #642;
+        // docs/re/horses.md, "Fighting from horseback").
         let reach = minds::reach(
-            if riding {
-                opensacred_rules::horses::SIZE
-            } else {
-                size.map_or(minds::SIZE, |size| size.0)
-            },
+            size.map_or(minds::SIZE, |size| size.0),
             target
                 .and_then(|(_, _, mind, _)| mind)
                 .map_or(minds::SIZE, |mind| mind.size()),
@@ -770,6 +790,25 @@ fn engage(
                 commands.entity(hero).remove::<Striking>();
                 continue;
             };
+            // On horseback, plain strikes (`0x4E65D5`) and shots (`0x4DD7CC`) turn the mount at
+            // each tick while playing/aiming as well as at start (docs/re/horses.md, "Fighting
+            // from horseback").
+            let turn_mount = |transform: &mut Transform, toward: Vec3| {
+                let turn = if ranged {
+                    opensacred_rules::horses::MountTurn::Shot
+                } else {
+                    opensacred_rules::horses::MountTurn::Strike
+                };
+                let rider = arts.as_deref().map_or(0, |arts| arts.kind);
+                if let Some(facing) =
+                    crate::riding::mount_facing(toward - here, turn, (rider, mount))
+                {
+                    transform.rotation = facing;
+                }
+            };
+            if ticked && riding {
+                turn_mount(&mut transform, target.unwrap_or(attack.point));
+            }
             let done = active.seek_time() / striking.length;
             // A shot of arrows: its arrow its one hit.
             let arrow = ranged && !gun && striking.bolt.is_none();
@@ -913,6 +952,9 @@ fn engage(
                 debug!("attack: the hero's held shot turns to {foe} under the cursor");
                 attack.target = Some(foe);
                 target = Some(at);
+                if riding {
+                    turn_mount(&mut transform, at);
+                }
             }
             // Its shot, the button held and its target alive and hostile, or its flag set whatever
             // both, no art's arrow and its bolts' effect still on it, goes on: at the first tick
@@ -977,8 +1019,6 @@ fn engage(
             // With the button held, the next strike starts before this one's clip ends, the one
             // fading into the other over what is left (`0x5491F0`, #707); a shot goes on instead.
             let rate = rate(striking.bolt);
-            let left = (striking.length - active.seek_time()).max(0.0)
-                / (speed.0 * rate * striking.factor);
             if attack.held
                 && !ranged
                 && !attack.at_once
@@ -1030,19 +1070,23 @@ fn engage(
             }
         }
         if !now && !ticked {
-            // Between the ticks only its move to the band ends there (`0x4F4770`).
+            // Between the ticks only the come-on walk's own stop ends movement (`0x5987E8`–
+            // `0x5989C1`, `0x59892D`–`0x598936`): for melee, strictly nearer than `R` (`+0x176`,
+            // 45 units inside the hero's strike band) on the target's level, leaving the gait clip
+            // playing until the next tick (`+0x152 = 2`, `body.arrives()`).
             if attack.phase == Phase::ComesOn
                 && !attack.ends
+                && body.target().is_some()
                 && let Some(at) = target
             {
                 let distance = (at - here).with_y(0.0).length();
-                let comes_on = if ranged {
-                    minds::hero_comes_on_to_shoot(false, distance, true)
+                let arrived = if ranged {
+                    !minds::hero_comes_on_to_shoot(false, distance, true)
                 } else {
-                    minds::hero_comes_on(false, distance, reach, levels_meet)
+                    minds::hero_come_on_arrives(distance, reach, levels_meet)
                 };
-                if !comes_on {
-                    body.stop();
+                if arrived {
+                    body.arrives();
                 }
             }
             continue;
@@ -1134,8 +1178,10 @@ fn engage(
                 transform.rotation = facing;
             }
         }
-        if !now && pushed.is_none() && attack.phase != Phase::InBand && !attack.in_the_air() {
-            // In the band, turned to its target, it strikes at the next tick.
+        if !now && attack.phase == Phase::Deciding && !attack.in_the_air() {
+            // Deciding in the band (sub-state 0 -> 2, `0x4E139C`), turned to its target, it
+            // strikes at the next tick; coming on (already in sub-state 2, `0x4E210A`), it
+            // strikes at once (`0x4E4536`–`0x4E46C0`).
             attack.phase = Phase::InBand;
             continue;
         }
@@ -1188,8 +1234,14 @@ fn engage(
             minds::strike_clip_share(the_hero.creature, class, !attack.spoke)
         });
         // Times its motion's own factor, the bows' and the crossbows' of some classes
-        // (`0x413610`, #3567).
-        let factor = factors.of(clip);
+        // (`0x413610`, #3567); a stand-in reads `INVALID_MOTION` record 0 (factor `1.0`).
+        let attack_stand_in =
+            shot.is_none() && !riding && formed.is_none() && clips.attacks_stand_in;
+        let factor = if attack_stand_in {
+            1.0
+        } else {
+            factors.of(clip)
+        };
         let asked = rate(bolt) * if bolt.is_some() { 1.0 } else { share };
         let played = speed.0 * asked * factor;
         // Blended in over its blend over the rate it asks, its motion's own factor not in it, at

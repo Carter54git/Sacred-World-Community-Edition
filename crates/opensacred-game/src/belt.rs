@@ -35,7 +35,6 @@ use crate::controls::{Action, Keys};
 use crate::effects::Effects;
 use crate::fight::Health;
 use crate::followers::Follower;
-use crate::frame::Unpaused;
 use crate::game::{AppState, Data, Difficulty};
 use crate::hero::Body;
 use crate::hud::Pointer;
@@ -138,23 +137,34 @@ fn drink(
     ),
     buttons: Res<ButtonInput<MouseButton>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
-    (shown, page): (Res<Shown>, Res<crate::inventory::Page>),
+    (shown, page, modals): (
+        Res<Shown>,
+        Res<crate::inventory::Page>,
+        crate::inventory::Modals,
+    ),
     mut pack: ResMut<Pack>,
     (healing, mut combos): (
         Option<Res<Potions>>,
         Option<ResMut<crate::combos::HeroCombos>>,
     ),
-    mut heroes: Query<(Entity, &mut Health, Option<&crate::riding::Seat>), With<Body>>,
+    mut heroes: Query<
+        (Entity, &mut Health, Option<&crate::riding::Seat>),
+        (With<Body>, Without<crate::npcs::Dies>),
+    >,
     mut followers: Query<
         (Entity, &Follower, &mut Health),
-        (Without<Body>, Without<crate::riding::Horse>),
+        (
+            Without<Body>,
+            Without<crate::riding::Horse>,
+            Without<crate::npcs::Dies>,
+        ),
     >,
     mut horses: Query<&mut Health, (With<crate::riding::Horse>, Without<Body>)>,
     (mut sounds, mut spent): (
         MessageWriter<sfx::Play>,
         MessageWriter<crate::pickup::Spent>,
     ),
-    mut dice: Local<Option<Rng>>,
+    (mut dice, mut was_blocked): (Local<Option<Rng>>, Local<bool>),
 ) {
     // A character's press or its repeat, the first of the frame's (`0x618090`).
     let held = keys.modifiers();
@@ -168,8 +178,12 @@ fn drink(
         })
         .map(|&(_, kind, given)| (kind, given))
         .reduce(|first, _| first);
-    // The open console takes the keys and the clicks (#1554).
-    if console.is_some_and(|console| console.is_open()) {
+    let blocked = modals.blocks() || console.is_some_and(|console| console.is_open());
+    let resuming = std::mem::replace(&mut *was_blocked, blocked);
+    // Covering modals, pauses, the open console, and the frame a pause or modal ends take the
+    // keys and the clicks (#1554): `PreUpdate` input on the closing frame still arrived while
+    // paused or inside the modal.
+    if blocked || resuming {
         return;
     }
     let Ok((hero, health, seat)) = heroes.single_mut() else {
@@ -194,22 +208,35 @@ fn drink(
     } else {
         (None, false)
     };
-    let (key, given) = match kind {
-        Some(kind) => (choose(pack.potions(), kind, wound, &healing), given),
+    let (chosen, given) = match kind {
+        Some(kind) => (
+            choose(pack.potions(), kind, wound, &healing).and_then(|key| {
+                pack.items
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(k, dropped)| (*k, dropped.item))
+            }),
+            given,
+        ),
         // The right button on a potion of the grid, the cursor empty; with Shift, to the weakest
-        // follower (`0x6C0150`).
+        // follower (`0x6C0150`). Accepts any drinkable category-9 potion (`0x5CAA60`, `0x5CB8A4`),
+        // including 6081 and 6094 which have no belt slot.
         None if shown.0 && pack.held.is_none() && buttons.just_pressed(MouseButton::Right) => {
-            let key = on_grid(&pointer, &ui_scale, &windows, &page)
+            let found = on_grid(&pointer, &ui_scale, &windows, &page)
                 .and_then(cell_under)
                 .and_then(|cell| pack.grid.at(cell))
-                .map(|placed| placed.key)
-                .filter(|key| pack.potions().iter().any(|(k, _)| k == key));
-            (key, keys.pressed(Action::SendItem))
+                .and_then(|placed| {
+                    pack.items
+                        .iter()
+                        .find(|(k, _)| *k == placed.key)
+                        .map(|(k, dropped)| (*k, dropped.item))
+                })
+                .filter(|&(_, item)| healing.drink(item).is_some());
+            (found, keys.pressed(Action::SendItem))
         }
         None => (None, false),
     };
-    let Some((key, item)) = key.and_then(|key| pack.potions().into_iter().find(|p| p.0 == key))
-    else {
+    let Some((key, item)) = chosen else {
         return;
     };
     let follower = if given {
@@ -266,8 +293,10 @@ fn play(sounds: &mut MessageWriter<sfx::Play>, id: u32) {
 /// (`0x54AA80`, the potion's event `0x10`): a drink's sound by a roll of three, and what the drink
 /// does by the potion's kind (#1353), the combos refilled for the hero alone; whether it did
 /// anything, so that the potion is used up, a heal of one at its whole health doing nothing. A
-/// heal heals the horse of the health `horse` under a rider by the same share where it lives and
-/// is hurt (`0x5CAC1E`, #3097), and none where the rider is whole.
+/// follower ignores yellow combo-refill potions without sound or consumption
+/// (docs/decisions/items.md, "Follower ignores yellow potion"). A heal heals the horse of the
+/// health `horse` under a rider by the same share where it lives and is hurt (`0x5CAC1E`, #3097),
+/// and none where the rider is whole.
 pub(crate) fn drunk(
     commands: &mut Commands,
     (drinker, hero): (Entity, bool),
@@ -279,6 +308,10 @@ pub(crate) fn drunk(
         &mut Rng,
     ),
 ) -> bool {
+    if !hero && matches!(healing.drink(item), Some(Drink::Refills(_))) {
+        debug!("belt: {drinker} ignores yellow potion {item}");
+        return false;
+    }
     let roll = usize::try_from(dice.below(3)).unwrap_or(0);
     play(sounds, DRINKS.get(roll).copied().unwrap_or(DRINKS[0]));
     let who = if hero {
@@ -340,7 +373,7 @@ pub(crate) fn drunk(
     true
 }
 
-/// The sound of a potion used up (`0x5DEBC0`).
+/// The sound of a potion used up (`0x5D8000`).
 pub(crate) fn used_up(sounds: &mut MessageWriter<sfx::Play>) {
     play(sounds, USED_UP);
 }
@@ -359,13 +392,13 @@ fn affect(
 }
 
 /// The follower given a belt's potion, of `followers` by their healths and most healths
-/// (`0x612FA0`): of those below 99 % of their health, the one of the lowest most health, the first
-/// of equal ones, below 99,999.
+/// (`0x612FA0`): of those alive and below 99 % of their health, the one of the lowest most health,
+/// the first of equal ones, below 99,999.
 fn weakest<T>(followers: impl IntoIterator<Item = (T, u32, u32)>) -> Option<T> {
     let mut lowest = 99_999;
     let mut weakest = None;
     for (follower, current, most) in followers {
-        let hurt = f64::from(current) < HURT * f64::from(most);
+        let hurt = current > 0 && f64::from(current) < HURT * f64::from(most);
         if most < lowest && hurt {
             lowest = most;
             weakest = Some(follower);
@@ -383,7 +416,10 @@ impl Plugin for BeltPlugin {
             .add_systems(OnEnter(AppState::InGame), begin)
             .add_systems(
                 Update,
-                (light, drink.in_set(Unpaused)).run_if(in_state(AppState::InGame)),
+                // `drink` runs while paused too so its `MessageReader<KeyboardInput>` drains keys
+                // typed in the saves window, menus, or pause dialogs instead of replaying them on
+                // resume; `modals.blocks()` holds back every pause and modal state.
+                (light, drink).run_if(in_state(AppState::InGame)),
             );
     }
 }
@@ -405,6 +441,12 @@ mod tests {
         assert_eq!(weakest([("skeleton", 99, 100), ("wolf", 120, 120)]), None);
         // Of equal most healths the first.
         assert_eq!(weakest([("a", 1, 50), ("b", 2, 50)]), Some("a"));
+        // Dead followers (`current == 0`) are excluded.
+        assert_eq!(
+            weakest([("dead", 0, 50), ("alive", 40, 100)]),
+            Some("alive")
+        );
+        assert_eq!(weakest([("dead", 0, 50)]), None);
         assert_eq!(weakest::<&str>([]), None);
     }
 
@@ -515,5 +557,411 @@ mod tests {
             ..wounded
         };
         assert_eq!(drinks(vec![5171], whole).0, vec![false]);
+    }
+
+    #[test]
+    fn shift_right_click_yellow_potion_plays_no_sound_and_keeps_potion_for_follower() {
+        for yellow in [5141, 5146, 5172] {
+            let mut pack = Pack::default();
+            assert!(pack.put(potion_dropped(yellow), (0, 0), (1, 1)));
+
+            let mut key_codes = ButtonInput::<KeyCode>::default();
+            key_codes.press(KeyCode::ShiftLeft);
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Right);
+
+            let mut app = App::new();
+            app.add_message::<KeyboardInput>()
+                .add_message::<sfx::Play>()
+                .add_message::<crate::pickup::Spent>()
+                .insert_resource(key_codes)
+                .insert_resource(crate::controls::Controls::default())
+                .insert_resource(buttons)
+                .insert_resource(Pointer(Some(crate::backpack::GRID + Vec2::splat(16.0))))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(Shown(true))
+                .insert_resource(crate::inventory::Page(0))
+                .insert_resource(pack)
+                .insert_resource(Potions(potions::Potions::default()))
+                .add_systems(Update, drink);
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            let hero = app
+                .world_mut()
+                .spawn((
+                    Body::standing(),
+                    Health {
+                        current: 100,
+                        most: 100,
+                        level: 1,
+                    },
+                ))
+                .id();
+            app.world_mut().spawn((
+                Follower::of(hero),
+                Health {
+                    current: 20,
+                    most: 100,
+                    level: 1,
+                },
+            ));
+            app.update();
+
+            let pack = app.world().resource::<Pack>();
+            assert!(pack.grid.at((0, 0)).is_some(), "{yellow} must stay in grid");
+            assert!(pack.used.is_empty(), "{yellow} must not sparkle");
+            assert_eq!(
+                app.world().resource::<Messages<sfx::Play>>().len(),
+                0,
+                "{yellow} must play no drink or use-up sound"
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<Messages<crate::pickup::Spent>>()
+                    .len(),
+                0
+            );
+        }
+    }
+
+    fn potion_dropped(item: u32) -> opensacred_rules::drops::Dropped {
+        opensacred_rules::drops::Dropped {
+            kind: opensacred_rules::drops::Kind::Other,
+            item,
+            level: 0,
+            key: 0,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        }
+    }
+
+    #[test]
+    fn grid_right_click_drinks_knockout_potions_6081_and_6094() {
+        for potion in [6081, 6094] {
+            let mut pack = Pack::default();
+            assert!(pack.put(potion_dropped(potion), (0, 0), (1, 1)));
+
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Right);
+
+            let mut app = App::new();
+            app.add_message::<KeyboardInput>()
+                .add_message::<sfx::Play>()
+                .add_message::<crate::pickup::Spent>()
+                .add_message::<crate::knockouts::KnockOut>()
+                .insert_resource(ButtonInput::<KeyCode>::default())
+                .insert_resource(crate::controls::Controls::default())
+                .insert_resource(buttons)
+                .insert_resource(Pointer(Some(crate::backpack::GRID + Vec2::splat(16.0))))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(Shown(true))
+                .insert_resource(crate::inventory::Page(0))
+                .insert_resource(pack)
+                .insert_resource(Potions(potions::Potions::default()))
+                .add_systems(Update, drink);
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            let hero = app
+                .world_mut()
+                .spawn((
+                    Body::standing(),
+                    Health {
+                        current: 100,
+                        most: 100,
+                        level: 1,
+                    },
+                ))
+                .id();
+            app.update();
+
+            let pack = app.world().resource::<Pack>();
+            assert!(pack.grid.at((0, 0)).is_none(), "{potion} should leave grid");
+            assert_eq!(pack.used.len(), 1, "{potion} should queue grid sparkle");
+            let knockouts: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<crate::knockouts::KnockOut>>()
+                .drain()
+                .collect();
+            assert_eq!(knockouts.len(), 1, "{potion} should fire KnockOut");
+            assert_eq!(knockouts[0].creature, Some(hero));
+            let sounds: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<sfx::Play>>()
+                .drain()
+                .collect();
+            assert!(
+                sounds
+                    .iter()
+                    .any(|play| matches!(play.sound, sfx::Of::Id(USED_UP))),
+                "{potion} should play USED_UP"
+            );
+            let spent: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<crate::pickup::Spent>>()
+                .drain()
+                .collect();
+            assert_eq!(spent.len(), 1);
+            assert_eq!(spent[0].0, potion);
+        }
+    }
+
+    #[test]
+    fn drink_skips_dead_and_dying_followers() {
+        let mut pack = Pack::default();
+        assert!(pack.put(potion_dropped(5171), (0, 0), (1, 1)));
+
+        let mut key_codes = ButtonInput::<KeyCode>::default();
+        key_codes.press(KeyCode::ShiftLeft);
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(MouseButton::Right);
+
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>()
+            .add_message::<sfx::Play>()
+            .add_message::<crate::pickup::Spent>()
+            .insert_resource(key_codes)
+            .insert_resource(crate::controls::Controls::default())
+            .insert_resource(buttons)
+            .insert_resource(Pointer(Some(crate::backpack::GRID + Vec2::splat(16.0))))
+            .insert_resource(UiScale(1.0))
+            .insert_resource(Shown(true))
+            .insert_resource(crate::inventory::Page(0))
+            .insert_resource(pack)
+            .insert_resource(Potions(potions::Potions::default()))
+            .add_systems(Update, drink);
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        let hero = app
+            .world_mut()
+            .spawn((
+                Body::standing(),
+                Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+            ))
+            .id();
+        let dying = app
+            .world_mut()
+            .spawn((
+                Follower::of(hero),
+                Health {
+                    current: 50,
+                    most: 100,
+                    level: 1,
+                },
+                crate::npcs::Dies::default(),
+            ))
+            .id();
+        let dead = app
+            .world_mut()
+            .spawn((
+                Follower::of(hero),
+                Health {
+                    current: 0,
+                    most: 100,
+                    level: 1,
+                },
+            ))
+            .id();
+        app.update();
+
+        let pack = app.world().resource::<Pack>();
+        assert!(pack.grid.at((0, 0)).is_some());
+        assert!(pack.used.is_empty());
+        assert_eq!(app.world().get::<Health>(dying).unwrap().current, 50);
+        assert_eq!(app.world().get::<Health>(dead).unwrap().current, 0);
+    }
+
+    #[test]
+    fn drink_requires_living_hero_and_yields_to_asking() {
+        let run = |health: u32, dies: bool, asking: bool| {
+            let mut pack = Pack::default();
+            assert!(pack.put(potion_dropped(5171), (0, 0), (1, 1)));
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Right);
+            let mut app = App::new();
+            app.add_message::<KeyboardInput>()
+                .add_message::<sfx::Play>()
+                .add_message::<crate::pickup::Spent>()
+                .insert_resource(ButtonInput::<KeyCode>::default())
+                .insert_resource(crate::controls::Controls::default())
+                .insert_resource(buttons)
+                .insert_resource(Pointer(Some(crate::backpack::GRID + Vec2::splat(16.0))))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(Shown(true))
+                .insert_resource(crate::inventory::Page(0))
+                .insert_resource(pack)
+                .insert_resource(Potions(potions::Potions::default()))
+                .add_systems(Update, drink);
+            if asking {
+                app.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Buy,
+                    price: 5,
+                });
+            }
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            let mut entity = app.world_mut().spawn((
+                Body::standing(),
+                Health {
+                    current: health,
+                    most: 100,
+                    level: 1,
+                },
+            ));
+            if dies {
+                entity.insert(crate::npcs::Dies::default());
+            }
+            app.update();
+            app.world().resource::<Pack>().grid.at((0, 0)).is_some()
+        };
+
+        assert!(run(0, false, false));
+        assert!(run(50, true, false));
+        assert!(run(50, false, true));
+        assert!(!run(50, false, false));
+    }
+
+    #[test]
+    fn potion_hotkeys_during_pause_focus_loss_or_resume_frame_do_not_drink() {
+        use bevy::input::keyboard::Key;
+        use bevy::window::WindowFocused;
+
+        let mut pack = Pack::default();
+        assert!(pack.put(potion_dropped(5168), (0, 0), (1, 1)));
+        assert!(pack.put(potion_dropped(5169), (1, 0), (1, 1)));
+        assert!(pack.put(potion_dropped(5170), (2, 0), (1, 1)));
+        assert!(pack.put(potion_dropped(5172), (3, 0), (1, 1)));
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Image>()
+        .insert_state(AppState::InGame)
+        .add_plugins((crate::pause::PausePlugin, BeltPlugin))
+        .add_message::<sfx::Play>()
+        .insert_resource(crate::controls::Controls::default())
+        .insert_resource(UiImages::default())
+        .insert_resource(Pointer::default())
+        .insert_resource(UiScale(1.0))
+        .insert_resource(Shown(false))
+        .insert_resource(crate::inventory::Page(0))
+        .insert_resource(pack)
+        .insert_resource(crate::pause::FocusPause::interactive());
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        app.world_mut().spawn((
+            Body::standing(),
+            Health {
+                current: 50,
+                most: 100,
+                level: 1,
+            },
+        ));
+        app.update();
+
+        let send_key = |app: &mut App, key_code: KeyCode, ch: &str| {
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Character(ch.into()),
+                state: ButtonState::Pressed,
+                text: Some(ch.into()),
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Character(ch.into()),
+                state: ButtonState::Released,
+                text: None,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+        };
+
+        // Enter pause with the saves window open and type Q and W across several paused frames.
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Paused);
+        app.update();
+        app.insert_resource(crate::saves_window::Listing::for_test());
+        send_key(&mut app, KeyCode::KeyQ, "q");
+        send_key(&mut app, KeyCode::KeyW, "w");
+        for _ in 0..5 {
+            app.update();
+        }
+
+        // Queue resume (`Play::Running`) and also inject E in the closing frame's `PreUpdate`
+        // before `StateTransition` removes `Play::Paused` and `Listing`.
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Running);
+        app.world_mut()
+            .remove_resource::<crate::saves_window::Listing>();
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyE,
+            logical_key: Key::Character("e".into()),
+            state: ButtonState::Pressed,
+            text: Some("e".into()),
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyE,
+            logical_key: Key::Character("e".into()),
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+
+        // Focus-loss pause must also block and drain R.
+        app.world_mut().write_message(WindowFocused {
+            window: Entity::PLACEHOLDER,
+            focused: false,
+        });
+        app.update();
+        send_key(&mut app, KeyCode::KeyR, "r");
+        app.world_mut().write_message(WindowFocused {
+            window: Entity::PLACEHOLDER,
+            focused: true,
+        });
+        app.update();
+        app.update();
+
+        let pack = app.world().resource::<Pack>();
+        assert!(pack.grid.at((0, 0)).is_some(), "Q potion must remain");
+        assert!(pack.grid.at((1, 0)).is_some(), "W potion must remain");
+        assert!(pack.grid.at((2, 0)).is_some(), "E potion must remain");
+        assert!(pack.grid.at((3, 0)).is_some(), "R potion must remain");
+
+        // Pressing Q once running normally drinks the purple potion as expected.
+        send_key(&mut app, KeyCode::KeyQ, "q");
+        assert!(app.world().resource::<Pack>().grid.at((0, 0)).is_none());
     }
 }

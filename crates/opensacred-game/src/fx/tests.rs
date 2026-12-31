@@ -204,8 +204,11 @@ fn a_creatures_small_fire_strikes_those_hostile_to_it() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [100.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 100.0,
+        defence_base: 10.0,
     });
     let health = crate::fight::Health {
         current: 50,
@@ -835,8 +838,11 @@ fn a_heros_small_fire_strikes_those_within_its_reach_on_its_level_once_a_second(
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes,
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 100.0,
+        defence_base: 10.0,
     });
     let mut world = World::new();
     world.init_resource::<Time>();
@@ -1075,4 +1081,431 @@ fn a_texture_is_found_by_its_name_whatever_its_case_the_first_of_a_name() {
     assert_eq!(found("none"), None);
     std::fs::remove_dir_all(&assets).unwrap();
     assert_eq!(found("fx_a-b"), None);
+}
+
+#[test]
+fn small_fire_event_on_building_floor_attaches_layered_and_starts_hidden_when_outside() {
+    use bevy::asset::AssetApp;
+
+    // docs/re/drawing.md, "Buildings: masks and layers" (`0x62AE90`): `SmallFire` events on a
+    // building's floor 1 attach `buildings::Layered` at `object.unwrap_or(at)` and start hidden
+    // while the building is `OUTSIDE`.
+    let heights = crate::terrain::Heights::built_house();
+    let floor1 = heights
+        .on_floor((5, 5), 1)
+        .expect("built_house has floor 1 at (5, 5)");
+    let at = iso::ground(5.5, 5.5);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Mesh>()
+        .add_message::<crate::sound::HeroStep>()
+        .add_message::<SmallFire>()
+        .insert_resource(heights)
+        .init_resource::<crate::buildings::Buildings>()
+        .insert_resource(StepFires {
+            fire: Arc::new(small_fire()),
+            breath: Arc::new(small_fire()),
+            layers: Vec::new(),
+            ground: None,
+        })
+        .add_systems(Update, kindle);
+
+    app.world_mut().write_message(SmallFire {
+        at,
+        object: None,
+        level: Some(floor1),
+        caster: None,
+        breath: false,
+    });
+    app.update();
+
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&crate::buildings::Layered, &Visibility), With<StepFire>>();
+    let (layered, vis) = query.single(app.world()).expect("spawned StepFire");
+    assert_eq!(layered.building, Some((4, 4)));
+    assert_eq!(layered.layer, 1);
+    assert_eq!(*vis, Visibility::Hidden);
+}
+
+#[test]
+fn step_fires_end_and_burning_fires_do_not_scald_outside_the_active_3_by_3() {
+    use std::time::Duration;
+    let size = iso::CELL * opensacred_data::world::SIDE as f32;
+    let at = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
+    let hero_pos = at(50.0, 50.0);
+    let far_pos = at(52.0, 50.0);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .add_message::<crate::fight::Burn>()
+        .add_systems(Update, (crate::sectors::end_idle, scald).chain());
+    app.world_mut().spawn((
+        Transform::from_translation(hero_pos),
+        crate::hero::Body::standing(),
+    ));
+    let far_step = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(far_pos),
+            StepFire {
+                fire: Arc::new(small_fire()),
+                system: System::new(4),
+                dice: Rng::of(1, 2, 3),
+                meshes: Vec::new(),
+                ground: None,
+                top_detail: false,
+                level: None,
+                caster: None,
+                object: None,
+                cooldown: 0.0,
+            },
+        ))
+        .id();
+    let near_step = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(hero_pos),
+            StepFire {
+                fire: Arc::new(small_fire()),
+                system: System::new(4),
+                dice: Rng::of(1, 2, 3),
+                meshes: Vec::new(),
+                ground: None,
+                top_detail: false,
+                level: None,
+                caster: None,
+                object: None,
+                cooldown: 0.0,
+            },
+        ))
+        .id();
+    let far_fire = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(far_pos),
+            GlobalTransform::from_translation(far_pos),
+            Burning {
+                variant: 5,
+                fire: Arc::new(small_fire()),
+                system: System::new(4),
+                dice: Rng::of(1, 2, 3),
+                layers: Vec::new(),
+                geyser: None,
+                level: None,
+                cooldown: 0.0,
+                over: false,
+            },
+        ))
+        .id();
+    // An off-timer creature standing right on the burning fire outside the 3 × 3.
+    app.world_mut().spawn((
+        Transform::from_translation(far_pos),
+        crate::crowd::InTheWay {
+            stands: opensacred_rules::ways::InTheWay {
+                stops: true,
+                hostile: false,
+                creature: true,
+            },
+            level: None,
+        },
+        crate::fight::Health {
+            current: 50,
+            most: 50,
+            level: 1,
+        },
+        crate::sectors::OffTimer,
+    ));
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(Duration::from_millis(50));
+    app.update();
+    assert!(app.world().get_entity(far_step).is_err());
+    assert!(app.world().get_entity(near_step).is_ok());
+    assert!(app.world().get_entity(far_fire).is_ok());
+    assert_eq!(
+        app.world().resource::<Messages<crate::fight::Burn>>().len(),
+        0
+    );
+
+    // A scalding fire inside the 3 × 3 still burns a living creature standing on it.
+    let near_target = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(hero_pos),
+            crate::crowd::InTheWay {
+                stands: opensacred_rules::ways::InTheWay {
+                    stops: true,
+                    hostile: false,
+                    creature: true,
+                },
+                level: None,
+            },
+            crate::fight::Health {
+                current: 50,
+                most: 50,
+                level: 1,
+            },
+        ))
+        .id();
+    app.world_mut().spawn((
+        Transform::from_translation(hero_pos),
+        GlobalTransform::from_translation(hero_pos),
+        Burning {
+            variant: 5,
+            fire: Arc::new(small_fire()),
+            system: System::new(4),
+            dice: Rng::of(1, 2, 3),
+            layers: Vec::new(),
+            geyser: None,
+            level: None,
+            cooldown: 0.0,
+            over: false,
+        },
+    ));
+    app.update();
+    let burns: Vec<Entity> = app
+        .world_mut()
+        .resource_mut::<Messages<crate::fight::Burn>>()
+        .drain()
+        .map(|b| b.target)
+        .collect();
+    assert!(burns.contains(&near_target));
+}
+
+#[test]
+fn all_bearer_ordered_effect_plugins_run_in_post_update_without_conflicts_or_cell_pop() {
+    use bevy::asset::AssetApp;
+    use bevy::camera::visibility::VisibilitySystems;
+    use bevy::gltf::Gltf;
+    use bevy::state::app::StatesPlugin;
+    use bevy::time::TimeUpdateStrategy;
+    use std::time::Duration;
+
+    use crate::frame::{FramePlugin, Playing, Step, Unpaused};
+    use crate::game::AppState;
+    use crate::models::{Anchors, ModelMaterial, Ordered};
+    use crate::pause::{Halt, PausePlugin, Play};
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::transform::TransformPlugin,
+        StatesPlugin,
+        bevy::asset::AssetPlugin::default(),
+    ))
+    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+        16,
+    )))
+    .init_asset::<Mesh>()
+    .init_asset::<Image>()
+    .init_asset::<Effect>()
+    .init_asset::<ModelMaterial>()
+    .init_asset::<Gltf>()
+    .init_asset::<AnimationGraph>()
+    .init_asset::<bevy::render::storage::ShaderBuffer>()
+    .insert_state(AppState::InGame)
+    .init_resource::<ButtonInput<KeyCode>>()
+    .init_resource::<Anchors>()
+    .init_resource::<Preroll>()
+    .init_resource::<crate::terrain::Heights>()
+    .init_resource::<crate::fight::Rules>()
+    .insert_resource(crate::spells::Dice(Rng::of(1, 2, 3)))
+    .insert_resource(crate::drops::Dice(Rng::of(1, 2, 3)))
+    .add_message::<crate::sfx::Play>()
+    .add_message::<crate::sfx::PlayAt>()
+    .add_message::<crate::fight::Struck>()
+    .add_message::<crate::fight::Burn>()
+    .add_plugins((
+        FramePlugin,
+        PausePlugin,
+        crate::fx_lights::FxLightsPlugin,
+        crate::arrow_elements::ArrowElementsPlugin,
+        crate::bite_sights::BiteSightsPlugin,
+        crate::blow_sights::BlowSightsPlugin,
+        crate::bolt_looks::BoltLooksPlugin,
+        crate::burning_bones::BurningBonesPlugin,
+        crate::cast_sights::CastSightsPlugin,
+        crate::dark_helices::DarkHelicesPlugin,
+        crate::dark_sights::DarkSightsPlugin,
+        crate::demon_forms::DemonFormsPlugin,
+        crate::dwarf_armours::DwarfArmoursPlugin,
+        crate::dwarf_berserks::DwarfBerserksPlugin,
+        crate::dwarf_burrows::DwarfBurrowsPlugin,
+    ))
+    .add_plugins((
+        crate::dwarf_fires::DwarfFiresPlugin,
+        crate::dwarf_greeds::DwarfGreedsPlugin,
+        crate::elf_sights::ElfSightsPlugin,
+        crate::fire_skins::FireSkinsPlugin,
+        crate::glad_rings::GladRingsPlugin,
+        crate::glad_sights::GladSightsPlugin,
+        crate::hell_forces::HellForcesPlugin,
+        crate::holding_sights::HoldingSightsPlugin,
+        crate::killer_plants::KillerPlantsPlugin,
+        crate::knockouts::KnockoutsPlugin,
+        crate::light_strikes::LightStrikesPlugin,
+        crate::lightning_strikes::LightningStrikesPlugin,
+        crate::magic_lights::MagicLightsPlugin,
+        crate::plant_cages::PlantCagesPlugin,
+        crate::plant_healings::PlantHealingsPlugin,
+    ))
+    .add_plugins((
+        crate::puffs::PuffsPlugin,
+        crate::sera_sights::SeraSightsPlugin,
+        crate::shaddar_slaves::ShaddarSlavesPlugin,
+        crate::shadow_dots::ShadowDotsPlugin,
+        crate::shields::ShieldsPlugin,
+        crate::soulcatchers::SoulcatchersPlugin,
+        crate::speed_sights::SpeedSightsPlugin,
+        crate::teleports::TeleportsPlugin,
+    ))
+    .add_plugins((
+        crate::tentacles::TentaclesPlugin,
+        crate::torches::TorchesPlugin,
+        crate::twisters::TwistersPlugin,
+        crate::vamp_casts::VampCastsPlugin,
+        crate::vamp_sights::VampSightsPlugin,
+        crate::war_cries::WarCriesPlugin,
+        crate::war_cry_signs::WarCrySignsPlugin,
+        crate::weapon_streaks::WeaponStreaksPlugin,
+    ));
+
+    #[derive(Resource, Default)]
+    struct PostTicks {
+        unpaused: u32,
+        always: u32,
+    }
+    #[derive(Resource, Default)]
+    struct MoveBearer(Option<(Entity, Vec3)>);
+
+    app.init_resource::<PostTicks>()
+        .init_resource::<MoveBearer>()
+        .add_systems(
+            Update,
+            (
+                |mut move_req: ResMut<MoveBearer>, mut transforms: Query<&mut Transform>| {
+                    if let Some((bearer, to)) = move_req.0.take()
+                        && let Ok(mut transform) = transforms.get_mut(bearer)
+                    {
+                        transform.translation = to;
+                    }
+                },
+            )
+                .in_set(Step::HeroMove),
+        )
+        .add_systems(
+            Update,
+            (|mut anchors: ResMut<Anchors>, roots: Query<(&Ordered, &Transform)>| {
+                for (ordered, at) in &roots {
+                    if let Some(slot) = ordered.slot() {
+                        let anchor =
+                            crate::models::place_of(at.translation).with_y(at.translation.y);
+                        anchors.update_test_slot(slot, anchor, Vec4::ZERO);
+                    }
+                }
+            })
+            .in_set(Step::Models),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                (|mut ticks: ResMut<PostTicks>| ticks.unpaused += 1)
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused),
+                (|mut ticks: ResMut<PostTicks>| ticks.always += 1)
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing),
+            ),
+        );
+
+    // Camera + bearer with an active `shields` effect (which uses `fx::lay` + `orders.borne_by`).
+    let start = crate::iso::ground(5.5, 5.5);
+    let next_cell = crate::iso::ground(6.5, 6.5);
+    app.world_mut().spawn((
+        Camera3d::default(),
+        Transform::from_translation(start - crate::iso::forward() * 100.0)
+            .looking_at(start, Vec3::Y),
+    ));
+    let slot = app.world_mut().resource_mut::<Anchors>().claim_slot();
+    let bearer = app
+        .world_mut()
+        .spawn((Transform::from_translation(start), Ordered::with_slot(slot)))
+        .id();
+    app.world_mut().commands().queue(move |world: &mut World| {
+        crate::shields::show(
+            &mut world.commands(),
+            crate::shields::Kind::Holy,
+            bearer,
+            5.0,
+        );
+    });
+    app.world_mut().flush();
+    // Frame 1: runs every single one of the 43 plugins' `Update` and `PostUpdate` systems without
+    // any Bevy `B0001` query conflict panic, and creates the shield at `start`.
+    app.update();
+    // Frame 2: move the bearer across a cell boundary in `Step::HeroMove`; `Step::Models` updates
+    // its anchor and `PostUpdate`'s `TransformSystems::Propagate` updates its `GlobalTransform`
+    // before `shields::run` lays the shield on the very same frame.
+    app.world_mut().resource_mut::<MoveBearer>().0 = Some((bearer, next_cell));
+    app.update();
+
+    let shield_places: Vec<(Vec3, Vec3)> = app
+        .world_mut()
+        .query_filtered::<(&Transform, &GlobalTransform), With<crate::daynight::Light>>()
+        .iter(app.world())
+        .map(|(t, g)| (t.translation, g.translation()))
+        .collect();
+    assert_eq!(
+        shield_places,
+        vec![(next_cell, next_cell)],
+        "bearer-ordered shield must update both Transform and GlobalTransform on the same frame the bearer crosses a cell boundary"
+    );
+
+    // Verify `PostUpdate` `Unpaused` respects `Play::Paused` and `Halt` while `Playing` keeps
+    // running.
+    let before = {
+        let ticks = app.world().resource::<PostTicks>();
+        (ticks.unpaused, ticks.always)
+    };
+    assert!(before.0 > 0 && before.1 > 0);
+    app.world_mut()
+        .resource_mut::<NextState<Play>>()
+        .set(Play::Paused);
+    app.update();
+    app.update();
+    let paused = {
+        let ticks = app.world().resource::<PostTicks>();
+        (ticks.unpaused, ticks.always)
+    };
+    app.update();
+    let still_paused = {
+        let ticks = app.world().resource::<PostTicks>();
+        (ticks.unpaused, ticks.always)
+    };
+    assert_eq!(still_paused.0, paused.0);
+    assert!(still_paused.1 > paused.1);
+    app.world_mut()
+        .resource_mut::<NextState<Play>>()
+        .set(Play::Running);
+    app.update();
+    app.update();
+    app.world_mut().resource_mut::<Halt>().asked = Some(false);
+    app.update();
+    app.update();
+    let halted = {
+        let ticks = app.world().resource::<PostTicks>();
+        (ticks.unpaused, ticks.always)
+    };
+    app.update();
+    let still_halted = {
+        let ticks = app.world().resource::<PostTicks>();
+        (ticks.unpaused, ticks.always)
+    };
+    assert_eq!(still_halted.0, halted.0);
+    assert!(still_halted.1 > halted.1);
 }

@@ -27,7 +27,7 @@ const PICTURES: [(&str, &str); 3] = [
 ];
 /// The pictures' layer: over the interface, its windows and the fades, under the movies and the
 /// tools.
-const LAYER: i32 = i32::MAX - 3;
+pub(crate) const LAYER: i32 = i32::MAX - 4;
 
 /// The pictures to show, the first showing, and whether the left button was down while it showed
 /// (`0xAD6F04`).
@@ -225,5 +225,17 @@ mod tests {
         // With none to show, a press latches nothing.
         assert!(!pictures.button(true));
         assert!(!pictures.pressed);
+    }
+
+    #[test]
+    fn layer_sits_strictly_between_fades_and_movies() {
+        const {
+            assert!(
+                crate::held::OVER_ALL < crate::fades::LAYER
+                    && crate::fades::LAYER < LAYER
+                    && LAYER < crate::movies::LAYER
+                    && crate::movies::LAYER < i32::MAX - 2
+            );
+        }
     }
 }

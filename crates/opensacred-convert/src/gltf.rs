@@ -213,7 +213,8 @@ pub fn export(
         gltf.stats.meshes += 1;
     }
     // Granny poses a bone that no track of a clip moves in its bind pose, and an engine keeps
-    // what the last clip left: a node that one clip moves gets its bind pose in the others.
+    // what the last clip left: a node that one clip moves gets its bind pose in the others
+    // (docs/decisions/models.md, "Bones no clip moves held at bind pose").
     let moves: Vec<HashSet<usize>> = bound
         .iter()
         .map(|bound| {
@@ -285,7 +286,7 @@ fn states<'m, 'a>(model: &'m Model<'a>) -> Vec<(usize, &'m Mesh<'a>)> {
 
 /// A color material without a name: the default material of a 3ds Max object with none
 /// assigned, on helper geometry such as bone shapes (docs/02 §4.2; hypothesis: the game does not
-/// draw it).
+/// draw it; docs/decisions/models.md, "Helper meshes left out").
 fn is_helper(material: &Material) -> bool {
     matches!(material.surface, Surface::Color(_)) && material.name.is_none()
 }
@@ -377,9 +378,11 @@ impl<'s> Targets<'s> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Node(usize),
-    /// The model lacks the bone.
+    /// The model lacks the bone (docs/decisions/models.md,
+    /// "Helper bones' tracks in the motions' files").
     Missing,
-    /// An earlier track of the clip plays on the same bone.
+    /// An earlier track of the clip plays on the same bone (docs/decisions/models.md,
+    /// "First of a bone's two tracks played").
     Taken,
 }
 
@@ -436,7 +439,8 @@ impl Attribute {
     }
 }
 
-/// Normal of a corner: a stored one, or that of the triangle with this index for a zero normal.
+/// Normal of a corner: a stored one, or that of the triangle with this index for a zero normal
+/// (docs/decisions/models.md, "Zero normals take their triangle's").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Normal {
     Stored(usize),
@@ -531,9 +535,9 @@ impl State {
 
 impl<F: Fn(&[u8]) -> Option<String>> Builder<'_, F> {
     /// One node per bone with the bind pose in glTF's frame, in bone order, then an outer node
-    /// for every bone marked in `sheared` (see [`Shear`]); and the bind-pose world transform of
-    /// every bone node. The world transforms are exact, so the inverse bind matrices undo the
-    /// nodes.
+    /// for every bone marked in `sheared` (see [`Shear`]; docs/decisions/models.md, "Sheared
+    /// bones as two nodes"); and the bind-pose world transform of every bone node. The world
+    /// transforms are exact, so the inverse bind matrices undo the nodes.
     fn skeleton(
         &mut self,
         skeleton: &Skeleton,
@@ -801,7 +805,9 @@ impl<F: Fn(&[u8]) -> Option<String>> Builder<'_, F> {
         made
     }
 
-    /// The glTF texture of GRN texture `index`, if its image is available.
+    /// The glTF texture of GRN texture `index`, if its image is available: an image of its name in
+    /// `texture.pak`, else its embedded image (docs/decisions/models.md, "Missing textures from
+    /// the embedded images").
     fn texture(&mut self, index: usize) -> Option<usize> {
         let texture = &self.model.textures[index];
         // The game binds every texture by name, whatever the file embeds.
@@ -1035,7 +1041,8 @@ impl<F: Fn(&[u8]) -> Option<String>> Builder<'_, F> {
 }
 
 /// `JOINTS_0` and `WEIGHTS_0` of position `position`: its influences, the largest four
-/// renormalized, padded with joint 0 at weight 0; a rigid mesh follows its only bone.
+/// renormalized, padded with joint 0 at weight 0; a rigid mesh follows its only bone
+/// (docs/decisions/models.md, "Four bone influences a vertex").
 fn influences(mesh: &Mesh, position: usize) -> Result<([u16; 4], [f32; 4])> {
     let Some(list) = mesh.weights.get(position) else {
         return Ok(([0; 4], [1.0, 0.0, 0.0, 0.0]));
@@ -1056,7 +1063,8 @@ fn influences(mesh: &Mesh, position: usize) -> Result<([u16; 4], [f32; 4])> {
     Ok((joints, weights))
 }
 
-/// Unit normal of triangle `index` in glTF's frame, or up for a triangle without area.
+/// Unit normal of triangle `index` in glTF's frame, or up for a triangle without area
+/// (docs/decisions/models.md, "Zero normals take their triangle's").
 fn face_normal(mesh: &Mesh, index: usize) -> [f32; 3] {
     let [a, b, c] = mesh.triangles[index]
         .positions

@@ -65,4 +65,16 @@ exclude_re = [
     # follower's and an escort's bits `0x100000 | 0x100 | 4` as `^`, the three apart (#4596); a
     # constant's mutant names no function.
     'fight/experience\.rs:\d+:\d+: replace \| with \^$',
+    # Equivalent: `OWN_CLASSES` combines disjoint masks `CLASS_BITS | NO_CLASS` (`0x00C0_003F`
+    # and `0x40`, #7045); a constant's mutant names no function.
+    'drops/tables\.rs:\d+:\d+: replace \| with \^$',
+    # Equivalent: `ItemTables::worth` packs disjoint byte shifts `(quality << 16) | (difficulty
+    # << 24)`, bits 16..23 against 24..31 (#7045).
+    'replace \| with \^ in ItemTables::worth$',
+    # Equivalent: `ItemTables::record_of` clears each bitfield with `& !MASK` before combining the
+    # masked/shifted replacement with `|`, so left and right bits never overlap (#7045).
+    'replace \| with \^ in ItemTables::record_of$',
+    # Equivalent: `script_group` combines `SCRIPT_GROUP` (`0x8000_0000`) with `(n & !SCRIPT_GROUP)`,
+    # whose bit 31 is masked off (and `u32::try_from(i32)` is always `< 0x8000_0000`, #7046).
+    'replace \| with \^ in script_group$',
 ]

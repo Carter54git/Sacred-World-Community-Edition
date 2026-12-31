@@ -39,6 +39,16 @@ pub(crate) struct TakenUp {
     rotation: Quat,
 }
 
+impl TakenUp {
+    #[cfg(test)]
+    pub(crate) fn for_test(by: Entity) -> Self {
+        Self {
+            by,
+            rotation: Quat::IDENTITY,
+        }
+    }
+}
+
 impl bevy::ecs::entity::MapEntities for TakenUp {
     fn map_entities<E: bevy::ecs::entity::EntityMapper>(&mut self, mapper: &mut E) {
         self.by = mapper.get_mapped(self.by);
@@ -119,6 +129,16 @@ pub(crate) fn take_up(commands: &mut Commands, target: Entity, by: Entity, rotat
 /// dying clip playing.
 pub(crate) fn throw(commands: &mut Commands, target: Entity, hand: Vec3, flight: arts::Flight) {
     commands.queue(move |world: &mut World| {
+        let ground = world.get_entity(target).ok().and_then(|entity| {
+            let level = entity
+                .get::<InTheWay>()
+                .map(|way| way.level)
+                .or_else(|| entity.get::<crate::npcs::Stashed>().map(|s| s.way.level))
+                .flatten();
+            world
+                .get_resource::<Heights>()
+                .and_then(|heights| heights.standing(hand.x, hand.z, level))
+        });
         let Ok(mut entity) = world.get_entity_mut(target) else {
             return;
         };
@@ -132,6 +152,9 @@ pub(crate) fn throw(commands: &mut Commands, target: Entity, hand: Vec3, flight:
         entity
             .remove::<(crate::npcs::Walk, crate::npcs::Strikes)>()
             .insert((Flung(flight), ScriptClip::fall(THROWN)));
+        if let Some(ground) = ground {
+            entity.insert(crate::shadows::Plane(ground));
+        }
     });
 }
 
@@ -184,25 +207,30 @@ fn carry(
         &TakenUp,
         Option<&InTheWay>,
         Option<&crate::npcs::Stashed>,
+        Option<&mut crate::shadows::Plane>,
+        Has<crate::flight::Aloft>,
     )>,
     makers: Query<&Playing>,
     children: Query<&Children>,
     (bones, worn): (Query<(&Name, &GlobalTransform)>, Worn),
     heights: Res<Heights>,
 ) {
-    for (entity, mut transform, global, up, way, stashed) in &mut taken {
+    for (entity, mut transform, global, up, way, stashed, plane, aloft) in &mut taken {
+        let level = way
+            .map(|way| way.level)
+            .or_else(|| stashed.map(|stashed| stashed.way.level))
+            .flatten();
         let holds = makers
             .get(up.by)
             .is_ok_and(|playing| playing.target() == entity);
         if !holds {
             let at = transform.translation;
-            let level = way
-                .map(|way| way.level)
-                .or_else(|| stashed.map(|stashed| stashed.way.level))
-                .flatten();
             transform.rotation = up.rotation;
             transform.translation.y = heights.standing(at.x, at.z, level).unwrap_or(at.y);
             commands.entity(entity).remove::<TakenUp>();
+            if !aloft {
+                commands.entity(entity).remove::<crate::shadows::Plane>();
+            }
             debug!("backbreaker: {entity} dropped where it hung");
             continue;
         }
@@ -216,9 +244,21 @@ fn carry(
             commands
                 .entity(entity)
                 .remove::<(TakenUp, crate::npcs::ScriptClip)>();
+            if !aloft {
+                commands.entity(entity).remove::<crate::shadows::Plane>();
+            }
             continue;
         };
         *transform = crate::carried::root_for(global.compute_transform(), neck, hand);
+        let at = transform.translation;
+        let ground = heights.standing(at.x, at.z, level).unwrap_or(at.y);
+        if let Some(mut plane) = plane {
+            plane.0 = ground;
+        } else {
+            commands
+                .entity(entity)
+                .insert(crate::shadows::Plane(ground));
+        }
     }
 }
 
@@ -264,9 +304,10 @@ fn fling(
         Option<&InTheWay>,
         Option<&crate::npcs::Stashed>,
         Option<&crate::flight::Aloft>,
+        Option<&mut crate::shadows::Plane>,
     )>,
 ) {
-    for (entity, mut transform, mut flung, way, stashed, aloft) in &mut flung {
+    for (entity, mut transform, mut flung, way, stashed, aloft, plane) in &mut flung {
         let level = way
             .map(|way| way.level)
             .or_else(|| stashed.map(|stashed| stashed.way.level))
@@ -278,12 +319,28 @@ fn fling(
             level,
             time.delta_secs(),
         );
-        let aloft = aloft.map_or(0.0, crate::flight::Aloft::raised);
+        let raised = aloft.map_or(0.0, crate::flight::Aloft::raised);
         if flung.0.landed() {
-            transform.translation.y = ground + aloft;
+            transform.translation.y = ground + raised;
             commands.entity(entity).remove::<Flung>();
+            if aloft.is_none() {
+                commands.entity(entity).remove::<crate::shadows::Plane>();
+            } else if let Some(mut plane) = plane {
+                plane.0 = ground;
+            } else {
+                commands
+                    .entity(entity)
+                    .insert(crate::shadows::Plane(ground));
+            }
         } else {
-            transform.translation.y += aloft;
+            transform.translation.y += raised;
+            if let Some(mut plane) = plane {
+                plane.0 = ground;
+            } else {
+                commands
+                    .entity(entity)
+                    .insert(crate::shadows::Plane(ground));
+            }
         }
     }
 }
@@ -296,6 +353,8 @@ impl Plugin for BackbreakerPlugin {
         app.add_systems(
             Update,
             (carry, fling, put_away)
+                .chain()
+                .after(crate::npcs::Updated)
                 .in_set(Unpaused)
                 .in_set(Step::Npcs)
                 .run_if(in_state(AppState::InGame)),
@@ -437,5 +496,102 @@ mod tests {
         }
         assert!(app.world().get::<Flung>(bat).is_none());
         assert!((y(&app) - from.y - aloft.raised()).abs() < 1e-3);
+        // Aloft flyer keeps its ground shadow plane after the hop lands.
+        assert_eq!(
+            app.world().get::<crate::shadows::Plane>(bat).map(|p| p.0),
+            Some(from.y)
+        );
+    }
+
+    #[test]
+    fn taken_up_and_flung_keep_shadow_plane_on_ground_until_landing() {
+        use std::time::Duration;
+
+        use bevy::time::TimeUpdateStrategy;
+
+        // docs/re/drawing.md, "The models' shadows" (`0x406FF0`, `0x44D56A`): airborne `TakenUp`
+        // and `Flung` creatures keep `shadows::Plane(ground_y)` while off the ground and clear it
+        // when dropped or landed.
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(ground())
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                50,
+            )))
+            .add_systems(Update, (carry, fling));
+
+        let from = crate::iso::ground(5.5, 5.5);
+        let taker = app.world_mut().spawn_empty().id();
+        let target = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(from),
+                GlobalTransform::from_translation(from),
+                InTheWay::of(0, 0, None),
+                TakenUp {
+                    by: taker,
+                    rotation: Quat::IDENTITY,
+                },
+            ))
+            .id();
+        app.world_mut()
+            .entity_mut(taker)
+            .insert(Playing::stand_in(target));
+        let hand_pos = from + Vec3::Y * 50.0;
+        app.world_mut().spawn((
+            ChildOf(taker),
+            Name::new("Bip01 R Hand"),
+            GlobalTransform::from_translation(hand_pos),
+        ));
+        app.world_mut().spawn((
+            ChildOf(target),
+            Name::new(crate::making::NECK),
+            GlobalTransform::from_translation(from + Vec3::Y * 10.0),
+        ));
+
+        app.update();
+        assert!(
+            app.world().get::<Transform>(target).unwrap().translation.y > from.y + 10.0,
+            "carried target should be lifted off ground"
+        );
+        assert_eq!(
+            app.world()
+                .get::<crate::shadows::Plane>(target)
+                .map(|p| p.0),
+            Some(from.y)
+        );
+
+        // Taker stops making the art: target drops to ground and clears `shadows::Plane`.
+        app.world_mut().entity_mut(taker).remove::<Playing>();
+        app.update();
+        assert!(app.world().get::<TakenUp>(target).is_none());
+        assert!(app.world().get::<crate::shadows::Plane>(target).is_none());
+
+        // Non-aloft creature flung in the air gets `shadows::Plane(from.y)` and clears on landing.
+        let flung = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(from + Vec3::Y * 50.0),
+                Flung::new(arts::Flight {
+                    height: 120.0,
+                    ..arts::Flight::new([100.0, 0.0], arts::BACKBREAKER_RISE)
+                }),
+                InTheWay::of(0, 0, None),
+            ))
+            .id();
+        app.update();
+        assert!(app.world().get::<Transform>(flung).unwrap().translation.y > from.y + 1.0);
+        assert_eq!(
+            app.world().get::<crate::shadows::Plane>(flung).map(|p| p.0),
+            Some(from.y)
+        );
+        for _ in 0..40 {
+            app.update();
+            if app.world().get::<Flung>(flung).is_none() {
+                break;
+            }
+        }
+        assert!(app.world().get::<Flung>(flung).is_none());
+        assert!(app.world().get::<crate::shadows::Plane>(flung).is_none());
     }
 }

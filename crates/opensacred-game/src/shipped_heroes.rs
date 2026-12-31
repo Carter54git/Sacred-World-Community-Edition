@@ -14,11 +14,9 @@
 //! makes it, and a game started with one puts its character on its hero as any of the folder's
 //! (`saves::Chosen`), its health full once its items' values are in it.
 
-use std::path::Path;
-
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use bevy::log::warn;
-use opensacred_data::heroes::{HeroEntry, Heroes, SavedHero, Socketed, Worn};
+use opensacred_data::heroes::{HeroEntry, SavedHero, Socketed, Worn};
 use opensacred_data::tables::Balance;
 use opensacred_rules::drops::{Dropped, Kind};
 
@@ -32,17 +30,8 @@ use crate::sets::{SETS, WeaponSets};
 /// character, its items made by `tables`; none where the index lacks them, and one that cannot be
 /// made left out, its error in the log.
 pub fn characters(shared: &crate::sectors::Shared, tables: &Tables) -> Vec<(u8, Character)> {
-    let path = shared
-        .assets
-        .join("heroes")
-        .join(opensacred_data::heroes::INDEX);
-    let index = crate::files::read_to_string(&path)
-        .map_err(|e| anyhow!("reading {}: {e}", path.display()))
-        .and_then(|text| {
-            ron::from_str::<Heroes>(&text).map_err(|e| anyhow!("parsing {}: {e}", path.display()))
-        });
-    let saved = match index {
-        Ok(index) => index.saved,
+    let saved = match shared.tables.heroes() {
+        Ok(index) => &index.saved,
         Err(e) => {
             warn!("shipped_heroes: none: {e:#}");
             return Vec::new();
@@ -56,7 +45,7 @@ pub fn characters(shared: &crate::sectors::Shared, tables: &Tables) -> Vec<(u8, 
                 character(
                     hero,
                     opensacred_rules::fight::Base::of(&record),
-                    (&shared.assets, balance),
+                    (&shared.tables, balance),
                     Some(tables),
                 )
             });
@@ -72,15 +61,15 @@ pub fn characters(shared: &crate::sectors::Shared, tables: &Tables) -> Vec<(u8, 
 }
 
 /// The character of the installation's hero `saved`: its values over its class's `base` (its
-/// record's of `Creature.pak`), its combat arts its file's, their times by the arts' tables of
-/// `assets` and the balance and by its skills (which the game's values make anew with its items'
-/// bonuses as the hero stands, `arts`), its items made by `tables`, its seconds played
+/// record's of `Creature.pak`), its combat arts its file's, their times by `asset_tables`'s
+/// `tables/arts.ron` and the balance and by its skills (which the game's values make anew with its
+/// items' bonuses as the hero stands, `arts`), its items made by `tables`, its seconds played
 /// (docs/decisions/interface.md, "The installation's heroes' seconds played"), and its wins those
 /// its summary tells.
 pub fn character(
     saved: &SavedHero,
     mut base: opensacred_rules::fight::Base,
-    (assets, balance): (&Path, Option<&Balance>),
+    (asset_tables, balance): (&crate::tables::Tables, Option<&Balance>),
     tables: Option<&Tables>,
 ) -> Result<Character> {
     let hero = Shipped(&saved.hero);
@@ -89,19 +78,19 @@ pub fn character(
     hero.base(&mut base);
     let experience = hero.experience();
     let skills = crate::fight::hero_skills(&base, experience.level, &Default::default());
-    let arts = crate::arts::HeroArts::of_hero(assets, kind, &saved.hero.arts, skills, balance).arts;
+    let arts =
+        crate::arts::HeroArts::of_hero(asset_tables, kind, &saved.hero.arts, skills, balance).arts;
     let mut pack = Pack::default();
     hero.pack(&mut pack, tables);
-    let mut wins = crate::statistics::Wins::default();
+    let mut wins = opensacred_rules::statistics::Wins::default();
     for (count, &won) in wins.0.iter_mut().zip(&saved.won) {
         *count = u8::from(won);
     }
     let statistics = saved.statistics;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a counter's whole seconds, far below the 2^24 that a float keeps whole"
-    )]
-    let survival = statistics.survival as f32;
+    let mut explored = opensacred_rules::explored::Explored::default();
+    for (sector, bits) in &saved.explored {
+        explored.insert_sector(*sector, bits);
+    }
     Ok(Character {
         version: crate::saves::VERSION,
         name: saved.name.clone(),
@@ -114,7 +103,7 @@ pub fn character(
         combos: Default::default(),
         pack: pack.kept(),
         sets: hero.sets(tables),
-        tally: crate::statistics::Tally {
+        tally: opensacred_rules::statistics::Tally {
             kills: statistics.kills,
             rises: statistics.rises,
             played: f64::from(statistics.played),
@@ -124,12 +113,16 @@ pub fn character(
         wins,
         runes_given: statistics.runes_given,
         quests: Default::default(),
-        survival,
+        survival: f64::from(statistics.survival),
         // The installation's heroes' sections `0xCE` hold no quest bit (docs/re/saves.md, "The
         // hero's quest bits").
         quest_bits: Default::default(),
         // All shipped `.pax` files hold 0 at `0xC7` byte 943 (`+0x578`; docs/02 §9).
         portals: 0,
+        horse: None,
+        // Shipped `.pax` files hold no active timed effects (docs/02 §9).
+        effects: Default::default(),
+        explored,
     })
 }
 
@@ -467,11 +460,13 @@ mod tests {
                 runes_given: 4,
                 played: 2797,
             },
+            explored: Vec::new(),
         };
+        let no_assets = crate::tables::Tables::new(std::path::Path::new("no assets"));
         let character = character(
             &saved,
             opensacred_rules::fight::Base::default(),
-            (Path::new("no assets"), None),
+            (&no_assets, None),
             None,
         )
         .unwrap();
@@ -507,7 +502,7 @@ mod tests {
         // Its statistics' section's counters.
         assert_eq!(
             character.tally,
-            crate::statistics::Tally {
+            opensacred_rules::statistics::Tally {
                 kills: 2,
                 rises: 1,
                 played: 2797.0,

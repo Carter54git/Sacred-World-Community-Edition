@@ -5,7 +5,7 @@
 //! their alpha and tinted by the light at them, their column rising to 100, and once its seconds
 //! are over spinning faster and climbing for 2 s more (`opensacred_rules::particles::Twister`).
 
-use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, Twister, argb};
 
@@ -278,8 +278,12 @@ impl Plugin for TwistersPlugin {
             .init_resource::<Rolls>()
             .add_systems(
                 Update,
-                (show, blow)
-                    .chain()
+                show.in_set(Playing).run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                blow.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .run_if(in_state(AppState::InGame)),
             );

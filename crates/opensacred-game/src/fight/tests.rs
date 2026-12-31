@@ -133,8 +133,11 @@ fn an_immortal_takes_the_hits_but_keeps_its_health() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let health = Health {
         current: 1_000_000,
@@ -219,8 +222,11 @@ fn struck_with_bats(
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let health = |current| Health {
         current,
@@ -364,8 +370,11 @@ fn a_whirlwinds_knock_holds_the_hero_before_its_bolts_strike_so_that_its_blow_is
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let health = Health {
         current: 1_000,
@@ -471,8 +480,11 @@ fn a_burn_does_0_to_a_hero_knocked_down_or_held_by_a_knock_back() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 0.0,
+        defence_base: 0.0,
     });
     let health = Health {
         current: 1_000,
@@ -529,8 +541,11 @@ fn a_bearer_of_set_56_takes_no_poison() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 0.0,
+        defence_base: 0.0,
     });
     let health = Health {
         current: 1_000,
@@ -675,8 +690,11 @@ fn a_creatures_items_give_its_strikes_their_critical_hit() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let health = Health {
         current: 1_000,
@@ -742,12 +760,31 @@ fn a_creatures_items_give_its_strikes_their_critical_hit() {
 
 #[test]
 fn a_creatures_items_lay_the_undead_it_kills_to_rest() {
-    // docs/re/fight.md, "The undead that rise again": the killer's effect 863, a creature's too.
+    // docs/re/fight.md, "The undead that rise again": the killer's effect 863, a creature's too,
+    // called with a null opponent (`0x570ED0(863, 0)`) so opponent-classed 863 slots count too.
     let arms = wearing_effect(opensacred_rules::undead::EXORCISM, 50);
-    assert!((exorcist(None, Some(&arms), [0.0; 6]) - 50.0).abs() < 1e-3);
-    assert!(exorcist(None, None, [0.0; 6]).abs() < f32::EPSILON);
+    assert!((exorcist(1, None, Some(&arms), [0.0; 6]) - 50.0).abs() < 1e-3);
+    assert!(exorcist(1, None, None, [0.0; 6]).abs() < f32::EPSILON);
     let unarmed = wearing_effect(opensacred_rules::fight::CRITICAL, 50);
-    assert!(exorcist(None, Some(&unarmed), [0.0; 6]).abs() < f32::EPSILON);
+    assert!(exorcist(1, None, Some(&unarmed), [0.0; 6]).abs() < f32::EPSILON);
+
+    // Opponent-classed 863 (class 5 Undead) counts when holder is marked (`0x532D39`).
+    let mut values = opensacred_rules::fight::ItemValues::default();
+    values.bonuses[0] = opensacred_rules::fight::Bonus {
+        condition: 5,
+        effect: opensacred_rules::undead::EXORCISM,
+        value: 40,
+    };
+    values.bonuses[1] = opensacred_rules::fight::Bonus {
+        condition: 0,
+        effect: opensacred_rules::fight::LUCK,
+        value: 1,
+    };
+    let holding = Holding(opensacred_rules::fight::Holds {
+        items: vec![values],
+        ..Default::default()
+    });
+    assert!((exorcist(1, Some(&holding), None, [0.0; 6]) - 40.0).abs() < 1e-3);
 }
 
 #[test]
@@ -765,8 +802,11 @@ fn an_objects_hit_plays_no_sound_at_its_target_and_calls_no_line() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let health = Health {
         current: 1_000_000,
@@ -841,8 +881,11 @@ fn after_a_hit_with(effect: u32, value: i16, poison: bool) -> (u32, u32) {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let mut item = opensacred_rules::fight::ItemValues::default();
     item.bonuses[0] = opensacred_rules::fight::Bonus {
@@ -987,8 +1030,11 @@ fn lost_two_hours_in(hurled: bool) -> u32 {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -1064,8 +1110,11 @@ fn a_followers_kill_gives_its_experience_to_the_hero_and_none_to_the_follower() 
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -1251,8 +1300,11 @@ fn a_death_by_a_strike_of_a_kind_marks_the_struck_one() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -1338,8 +1390,11 @@ fn a_creature_that_kills_a_raised_one_earns_nothing_and_tells_its_kill() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let kill = |raised: bool| {
         let mut app = App::new();
@@ -1429,8 +1484,11 @@ fn a_trample_kill_is_the_horses_whose_creatures_kill_drops_and_records_nothing()
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -1525,8 +1583,11 @@ fn lost_to_eight_poison(poison: bool) -> u32 {
             spells: [1.0; 4],
             cast: opensacred_rules::fight::CAST_SPEED,
             attributes: [0.0; 6],
+            attribute_blue: 0,
             attack_factor: 1.0,
             defence_factor: 1.0,
+            attack_base: 200.0,
+            defence_base: 10.0,
         })
     };
     let mut app = App::new();
@@ -1601,8 +1662,11 @@ fn lost_to_a_slot_against(side: u8) -> u32 {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let mut item = opensacred_rules::fight::ItemValues::default();
     item.bonuses[0] = opensacred_rules::fight::Bonus {
@@ -1746,8 +1810,11 @@ fn after_ten_spells(ward: bool, value: i16) -> u32 {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let mut item = opensacred_rules::fight::ItemValues::default();
     item.bonuses[0] = opensacred_rules::fight::Bonus {
@@ -1826,8 +1893,11 @@ fn the_heros_terror_fells_the_weak_hostiles_at_its_look() {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 10.0,
+        defence_base: 10.0,
     });
     let mut item = opensacred_rules::fight::ItemValues::default();
     item.bonuses[0] = opensacred_rules::fight::Bonus {
@@ -2074,8 +2144,11 @@ fn fighter(attack: f32, defence: f32, damage: f32) -> Combat {
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 0.0,
+        defence_base: 0.0,
     })
 }
 
@@ -2332,14 +2405,17 @@ fn a_hits_record_carries_a_weapon_but_a_flung_ones_an_objects_and_a_ticks() {
 }
 
 /// What each of 20 creatures of the side `side` lost to the hero's sure hit of 100, the hero at
-/// 50 of its 1,000 health and holding an item of `bonus` (its condition, its effect and its
-/// value), and the creatures whose gold piles the hits made fall, with each pile's most.
-fn struck_rarely(bonus: (u16, u32, i16), side: u8) -> (Vec<u32>, Vec<(Entity, u32)>) {
+/// 50 of its 1,000 health and holding `items`, and the creatures whose gold piles the hits made
+/// fall, with each pile's most.
+fn struck_rarely_items(
+    items: Vec<opensacred_rules::fight::ItemValues>,
+    side: u8,
+) -> (Vec<u32>, Vec<(Entity, u32)>) {
     let mut app = resolving();
     let world = app.world_mut();
     let holding = Holding(Holds {
         weapon: true,
-        items: vec![item_of(bonus)],
+        items,
         ..Holds::default()
     });
     let hero = world
@@ -2373,11 +2449,16 @@ fn struck_rarely(bonus: (u16, u32, i16), side: u8) -> (Vec<u32>, Vec<(Entity, u3
     (lost, piles)
 }
 
+/// [`struck_rarely_items`] with one item carrying `bonus`.
+fn struck_rarely(bonus: (u16, u32, i16), side: u8) -> (Vec<u32>, Vec<(Entity, u32)>) {
+    struck_rarely_items(vec![item_of(bonus)], side)
+}
+
 #[test]
 fn the_heros_critical_hits_reach_the_creatures_of_its_slots_class() {
     // docs/re/fight.md, "The rare effects", 859: against the defender, a slot of a class of
-    // opponents counted only against one of that side; holding, the whole damage times 1.5 to
-    // 2.5.
+    // opponents counted only against one of that side once the holder is marked (`0x57A5AC`);
+    // holding, the whole damage times 1.5 to 2.5.
     let (plain, _) = struck_rarely((0, opensacred_rules::fight::CRITICAL, 0), 8);
     assert!(plain.iter().all(|&lost| lost == 100), "{plain:?}");
     let critical = |lost: &u32| (150..=250).contains(lost);
@@ -2390,10 +2471,28 @@ fn the_heros_critical_hits_reach_the_creatures_of_its_slots_class() {
         any.iter().filter(|lost| critical(lost)).count() > 15,
         "{any:?}"
     );
-    // The class 9's slot, as the item 1779's: none at the side 8, a goblin's.
-    let (other, _) = struck_rarely((9, opensacred_rules::fight::CRITICAL, 10_000), 8);
+    // An opponent-classed 859 worn alone without any unclassed marking slot never sets `+0x2B7`
+    // bit `0x40` (`0x5796A0`), so `0x570ED0` answers 0 even against class 9.
+    let (unmarked, _) = struck_rarely((9, opensacred_rules::fight::CRITICAL, 10_000), 9);
+    assert!(unmarked.iter().all(|&lost| lost == 100), "{unmarked:?}");
+    // With a valid unclassed marking slot worn alongside it, class 9's slot misses side 8 and
+    // crits side 9.
+    let mark = || item_of((0, opensacred_rules::fight::LUCK, 1));
+    let (other, _) = struck_rarely_items(
+        vec![
+            item_of((9, opensacred_rules::fight::CRITICAL, 10_000)),
+            mark(),
+        ],
+        8,
+    );
     assert!(other.iter().all(|&lost| lost == 100), "{other:?}");
-    let (its, _) = struck_rarely((9, opensacred_rules::fight::CRITICAL, 10_000), 9);
+    let (its, _) = struck_rarely_items(
+        vec![
+            item_of((9, opensacred_rules::fight::CRITICAL, 10_000)),
+            mark(),
+        ],
+        9,
+    );
     assert!(
         its.iter().filter(|lost| critical(lost)).count() > 15,
         "{its:?}"
@@ -2755,8 +2854,11 @@ fn a_creature_of_the_class_10_that_kills_the_hero_earns_its_fixed_amount_and_a_g
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 10.0,
     });
     let kill = |(creature, class): (u32, u8)| {
         let mut app = App::new();
@@ -2993,8 +3095,11 @@ fn the_tentacles_kill_of_an_undead_that_would_rise_is_its_last_death_its_rewards
         spells: [1.0; 4],
         cast: opensacred_rules::fight::CAST_SPEED,
         attributes: [0.0; 6],
+        attribute_blue: 0,
         attack_factor: 1.0,
         defence_factor: 1.0,
+        attack_base: 10.0,
+        defence_base: 10.0,
     });
     let run = |tentacled: bool| {
         let mut world = World::new();
@@ -3205,4 +3310,1424 @@ fn bare_handed_blow_target_truncates_physical_damage_at_one() {
         ),
         "{whole_unit:?}"
     );
+}
+
+#[test]
+fn turned_killer_and_side_7_spider_set_drop_as_hero_on_hostile_death() {
+    let kill_with = |creature: u32, side: u8, turned: bool| -> (bool, bool, bool) {
+        let mut app = resolving();
+        let world = app.world_mut();
+        let killer = creatures_of(world, 2, 1)[0];
+        let mut mind = world.get_mut::<crate::ai::Mind>(killer).unwrap();
+        mind.creature = creature;
+        mind.side = side;
+        mind.turned = turned;
+        let mut killer_combat = world.get_mut::<Combat>(killer).unwrap();
+        killer_combat.0.attack = 100_000.0;
+        killer_combat.0.attack_base = 100_000.0;
+        let victim = creatures_of(world, 8, 1)[0];
+        world.get_mut::<Health>(victim).unwrap().current = 1;
+        let mut victim_combat = world.get_mut::<Combat>(victim).unwrap();
+        victim_combat.0.defence = 0.0;
+        victim_combat.0.defence_base = 0.0;
+        victim_combat.0.resistance = [0.0; 4];
+        world.write_message(hit_of(killer, victim, Some([50.0, 0.0, 0.0, 0.0])));
+        app.update();
+        let dies = app
+            .world()
+            .get::<crate::npcs::Dies>(victim)
+            .expect("victim died");
+        (dies.by_creature, dies.by_follower, dies.drop_as_hero)
+    };
+
+    // Effect-14-turned creature (`+0x1F4` bit `0x40000`) receives local-hero drop credit.
+    assert_eq!(kill_with(76, 8, true), (true, false, true));
+
+    // Type-71 spider on side 7 receives local-hero drop credit.
+    assert_eq!(
+        kill_with(71, opensacred_rules::minds::SOLDIERS, false),
+        (true, false, true)
+    );
+
+    // Ordinary creature or non-side-7 type-71 spider (on side 13, hostile to all) does not.
+    assert_eq!(kill_with(71, 13, false), (true, false, false));
+    assert_eq!(kill_with(76, 13, false), (true, false, false));
+}
+
+#[test]
+fn opponent_marks_ridden_horse_as_mounted_for_class_0x81_bonuses() {
+    let mounted = opponent((false, true), None, (None, None, None));
+    assert!(mounted.mounted);
+    let unmounted = opponent((false, false), None, (None, None, None));
+    assert!(!unmounted.mounted);
+
+    let mut bonus_item = ItemValues::default();
+    bonus_item.bonuses[0] = opensacred_rules::fight::Bonus {
+        condition: 0x81,
+        effect: 801,
+        value: 25,
+    };
+    assert_eq!(
+        against_class(&[bonus_item], [0.0; 6], mounted).ends[0],
+        25.0
+    );
+    assert_eq!(
+        against_class(&[bonus_item], [0.0; 6], unmounted).ends[0],
+        0.0
+    );
+}
+
+#[test]
+fn records_applies_creature_pak_opponent_class_bonuses_on_hero_and_npc() {
+    let damage_against = |target_class: u8, bonus_class: u8| -> u32 {
+        let mut app = resolving();
+        let world = app.world_mut();
+        let hero = hero_in(world);
+        // Hero carries a Creature.pak bonus of +100% physical damage (kind 0, target 1, val 100)
+        // against `bonus_class`.
+        let mut base = opensacred_rules::fight::Base::default();
+        base.bonus_class[0] = bonus_class;
+        base.bonus[0] = [0, 1];
+        base.bonus_value[0] = 100;
+        world.entity_mut(hero).insert(Base(base));
+        let mut hc = world.get_mut::<Combat>(hero).unwrap();
+        hc.0.damage = [[10.0, 10.0], [0.0; 2], [0.0; 2], [0.0; 2]];
+        hc.0.multipliers = [1.0; 4];
+        hc.0.attack = 10_000.0;
+        hc.0.attack_base = 10_000.0;
+
+        let foe = creatures_of(world, 2, 1)[0];
+        world.get_mut::<crate::ai::Mind>(foe).unwrap().class = target_class;
+        world.get_mut::<Combat>(foe).unwrap().0.resistance = [0.0; 4];
+        world.get_mut::<Health>(foe).unwrap().current = 500;
+        world.get_mut::<Health>(foe).unwrap().most = 500;
+
+        world.write_message(hit_of(hero, foe, None));
+        app.update();
+        500 - app.world().get::<Health>(foe).unwrap().current
+    };
+
+    // Matching opponent Creature.pak class (5 == 5) doubles physical damage vs non-matching (2 != 5).
+    let unmatched = damage_against(2, 5);
+    let matched = damage_against(5, 5);
+    assert!(
+        matched > unmatched,
+        "matched={matched} unmatched={unmatched}"
+    );
+
+    // Defender NPC's `Arms.base` bonus against hero class (1) raises its physical resistance.
+    let npc_dmg_taken = |bonus_class: u8| -> u32 {
+        let mut app = resolving();
+        let world = app.world_mut();
+        let hero = hero_in(world);
+        let mut hc = world.get_mut::<Combat>(hero).unwrap();
+        hc.0.damage = [[50.0, 50.0], [0.0; 2], [0.0; 2], [0.0; 2]];
+        hc.0.multipliers = [1.0; 4];
+        hc.0.attack = 10_000.0;
+        hc.0.attack_base = 10_000.0;
+
+        let foe = creatures_of(world, 2, 1)[0];
+        let mut npc_base = opensacred_rules::fight::Base::default();
+        npc_base.bonus_class[0] = bonus_class;
+        npc_base.bonus[0] = [0, 5]; // +200% physical resistance factor
+        npc_base.bonus_value[0] = 200;
+        world
+            .entity_mut(foe)
+            .insert(crate::npcs::Arms::for_test(npc_base, &[], &[]));
+        let mut fc = world.get_mut::<Combat>(foe).unwrap();
+        fc.0.resistance = [50.0, 0.0, 0.0, 0.0];
+        fc.0.resistance_factors = [1.0; 4];
+        world.get_mut::<Health>(foe).unwrap().current = 500;
+        world.get_mut::<Health>(foe).unwrap().most = 500;
+
+        world.write_message(hit_of(hero, foe, None));
+        app.update();
+        500 - app.world().get::<Health>(foe).unwrap().current
+    };
+    assert!(npc_dmg_taken(opensacred_rules::minds::HEROES) < npc_dmg_taken(5));
+}
+
+#[test]
+fn enters_accepts_hero_hits_on_black_riders_ridden_horse_and_keeps_mounted_opponent() {
+    let mut app = resolving();
+    let world = app.world_mut();
+    let hero = hero_in(world);
+    {
+        let mut hc = world.get_mut::<Combat>(hero).unwrap();
+        hc.0.damage = [[50.0, 50.0], [0.0; 2], [0.0; 2], [0.0; 2]];
+        hc.0.multipliers = [1.0; 4];
+        hc.0.attack = 10_000.0;
+        hc.0.attack_base = 10_000.0;
+    }
+    // Hostile side-5 black rider (`256`) seated on side-5 black horse (`261`, `Ridden`).
+    const UNDEAD_SIDE: u8 = 5;
+    let empty_combat = || {
+        Combat(opensacred_rules::fight::combat(
+            &opensacred_rules::fight::Base::default(),
+            1,
+            Holds::default(),
+            &[],
+            &opensacred_rules::fight::Rules::default(),
+        ))
+    };
+    let mut rider_mind = crate::ai::Mind::new(
+        Vec3::ZERO,
+        0x1,
+        (true, false),
+        None,
+        [100.0, 200.0],
+        (opensacred_rules::minds::BLACK_RIDER, 9),
+    );
+    rider_mind.side = UNDEAD_SIDE;
+    rider_mind.rides = true;
+    let black_rider = world.spawn((Transform::default(), rider_mind)).id();
+    let mut horse_mind = crate::ai::Mind::new(
+        Vec3::ZERO,
+        0x1,
+        (false, false),
+        None,
+        [100.0, 200.0],
+        (opensacred_rules::minds::BLACK_HORSE, 4),
+    );
+    horse_mind.side = UNDEAD_SIDE;
+    let black_horse = world
+        .spawn((
+            Transform::default(),
+            horse_mind.clone(),
+            empty_combat(),
+            Health {
+                current: 500,
+                most: 500,
+                level: 1,
+            },
+            crate::riding::Ridden::by(black_rider, None),
+        ))
+        .id();
+    // Hero's own ridden horse (`Ridden { rider: hero }`) stays friendly to hero hits.
+    let mut hero_horse_mind = crate::ai::Mind::new(
+        Vec3::ZERO,
+        0,
+        (false, false),
+        None,
+        [100.0, 200.0],
+        (550, 4),
+    );
+    hero_horse_mind.side = opensacred_rules::minds::HEROES;
+    let hero_horse = world
+        .spawn((
+            Transform::default(),
+            hero_horse_mind,
+            empty_combat(),
+            Health {
+                current: 500,
+                most: 500,
+                level: 1,
+            },
+            crate::riding::Ridden::by(hero, None),
+        ))
+        .id();
+
+    world.write_message(hit_of(hero, black_horse, None));
+    world.write_message(hit_of(hero, hero_horse, None));
+    app.update();
+
+    assert!(
+        app.world().get::<Health>(black_horse).unwrap().current < 500,
+        "hero hit on ridden black horse must land"
+    );
+    assert_eq!(
+        app.world().get::<Health>(hero_horse).unwrap().current,
+        500,
+        "hero hit on hero's own ridden horse must be rejected"
+    );
+    // `opponent` keeps `side == 5` and `mounted == true` for any `Ridden` black horse (#6383).
+    let opp = opponent((false, true), Some(&horse_mind), (None, None, None));
+    assert_eq!(opp.side, UNDEAD_SIDE);
+    assert!(opp.mounted);
+}
+
+#[test]
+fn critical_knockdown_hit_throws_hero_off_without_felling_horse() {
+    // Find a seed where the knock-down coin toss (`below(2) == 0`) AND critical hit both proc.
+    let mut tested = false;
+    let striker_combat = Combat(opensacred_rules::fight::Combat {
+        attack: 10_000.0,
+        defence: 10.0,
+        damage: [[200.0, 200.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+        resistance: [0.0; 4],
+        damping: [0; 4],
+        speed: 140.0,
+        pace: 130.0,
+        multipliers: [1.0; 4],
+        resistance_factors: [1.0; 4],
+        spells: [1.0; 4],
+        cast: opensacred_rules::fight::CAST_SPEED,
+        attributes: [0.0; 6],
+        attribute_blue: 0,
+        attack_factor: 1.0,
+        defence_factor: 1.0,
+        attack_base: 10_000.0,
+        defence_base: 10.0,
+    });
+    for seed in 0..64_usize {
+        let mut app = resolving();
+        app.insert_resource(Dice(opensacred_rules::spawning::Rng::of(0, 0, seed)));
+        let world = app.world_mut();
+        let hero = hero_in(world);
+        let horse = world
+            .spawn((
+                Transform::default(),
+                GlobalTransform::default(),
+                Health {
+                    current: 400,
+                    most: 400,
+                    level: 1,
+                },
+                crate::riding::Ridden::by(hero, None),
+            ))
+            .id();
+        world.entity_mut(hero).insert((
+            Health {
+                current: 90,
+                most: 90,
+                level: 1,
+            },
+            crate::riding::Seat::Riding {
+                horse,
+                speeds: [100.0, 200.0],
+                offset: Vec3::ZERO,
+            },
+        ));
+        let mut foe_mind = crate::ai::Mind::new(
+            Vec3::ZERO,
+            0x1,
+            (false, false),
+            None,
+            [100.0, 200.0],
+            (2, 5),
+        );
+        foe_mind.level = 10;
+        let foe = world
+            .spawn((
+                striker_combat,
+                foe_mind,
+                Health {
+                    current: 500,
+                    most: 500,
+                    level: 10,
+                },
+                GlobalTransform::default(),
+                wearing_effect(opensacred_rules::fight::CRITICAL, 1_000),
+            ))
+            .id();
+        world.write_message(Hit {
+            attacker: foe,
+            target: hero,
+            share: 1.0,
+            ranged: false,
+            art: None,
+            fixed: Some([200.0, 0.0, 0.0, 0.0]),
+            kind: Kind::Plain,
+            word: Word::None,
+            ward: false,
+            object: false,
+            weapon: None,
+        });
+        app.update();
+        if app.world().get::<Downed>(hero).is_some()
+            && app.world().get::<Health>(hero).unwrap().current == 0
+        {
+            // Critical knock-down killed the thrown-off hero, and the horse stayed alive unhurt!
+            assert!(app.world().get::<crate::riding::Seat>(hero).is_none());
+            assert!(app.world().get::<Dies>(horse).is_none());
+            assert_eq!(app.world().get::<Health>(horse).unwrap().current, 400);
+            tested = true;
+            break;
+        }
+    }
+    assert!(tested, "expected a seed where knock-down + critical proc");
+}
+
+#[test]
+fn follower_kill_bonus_omits_masters_sets_kill_share() {
+    // `0x5347DB`–`0x534828` (docs/re/fight.md, "Who is sent the experience";
+    // `opensacred_rules::kills::Bonus::Master`): a follower's kill takes the master's items'
+    // effect 843 and the follower's blue potions, of no sets; the hero's own kill adds the sets'
+    // `kill_share()` (+0.06 on Bronze for set 43 at 5 / set 64 at 4).
+    let mut holding = Holding::default();
+    holding.0.sets.flags = opensacred_rules::set_bonuses::EXPERIENCED;
+    holding.0.sets.factor = 1.0;
+    assert!((holding.0.sets.kill_share() - 0.06).abs() < 1e-6);
+
+    let hero_bonus = killers_bonus(Bonus::Hero, 1, Some(&holding), [0.0; 6], &[]);
+    let master_bonus = killers_bonus(Bonus::Master, 1, Some(&holding), [0.0; 6], &[]);
+    assert!((hero_bonus - 0.06).abs() < 1e-6, "hero_bonus={hero_bonus}");
+    assert_eq!(master_bonus, 0.0, "master_bonus={master_bonus}");
+
+    // Exercise `resolve` -> `death` end-to-end when the hero's follower lands the killing blow.
+    let mut app = resolving();
+    let world = app.world_mut();
+    let base_combat = Combat(opensacred_rules::fight::Combat {
+        attack: 100.0,
+        defence: 10.0,
+        damage: [[100.0, 100.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+        resistance: [0.0; 4],
+        damping: [0; 4],
+        speed: 140.0,
+        pace: 130.0,
+        multipliers: [1.0; 4],
+        resistance_factors: [1.0; 4],
+        spells: [1.0; 4],
+        cast: opensacred_rules::fight::CAST_SPEED,
+        attributes: [0.0; 6],
+        attribute_blue: 0,
+        attack_factor: 1.0,
+        defence_factor: 1.0,
+        attack_base: 100.0,
+        defence_base: 10.0,
+    });
+    let health = |current| Health {
+        current,
+        most: 500,
+        level: 5,
+    };
+    let hero = hero_in(world);
+    world
+        .entity_mut(hero)
+        .insert((base_combat, holding, health(500)));
+    world.resource_mut::<Experience>().level = 5;
+    let before = world.resource::<Experience>().points;
+    let follower = world
+        .spawn((
+            base_combat,
+            crate::followers::Follower::of(hero),
+            health(500),
+            GlobalTransform::default(),
+        ))
+        .id();
+    let foe = world
+        .spawn((
+            base_combat,
+            health(10),
+            Worth([1_000, 0]),
+            GlobalTransform::default(),
+        ))
+        .id();
+    world.write_message(Hit {
+        attacker: follower,
+        target: foe,
+        share: 1.0,
+        ranged: false,
+        art: None,
+        fixed: Some([200.0, 0.0, 0.0, 0.0]),
+        kind: Kind::Plain,
+        word: Word::None,
+        ward: false,
+        object: false,
+        weapon: None,
+    });
+    app.update();
+    assert_eq!(app.world().get::<Health>(foe).unwrap().current, 0);
+    let expected = u64::from(opensacred_rules::fight::experience_with(
+        [1_000, 0],
+        5,
+        5,
+        &opensacred_rules::fight::Rules::default(),
+        (0.0, 0.0),
+        Rank::Common,
+    ));
+    let earned = app.world().resource::<Experience>().points - before;
+    assert_eq!(
+        earned, expected,
+        "follower kill must not add master's set kill_share (earned={earned}, expected={expected})"
+    );
+}
+
+#[test]
+fn set_28_ranged_defence_checks_held_ranged_weapon_and_struck_crossbow_or_musket() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    world.init_resource::<Rules>();
+    world.insert_resource(
+        crate::drops::Tables::of_items(&[(701, 5, 0), (702, 5, 0), (703, 5, 0)])
+            .with_weapon_kinds(&[(701, 7), (702, 12), (703, 14)]),
+    );
+    let base_combat = Combat(opensacred_rules::fight::Combat {
+        attack: 100.0,
+        defence: 100.0,
+        damage: [[10.0, 10.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+        resistance: [0.0; 4],
+        damping: [0; 4],
+        speed: 140.0,
+        pace: 130.0,
+        multipliers: [1.0; 4],
+        resistance_factors: [1.0; 4],
+        spells: [1.0; 4],
+        cast: opensacred_rules::fight::CAST_SPEED,
+        attributes: [0.0; 6],
+        attribute_blue: 0,
+        attack_factor: 1.0,
+        defence_factor: 1.0,
+        attack_base: 100.0,
+        defence_base: 100.0,
+    });
+    let attacker = world.spawn_empty().id();
+    let hero = world.spawn_empty().id();
+
+    let weighed_defence = |world: &mut World,
+                           attacker_ranged: bool,
+                           hit_ranged: bool,
+                           weapon: Option<u32>,
+                           word: Word| {
+        let worn = opensacred_rules::set_bonuses::Worn::of([(1, 28), (2, 28), (3, 28), (4, 28)]);
+        let guarded = Holding(opensacred_rules::fight::Holds {
+            sets: opensacred_rules::set_bonuses::stats(
+                &worn,
+                opensacred_rules::drops::Difficulty::Bronze,
+                false,
+            ),
+            ..Default::default()
+        });
+        let mut mind =
+            crate::ai::Mind::new(Vec3::ZERO, 0, (false, false), None, [0.0, 0.0], (5, 5));
+        mind.ranged = attacker_ranged;
+        let hit = Hit {
+            attacker,
+            target: hero,
+            share: 1.0,
+            ranged: hit_ranged,
+            art: None,
+            fixed: None,
+            kind: Kind::Plain,
+            word,
+            ward: false,
+            object: false,
+            weapon,
+        };
+        world
+            .run_system_once(move |around: Around| {
+                let strike = Strike {
+                    hit: &hit,
+                    striker: Striker {
+                        combat: &base_combat,
+                        hero: false,
+                        mind: Some(&mind),
+                        from: Vec3::ZERO,
+                        ranked: None,
+                        follower: None,
+                        holding: None,
+                        arms: None,
+                        saddle: None,
+                        level: 1,
+                        alive: true,
+                        art: None,
+                    },
+                    struck: StruckOne {
+                        combat: &base_combat,
+                        at: Vec3::ZERO,
+                        facing: Vec3::X,
+                        on: None,
+                        worth: None,
+                        hero: true,
+                        rank: None,
+                        immortal: false,
+                        mind: None,
+                        holding: Some(&guarded),
+                        arms: None,
+                        seat: None,
+                        downed: false,
+                        knock_marks: KnockMarks::default(),
+                        clip: None,
+                        defends: false,
+                        knock_held: false,
+                        followed: false,
+                        rises: false,
+                        talks: false,
+                        functions: false,
+                        undead_marked: false,
+                        name: 0,
+                        level: 1,
+                    },
+                    side: Some(Side::Defender),
+                    refused: false,
+                };
+                weigh(&strike, (base_combat.0, base_combat.0), &around, None)
+                    .1
+                    .defence
+            })
+            .expect("weigh runs")
+    };
+
+    let base = weighed_defence(&mut world, false, false, None, Word::None);
+    // Melee/art hit by an attacker holding a ranged weapon (`0x54A2A0`) multiplies defence by 1.5.
+    let ranged_attacker = weighed_defence(&mut world, true, false, None, Word::None);
+    assert!((ranged_attacker - base * 1.5).abs() < 1e-4);
+    // Crossbow (12) and musket (14) on `hit.weapon` pass `0x427E80` even after attacker swaps to melee.
+    let crossbow = weighed_defence(&mut world, false, true, Some(702), Word::None);
+    let musket = weighed_defence(&mut world, false, true, Some(703), Word::None);
+    assert!((crossbow - base * 1.5).abs() < 1e-4);
+    assert!((musket - base * 1.5).abs() < 1e-4);
+    // Non-weapon ranged spit (`weapon: None`, unarmed) and mid-flight bow arrow (`kind 7`) after
+    // attacker swaps to melee do NOT multiply defence.
+    let spit = weighed_defence(&mut world, false, true, None, Word::None);
+    let bow_after_swap = weighed_defence(&mut world, false, true, Some(701), Word::None);
+    assert!((spit - base).abs() < 1e-4);
+    assert!((bow_after_swap - base).abs() < 1e-4);
+    // `Word::Tick` skips M11 even when attacker holds a ranged weapon (`0x56B6AA`).
+    let tick = weighed_defence(&mut world, true, false, None, Word::Tick);
+    assert!((tick - base).abs() < 1e-4);
+}
+
+#[test]
+fn word_burn_meets_resistance_and_triggers_neither_poison_30_nor_effect_38() {
+    let run = |word: Word, fixed: [f32; 4]| -> (u32, bool, bool) {
+        let mut app = resolving();
+        let world = app.world_mut();
+        let hero = hero_in(world);
+        let mut holds = opensacred_rules::fight::Holds::default();
+        holds.sets.creature_flags = opensacred_rules::set_bonuses::MARKS_FOR_FIRE;
+        world.entity_mut(hero).insert(Holding(holds));
+        let target_combat = Combat(opensacred_rules::fight::Combat {
+            attack: 100.0,
+            defence: 10.0,
+            damage: [[0.0; 2]; 4],
+            resistance: [0.0, 20.0, 0.0, 10.0],
+            damping: [0; 4],
+            speed: 140.0,
+            pace: 130.0,
+            multipliers: [1.0; 4],
+            resistance_factors: [1.0; 4],
+            spells: [1.0; 4],
+            cast: opensacred_rules::fight::CAST_SPEED,
+            attributes: [0.0; 6],
+            attribute_blue: 0,
+            attack_factor: 1.0,
+            defence_factor: 1.0,
+            attack_base: 100.0,
+            defence_base: 10.0,
+        });
+        let target = world
+            .spawn((
+                target_combat,
+                Health {
+                    current: 500,
+                    most: 500,
+                    level: 1,
+                },
+                GlobalTransform::default(),
+            ))
+            .id();
+        world.write_message(Hit {
+            attacker: hero,
+            target,
+            share: 1.0,
+            ranged: false,
+            art: None,
+            fixed: Some(fixed),
+            kind: Kind::Plain,
+            word,
+            ward: false,
+            object: false,
+            weapon: None,
+        });
+        app.update();
+        let damage = 500 - app.world().get::<Health>(target).unwrap().current;
+        let has_38 = app
+            .world()
+            .get::<crate::effects::Effects>(target)
+            .is_some_and(|e| {
+                e.timed()
+                    .iter()
+                    .any(|t| t.effect.id == opensacred_rules::fight::SPARED_BY_FIRE)
+            });
+        let has_30 = app
+            .world()
+            .get::<crate::effects::Effects>(target)
+            .is_some_and(|e| {
+                e.timed()
+                    .iter()
+                    .any(|t| t.effect.id == opensacred_rules::fight::effects::SLOWS)
+            });
+        (damage, has_38, has_30)
+    };
+
+    // Fire hit exceeding fire resistance: Word::Burn meets resistance (< 100) and adds no effect 38,
+    // whereas Word::None adds effect 38 and Word::Tick bypasses resistance (100).
+    let (burn_fire, burn_38, _) = run(Word::Burn, [0.0, 100.0, 0.0, 0.0]);
+    let (plain_fire, plain_38, _) = run(Word::None, [0.0, 100.0, 0.0, 0.0]);
+    let (tick_fire, tick_38, _) = run(Word::Tick, [0.0, 100.0, 0.0, 0.0]);
+    assert!(
+        burn_fire < tick_fire,
+        "Word::Burn must meet fire resistance"
+    );
+    assert_eq!(burn_fire, plain_fire);
+    assert!(!burn_38, "Word::Burn must not add effect 38");
+    assert!(!tick_38, "Word::Tick must not add effect 38");
+    assert!(plain_38, "Word::None must add effect 38");
+
+    // Poison hit with poison_dmg - poison_res = 120 > 99 (deterministic): Word::Burn adds no poison 30.
+    let (burn_poison, _, burn_30) = run(Word::Burn, [0.0, 0.0, 0.0, 130.0]);
+    let (plain_poison, _, plain_30) = run(Word::None, [0.0, 0.0, 0.0, 130.0]);
+    assert_eq!(burn_poison, plain_poison);
+    assert!(!burn_30, "Word::Burn must not add poison 30");
+    assert!(plain_30, "Word::None must add poison 30");
+}
+
+#[test]
+fn set_blow_carries_struck_daemons_weapon_magic_multiplier() {
+    let run = |target_hero_kind: Option<u32>, npc_creature: u32| -> f32 {
+        let mut app = resolving();
+        if let Some(kind) = target_hero_kind {
+            app.world_mut().insert_resource(crate::arts::HeroArts {
+                kind,
+                ..Default::default()
+            });
+        }
+        let world = app.world_mut();
+        let mut holds = opensacred_rules::fight::Holds::default();
+        holds.sets.flags = opensacred_rules::set_bonuses::BOLTS;
+        let plain = opensacred_rules::fight::Combat {
+            attack: 100.0,
+            defence: 10.0,
+            damage: [[10.0, 10.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+            resistance: [0.0; 4],
+            damping: [0; 4],
+            speed: 140.0,
+            pace: 130.0,
+            multipliers: [1.0; 4],
+            resistance_factors: [1.0; 4],
+            spells: [1.0; 4],
+            cast: opensacred_rules::fight::CAST_SPEED,
+            attributes: [0.0; 6],
+            attribute_blue: 0,
+            attack_factor: 1.0,
+            defence_factor: 1.0,
+            attack_base: 100.0,
+            defence_base: 10.0,
+        };
+        let attacker = world
+            .spawn((
+                Combat(plain),
+                Holding(holds),
+                Health {
+                    current: 500,
+                    most: 500,
+                    level: 10,
+                },
+                GlobalTransform::default(),
+            ))
+            .id();
+        let mut struck_combat = plain;
+        struck_combat.multipliers[2] = 2.5;
+        let target = if target_hero_kind.is_some() {
+            world
+                .spawn((
+                    Body::standing(),
+                    Combat(struck_combat),
+                    Health {
+                        current: 500,
+                        most: 500,
+                        level: 10,
+                    },
+                    GlobalTransform::default(),
+                ))
+                .id()
+        } else {
+            world
+                .spawn((
+                    crate::ai::Mind::new(
+                        Vec3::ZERO,
+                        0,
+                        (false, false),
+                        None,
+                        [0.0, 0.0],
+                        (npc_creature, 5),
+                    ),
+                    Combat(struck_combat),
+                    Health {
+                        current: 500,
+                        most: 500,
+                        level: 10,
+                    },
+                    GlobalTransform::default(),
+                ))
+                .id()
+        };
+        world.write_message(Hit {
+            attacker,
+            target,
+            share: 1.0,
+            ranged: false,
+            art: None,
+            fixed: Some([10.0, 0.0, 0.0, 0.0]),
+            kind: Kind::Plain,
+            word: Word::None,
+            ward: false,
+            object: false,
+            weapon: None,
+        });
+        app.update();
+        let blows: Vec<SetBlow> = app
+            .world_mut()
+            .resource_mut::<Messages<SetBlow>>()
+            .drain()
+            .collect();
+        assert_eq!(blows.len(), 1);
+        blows[0].daemon_magic
+    };
+
+    assert_eq!(run(None, 9), 2.5, "struck NPC Daemon uses multipliers[2]");
+    assert_eq!(run(None, 5), 1.0, "struck non-Daemon NPC uses 1.0");
+    assert_eq!(
+        run(Some(9), 0),
+        2.5,
+        "struck hero Daemon uses multipliers[2]"
+    );
+    assert_eq!(run(Some(1), 0), 1.0, "struck non-Daemon hero uses 1.0");
+}
+
+#[test]
+fn carry_applies_effect_38_formulas_discards_same_source_and_merges_other_source() {
+    let mut app = resolving();
+    let world = app.world_mut();
+    let mut holds = opensacred_rules::fight::Holds::default();
+    holds.sets.creature_flags = opensacred_rules::set_bonuses::MARKS_FOR_FIRE;
+    let plain_combat = |fire_res| {
+        Combat(opensacred_rules::fight::Combat {
+            attack: 100.0,
+            defence: 10.0,
+            damage: [[0.0; 2]; 4],
+            resistance: [0.0, fire_res, 0.0, 0.0],
+            damping: [0; 4],
+            speed: 140.0,
+            pace: 130.0,
+            multipliers: [1.0; 4],
+            resistance_factors: [1.0; 4],
+            spells: [1.0; 4],
+            cast: opensacred_rules::fight::CAST_SPEED,
+            attributes: [0.0; 6],
+            attribute_blue: 0,
+            attack_factor: 1.0,
+            defence_factor: 1.0,
+            attack_base: 100.0,
+            defence_base: 10.0,
+        })
+    };
+    let attacker_a = world
+        .spawn((
+            Body::standing(),
+            Holding(holds.clone()),
+            plain_combat(0.0),
+            Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+            GlobalTransform::default(),
+        ))
+        .id();
+    let attacker_b = world
+        .spawn((
+            Holding(holds),
+            plain_combat(0.0),
+            Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+            GlobalTransform::default(),
+        ))
+        .id();
+    let target = world
+        .spawn((
+            plain_combat(10.0),
+            Health {
+                current: 500,
+                most: 500,
+                level: 1,
+            },
+            GlobalTransform::default(),
+        ))
+        .id();
+
+    let strike = |world: &mut World, attacker: Entity, fire: f32| {
+        world.write_message(Hit {
+            attacker,
+            target,
+            share: 1.0,
+            ranged: false,
+            art: None,
+            fixed: Some([0.0, fire, 0.0, 0.0]),
+            kind: Kind::Plain,
+            word: Word::None,
+            ward: false,
+            object: false,
+            weapon: None,
+        });
+    };
+
+    // First strike from attacker_a: fire 40 vs res 10 -> r = 4.0, whole = 20, art = 4, seconds = 4.0.
+    strike(app.world_mut(), attacker_a, 40.0);
+    app.update();
+    let first = app
+        .world()
+        .get::<crate::effects::Effects>(target)
+        .unwrap()
+        .timed()[0];
+    assert_eq!(first.effect.id, opensacred_rules::fight::SPARED_BY_FIRE);
+    assert_eq!((first.effect.whole, first.effect.art), (20, 4));
+    assert!((first.left - 4.0).abs() < 1e-4);
+    assert!(first.effect.value > 0.0);
+    assert_eq!(first.source, Some(attacker_a));
+
+    // Same source with huge fire (300 -> 20 s) is discarded without refreshing seconds or value.
+    strike(app.world_mut(), attacker_a, 300.0);
+    app.update();
+    let after_same = app
+        .world()
+        .get::<crate::effects::Effects>(target)
+        .unwrap()
+        .timed()[0];
+    assert_eq!(after_same, first);
+
+    // Different source with larger dose (fire 160 vs res 10 -> r = 16 -> 18 s) merges into one entry.
+    strike(app.world_mut(), attacker_b, 160.0);
+    app.update();
+    let timed = app
+        .world()
+        .get::<crate::effects::Effects>(target)
+        .unwrap()
+        .timed();
+    assert_eq!(timed.len(), 1);
+    assert_eq!(timed[0].source, Some(attacker_b));
+    assert!((timed[0].left - 18.0).abs() < 1e-4);
+    assert!(timed[0].effect.value > first.effect.value);
+}
+
+#[test]
+fn death_records_unweighed_hero_combat_custom_name_and_skips_creature_zero() {
+    use opensacred_data::tables::{Balance, BalanceValue, BalanceVariable};
+    use opensacred_data::text::sacred_hash;
+    use opensacred_rules::drops::Difficulty;
+
+    let balance = Balance {
+        variables: vec![
+            BalanceVariable {
+                name: "BaseOffLevel".to_owned(),
+                offset: 0,
+                value: BalanceValue::I32s(vec![1, 3, 5, 8, 8, 0]),
+            },
+            BalanceVariable {
+                name: "OffLevelProz".to_owned(),
+                offset: 0,
+                value: BalanceValue::I32s(vec![9, 14, 20, 25, 25, 0]),
+            },
+        ],
+        ..Balance::default()
+    };
+    let silver = opensacred_rules::fight::Rules::at(Some(&balance), Difficulty::Silver);
+    assert_eq!(silver.on_bronze(5), 4);
+
+    let mut app = resolving();
+    app.insert_resource(Rules(silver.clone()))
+        .init_resource::<crate::statistics::Tally>()
+        .init_resource::<crate::statistics::Kills>();
+
+    let hero_combat = opensacred_rules::fight::Combat {
+        attack: 200.0,
+        defence: 120.0,
+        damage: [[100.0, 100.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+        resistance: [0.0; 4],
+        damping: [0; 4],
+        speed: 140.0,
+        pace: 130.0,
+        multipliers: [1.0; 4],
+        resistance_factors: [1.0; 4],
+        spells: [1.0; 4],
+        cast: opensacred_rules::fight::CAST_SPEED,
+        attributes: [0.0; 6],
+        attribute_blue: 0,
+        attack_factor: 1.0,
+        defence_factor: 1.0,
+        attack_base: 200.0,
+        defence_base: 120.0,
+    };
+    let foe_combat = opensacred_rules::fight::Combat {
+        attack: 120.0,
+        defence: 200.0,
+        ..hero_combat
+    };
+
+    let world = app.world_mut();
+    let hero = world
+        .spawn((
+            Body::standing(),
+            Combat(hero_combat),
+            Health {
+                current: 500,
+                most: 500,
+                level: 1,
+            },
+            GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+        ))
+        .id();
+    // Placed 800 units away so a ranged strike weighs `attacker.attack` down via `range_factor`,
+    // proving `death` records unweighed `striker.combat.0` instead of strike-weighed `attacker`.
+    let far = GlobalTransform::from_xyz(800.0, 0.0, 0.0);
+    let boss = world
+        .spawn((
+            crate::ai::Mind::new(Vec3::ZERO, 0, (false, false), None, [0.0, 0.0], (76, 5)),
+            crate::npcs::ScriptName("res:BOSS_CUSTOM".to_owned()),
+            crate::npcs::Called(sacred_hash(b"FALLBACK_CALLED")),
+            Combat(foe_combat),
+            Health {
+                current: 10,
+                most: 10,
+                level: 5,
+            },
+            far,
+        ))
+        .id();
+    let called = world
+        .spawn((
+            crate::ai::Mind::new(Vec3::ZERO, 0, (false, false), None, [0.0, 0.0], (40, 5)),
+            crate::npcs::Called(sacred_hash(b"CALLED_FOE")),
+            Combat(foe_combat),
+            Health {
+                current: 10,
+                most: 10,
+                level: 5,
+            },
+            far,
+        ))
+        .id();
+    // Target with no `Mind` (creature type 0) must not be written into `Kills`.
+    let no_mind = world
+        .spawn((
+            Combat(foe_combat),
+            Health {
+                current: 10,
+                most: 10,
+                level: 5,
+            },
+            far,
+        ))
+        .id();
+
+    for target in [boss, called, no_mind] {
+        world.write_message(Hit {
+            attacker: hero,
+            target,
+            share: 1.0,
+            ranged: true,
+            art: None,
+            fixed: Some([100.0, 0.0, 0.0, 0.0]),
+            kind: Kind::Plain,
+            word: Word::None,
+            ward: false,
+            object: false,
+            weapon: None,
+        });
+    }
+    app.update();
+
+    let kills = app.world().resource::<crate::statistics::Kills>();
+    let latest: Vec<_> = kills.latest().copied().collect();
+    assert_eq!(latest.len(), 2, "creature 0 target must be skipped");
+    assert_eq!(latest[0].creature, 40);
+    assert_eq!(latest[0].name, sacred_hash(b"CALLED_FOE"));
+    assert_eq!(latest[0].level, 4);
+    assert_eq!(latest[1].creature, 76);
+    assert_eq!(latest[1].name, sacred_hash(b"BOSS_CUSTOM"));
+    assert_eq!(latest[1].level, 4);
+
+    let [aw, vw] = silver.getters(Rank::Common);
+    let expected_foe_defence = (foe_combat.defence * vw).trunc();
+    let expected_foe_attack = (foe_combat.attack * aw).trunc();
+    let unweighed_hit = crate::statistics::chance(hero_combat.attack, expected_foe_defence);
+    let weighed_attack = hero_combat.attack * range_factor(800.0, &silver);
+    let weighed_hit = crate::statistics::chance(weighed_attack, expected_foe_defence);
+    assert_ne!(
+        unweighed_hit, weighed_hit,
+        "test setup must separate weighed and unweighed hit chances"
+    );
+    let frequent = kills.frequent();
+    let boss_kind = frequent
+        .iter()
+        .find(|&&(creature, _)| creature == 76)
+        .map(|&(_, kind)| kind)
+        .expect("creature 76 recorded");
+    assert_eq!(boss_kind.level, 4);
+    assert_eq!(boss_kind.hit, unweighed_hit);
+    assert_eq!(
+        boss_kind.its_hit,
+        crate::statistics::chance(expected_foe_attack, hero_combat.defence)
+    );
+}
+
+#[test]
+fn level_up_records_pre_level_up_combat_into_history() {
+    let rules = opensacred_rules::fight::Rules::default();
+    let base = opensacred_rules::fight::Base {
+        attributes: [30, 20, 20, 25, 10, 10],
+        ..opensacred_rules::fight::Base::default()
+    };
+    let mut c1 = opensacred_rules::fight::combat(&base, 1, Holds::default(), &[], &rules);
+    c1.damage = [[12.0, 16.0], [0.0; 2], [0.0; 2], [0.0; 2]];
+    c1.resistance = [4.0, 5.0, 6.0, 7.0];
+
+    let mut pack = crate::pickup::Pack::default();
+    pack.gold = 42;
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_message::<crate::sfx::Play>()
+        .insert_resource(Rules(rules.clone()))
+        .init_resource::<Experience>()
+        .init_resource::<crate::statistics::History>()
+        .insert_resource(pack)
+        .add_systems(
+            Update,
+            (
+                |mut experience: ResMut<Experience>| {
+                    if experience.level == 1 {
+                        experience.level = 3;
+                    }
+                },
+                level_up,
+            )
+                .chain(),
+        );
+    let hero = app
+        .world_mut()
+        .spawn((
+            Body::standing(),
+            Base(base),
+            Combat(c1),
+            Health {
+                current: 50,
+                most: 50,
+                level: 1,
+            },
+            Regenerates(opensacred_rules::fight::Regenerates::new(0.0)),
+        ))
+        .id();
+
+    app.update();
+
+    let c2 = app.world().get::<Combat>(hero).unwrap().0;
+    assert_ne!(
+        (c2.damage, c2.resistance),
+        (c1.damage, c1.resistance),
+        "level_up must recompute combat values"
+    );
+    let expected_pre = crate::statistics::LevelRecord::of(c1.damage, c1.resistance, 42, 1.0);
+    let now = crate::statistics::LevelRecord::of(c2.damage, c2.resistance, 42, 1.0);
+    assert_ne!(expected_pre, now);
+    let points = app
+        .world()
+        .resource::<crate::statistics::History>()
+        .points(now);
+    assert_eq!(points, [expected_pre, expected_pre, now]);
+}
+
+#[test]
+fn split_place_searches_around_the_struck_creature_and_skips_own_and_blocked_cells() {
+    use opensacred_rules::{fight::split, minds::Spot};
+
+    let heights = crate::terrain::Heights::row(&[]);
+    let struck = Entity::from_bits(10);
+    let blocker = Entity::from_bits(11);
+    let at = Vec3::new(10.5 * crate::iso::CELL, 7.5, 10.5 * crate::iso::CELL);
+    let facing = Vec3::new(1.0, 0.0, -1.0);
+    let size = opensacred_rules::minds::SIZE;
+    let heading = split::screen_heading(Spot::new(facing.x, facing.z));
+    let reach = opensacred_rules::minds::reach_f32(size, size);
+    let mut tried = split::places(Spot::new(at.x, at.z), heading, reach);
+    let first = tried.next().unwrap();
+    let second = tried.next().unwrap();
+    let first_cell = crate::paths::cell_of(first.x, first.y);
+    let second_cell = crate::paths::cell_of(second.x, second.y);
+    assert_ne!(first_cell, second_cell);
+
+    // Unblocked: picks the first candidate beside the struck creature and keeps its height.
+    let mut crowd = crate::crowd::Crowd::default();
+    let placed = split_place(struck, (at, facing, size, None), (&heights, &crowd))
+        .expect("open ground beside struck creature");
+    assert_eq!(placed, Vec3::new(first.x, at.y, first.y));
+
+    // Blocking the first candidate cell advances to the second candidate beside the struck creature.
+    crowd.add(first_cell, blocker, crate::crowd::InTheWay::of(0, 0, None));
+    let next = split_place(struck, (at, facing, size, None), (&heights, &crowd))
+        .expect("second candidate beside struck creature");
+    assert_eq!(next, Vec3::new(second.x, at.y, second.y));
+
+    // A small reach that lands inside the struck creature's own cell is skipped (never stacked on own cell).
+    let tiny = split_place(struck, (at, facing, 10, None), (&heights, &crowd));
+    assert_eq!(
+        tiny, None,
+        "points that stay inside the struck creature's own cell must be rejected"
+    );
+}
+
+#[test]
+fn split_place_uses_the_struck_creatures_building_floor() {
+    let heights = crate::terrain::Heights::built_house();
+    let crowd = crate::crowd::Crowd::default();
+    let struck = Entity::from_bits(20);
+    let floor = Some((0, 0, 1));
+    // Cell (5, 5) lies inside floor 1 of `Heights::built_house()` (`(4..=7, 4..=7)`).
+    let at = Vec3::new(5.5 * crate::iso::CELL, 12.0, 5.5 * crate::iso::CELL);
+    let placed = split_place(struck, (at, Vec3::X, 70, floor), (&heights, &crowd))
+        .expect("walkable neighbour on floor 1");
+    let cell = crate::paths::cell_of(placed.x, placed.z);
+    assert_ne!(cell, (5, 5));
+    assert!(
+        heights.walkable_on(cell, floor),
+        "chosen cell {cell:?} must be walkable on the struck creature's floor"
+    );
+    assert_eq!(placed.y, at.y);
+}
+
+#[test]
+fn ranged_split_checks_room_beside_the_struck_creature_not_the_hero() {
+    use opensacred_data::world::{Cell, SIDE, Sector};
+
+    fn make_sector(walkable: impl Fn(usize, usize) -> bool) -> crate::terrain::Heights {
+        let cells = (0..SIDE * SIDE)
+            .map(|i| {
+                let (x, y) = (i % SIDE, i / SIDE);
+                Cell {
+                    tile: 0,
+                    overlays: Vec::new(),
+                    heights: [0; 4],
+                    light: [255; 4],
+                    heights2: [0; 4],
+                    offsets: [0; 2],
+                    flags: 0,
+                    ground: if walkable(x, y) { 0x40 } else { 0xD1 },
+                }
+            })
+            .collect();
+        let mut heights = crate::terrain::Heights::default();
+        heights.add(&Sector {
+            x: 0,
+            y: 0,
+            id: 0,
+            liquids: [0; 2],
+            cells,
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        });
+        heights
+    }
+
+    let run = |heights: crate::terrain::Heights| -> u32 {
+        let mut app = resolving();
+        app.insert_resource(heights)
+            .insert_resource(crate::crowd::Crowd::default());
+        let world = app.world_mut();
+        // Hero stands at cell (5, 5) wearing bonus 846 at 101% so `splits` always succeeds.
+        let holding = Holding(opensacred_rules::fight::Holds {
+            items: vec![item_of((0, opensacred_rules::fight::split::SPLIT, 101))],
+            ..Default::default()
+        });
+        let hero_pos = Vec3::new(5.5 * crate::iso::CELL, 0.0, 5.5 * crate::iso::CELL);
+        let hero = world
+            .spawn((
+                Body::standing(),
+                fighter(200.0, 10.0, 20.0),
+                holding,
+                GlobalTransform::from_translation(hero_pos),
+            ))
+            .id();
+        // Struck goblin stands at cell (18, 18), within `SENT_WITHIN` but far from the hero.
+        let foe_pos = Vec3::new(18.5 * crate::iso::CELL, 0.0, 18.5 * crate::iso::CELL);
+        let mut mind =
+            crate::ai::Mind::new(foe_pos, 0x1, (false, false), None, [70.0, 180.0], (76, 8));
+        mind.side = 8;
+        let foe = world
+            .spawn((
+                fighter(200.0, 10.0, 20.0),
+                Health {
+                    current: 1_000,
+                    most: 1_000,
+                    level: 1,
+                },
+                mind,
+                crate::crowd::InTheWay::of(0, 0, None),
+                GlobalTransform::from_translation(foe_pos),
+            ))
+            .id();
+        let mut hit = hit_of(hero, foe, Some([10.0, 0.0, 0.0, 0.0]));
+        hit.ranged = true;
+        world.write_message(hit);
+        app.update();
+        app.world().get::<Health>(foe).unwrap().current
+    };
+
+    // Only the struck creature's side (x >= 12) is walkable; hero's side (x < 12) is blocked:
+    // split MUST trigger and halve the struck creature's health before damage falls.
+    let hp_foe_open = run(make_sector(|x, _| x >= 12));
+    assert!(
+        hp_foe_open <= 501,
+        "split must trigger when room exists beside the struck creature (hp={hp_foe_open})"
+    );
+
+    // Only the hero's side (x < 12) is walkable; struck creature's side (x >= 12) is blocked:
+    // split must NOT trigger even though open cells surround the hero.
+    let hp_hero_open = run(make_sector(|x, _| x < 12));
+    assert!(
+        hp_hero_open > 900,
+        "split must not place beside the hero when the struck creature has no room (hp={hp_hero_open})"
+    );
+}
+
+#[test]
+fn melee_disarming_throws_hand_without_minus_one_penalty_and_skips_protected_targets() {
+    use opensacred_rules::equipment::{LEFT_HAND, RIGHT_HAND};
+    const WEAPON: u8 = 5;
+
+    // Build minimal drop tables containing weapon item 1711 so `drops::throw_disarmed` spawns it.
+    let item_1711 = opensacred_data::tables::Item {
+        slot: 1711,
+        kind: 0,
+        class: 0,
+        subclass: 0,
+        name: "sword".into(),
+        texture: 0,
+        sprite: 0,
+        byte_03: 0,
+        words_08: [0; 2],
+        words_14: [0; 8],
+        bytes_34: [0; 3],
+        byte_57: 0,
+        words_58: [0; 10],
+    };
+    let make_tables = || {
+        crate::drops::Tables::of_items(&[(1711, WEAPON, 0)])
+            .with_catalogue(std::slice::from_ref(&item_1711))
+    };
+
+    let make_app = |drop_tables: crate::drops::Tables| {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .init_asset::<Image>()
+            .init_resource::<Rules>()
+            .init_resource::<Experience>()
+            .insert_resource(Dice(Rng::of(1, 2, 3)))
+            .insert_resource(crate::drops::Dice(Rng::of(4, 5, 6)))
+            .insert_resource(drop_tables)
+            .add_message::<Hit>()
+            .add_message::<Kill>()
+            .add_message::<Struck>()
+            .add_message::<SetBlow>()
+            .add_message::<crate::voices::Speak>()
+            .add_message::<crate::sfx::Play>()
+            .add_message::<crate::sfx::Blow>()
+            .add_message::<crate::drops::PileFromHit>()
+            .add_message::<crate::remarks::Remark>()
+            .add_systems(Update, resolve);
+        app
+    };
+
+    // 1. Hero with high Disarming (skill 23 = 91 -> 9999/10000) hits a living armed goblin:
+    //    throws hand weapon without `disarmed: true` penalty and queues `DisarmRecovery`.
+    let mut app = make_app(make_tables());
+    let mut hero_base = opensacred_rules::fight::Base::default();
+    hero_base.skills[0] = opensacred_rules::fight::DISARMING_SKILL;
+    hero_base.levels[0] = 91;
+    let hero = app
+        .world_mut()
+        .spawn((
+            Body::standing(),
+            Base(hero_base),
+            fighter(500.0, 10.0, 10.0),
+            GlobalTransform::IDENTITY,
+        ))
+        .id();
+    let foe_arms = crate::npcs::Arms::for_test(
+        opensacred_rules::fight::Base::default(),
+        &[(1711, WEAPON, None)],
+        &[],
+    );
+    let mut foe_mind = crate::ai::Mind::new(
+        Vec3::ZERO,
+        0x1,
+        (false, false),
+        None,
+        [70.0, 180.0],
+        (76, 8),
+    );
+    foe_mind.side = 8;
+    let foe = app
+        .world_mut()
+        .spawn((
+            fighter(10.0, 1.0, 5.0),
+            Health {
+                current: 500,
+                most: 500,
+                level: 1,
+            },
+            foe_mind,
+            foe_arms.clone(),
+            GlobalTransform::IDENTITY,
+        ))
+        .id();
+    app.world_mut().write_message(hit_of(hero, foe, None));
+    app.update();
+
+    let rearm = app
+        .world()
+        .get::<crate::npcs::Rearms>(foe)
+        .expect("melee disarm queues Rearms on target");
+    assert!(
+        !rearm.is_disarmed_penalty(),
+        "explicit-slot melee disarm must skip fight::disarmed -1 multipliers"
+    );
+    let recovery = app
+        .world()
+        .get::<crate::ai::DisarmRecovery>(foe)
+        .expect("living target gets 2 s DisarmRecovery");
+    assert!((recovery.delay - opensacred_rules::minds::DISARM_RECOVERY_DELAY).abs() < 1e-6);
+    assert!(
+        app.world()
+            .get::<crate::drops::Lying>(recovery.item)
+            .is_some()
+    );
+
+    // 2. Direct `throw_hand` refuses heroes, followers, and `RisesAgain` creatures.
+    let mut world = World::new();
+    world.insert_resource(crate::drops::Dice(Rng::of(7, 8, 9)));
+    world.insert_resource(make_tables());
+    let hero_ent = world
+        .spawn((
+            Body::standing(),
+            foe_arms.clone(),
+            GlobalTransform::IDENTITY,
+        ))
+        .id();
+    let follower_ent = world
+        .spawn((
+            crate::followers::Follower::of(hero_ent),
+            foe_arms.clone(),
+            GlobalTransform::IDENTITY,
+        ))
+        .id();
+    let rises_ent = world
+        .spawn((crate::npcs::RisesAgain, foe_arms, GlobalTransform::IDENTITY))
+        .id();
+    for protected in [hero_ent, follower_ent, rises_ent] {
+        assert_eq!(
+            crate::npcs::throw_hand(&mut world, protected, RIGHT_HAND),
+            None
+        );
+        assert_eq!(
+            crate::npcs::throw_hand(&mut world, protected, LEFT_HAND),
+            None
+        );
+        assert!(world.get::<crate::npcs::Rearms>(protected).is_none());
+    }
 }

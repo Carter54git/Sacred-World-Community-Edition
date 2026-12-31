@@ -97,3 +97,32 @@ The claims it bears: docs/re/sets.md, "The blows' fireball and bolts".
 - the sixth piece put on again 17 s later, the cast's effects holding: the recomputation added the effect 40 of 1.5 s keyed by 1015 and made a second 842; the multipliers 5.6 and 5.75.
 
 The claims it bears: docs/re/sets.md, "Set 43's 1015".
+
+## Physical dominance on a Seraphim
+
+**Seen** 2026-11-21 (#2931) under the driver: the Seraphim dressed with items of the physical kind, her physical resistance's factor (the driver's `stats`) gained 0.15 more than the item's own bonus gave as the item that brought the count to eight went on, and lost it as it came off; the set icon's list then began with the physical resistance's line and its 15 %, an empty line after it, then the sets.
+
+The claims it bears: docs/re/sets.md, "1. Counting the pieces: the recomputation and `0x5711F0`".
+
+## Set 26's effect 63 on a Dark Elf
+
+**Seen** 2026-11-22 under the driver of #448 (a Dark Elf's new game at 3250,2500, the seven pieces 7584 to 7590 put on by `wear`, a probe at the adder):
+
+- the adder ran with the effect 63 and nothing else, `(63, 0, 0, 0, 0)`, at each world tick, a tenth of a second, while he stood, and not once in the 1.4 s of a cast;
+- standing, he showed as a faint pale figure through which the grass shows, his armour and what he held with him, only his shadow on the ground and the green glow of the blade in his hand as ever;
+- a hostile goblin made two cells from him stood where it was, and three hostile soldiers 279 five to seven cells off stood too, their target the hero, until a piece came off him, when they came on and struck;
+- as he struck the goblin he showed plain, in the set's armour, his ring under him.
+
+The claims it bears: docs/re/sets.md, "4. The bonuses applied elsewhere: the readers of the count vector".
+
+## Set 32's spring on a Mage
+
+**Seen** 2026-11-25 with the driver of #448 (the Mage's new game under the god mode, the set's seven pieces 7619 to 7625 put into his slots 1, 0, 5, 2, 16, 3 and 6 through the original's own object maker and equip, `0x5FB530` and `0x555E00`, from a second Frida session, which also read his effects' list and counted the objects 835 four times a second; the driver's trace of the recomputation `0x5796A0`):
+- The seventh piece set the bit, and the same recomputation made one 835 and the effect 40 of 1.5 s keyed by 31, its whole value the 835's id, and then an effect 11 of 1.2 keyed by 31 at 10 s: the spring at his level 1 of the spell plus the set's +4 (`(95 + 5·5)/100`), with no cast.
+- For 170 s the effect 40 ran down from 1.0 and stood again at 1.0 every second, the effect 11 set back to 10 s with it and never below 8.5 s; the same 835 stood at him throughout and no other was made; and the trace saw no recomputation of his stats between the seventh piece's 15 and the removal's 2.
+- A right click on his body with the spring selected made nothing while a spring held (no effect, no recomputation, no regeneration of the spell started; twice: with the set's spring alone, and with a cast's while the set's held), where the same click with six pieces worn cast it: the order's test (`0x51D840`) refuses the spell 31, as it refuses the arts of its list (2, 17 to 22, 24, 25, 27, 28, 30 to 32, 37 and others), while any effect keyed by it holds (`0x582B00`, the effects' art `+0x1C`; docs/re/arts.md, "The special weapon arts"), and the set's effects 40 and 11 are keyed by 31 (**confirmed** by code).
+- With six pieces the cast gave the effect `0x22` and an effect 11 of 1.2, each for 80 s (`70 + 2·5`), and an 835 of its own; the seventh piece put on 25 s later shortened that effect 11 to 10 s, renewed every second, and the set's new 835 gave a second effect 11 of 1.2 for 80 s, both counted in his regeneration speeds (5.98 and 4.22 against 4.16 and 2.73 with one).
+  As the cast's effect `0x22` ran out, its entry's removal moved the list's last entry, the second effect 11, into its place (`0x562E05` to `0x562E4A`), so that it became the first and was renewed for good, while the cast's ran out 10 s later.
+- Taking the seventh piece off (the slot 6 emptied through the equip) cleared the bit and removed the effect 40 and the effect 11 within a quarter of a second, the 835 ended (its `+0x14` bit `0x10`), and the speeds fell to the six pieces' 1.70 and 1.24.
+
+The claims it bears: docs/re/sets.md, "5. The flags of `+0x148` and `+0x1FC` the sets set, and their readers".

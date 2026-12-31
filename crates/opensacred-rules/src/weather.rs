@@ -15,13 +15,14 @@ use opensacred_data::world::{SectorWeather, WeatherKind};
 
 use crate::spawning::Dice;
 
-/// The renderer's flags (`+0x10`): the rain, the fog, a storm (its lightning armed), the snow and
-/// a quake of the screen.
+/// The renderer's flags (`+0x10`): the rain, the fog, a storm (its lightning armed), the snow, a
+/// quake of the screen and a jolt of the screen.
 pub const RAIN: u32 = 0x1;
 pub const FOG: u32 = 0x2;
 pub const STORM: u32 = 0x4;
 pub const SNOW: u32 = 0x10;
 pub const QUAKE: u32 = 0x80;
+pub const JOLT: u32 = 0x200;
 
 /// The fliers over the camera: the crow's and the bat's creature types (`CROW.GRN`, `BAT.GRN`).
 pub const CROW: u32 = 513;
@@ -90,7 +91,7 @@ pub enum Event {
 /// The weather as the renderer keeps it.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Weather {
-    /// The flags ([`RAIN`], [`FOG`], [`STORM`], [`SNOW`], [`QUAKE`]).
+    /// The flags ([`RAIN`], [`FOG`], [`STORM`], [`SNOW`], [`QUAKE`], [`JOLT`]).
     pub flags: u32,
     /// The rain's drops (`+0x20`, `+0x1C`), the fog's alpha (`+0x178`, `+0x17C`) and the snow's
     /// flakes (`+0x9158`, `+0x9154`).
@@ -110,8 +111,9 @@ pub struct Weather {
     /// (`0xAD77B4`, `0xAD77B0`, `0xAD77B8`), none until a sector of their kind is first seen
     /// (`0xAD77AC`).
     deadlines: [Option<f64>; 3],
-    /// The rolls' index (`0xAD77C0`).
-    index: u8,
+    /// The rolls' index (`0xAD77C0`), widened to `u32` and wrapped by `rolls.len()` so modded
+    /// `tables/weather_rolls.ron` tables of any length cycle cleanly.
+    index: u32,
     /// The view's sector last seen (`0x95F930`).
     sector: Option<u32>,
     /// When the next flier is due over the camera, in seconds of real time (where the original's
@@ -140,10 +142,20 @@ fn period(range: [u32; 2], roll: u8) -> f64 {
 }
 
 impl Weather {
-    /// The next of the rolls `rolls` (`0x95FA84`), the index first moved on.
+    /// The next of the rolls `rolls` (`0x95FA84`), the index first moved on and wrapped by
+    /// `rolls.len()`.
     fn roll(&mut self, rolls: &[u8]) -> u8 {
-        self.index = self.index.wrapping_add(1);
-        rolls.get(usize::from(self.index)).copied().unwrap_or(0)
+        let Ok(len) = u32::try_from(rolls.len()) else {
+            return 0;
+        };
+        if len == 0 {
+            return 0;
+        }
+        self.index = self.index.wrapping_add(1) % len;
+        rolls
+            .get(usize::try_from(self.index).unwrap_or(0))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// One frame's choice of the weather (`0x625290`) at the time `now` (milliseconds of real
@@ -210,7 +222,7 @@ impl Weather {
     /// The fliers over the camera at the time `now` (seconds of real time; docs/decisions/
     /// weather.md, "Fliers share the real-time clock with weather") in a sector whose
     /// fliers' byte is `byte` (`0x625290`'s end): in a sector of any byte but 0 their timer runs,
-    /// first armed `rand() % 161 + 20` seconds on by the rolls `rolls`, which the weather's
+    /// first armed `b % 161 + 20` seconds on by the rolls `rolls`, which the weather's
     /// timers share; once it is passed, the flier of the byte is due, a crow (513) for `0x10` or
     /// a bat (514) for `0x80`, none for the rest, and the timer is armed anew. The caller sends
     /// it but by night (`0x41BAB0`) and while a place of its pool of eight is free (`0x637060`).
@@ -254,7 +266,10 @@ impl Weather {
     /// of more than 75 arms the storm's lightning, 20 to 40 s on, by `dice`.
     pub fn event(&mut self, event: Event, dice: &mut impl Dice) {
         match event {
-            Event::Clear => self.flags = 0,
+            Event::Clear => {
+                self.flags = 0;
+                self.jolt = 0.0;
+            }
             Event::Fade => {
                 self.rain.wanted = 0;
                 self.fog.wanted = 0;
@@ -296,7 +311,14 @@ impl Weather {
                 self.flags |= QUAKE;
                 self.quake = small(value.min(MOST)) / 3.0;
             }
-            Event::Jolt(value) => self.jolt = small(value.min(MOST)) / 3.0,
+            Event::Jolt(0) => {
+                self.jolt = 0.0;
+                self.flags &= !JOLT;
+            }
+            Event::Jolt(value) => {
+                self.flags |= JOLT;
+                self.jolt = small(value.min(MOST)) / 3.0;
+            }
         }
     }
 
@@ -316,7 +338,6 @@ impl Weather {
             self.steps -= 1.0;
         }
         self.steps += dt * STEPS;
-        self.jolt = (self.jolt - dt * JOLT_FALLS).max(0.0);
         if self.flags == 0 {
             return 0;
         }
@@ -352,6 +373,12 @@ impl Weather {
             self.quake -= dt * QUAKE_FALLS;
             if self.quake <= 0.0 {
                 self.event(Event::Quake(0), dice);
+            }
+        }
+        if self.flags & JOLT != 0 {
+            self.jolt = (self.jolt - dt * JOLT_FALLS).max(0.0);
+            if self.jolt <= 0.0 {
+                self.event(Event::Jolt(0), dice);
             }
         }
         lightnings
@@ -538,11 +565,64 @@ mod tests {
         let mut dice = Rolls(vec![0]);
         let mut weather = Weather::default();
         weather.event(Event::Jolt(18), &mut dice);
+        assert_eq!(weather.flags & JOLT, JOLT);
         assert!((weather.jolt - 6.0).abs() < 1e-4);
         weather.update(0.1, &mut dice);
+        assert_eq!(weather.flags & JOLT, JOLT);
         assert!((weather.jolt - 2.0).abs() < 1e-4);
         weather.update(0.1, &mut dice);
-        assert_eq!(weather.jolt, 0.0);
+        assert_eq!((weather.flags & JOLT, weather.jolt), (0, 0.0));
+        // Event::Clear stops an active jolt and clears its flag (`0x419A70` case 0).
+        weather.event(Event::Jolt(18), &mut dice);
+        assert_eq!(weather.flags & JOLT, JOLT);
+        weather.event(Event::Clear, &mut dice);
+        assert_eq!((weather.flags, weather.jolt), (0, 0.0));
+        // Event::Jolt(0) clears it; values above 100 are clamped.
+        weather.event(Event::Jolt(300), &mut dice);
+        assert!((weather.jolt - 100.0 / 3.0).abs() < 1e-4);
+        weather.event(Event::Jolt(0), &mut dice);
+        assert_eq!((weather.flags & JOLT, weather.jolt), (0, 0.0));
+        // Without the JOLT flag set, update does not touch jolt.
+        weather.flags = RAIN;
+        weather.jolt = 4.0;
+        weather.update(0.1, &mut dice);
+        assert!((weather.jolt - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn roll_wraps_by_table_length_and_widens_past_u8() {
+        // Empty table returns 0 without panicking.
+        let mut empty = Weather::default();
+        assert_eq!(empty.roll(&[]), 0);
+
+        // Single-entry table always returns its entry instead of 255 zeros.
+        let mut single = Weather::default();
+        for _ in 0..5 {
+            assert_eq!(single.roll(&[255]), 255);
+        }
+
+        // Default 256-entry table keeps the exact 1..=255, 0 order.
+        let standard: Vec<u8> = (0..=255).collect();
+        let mut weather = Weather::default();
+        let got: Vec<u8> = (0..256).map(|_| weather.roll(&standard)).collect();
+        let expected: Vec<u8> = (1..=255).chain(std::iter::once(0)).collect();
+        assert_eq!(got, expected);
+
+        // Longer modded table (> 256 entries) visits indices >= 256 and wraps at length.
+        let mut long = vec![10_u8; 260];
+        long[0] = 99;
+        long[256] = 42;
+        long[259] = 77;
+        let mut extended = Weather::default();
+        for _ in 0..255 {
+            assert_eq!(extended.roll(&long), 10);
+        }
+        assert_eq!(extended.roll(&long), 42);
+        assert_eq!(extended.roll(&long), 10);
+        assert_eq!(extended.roll(&long), 10);
+        assert_eq!(extended.roll(&long), 77);
+        assert_eq!(extended.roll(&long), 99);
+        assert_eq!(extended.roll(&long), 10);
     }
 
     #[test]

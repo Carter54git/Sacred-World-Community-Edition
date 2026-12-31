@@ -275,3 +275,48 @@ Teleported to `cell 3164,2816` to inspect nearby outside chest `chestR2_13` at `
 - At `(3164, 2816)`, `chestR2_13` (`1391`, `type 5201`) showed openly on the ground outside the nearby house; `cell-info 3168,2815` (sector 49,43, cell 32,63) reported no building, ground `KIESROAD` (`0xC0`, `flags 0x06`, closed trigger `2268`, state `0x0000`), holding `1391` in the ground chain.
 
 The claims it bears: docs/re/movement.md, "Changing layers".
+
+## Bundin leaving unwalkable 2277,3860 via 0x4F4770 retry
+
+2026-12-26, #6627 (reported in #6577), the original under its driver (`tools/original/host.py --holder research-6577`, docs/03 §3.8).
+
+**Setup:** Two new Ancaria bronze games with a Seraphim (`new-game --class seraphim`, `god on`, `level 30`), teleported to `(2278, 3862)` so `Region25Init` spawned Bundin (`res:17300`, type `670`, boss, group `2503`, `DefPos` `pos_gegner1_2503 = (2277, 3860)`, radius 0).
+Nearby hostile fills were cleared (`kill 25`), the hero was placed at `(2280, 3864)`, and `script change2503` was run to turn Bundin and group `2503` hostile.
+Run 1 (Bundin id `1373`) traced `0x4F7710` (`--abi thiscall --args hex,int,int,uint,uint --ret int --ids 1373`) and `0x4EBCA0` (`--abi thiscall --args ptr,uint,uint --ret hex --ids 1373`), sampled `creatures 25` every 1.5 s for 7.5 s, and inspected `cell-info` on `(2277, 3860)` and its four cardinal neighbours.
+Run 2 (Bundin id `1368`) probed `0x4F7750` (`int@esi+0xc,u16@esi+0xfc,u16@esi+0xfe,u16@esi+0x150,u16@esi+0x152,int@esi+0x1c,int@esi+0x20`), `0x4F77D8` (`int@esi+0xc,u16@esi+0x152`), `0x4F53CE` (`int@ebp+0xc,u16@ebp+0xfc,u16@ebp+0x152`), `0x4F541D` (`int@ebp+0xc,u16@ebp+0xfc,u16@ebp+0x152`), and `0x4F562E` (`int@ebp+0xc,u16@ebp+0xfc,u16@ebp+0x152`).
+
+**Seen:**
+
+- Before `change2503`, Bundin stood at exact cell `(2277, 3860)`, world `(122223, 207176)` (not nudged off the cell), level 1, health `164/164`, peaceful boss, `ai 0.0`/`0.1`, `action 0.1`, side 3, flags `0x80000`.
+- `cell-info 2277,3860` (sector 35,60, cell 37,20) reported no building, ground `IND-STONE` (`0xD2`, `flags 0x00`, not walkable, corner heights `0 0 0 0`); neighbours `(2277, 3861)` and `(2278, 3860)` were `0xD0` walkable, while `(2276, 3860)` was `0xD2` and `(2277, 3859)` was `0xD1` (both not walkable).
+- After `change2503` (run 1 frame 2984, run 2 frame 10837), `0x542B20`'s idle aggro check (`0x544217`) called `0x4F7710` with Bundin standing at `(122223, 207176)` in `ai 0.1`, `action 0.1` (`+0x152 = 1`), bypassed `0x4F7750`'s own-cell `0x4EBCA0` check, and returned `-1` (way found).
+- Two ticks later (run 1 frame 2996, run 2 frame 10850), `0x4F4770` `case 0` began the melee approach (`ai 4.2`, `action 1.0`): the first `0x4F5399` call hit `0x4F7750` with `(1368, 4, 2, 1, 0, 122223, 207176)` (`+0x152 = 0`), `0x4EBCA0` returned `0x0`, `0x4F77D8` logged `(1368, 0)`, and `0x4F7710` returned `0`.
+- In the same frame, `0x4F53A9` set `+0x152 = 2`, `0x4F53CE` logged `(1368, 4, 2)`, and the retry at `0x4F5399` entered `0x4F7750` with `(1368, 4, 2, 1, 2, 122223, 207176)` (identical target coordinates `(122384, 207390)` in run 1), bypassed own-cell `0x4EBCA0`, returned `1` via `0x4FABE0`, and hit `0x4F541D` with `(1368, 4, 2)` without reaching `0x4F562E`.
+- On the next tick (frame 10856), Bundin stepped off `(2277, 3860)` to `(122242, 207194)`, reached `(122305, 207257)` = cell `(2279, 3862)` by frame 10875, levelled to level 32 (`health 2499/2499`, hostile boss, side 2, flags `0x80201`), and struck the hero (`action 3.1`/`3.2`, target 1); `0x4E48F1` was not needed because the retry succeeded immediately.
+
+The claims it bears: docs/re/movement.md, "Searching again (`0x4F4770`)"; docs/re/netscript.md, "`DefPos` as a record's cell".
+
+## Hill Giant crossing the sector 20,34 ford
+
+2026-12-29, #7155 (reported in #7140), the original under its driver (`tools/original/host.py --holder issue-7140`, docs/03 §3.8).
+
+**Setup:** New Ancaria bronze game with a Dwarf (`new-game --class dwarf`, `god on`, `level 10`), teleported to the river ford north of Slater's Grave in sector `(20, 34)`.
+Inspected `cell-info` over `(1328..1340, 2187..2202)`, then spawned hostile level-8 Hill Giants (`spawn 49 --at X,Y --level 8 --hostile`, radius 1) across seven hero/giant pairs.
+Traced `0x4F7710`, `0x4FABE0`, `0x4F9410`, `0x4F8AF0`, `0x4F8560`, and `strike`, and probed `+0x259` at `0x4F8582` and `0xAD3BA5 = 1` at `0x4F875E`.
+
+**Seen:**
+
+- `cell-info` showed unwalkable `WATERA` (`0x92`) mossy boulder cells at `(1333..1335, 2191..2192)` and `(1333..1334, 2193)`, with deep river east and southeast.
+  A wide corridor passing the radius-1 diagonal corner check ran along `x = 1329..1331` to the open north bank `y <= 2189`, while column `1332, 2190..2194`, row `1333..1336, 2190`, and `(1336, 2191..2192)` were walkable but failed the corner check.
+- With the hero on the open bank at `(1336, 2189)` and giant `1510` at `(1334, 2200)`, every `0x4F9410` call returned `1` with zero `0x4F8AF0` fallbacks.
+  `0x4F8582` logged `+0x259 = 0` with `0x4F875E` reached on the `0x544217` aggro probe, `+0x259 = 1` without `0x4F875E` on the initial `0x4F5399` move order, and `+0x259 = 0` with `0x4F875E` on every `0x4F6426` re-search.
+  The giant walked `(1334, 2200)` → `(1333, 2199..2195)` → `(1332, 2194..2190)` → `(1333, 2190)` → `(1334, 2190)` (entering narrow column `1332` via `0x4FB2CC`'s 5 × 5 marks) and struck the hero in 2.5 s.
+- With the hero behind the boulder at `(1334, 2190)` (giant `1517` from `(1334, 2200)`) or `(1333, 2190)` (giant `1525` from `(1334, 2200)`), every `0x4F9410` call returned `1` with zero `0x4F8AF0` fallbacks.
+  At `t = 0.35 s` (`+0x259 = 1`, `0xAD3BA5 = 0`, 10 cells away with no `0x4FAA60` overlap on the target), `0x4F8560` marked the narrow target cell `1` and `0x4F9410` still returned `1`.
+  Both giants crossed west of the boulder and struck the hero from `(1332, 2191)` and `(1332, 2192)` within 2.6 s.
+- Starting at `(1332, 2193)` toward `(1336, 2189)` (`1533`) or `(1334, 2190)` (`1540`), and at `(1334, 2194)` toward `(1334, 2190)` (`1547`), every `0x4F9410` call returned `1` and each giant routed past the boulder to strike in 1.2–3.2 s.
+- With the hero at `(1336, 2192)` (all four cardinal neighbours narrow or unwalkable, only diagonal `(1337, 2191)` wide) and giant `988` at `(1334, 2200)`, the aggro probe (`+0x259 = 0`, `0x4F875E` reached) marked the walkable eight neighbours `1` and returned `0x4F9410 = 1`.
+  The initial move order (`+0x259 = 1`, `0xAD3BA5 = 0`) marked only `(1336, 2192)` as `1`, leaving cardinal neighbours `(1336, 2191)` and `(1337, 2192)` unmarked narrow cells, so `0x4F9410` returned `0` and fell back to `0x4F8AF0 = 1` (stepping to `(1334, 2199)`).
+  The first moving re-search from `(1334, 2199)` (`+0x259 = 0`, `0x4F875E` reached) marked the eight neighbours `1` again, returned `0x4F9410 = 1`, routed west around the boulder via `(1331, 2193..2191)` → `(1332, 2190)` → `(1335, 2190)`, and struck the hero twice.
+
+The claims it bears: docs/re/movement.md, "The wide walkers (`+0x399`, `0x4F9410`)", "The way's goal (`0x4F8560`)" and "The objects in the way".

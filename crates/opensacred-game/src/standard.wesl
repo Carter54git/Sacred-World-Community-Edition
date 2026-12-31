@@ -3,9 +3,11 @@
 // (`srgb::Frame`). A model's second pass (`models::Pass::Fringe`) keeps the translucent texels
 // that the original's alpha test keeps (`FRINGE`). A model's fragment (`NEAREST`) takes only the
 // samples over which no model's texel lies nearer (`nearest.wesl`), and is lit by the fixed
-// function's sum in the frame's values rather than Bevy's physically based light (`FIXED_LIGHT`,
-// docs/re/drawing.md, "The models' light", #3692), in the world's colour at its place, which the
-// night's pass then leaves by the frame's alpha (`LEAVES_NIGHT`, #3693); its other passes lay its
+// function's sum per pixel in the frame's values rather than Bevy's physically based light
+// (`FIXED_LIGHT`, docs/re/drawing.md, "The models' light"; docs/decisions/drawing.md, "Models'
+// light per pixel"), in the world's colour at its place, which the
+// night's pass then leaves by the frame's alpha (`LEAVES_NIGHT`; docs/decisions/drawing.md,
+// "Night as a pass over the frame"); its other passes lay its
 // effect under its texels
 // (`EFFECT`, `HOLOGRAM`) or draw it in the water form's look or a vision's (`WATER`, `VISION`).
 // A particle's texel (`fx::Effect`, `PARTICLES`) is encoded and then multiplied by its vertices'
@@ -180,10 +182,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
 @if(LIST_4) {
     world = nearest::further(world, LIST_4_FORWARD);
 }
+    // Zero coverage in `@builtin(sample_mask)` drops every sample without an early `discard`
+    // (`OpKill` in Naga's SPIR-V backend) before `pbr_input_from_standard_material`'s implicit-LOD
+    // texture sampling, while keeping `nearest_samples`'s `fwidth` in uniform control flow.
     out.samples = nearest_samples(in.position.xy, world);
-    if out.samples == 0u {
-        discard;
-    }
 }
     var input = in;
 @if(PARTICLES && VERTEX_COLORS) {
@@ -245,6 +247,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
 @if(FRINGE) {
     let alpha = pbr_input.material.base_color.a;
     if alpha >= OPAQUE || alpha < CUTOFF {
+        discard;
+    }
+}
+@if(FIGURE_ALPHA_TEST) {
+    if pbr_input.material.base_color.a < CUTOFF {
         discard;
     }
 }
@@ -333,12 +340,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
 @else {
 @if(LINEAR) {
 @if(LAID) {
-    // An item of the interface laid by its alpha over what lies behind in the frame's sRGB values,
-    // as the original's item draw blends (`SRCALPHA`, `INVSRCALPHA`): premultiplied in those
-    // values, so that the picture, which holds linear light over its transparent clear, gives
-    // the window `a` of the texel's value over `1 − a` of its own (`model_effects::Making::laid`).
+    // An item of the interface rendered into a linear-light `Rgba8UnormSrgb` picture
+    // (`model_effects::Making::laid`), premultiplied in linear space so `figures.wesl` recovers
+    // straight sRGB colour `C` via `linear_to_srgb(texel.rgb / texel.a)` and UI blending
+    // (`SRCALPHA`, `INVSRCALPHA`) yields `a * C + (1 - a) * B` (`0x40E9C0`, `0x40EFD9`;
+    // docs/re/drawing.md, "The models' light").
     let alpha = out.color.a;
-    out.color = vec4<f32>(srgb_to_linear(linear_to_srgb(out.color.rgb) * alpha), alpha);
+    out.color = vec4<f32>(out.color.rgb * alpha, alpha);
 }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 }
@@ -389,16 +397,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
 }
 }
 // A lit model took the world's colour at its place in its light (`daynight`, #3693): the night's
-// pass leaves its pixel, the frame's alpha the share of a pixel that it still darkens; of a kind
-// 1's, the effect laid unlit under its texels, the share that the texture leaves.
+// pass leaves its pixel untouched (`0.0`); for kinds 1 to 4 (`EFFECT`), the effect and glow
+// passes laid under the lit main pass are unlit too (`0x406510`), so every pixel leaves the night
+// pass untouched regardless of `over`.
 @if(LEAVES_NIGHT) {
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
-@if(EFFECT) {
-        out.color.a = 1.0 - over;
-}
-@else {
         out.color.a = 0.0;
-}
     }
 }
     return out;

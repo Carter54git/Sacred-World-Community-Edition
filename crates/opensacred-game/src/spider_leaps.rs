@@ -87,17 +87,27 @@ pub(crate) fn leap(
 /// heading back. One whose ground stands higher than that height is set on it, its flight over
 /// at once, and never strikes (**hypothesis**, docs/re/ai.md, "The other marks"); one that lands
 /// before it strikes stands in its leap's wait.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their optional components and filters"
+)]
 fn hop(
     mut commands: Commands,
     time: Res<Time>,
     heights: Res<Heights>,
     mut hopping: Query<
-        (Entity, &mut Transform, &mut Hops, &InTheWay),
+        (
+            Entity,
+            &mut Transform,
+            &mut Hops,
+            &InTheWay,
+            Option<&mut crate::shadows::Plane>,
+        ),
         Without<crate::sectors::OffTimer>,
     >,
 ) {
     let unit = crate::iso::height(crate::iso::PIXELS_PER_MODEL_HEIGHT);
-    for (entity, mut transform, mut hops, way) in &mut hopping {
+    for (entity, mut transform, mut hops, way, plane) in &mut hopping {
         let at = transform.translation;
         if hops.heading.is_none() {
             let forward = transform.rotation * Vec3::X;
@@ -107,6 +117,7 @@ fn hop(
             if start < 0.0 {
                 transform.translation.y = ground;
                 hops.flies = false;
+                commands.entity(entity).remove::<crate::shadows::Plane>();
             } else {
                 hops.flight.height = start;
             }
@@ -128,9 +139,16 @@ fn hop(
             transform.translation.y = ground;
             transform.rotation = heading;
             hops.flies = false;
+            commands.entity(entity).remove::<crate::shadows::Plane>();
             if hops.struck {
                 commands.entity(entity).remove::<Hops>();
             }
+        } else if let Some(mut plane) = plane {
+            plane.0 = ground;
+        } else {
+            commands
+                .entity(entity)
+                .insert(crate::shadows::Plane(ground));
         }
     }
 }
@@ -184,7 +202,7 @@ impl Plugin for SpiderLeapsPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            hop.after(crate::npcs::walk)
+            hop.after(crate::npcs::Updated)
                 .in_set(Unpaused)
                 .in_set(Step::Npcs)
                 .run_if(in_state(AppState::InGame)),

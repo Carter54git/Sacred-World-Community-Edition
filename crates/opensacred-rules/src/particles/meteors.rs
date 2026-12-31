@@ -20,6 +20,7 @@ pub struct Meteor {
     /// Its rock's two angles (`+0x29B8`, `+0x29BC`), a whole turn at random each.
     pub turns: [f32; 2],
     /// Its crater's texture by the constructor's coin ([`METEOR_CRATERS`]).
+    #[serde(with = "crate::fixed::index")]
     pub crater: usize,
 }
 

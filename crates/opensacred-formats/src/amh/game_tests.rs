@@ -406,3 +406,49 @@ fn every_art_slot_matches_amh_dump_py() {
     assert!(ours[8].ends_with("\t3,1"), "{}", ours[8]);
     fs::remove_dir_all(out).unwrap();
 }
+
+#[test]
+#[ignore = "needs the game files in OriginalGame/"]
+fn every_explored_section_decodes_shipped_heroes_and_templates() {
+    let dwarf = Amh::parse(&game_file("save/hero06.pax"))
+        .unwrap()
+        .explored()
+        .unwrap();
+    let dwarf_ids: Vec<u32> = dwarf.iter().map(|&(id, _)| id).collect();
+    let dwarf_nonzero: usize = dwarf
+        .iter()
+        .flat_map(|(_, bits)| bits.iter())
+        .filter(|&&b| b != 0)
+        .count();
+    assert_eq!(dwarf_ids, [2582, 2656, 2852, 3180, 3255]);
+    assert_eq!(dwarf_nonzero, 205);
+
+    let daemon = Amh::parse(&game_file("save/hero07.pax"))
+        .unwrap()
+        .explored()
+        .unwrap();
+    let daemon_ids: Vec<u32> = daemon.iter().map(|&(id, _)| id).collect();
+    let daemon_nonzero: usize = daemon
+        .iter()
+        .flat_map(|(_, bits)| bits.iter())
+        .filter(|&&b| b != 0)
+        .count();
+    assert_eq!(daemon_ids, [1594, 1665, 2582, 2656, 3180, 3181, 3255, 3256]);
+    assert_eq!(daemon_nonzero, 217);
+
+    for i in 0..8 {
+        let path = format!("Templates/Hero{i:02}.ptx");
+        let sectors = Amh::parse(&game_file(&path)).unwrap().explored().unwrap();
+        let nonzero: usize = sectors
+            .iter()
+            .flat_map(|(_, bits)| bits.iter())
+            .filter(|&&b| b != 0)
+            .count();
+        assert!(
+            (1..=3).contains(&sectors.len()),
+            "{path}: {}",
+            sectors.len()
+        );
+        assert!((30..=35).contains(&nonzero), "{path}: {nonzero}");
+    }
+}

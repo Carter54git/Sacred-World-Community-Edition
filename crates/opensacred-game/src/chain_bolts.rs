@@ -120,6 +120,7 @@ struct Materials(Option<[Option<Handle<Effect>>; 3]>);
 pub struct SavedChainBolt {
     from: Vec3,
     to: Vec3,
+    #[serde(with = "crate::saves::fixed::opt_index")]
     kept: Option<usize>,
     bolt: Option<ChainBolt>,
 }

@@ -20,12 +20,16 @@ OWNER = 'zarcsis'
 class FakeGitHub:
     """What GitHub would give of the pull request, and the labels the guard put on it."""
 
-    def __init__(self, labels=(), paths=(), messages=(), closing=(), open_issues=()):
+    def __init__(self, labels=(), paths=(), messages=(), closing=(), open_issues=(), patches=None):
         self.labels_, self.paths_, self.messages_ = set(labels), list(paths), list(messages)
         self.closing_, self.open_issues, self.put = set(closing), set(open_issues), 0
+        self.patches_ = dict(patches or {})
 
     def labels(self, number):
         return set(self.labels_)
+
+    def files(self, number):
+        return [(path, '', self.patches_.get(path, '')) for path in self.paths_]
 
     def paths(self, number):
         return self.paths_
@@ -254,6 +258,79 @@ class BranchName(unittest.TestCase):
         self.assertEqual(len(reasons), 1)
         self.assertIn('waits for the maintainer', reasons[0])
         self.assertNotIn('branch `patch-1`', reasons[0])
+
+
+class AssetFormat(unittest.TestCase):
+    """#7071: converter/data production edits must bump ASSET_FORMAT_VERSION or justify unchanged."""
+
+    def test_unrelated_or_test_only_files_pass(self):
+        github = FakeGitHub(
+            labels=['infra'],
+            paths=[
+                'crates/opensacred-game/src/main.rs',
+                'crates/opensacred-data/src/round_trips.rs',
+                'crates/opensacred-data/src/layouts.rs',
+                'crates/opensacred-convert/src/testing.rs',
+                'crates/opensacred-convert/src/tables/tests.rs',
+                'crates/opensacred-convert/src/world/tests/heights.rs',
+            ],
+            closing=[9],
+        )
+        self.assertEqual(merge_guard.judge(event(), github), [])
+
+    def test_converter_or_data_edit_without_bump_or_declaration_is_refused(self):
+        github = FakeGitHub(
+            labels=['bug'],
+            paths=['crates/opensacred-convert/src/tables.rs'],
+            closing=[9],
+        )
+        reasons = merge_guard.judge(event(branch='bug/9-tables'), github)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn('ASSET_FORMAT_VERSION', reasons[0])
+        self.assertIn('Asset-format: unchanged (<reason>)', reasons[0])
+
+    def test_asset_format_version_bump_passes(self):
+        patch = (
+            '@@ -14,1 +14,1 @@\n'
+            '-pub const ASSET_FORMAT_VERSION: u32 = 1;\n'
+            '+pub const ASSET_FORMAT_VERSION: u32 = 2;\n'
+        )
+        github = FakeGitHub(
+            labels=['feature'],
+            paths=['crates/opensacred-data/src/world.rs', merge_guard.ASSET_FORMAT_FILE],
+            patches={merge_guard.ASSET_FORMAT_FILE: patch},
+            closing=[9],
+        )
+        self.assertEqual(merge_guard.judge(event(branch='feature/9-sector'), github), [])
+
+    def test_non_increasing_asset_format_version_is_refused(self):
+        patch = (
+            '@@ -14,1 +14,1 @@\n'
+            '-pub const ASSET_FORMAT_VERSION: u32 = 2;\n'
+            '+pub const ASSET_FORMAT_VERSION: u32 = 2;\n'
+        )
+        github = FakeGitHub(
+            labels=['feature'],
+            paths=['crates/opensacred-data/src/world.rs', merge_guard.ASSET_FORMAT_FILE],
+            patches={merge_guard.ASSET_FORMAT_FILE: patch},
+            closing=[9],
+        )
+        reasons = merge_guard.judge(event(branch='feature/9-sector'), github)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn('ASSET_FORMAT_VERSION', reasons[0])
+
+    def test_unchanged_declaration_passes_and_empty_reason_fails(self):
+        github = FakeGitHub(
+            labels=['infra'],
+            paths=['crates/opensacred-convert/src/install.rs'],
+            closing=[9],
+        )
+        ok_body = 'Closes #9\n\nAsset-format: unchanged (refactor install progress printing only)\n'
+        self.assertEqual(merge_guard.judge(event(body=ok_body), github), [])
+        empty_body = 'Closes #9\n\nAsset-format: unchanged (   )\n'
+        reasons = merge_guard.judge(event(body=empty_body), github)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn('Asset-format: unchanged (<reason>)', reasons[0])
 
 
 if __name__ == '__main__':

@@ -28,8 +28,9 @@ use crate::fixed_step::LoadTracked as _;
 /// The height of the original's screen, which the interface is laid out on.
 const SCREEN_HEIGHT: f32 = 768.0;
 
-/// The original's cursors (`cursors::Look`): each picture in the top left 32 × 32 of its 64 × 64
-/// image, its point at the corner, the pin's in its middle (`Look::spot`).
+/// Default cursor crop side in original pixels (`Look::side()` takes `48 × 48` for
+/// `Look::Edge(_)` and `32 × 32` for the rest; `Look::spot()` sets edge arrow tips and the
+/// pushpin's centre).
 const CURSOR_SIDE: usize = 32;
 
 /// The interface's images.
@@ -38,6 +39,13 @@ pub struct Hud {
     /// The cursors' image files that the converted textures have.
     pub cursors: HashMap<Look, PathBuf>,
 }
+
+/// Whether the game hides the cursor behind a fully transparent custom cursor image rather than
+/// setting `CursorOptions::visible = false` (`held`, `stage`): on Windows, `winit` narrows
+/// `CursorGrabMode::Confined` to a 1 × 1 center lock whenever `CursorOptions::visible` is false,
+/// so keeping the OS cursor visible preserves full-window confinement while carrying an item.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorHidden(pub bool);
 
 /// The converted texture named `name` (`textures/texture/<record>-<name>.ktx2`).
 pub fn find_texture(assets: &Path, name: &str) -> Option<PathBuf> {
@@ -113,10 +121,10 @@ pub(crate) fn byte(share: f32) -> u8 {
     (share.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// `square`, `side` × `side` RGBA, with the original's glow about it, `GLOW_REACH` wider on each
-/// side: the picture drawn again at the offsets −6 to +6 by 2 on both axes, 49 times, its colours
-/// added at the alpha 8/255, then the picture over them (#1461). A system's cursor blends rather
-/// than adds, so the light added is given as a colour of its own alpha, its brightest channel.
+/// `square`, `side` × `side` RGBA, with the original's glow pre-baked about it, `GLOW_REACH` wider
+/// on each side: the picture accumulated at offsets −6 to +6 by 2 on both axes, 49 times, at alpha
+/// `GLOW_ALPHA`, then the picture over them (docs/decisions/interface.md,
+/// "Cursor glow pre-baked for alpha blending").
 fn glowing(square: &[u8], side: usize) -> (Vec<u8>, usize) {
     let wide = side + 2 * GLOW_REACH;
     let mut light = vec![[0.0_f32; 3]; wide * wide];
@@ -320,42 +328,108 @@ fn scaled_point(value: u16, percent: u32) -> u16 {
     u16::try_from(scaled).unwrap_or(u16::MAX)
 }
 
-/// Puts the original's cursor that `cursors` chooses on the window, scaled with the system's
-/// display scale, its point at the top left (`0x6548A0`), the pin's in its middle (`Look::spot`),
-/// and makes it again when either changes: the scale is not known yet at the start, and a window
-/// moved to another monitor takes that monitor's. A picture made is kept for its scale; one whose
-/// texture is missing shows the arrow.
-fn cursor(
+/// A fully transparent cursor image sized to [`CURSOR_SIDE`] at `percent` hundredths
+/// ([`scaled_side`]), shown while [`CursorHidden`] holds so `CursorOptions::visible` stays true.
+fn transparent_cursor(percent: u32) -> Image {
+    let side = scaled_side(CURSOR_SIDE, percent).max(1);
+    let width = u32::try_from(side).unwrap_or(1);
+    Image::new(
+        Extent3d {
+            width,
+            height: width,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        vec![0u8; side * side * 4],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+/// What [`cursor`] last put on the window: a visible cursor picture or the transparent one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorState {
+    Shown(Look, u32, bool),
+    Hidden(u32),
+}
+
+impl CursorState {
+    /// The display scale in hundredths that this state was built for.
+    fn scale(self) -> u32 {
+        match self {
+            Self::Shown(_, scale, _) | Self::Hidden(scale) => scale,
+        }
+    }
+}
+
+/// Puts the original's cursor that `cursors` chooses on the window, cropped by `Look::side()`
+/// (`48 × 48` for `Look::Edge(_)`, `32 × 32` for the rest), scaled with the system's display
+/// scale, and anchored by `Look::spot()` (top-left for most, centre for the pushpin, tip for
+/// edge arrows; `0x6548A0`). While [`CursorHidden`] holds, puts a transparent custom cursor image
+/// instead of setting `CursorOptions::visible = false` so fullscreen cursor confinement keeps its
+/// full-window clip rectangle on Windows. Rebuilds when look, glow, visibility or display scale
+/// changes; a missing texture falls back to the arrow.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system takes its resources, queries and caches as arguments"
+)]
+pub(crate) fn cursor(
     mut commands: Commands,
     hud: Res<Hud>,
-    (look, glow): (Res<Shown>, Res<Glow>),
+    (look, glow, hidden): (Res<Shown>, Res<Glow>, Option<Res<CursorHidden>>),
     window: Single<(Entity, &Window)>,
     mut images: ResMut<Assets<Image>>,
     mut made: Local<HashMap<(Look, u32, bool), Handle<Image>>>,
-    mut shown: Local<Option<(Look, u32, bool)>>,
+    mut blank: Local<HashMap<u32, Handle<Image>>>,
+    mut shown: Local<Option<CursorState>>,
 ) {
-    let glows = glow.0;
     let (entity, window) = *window;
     let display_scale = window.resolution.base_scale_factor();
     let scale = cursor_scale(display_scale);
+    if hidden.is_some_and(|hidden| hidden.0) {
+        let wanted = CursorState::Hidden(scale);
+        if *shown == Some(wanted) {
+            return;
+        }
+        *shown = Some(wanted);
+        let handle = blank
+            .entry(scale)
+            .or_insert_with(|| images.add(transparent_cursor(scale)))
+            .clone();
+        commands
+            .entity(entity)
+            .insert(CursorIcon::Custom(CustomCursor::Image(CustomCursorImage {
+                handle,
+                hotspot: (0, 0),
+                ..default()
+            })));
+        return;
+    }
+    let glows = glow.0;
     let look = if hud.cursors.contains_key(&look.0) {
         look.0
     } else {
         Look::Arrow
     };
-    if *shown == Some((look, scale, glows)) {
+    let wanted = CursorState::Shown(look, scale, glows);
+    if *shown == Some(wanted) {
         return;
     }
+    let was_hidden = matches!(*shown, Some(CursorState::Hidden(_)));
     let Some(path) = hud.cursors.get(&look) else {
+        if was_hidden {
+            *shown = Some(wanted);
+            commands.entity(entity).insert(CursorIcon::default());
+        }
         return;
     };
-    if shown.is_none_or(|(_, before, _)| before != scale) {
+    if shown.is_none_or(|before| before.scale() != scale) {
         info!(
             "cursor: {0} x {0} pixels at the display scale {display_scale}",
             scaled_side(CURSOR_SIDE, scale)
         );
     }
-    *shown = Some((look, scale, glows));
+    *shown = Some(wanted);
     let handle = match made.get(&(look, scale, glows)) {
         Some(handle) => handle.clone(),
         None => match cursor_image(path, scale, glows, look.side()) {
@@ -366,6 +440,9 @@ fn cursor(
             }
             Err(e) => {
                 bevy::log::warn!("cursor: {e:#}");
+                if was_hidden {
+                    commands.entity(entity).insert(CursorIcon::default());
+                }
                 return;
             }
         },
@@ -423,6 +500,7 @@ pub struct HudPlugin;
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Pointer>()
+            .init_resource::<CursorHidden>()
             .add_systems(PreUpdate, point.after(bevy::input::InputSystems))
             .add_systems(Update, (cursor, scale));
     }
@@ -515,5 +593,124 @@ mod tests {
         assert_eq!(at(3, 1), [255, 0, 0, 255]);
         assert_eq!(at(0, 0), [0, 0, 0, 0]);
         assert!(data.chunks(4).all(|p| p[1] == 0));
+    }
+
+    #[test]
+    fn hiding_the_cursor_uses_a_transparent_custom_cursor_and_restores_on_unhide() {
+        let path = std::env::temp_dir().join(format!(
+            "opensacred-game-cursor-hide-{}.{}",
+            std::process::id(),
+            texture::EXTENSION
+        ));
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        rgba[..4].copy_from_slice(&[255, 0, 0, 255]);
+        let file = texture::write(texture::Encoding::Rgba8, 32, 32, &[rgba]).unwrap();
+        fs::write(&path, file).unwrap();
+
+        let mut cursors = HashMap::new();
+        cursors.insert(Look::Arrow, path.clone());
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .insert_resource(Hud { cursors })
+            .init_resource::<Shown>()
+            .init_resource::<Glow>()
+            .init_resource::<CursorHidden>()
+            .add_systems(Update, cursor);
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    resolution: (1024, 768).into(),
+                    ..default()
+                },
+                bevy::window::CursorOptions::default(),
+            ))
+            .id();
+
+        let icon_image = |app: &App| -> (Handle<Image>, (u16, u16)) {
+            match app.world().get::<CursorIcon>(window).unwrap() {
+                CursorIcon::Custom(CustomCursor::Image(img)) => (img.handle.clone(), img.hotspot),
+                other => panic!("expected custom image cursor, got {other:?}"),
+            }
+        };
+
+        // Visible: loads the arrow texture.
+        app.update();
+        let (arrow_handle, _) = icon_image(&app);
+        let arrow = app
+            .world()
+            .resource::<Assets<Image>>()
+            .get(&arrow_handle)
+            .unwrap();
+        assert_eq!(&arrow.data.as_ref().unwrap()[..4], &[255, 0, 0, 255]);
+        assert!(
+            app.world()
+                .get::<bevy::window::CursorOptions>(window)
+                .unwrap()
+                .visible
+        );
+
+        // Hidden: swaps to a fully transparent custom cursor without flipping CursorOptions::visible.
+        app.world_mut().resource_mut::<CursorHidden>().0 = true;
+        app.update();
+        let (blank_handle, hotspot) = icon_image(&app);
+        assert_ne!(blank_handle, arrow_handle);
+        assert_eq!(hotspot, (0, 0));
+        let blank = app
+            .world()
+            .resource::<Assets<Image>>()
+            .get(&blank_handle)
+            .unwrap();
+        assert_eq!((blank.width(), blank.height()), (32, 32));
+        assert!(blank.data.as_ref().unwrap().iter().all(|&b| b == 0));
+        assert!(
+            app.world()
+                .get::<bevy::window::CursorOptions>(window)
+                .unwrap()
+                .visible
+        );
+
+        // Unhidden: restores the cached arrow cursor handle.
+        app.world_mut().resource_mut::<CursorHidden>().0 = false;
+        app.update();
+        let (restored_handle, _) = icon_image(&app);
+        assert_eq!(restored_handle, arrow_handle);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn unhiding_without_cursor_textures_falls_back_to_default_cursor_icon() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .insert_resource(Hud {
+                cursors: HashMap::new(),
+            })
+            .init_resource::<Shown>()
+            .init_resource::<Glow>()
+            .insert_resource(CursorHidden(true))
+            .add_systems(Update, cursor);
+        let window = app
+            .world_mut()
+            .spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            })
+            .id();
+
+        app.update();
+        assert!(matches!(
+            app.world().get::<CursorIcon>(window),
+            Some(CursorIcon::Custom(CustomCursor::Image(_)))
+        ));
+
+        app.world_mut().resource_mut::<CursorHidden>().0 = false;
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorIcon>(window),
+            Some(&CursorIcon::default())
+        );
     }
 }

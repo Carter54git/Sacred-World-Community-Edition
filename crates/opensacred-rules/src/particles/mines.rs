@@ -41,6 +41,7 @@ pub struct Explosion {
     trap: bool,
     clock: f32,
     /// Its scorch's texture of [`EXPLOSION_SCORCHES`], its turn, and its alpha.
+    #[serde(with = "crate::fixed::index")]
     pub scorch: usize,
     pub scorch_turn: f32,
     pub fade: f32,

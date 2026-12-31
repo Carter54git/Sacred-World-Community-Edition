@@ -169,8 +169,9 @@ pub struct Shadow;
 pub struct NoShadow;
 
 /// A caster whose shadow the original draws at every detail, the lowest too: the fliers over the
-/// camera, whose draw (`0x41F7F0`) casts it with no test of the detail (`0x41F889`; #3920), where
-/// the objects' draw lays dots in its place at the lowest ([`detail`]).
+/// camera (`0x41F7F0` -> `0x41F889`; #3920) and the effect models of `demon_fires` (`0x7B2F7D`),
+/// `hell_disks` (`0x7ADC84`), and `bubble_traps` (`0x79817A`; docs/re/effects.md, "The effects'
+/// models' shadows"), where the objects' draw lays dots in its place at the lowest ([`detail`]).
 #[derive(Component)]
 pub struct AtEveryDetail;
 
@@ -388,6 +389,16 @@ impl FromWorld for Grounds {
             buffer,
             roots: vec![Vec4::ZERO],
         }
+    }
+}
+
+impl Grounds {
+    /// The recorded shadow plane height for `slot`, if populated.
+    #[cfg(test)]
+    pub(crate) fn root_y(&self, slot: u32) -> Option<f32> {
+        self.roots
+            .get(usize::try_from(slot).ok()?)
+            .map(|root| root.y)
     }
 }
 
@@ -751,6 +762,7 @@ pub fn cast(
             MeshMaterial3d(shared.material(sunk).clone()),
             tag.clone(),
             *transform,
+            Visibility::default(),
             ChildOf(parent.parent()),
             (CopyOf(entity), EVERYWHERE, NoAutoAabb),
             Shadow,
@@ -767,6 +779,7 @@ pub fn cast(
             MeshMaterial3d(shared.mask.clone()),
             tag.clone(),
             *transform,
+            Visibility::default(),
             ChildOf(parent.parent()),
             (CopyOf(entity), EVERYWHERE, NoAutoAabb),
             RenderLayers::layer(MASK_LAYER),
@@ -2321,6 +2334,77 @@ mod tests {
             shader_constant(SHADER, "SQUEEZE"),
             shader_constant(include_str!("models.wesl"), "SQUEEZE")
         );
+        assert_eq!(
+            shader_constant(SHADER, "ON_FLOOR_SQUEEZE"),
+            shader_constant(include_str!("models.wesl"), "ON_FLOOR_SQUEEZE")
+        );
+    }
+
+    #[test]
+    fn plane_depth_on_upper_floor_clamps_in_front_of_floor_and_behind_model() {
+        // docs/re/drawing.md, "The models' shadows" (`0x406FF0`, `0x44B230`): `shadows.wesl`'s
+        // `plane_depth` applies `models.wesl`'s `on_floor` clamp for `storey.w > 0.5` so shadows
+        // on upper storeys stay strictly in front of (`>`) the floor's opaque depth and behind
+        // (`<`) the model's soles.
+        assert!(SHADER.contains("if storey.w > 0.5"));
+        assert!(SHADER.contains("on_floor(world, storey, own - BEHIND)"));
+
+        use bevy::camera::CameraProjection;
+
+        let back = -iso::forward();
+        let right = iso::right();
+        let floor_height = iso::height(80.0);
+        let floor_behind = 37.0_f32;
+        let raise = 0.5_f32;
+        // `statics::Floor::under` encodes `(floor_height, floor_behind - raise, 0.0, 1.0)`.
+        let storey = Vec4::new(floor_height, floor_behind - raise, 0.0, 1.0);
+        // Caster standing near the back edge of an upper floor so its cell's raw anchor depth
+        // lies behind the floor's opaque plane at the shadow pixel.
+        let world = iso::ground(10.0, 10.0) + Vec3::Y * floor_height;
+        let anchor = Vec4::new(world.x - 40.0, floor_height, world.z - 40.0, 32.0);
+        let looked = world;
+        let cam_pos = looked + back * iso::DISTANCE;
+        let mut proj = OrthographicProjection {
+            far: iso::DISTANCE * 2.0,
+            ..OrthographicProjection::default_3d()
+        };
+        proj.update(1024.0, 768.0);
+        let clip_from_view = proj.get_clip_from_view();
+        let per_unit = clip_from_view.z_axis.z;
+        let looked_at = clip_from_view.w_axis.z - iso::DISTANCE * per_unit;
+        let order_depth = |a: Vec4, offset: f32| {
+            let rel = a.truncate() - (cam_pos - back * iso::DISTANCE);
+            let nearer = rel.dot(back) + 0.002 * rel.dot(right) + 0.0045 * a.w + offset;
+            looked_at + nearer * per_unit
+        };
+        // Floor opaque depth at `world` (its ground point shifted back by `floor_behind`).
+        let plane_pt = world + back * ((storey.x - world.y) / back.y);
+        let floor_opaque = order_depth(
+            (Vec3::new(plane_pt.x, 0.0, plane_pt.z) - back * floor_behind).extend(0.0),
+            0.0,
+        );
+        let own = (world - anchor.truncate()).dot(back);
+        let under = Vec3::new(plane_pt.x, 0.0, plane_pt.z) - back * storey.y;
+        let raw_shadow = order_depth(
+            Vec4::new(anchor.x, 0.0, anchor.z, anchor.w),
+            0.01 * (own - 1.0),
+        );
+        let clamped_shadow = raw_shadow.max(order_depth(under.extend(0.0), 0.002 * (own - 1.0)));
+        let model_sole = order_depth(Vec4::new(anchor.x, 0.0, anchor.z, anchor.w), 0.01 * own)
+            .max(order_depth(under.extend(0.0), 0.002 * own));
+
+        assert!(
+            raw_shadow < floor_opaque,
+            "test setup must exercise the unclamped failure case ({raw_shadow} vs {floor_opaque})"
+        );
+        assert!(
+            clamped_shadow > floor_opaque,
+            "clamped shadow ({clamped_shadow}) must stay strictly in front of floor ({floor_opaque})"
+        );
+        assert!(
+            clamped_shadow < model_sole,
+            "clamped shadow ({clamped_shadow}) must stay behind model sole ({model_sole})"
+        );
     }
 
     #[test]
@@ -2418,5 +2502,108 @@ mod tests {
             children.is_none_or(|c| c.is_empty()),
             "despawning overlay must leave no orphaned shadow or mask entities on base mesh"
         );
+    }
+
+    #[test]
+    fn at_every_detail_keeps_shadow_visible_at_detail_0_without_showing_mask_or_plain_casters() {
+        // docs/re/drawing.md, "The models' shadows" & docs/re/effects.md, "The effects' models'
+        // shadows": `AtEveryDetail` propagates onto `Shadow` (not `MaskCopy`) so its shadow stays
+        // inherited-visible at `detail = 0` while `MaskCopy` and plain casters hide.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<ShaderBuffer>()
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<ModelMaterial>()
+            .init_asset::<ShadowMaterial>()
+            .init_asset::<MaskMaterial>()
+            .init_resource::<Anchors>()
+            .init_resource::<Grounds>()
+            .insert_resource(crate::settings::Settings {
+                graphics: crate::settings::Graphics {
+                    detail: 0,
+                    ..default()
+                },
+                ..default()
+            })
+            .insert_resource(Shared {
+                dry: Handle::default(),
+                wet: Handle::default(),
+                mask: Handle::default(),
+            })
+            .add_systems(Update, (cast, detail).chain());
+
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            ));
+        let mat = app
+            .world_mut()
+            .resource_scope(|world, anchors: Mut<Anchors>| {
+                let mat = crate::models::in_order(
+                    StandardMaterial::default(),
+                    &anchors,
+                    crate::models::Pass::Tested,
+                );
+                world.resource_mut::<Assets<ModelMaterial>>().add(mat)
+            });
+
+        let always_root = app
+            .world_mut()
+            .spawn((Casts, Ordered::default(), AtEveryDetail))
+            .id();
+        let always_part = app
+            .world_mut()
+            .spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(mat.clone()),
+                MeshTag::new(0),
+                Transform::default(),
+                ChildOf(always_root),
+            ))
+            .id();
+        let plain_root = app.world_mut().spawn((Casts, Ordered::default())).id();
+        let plain_part = app
+            .world_mut()
+            .spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mat),
+                MeshTag::new(0),
+                Transform::default(),
+                ChildOf(plain_root),
+            ))
+            .id();
+
+        app.update();
+        // Run a second frame so `detail` observes the `Shadow` and `MaskCopy` entities spawned
+        // during `cast`'s command flush on frame 1.
+        app.update();
+
+        let mut shadows_q = app.world_mut().query_filtered::<(
+            &ChildOf,
+            &Visibility,
+            Has<AtEveryDetail>,
+            Has<MaskCopy>,
+        ), Or<(With<Shadow>, With<MaskCopy>)>>();
+        let mut always_shadow = None;
+        let mut always_mask = None;
+        let mut plain_shadow = None;
+        let mut plain_mask = None;
+        for (parent, vis, has_always, is_mask) in shadows_q.iter(app.world()) {
+            match (parent.parent() == always_root, is_mask) {
+                (true, false) => always_shadow = Some((*vis, has_always)),
+                (true, true) => always_mask = Some((*vis, has_always)),
+                (false, false) => plain_shadow = Some((*vis, has_always)),
+                (false, true) => plain_mask = Some((*vis, has_always)),
+            }
+        }
+        let _ = (always_part, plain_part);
+        assert_eq!(always_shadow, Some((Visibility::Inherited, true)));
+        assert_eq!(always_mask, Some((Visibility::Hidden, false)));
+        assert_eq!(plain_shadow, Some((Visibility::Hidden, false)));
+        assert_eq!(plain_mask, Some((Visibility::Hidden, false)));
     }
 }

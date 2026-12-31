@@ -307,3 +307,202 @@ fn a_save_keeps_what_the_kept_creatures_away_did() {
     let read: Creatures = ron::from_str(&older.join("\n")).unwrap();
     assert_eq!(read, none);
 }
+
+#[test]
+fn dead_kept_creature_with_lies_on_without_talk_survives_sector_exit_and_saves() {
+    use crate::names::{Id, Named};
+    use crate::sectors::Shared;
+
+    let mut world = bevy::ecs::world::World::new();
+    let mut npcs = bare_npcs();
+    let enter = Placement {
+        made: (true, true),
+        ..Placement::default()
+    };
+    npcs.placements = vec![Placement::default(), enter, Placement::default()];
+    npcs.by_sector.insert((0, 0), vec![0, 1, 2]);
+    world.insert_resource(npcs);
+    let mut streamer = Streamer::empty(std::sync::Arc::new(Shared {
+        assets: std::path::PathBuf::new(),
+        world: opensacred_data::world::World {
+            sectors: Vec::new(),
+            sheets: Vec::new(),
+            atlases: Vec::new(),
+            assembled_from: Vec::new(),
+        },
+        sprites: opensacred_data::world::Sprites {
+            sprites: Vec::new(),
+        },
+        tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
+        shadows: None,
+    }));
+    streamer.mark_loaded((0, 0));
+    let dummy = world.spawn_empty().id();
+    let mut commands = world.commands();
+    streamer.adopt(&mut commands, (0, 0), dummy);
+    world.insert_resource(streamer);
+    world.flush();
+    world.add_observer(keep);
+
+    let lies_corpse = Corpse {
+        creature: 76,
+        class: 3,
+        dialogue: false,
+        level: None,
+        hostile: false,
+        flags: opensacred_rules::undead::LIES_ON,
+        spell: 0,
+    };
+    let plain_corpse = Corpse {
+        flags: 0,
+        ..lies_corpse
+    };
+    let mind = ai::Mind::new(
+        Vec3::ZERO,
+        opensacred_rules::undead::LIES_ON,
+        (false, false),
+        None,
+        [70.0, 180.0],
+        (76, 3),
+    );
+    let held_kept = world
+        .spawn((
+            Named(Id::Placed(0)),
+            Placed {
+                at: (0, 0),
+                source: Source::Kept(0),
+            },
+            Transform::from_xyz(400.0, 0.0, 400.0),
+            Dies::fallen(),
+            lies_corpse,
+            Stashed {
+                mind,
+                way: crowd::InTheWay::of(0, 0, None),
+                lain: 1.0,
+            },
+            fight::Health {
+                current: 0,
+                most: 72,
+                level: 3,
+            },
+        ))
+        .id();
+    // An `Enter` dead creature held by `LIES_ON` without `Talk`.
+    world.spawn((
+        PlacementIndex(1),
+        Transform::from_xyz(500.0, 0.0, 500.0),
+        Dies::fallen(),
+        lies_corpse,
+        fight::Health {
+            current: 0,
+            most: 72,
+            level: 3,
+        },
+    ));
+    // A dead kept creature with neither `Talk` nor `LIES_ON` is dropped on exit and save.
+    let dropped_kept = world
+        .spawn((
+            Placed {
+                at: (0, 0),
+                source: Source::Kept(2),
+            },
+            Transform::from_xyz(600.0, 0.0, 600.0),
+            Dies::fallen(),
+            plain_corpse,
+            fight::Health {
+                current: 0,
+                most: 72,
+                level: 3,
+            },
+        ))
+        .id();
+
+    // Save keeps the `LIES_ON` kept body in `creatures` (not duplicated in `bodies`), keeps the
+    // `LIES_ON` `Enter` body in `entered`, and drops the plain dead creature.
+    let saved = creatures(&mut world).unwrap();
+    assert!(matches!(saved.kept.again(0), Again::AtStood(stood) if stood.lies()));
+    assert_eq!(saved.kept.again(2), Again::Not);
+    assert!(
+        saved
+            .entered
+            .iter()
+            .any(|&(index, stood)| index == 1 && stood.is_some_and(|stood| stood.lies()))
+    );
+    assert!(
+        bodies(&mut world).is_empty(),
+        "LIES_ON kept body must be kept by creatures, not duplicated by bodies"
+    );
+
+    // Sector exit despawns the kept creatures: `LIES_ON` is retained as lying, plain is dropped.
+    world.despawn(held_kept);
+    world.despawn(dropped_kept);
+    let npcs = world.resource::<Npcs>();
+    assert!(matches!(npcs.kept.again(0), Again::AtStood(stood) if stood.lies()));
+    assert_eq!(npcs.kept.again(2), Again::Not);
+}
+
+#[test]
+fn away_npc_goto_and_resumed_teleport_update_kept_went_and_refile_by_sector() {
+    let op = |tag, value| Operand { tag, value };
+    let mut npcs = bare_npcs();
+    npcs.placements = vec![Placement {
+        name: Some("courier".into()),
+        cell: (10, 10),
+        layer: 0,
+        heading: 15.0,
+        ..Placement::default()
+    }];
+    npcs.by_sector.insert((0, 0), vec![0]);
+    npcs.kept.went.insert(
+        0,
+        Some(Stood {
+            cell: (10, 10),
+            layer: 0,
+            heading: 15.0,
+            health: fight::Health {
+                current: 50,
+                most: 72,
+                level: 3,
+            },
+            marked: false,
+        }),
+    );
+
+    // Away `NPC_Goto` to sector (2, 3) updates placement, `kept.went`, and `by_sector`.
+    let goto = Record {
+        kind: NPC_GOTO,
+        body: Body::Operands(vec![
+            op(0x01, Value::Str("courier".into())),
+            op(0x04, Value::I32x3([130, 195, 2])),
+        ]),
+    };
+    npcs.moves(&[goto], 0.0);
+    assert_eq!(npcs.placements[0].cell, (130, 195));
+    assert_eq!(npcs.placements[0].layer, 2);
+    let stood = npcs.kept.went.get(&0).copied().flatten().unwrap();
+    assert_eq!(
+        (stood.cell, stood.layer, stood.heading),
+        ((130, 195), 2, 15.0)
+    );
+    assert_eq!(npcs.by_sector.get(&(2, 3)), Some(&vec![0]));
+    assert!(npcs.by_sector.get(&(0, 0)).is_none_or(Vec::is_empty));
+
+    // Resumed `Teleport` to sector (4, 5) with heading updates `kept.went` heading and refiles.
+    let teleport = Record {
+        kind: TELEPORT,
+        body: Body::Operands(vec![
+            op(0x01, Value::Str("courier".into())),
+            op(0x04, Value::I32x3([260, 325, 1])),
+            op(0x03, Value::I32(90)),
+        ]),
+    };
+    npcs.moves(&[teleport], 0.0);
+    assert_eq!(npcs.placements[0].cell, (260, 325));
+    let stood = npcs.kept.went.get(&0).copied().flatten().unwrap();
+    assert_eq!(
+        (stood.cell, stood.layer, stood.heading),
+        ((260, 325), 1, 90.0)
+    );
+    assert_eq!(npcs.by_sector.get(&(4, 5)), Some(&vec![0]));
+    assert!(npcs.by_sector.get(&(2, 3)).is_none_or(Vec::is_empty));
+}

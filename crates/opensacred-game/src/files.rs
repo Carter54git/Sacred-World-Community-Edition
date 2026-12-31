@@ -8,9 +8,14 @@
 //! asset source, and the game's own reads of tables, sectors and atlases through [`read`],
 //! [`read_to_string`], [`open`], [`exists`] and [`read_dir`], which fall back on the file system
 //! for a path outside the assets or before [`init`]. [`loads`] counts the asset server's loads.
+//! [`partial_path`] and [`write_atomic`] write player files durably via unique sibling temporary
+//! files synced to disk before rename.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -119,6 +124,17 @@ impl Layers {
         self.archives.len()
     }
 
+    /// `path` resolved under `self.root` when it is relative and does not already start with
+    /// `self.root`, so callers passing relative asset paths (such as `"ui/fonts/antqs__.ttf"`)
+    /// look under the assets directory rather than the process working directory.
+    fn resolve<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        if path.is_relative() && !path.starts_with(&self.root) {
+            Cow::Owned(self.root.join(path))
+        } else {
+            Cow::Borrowed(path)
+        }
+    }
+
     /// `path` relative to the assets, as the archives name it, if it is in them.
     fn relative(&self, path: &Path) -> Option<String> {
         name_of(path.strip_prefix(&self.root).unwrap_or(path))
@@ -129,29 +145,44 @@ impl Layers {
         self.archives.iter().find_map(|archive| archive.read(name))
     }
 
-    /// The data of `path`: the loose file's, else an archive's.
+    /// The data of `path`: the loose file's under the assets root, else an archive's.
     pub fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        if path.is_file() {
-            return fs::read(path);
+        let resolved = self.resolve(path);
+        if resolved.is_file() {
+            return fs::read(&*resolved);
         }
         self.relative(path)
             .and_then(|name| self.archived(&name))
             .unwrap_or_else(|| Err(not_found(path)))
     }
 
-    /// Whether `path` is a loose file or an archive's entry.
+    /// Opens `path` for buffered reading: directly from disk when present as a loose file under
+    /// the assets root, else into memory from an archive.
+    pub fn open_file(&self, path: &Path) -> io::Result<Opened> {
+        let resolved = self.resolve(path);
+        if resolved.is_file() {
+            return Ok(Opened::File(BufReader::new(File::open(&*resolved)?)));
+        }
+        self.relative(path)
+            .and_then(|name| self.archived(&name))
+            .unwrap_or_else(|| Err(not_found(path)))
+            .map(|data| Opened::Memory(Cursor::new(data)))
+    }
+
+    /// Whether `path` is a loose file under the assets root or an archive's entry.
     pub fn exists(&self, path: &Path) -> bool {
-        path.exists()
+        self.resolve(path).exists()
             || self
                 .relative(path)
                 .is_some_and(|name| self.archives.iter().any(|a| a.contains(&name)))
     }
 
-    /// The names directly in the directory `dir`, loose or archived, sorted.
+    /// The names directly in the directory `dir`, loose under the assets root or archived, sorted.
     fn names_in(&self, dir: &Path) -> io::Result<BTreeSet<String>> {
         let mut names = BTreeSet::new();
         let mut found = false;
-        if let Ok(entries) = fs::read_dir(dir) {
+        let resolved = self.resolve(dir);
+        if let Ok(entries) = fs::read_dir(&*resolved) {
             found = true;
             for entry in entries.filter_map(Result::ok) {
                 names.insert(entry.file_name().to_string_lossy().into_owned());
@@ -318,10 +349,10 @@ impl Seek for Opened {
 /// Opens the asset file at `path` for reading, buffered.
 pub fn open(path: impl AsRef<Path>) -> io::Result<Opened> {
     let path = path.as_ref();
-    if path.is_file() || layers().is_none() {
-        return Ok(Opened::File(BufReader::new(File::open(path)?)));
+    match layers() {
+        Some(layers) => layers.open_file(path),
+        None => Ok(Opened::File(BufReader::new(File::open(path)?))),
     }
-    read(path).map(|data| Opened::Memory(Cursor::new(data)))
 }
 
 /// The default asset source of Bevy's asset server over the layers: a loose file first, through
@@ -341,11 +372,80 @@ impl AssetFiles {
             loose: FileAssetReader::new(root),
         }
     }
+
+    /// Lists every entry directly in `path`, merging loose files on disk with archived entries
+    /// from `layers` when present, so a loose override directory never hides archived siblings.
+    async fn read_directory_with(
+        &self,
+        path: &Path,
+        layers: Option<&Layers>,
+    ) -> Result<Box<PathStream>, AssetReaderError> {
+        if let Some(layers) = layers {
+            let names = layers
+                .names_in(path)
+                .map_err(|_| AssetReaderError::NotFound(layers.root.join(path)))?;
+            let paths: Vec<PathBuf> = names.into_iter().map(|n| path.join(n)).collect();
+            return Ok(Box::new(stream::iter(paths)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.loose.read_directory(path).await;
+        #[cfg(target_arch = "wasm32")]
+        Err(AssetReaderError::NotFound(path.to_owned()))
+    }
 }
 
 /// An archived asset's data, by its path relative to the assets.
 fn archived(path: &Path) -> Option<Vec<u8>> {
     layers()?.archived(&name_of(path)?)?.ok()
+}
+
+/// Counter ensuring sibling temporary paths are unique within one process alongside the PID.
+static PARTIAL: AtomicU64 = AtomicU64::new(0);
+
+/// A unique sibling temporary path beside `path` (`<path>.partial.<pid>.<n>`), so concurrent
+/// writes or multiple game instances never collide on a shared temp filename.
+pub(crate) fn partial_path(path: &Path) -> PathBuf {
+    let n = PARTIAL.fetch_add(1, Ordering::Relaxed);
+    let mut partial = path.as_os_str().to_owned();
+    // The browser's store keeps apart what ends so (`web/vault.js`), and a page has no process.
+    #[cfg(target_arch = "wasm32")]
+    partial.push(format!(".{n}.partial"));
+    #[cfg(not(target_arch = "wasm32"))]
+    partial.push(format!(".partial.{}.{n}", std::process::id()));
+    PathBuf::from(partial)
+}
+
+/// Writes `bytes` to `path` in the browser's store: under a name of its own first
+/// ([`partial_path`]), moved over `path` once whole.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let partial = partial_path(path);
+    archive::web::write(&partial, bytes)?;
+    archive::web::rename(&partial, path)
+}
+
+/// Writes `bytes` to `path` durably and atomically: creates missing parent directories, writes
+/// into a unique sibling temporary file ([`partial_path`]), syncs it to disk (`sync_all`), closes
+/// it, and renames it over `path`, removing the temporary file on any error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir)?;
+    }
+    let partial = partial_path(path);
+    let written = (|| -> io::Result<()> {
+        let mut file = File::create(&partial)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&partial, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written
 }
 
 /// The asset server's loads under way: each from the reader that [`AssetFiles`] gives it to that
@@ -467,17 +567,7 @@ impl AssetReader for AssetFiles {
         &'a self,
         path: &'a Path,
     ) -> Result<Box<PathStream>, AssetReaderError> {
-        match self.loose.read_directory(path).await {
-            Ok(entries) => Ok(entries),
-            Err(AssetReaderError::NotFound(missing)) => {
-                let names = layers()
-                    .and_then(|layers| layers.names_in(&layers.root.join(path)).ok())
-                    .ok_or(AssetReaderError::NotFound(missing))?;
-                let paths: Vec<PathBuf> = names.into_iter().map(|n| path.join(n)).collect();
-                Ok(Box::new(stream::iter(paths)))
-            }
-            Err(e) => Err(e),
-        }
+        self.read_directory_with(path, layers()).await
     }
 
     async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
@@ -566,6 +656,122 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(names, ["balance.ron", "items.ron", "voices.ron"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relative_asset_paths_resolve_against_root_and_merge_loose_with_archived() {
+        let root = scratch("relative");
+        zip(
+            &root.join("data.zip"),
+            &[
+                ("ui/fonts/antqs__.ttf", b"archived-font"),
+                ("textures/ui/archived.png", b"arch"),
+            ],
+        );
+        fs::create_dir_all(root.join("ui/fonts")).unwrap();
+        fs::write(root.join("ui/fonts/antqs__.ttf"), b"loose-font").unwrap();
+        fs::create_dir_all(root.join("textures/ui")).unwrap();
+        fs::write(root.join("textures/ui/loose_only.png"), b"loose").unwrap();
+
+        let layers = Layers::open(&root).unwrap();
+        // Relative asset paths resolve under `root` rather than CWD: loose override wins over
+        // archive, and loose-only files exist, read, and open directly from disk.
+        assert_eq!(
+            layers.read(Path::new("ui/fonts/antqs__.ttf")).unwrap(),
+            b"loose-font"
+        );
+        assert!(layers.exists(Path::new("textures/ui/loose_only.png")));
+        assert_eq!(
+            layers
+                .read(Path::new("textures/ui/loose_only.png"))
+                .unwrap(),
+            b"loose"
+        );
+        let mut opened = layers
+            .open_file(Path::new("textures/ui/loose_only.png"))
+            .unwrap();
+        assert!(matches!(opened, Opened::File(_)));
+        let mut buf = Vec::new();
+        opened.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"loose");
+
+        let mut arch_opened = layers
+            .open_file(Path::new("textures/ui/archived.png"))
+            .unwrap();
+        assert!(matches!(arch_opened, Opened::Memory(_)));
+        buf.clear();
+        arch_opened.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"arch");
+
+        // Relative `dir` in `names_in` and `AssetFiles::read_directory_with` merges loose siblings
+        // with archived siblings instead of hiding archived entries behind a loose directory.
+        let names: Vec<String> = layers
+            .names_in(Path::new("textures/ui"))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(names, ["archived.png", "loose_only.png"]);
+
+        let reader = AssetFiles::new(&root);
+        let stream = bevy::tasks::futures_lite::future::block_on(
+            reader.read_directory_with(Path::new("textures/ui"), Some(&layers)),
+        )
+        .unwrap();
+        let listed: Vec<PathBuf> = bevy::tasks::futures_lite::future::block_on(
+            bevy::tasks::futures_lite::stream::StreamExt::collect(stream),
+        );
+        assert_eq!(
+            listed,
+            vec![
+                PathBuf::from("textures/ui/archived.png"),
+                PathBuf::from("textures/ui/loose_only.png"),
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_paths_are_unique_siblings_and_write_atomic_replaces_or_cleans_up() {
+        let root = scratch("atomic");
+        let target = root.join("nested").join("save.ron");
+
+        // Successive sibling paths carry the PID and a strictly increasing counter.
+        let first = partial_path(&target);
+        let second = partial_path(&target);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), target.parent());
+        assert_eq!(second.parent(), target.parent());
+        let pid = std::process::id().to_string();
+        let first_name = first.file_name().unwrap().to_string_lossy();
+        assert!(
+            first_name.starts_with(&format!("save.ron.partial.{pid}.")),
+            "{first_name}"
+        );
+
+        // Creates parent dirs, writes content, replaces existing content, and leaves no sibling
+        // partial files behind.
+        write_atomic(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        write_atomic(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        let entries: Vec<String> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["save.ron"]);
+
+        // On rename failure (target is a directory), the error surfaces and no partial file leaks.
+        let dir_target = root.join("as_dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_atomic(&dir_target, b"fail").is_err());
+        let left: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".partial."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

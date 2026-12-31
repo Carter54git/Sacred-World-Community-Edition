@@ -621,7 +621,7 @@ const PAN_POWER: f32 = 0.3;
 /// `volume` panned by `pan`, −1 left to 1 right (`AIL_set_sample_volume_pan`, `0x2112AD60`): each
 /// channel at the volume's level ([`decibels`]) times its share of the pan to the power 0.3, the
 /// left's of 1 − p and the right's of p for p from 0 to 1. Kira keeps the middle whole and gives a
-/// side `√(2 m)` of its own pan's share `m` (`Frame::panned`), so its pan is the right's share of
+/// side `√(2 m)` of its own pan's share `m` (`kira::Frame::panned`), so its pan is the right's share of
 /// the two channels' squares and its volume the root of their mean square (#4012).
 pub fn miles(volume: f32, pan: f32) -> (Decibels, f32) {
     let right = f32::midpoint(pan.clamp(-1.0, 1.0), 1.0);

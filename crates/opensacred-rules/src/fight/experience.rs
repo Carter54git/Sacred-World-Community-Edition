@@ -39,7 +39,7 @@ impl Default for Experience {
 pub(crate) const TOP_LEVEL: u32 = 216;
 /// The levels that each open one more skill to learn where the balance lacks its `skilllearn1` to
 /// `skilllearn6` (the balance's `0x308` to `0x31C`; docs/re/fight.md, "The hero's levels").
-pub(super) const SKILL_LEVELS: [u32; 6] = [3, 6, 12, 20, 30, 50];
+pub const SKILL_LEVELS: [u32; 6] = [3, 6, 12, 20, 30, 50];
 
 impl Experience {
     /// The experience of a new hero under `skills`: the first level, no points, the skills it
@@ -92,8 +92,8 @@ impl Experience {
     }
 
     /// The experience of a creature that is no hero, `points` at its level `level`, with no
-    /// points to spend nor skills to learn (the game counts none of those that `addExperience`
-    /// gives it, which it never spends; docs/re/character.md, #1546).
+    /// points to spend nor skills to learn (docs/decisions/interface.md, "A follower's points not
+    /// shown").
     pub fn of_creature(points: u64, level: u32) -> Self {
         Self {
             points,
@@ -166,10 +166,9 @@ pub fn level_start(level: u32) -> u64 {
 }
 
 /// Adds a kill's `earned` experience to the `points` of a creature that is no hero, at its level
-/// `level` (`addExperience`, `0x57E160`, #690), held below the top level's end; the level of its
-/// new points where that is above `level`, which the level's setter then gives it, held
-/// ([`Rank::held`]). The attribute and skill points that the original counts at each such level
-/// an NPC never spends.
+/// `level` (`addExperience`, `0x57E160`), held below the top level's end; the level of its new
+/// points where that is above `level`, which the level's setter then gives it, held
+/// ([`Rank::held`]; docs/decisions/interface.md, "A follower's points not shown").
 pub fn creature_earns(points: &mut u64, level: u32, earned: u64) -> Option<u32> {
     *points = (*points + earned).min(level_end(TOP_LEVEL) - 1);
     let reached = level_of(*points, level);

@@ -19,6 +19,14 @@ pub(super) struct ClipNames {
     pub(super) stand: Option<String>,
     pub(super) walk: Option<String>,
     pub(super) run: Option<String>,
+    /// Whether `0x5467A0(1)` fell back from walk to run slots 40 to 42, overwriting gait `+0x1F8`
+    /// to 2 (`motions::gait_speeds`).
+    #[serde(default)]
+    pub(super) walk_runs: bool,
+    /// Whether `0x5467A0(2)` fell back from run to walk slots 27 to 29, overwriting gait `+0x1F8`
+    /// to 1 (`motions::gait_speeds`).
+    #[serde(default)]
+    pub(super) run_walks: bool,
     /// A flyer's clip aloft, the slot 179 (`*_FLY_LOOP`, `0x546ABF`, #2250).
     pub(super) fly: Option<String>,
     pub(super) stance: Option<String>,
@@ -65,30 +73,35 @@ pub(super) const SMALL_SPIDER: u32 = 71;
 pub(super) const SCUTTLE: u16 = 27;
 
 impl ClipNames {
-    /// These clips for the creature of the type `creature`: the small spider's every action on
-    /// its walk's clip, its slot 27, whatever it does, so that its legs always scuttle (`0x5467A0`,
-    /// before its table; docs/re/motions.md, "The other cases"); any other's as they are. Its
-    /// walk's speed by its gait and its strike's hits by the walk's clip (**hypothesis**: neither
-    /// is read).
+    /// These clips for the creature of the type `creature`: the small spider's actions 0 to 5 on
+    /// its walk's clip, its slot 27, so that its legs always scuttle (`0x5467D3`–`0x5467E3`;
+    /// docs/re/motions.md, "The other cases"), while paths outside `0x5467A0` (dying, talk, fun)
+    /// keep their own slots; hornets 190, 335 and 336 clear `fly` (`0x5467A0`, never slot 179);
+    /// any other's as they are.
     pub(super) fn of_creature(self, creature: u32) -> Self {
-        let Some(walk) = self.walk.clone().filter(|_| creature == SMALL_SPIDER) else {
-            return self.fixed_attack(creature);
-        };
-        Self {
-            stand: Some(walk.clone()),
-            run: Some(walk.clone()),
-            stance: Some(walk.clone()),
-            talk: Some(walk.clone()),
-            fun: [None, None, None, None],
-            fun_slots: 0,
-            attacks: vec![walk.clone()],
-            stand_in: false,
-            dying: vec![(opensacred_rules::undead::DYING_A, walk.clone())],
-            attack_slot: SCUTTLE,
-            defend: Some(SCUTTLE),
-            walk: Some(walk),
-            ..self
+        if creature == SMALL_SPIDER
+            && let Some(walk) = self.walk.clone()
+        {
+            return Self {
+                stand: Some(walk.clone()),
+                run: Some(walk.clone()),
+                walk_runs: false,
+                run_walks: false,
+                stance: Some(walk.clone()),
+                attacks: vec![walk.clone()],
+                stand_in: false,
+                attack_slot: SCUTTLE,
+                defend: Some(SCUTTLE),
+                walk: Some(walk),
+                ..self
+            };
         }
+        let clips = if opensacred_rules::casts::HORNETS.contains(&creature) {
+            Self { fly: None, ..self }
+        } else {
+            self
+        };
+        clips.fixed_attack(creature)
     }
 
     /// These clips with the attack slot that the chooser fixes for the type `creature`, where it
@@ -116,16 +129,23 @@ impl ClipNames {
     }
 
     /// The clips of a rider of a model of `slots` holding what is of `class`, on its horse
-    /// (`0x5467A0` on horseback, #2288): standing its slot 169, else 166, moving 166, its strike
-    /// the rider's of its weapon's class (`motions::Slots::riding_attack`), its dying clips 168
-    /// and those of a creature on foot, rolled as a rider's; no stance, fidgets or juggling.
+    /// (`0x5467A0` on horseback; docs/re/horses.md, "The control and the gait"): standing, walking,
+    /// running and defending its slot 169, else 166 (never on-foot defending slots 53 to 65), its
+    /// strike the rider's of its weapon's class (`motions::Slots::riding_attack`), its dying clips
+    /// 168 and those of a creature on foot, rolled as a rider's; no stance, fidgets or juggling.
     pub(super) fn riding(slots: &motions::Slots, class: u8) -> Self {
         let named = |slot| slots.slot(slot).map(str::to_owned);
-        let ride = named(RIDE);
+        let ride = named(RIDE_IDLE).or_else(|| named(RIDE));
+        let defend = slots
+            .slot(RIDE_IDLE)
+            .map(|_| RIDE_IDLE)
+            .or_else(|| slots.slot(RIDE).map(|_| RIDE));
         Self {
-            stand: named(RIDE_IDLE).or_else(|| ride.clone()),
+            stand: ride.clone(),
             walk: ride.clone(),
             run: ride,
+            walk_runs: false,
+            run_walks: false,
             stance: None,
             attacks: slots
                 .riding_attack(class)
@@ -139,6 +159,7 @@ impl ClipNames {
                 .collect(),
             fun: [None, None, None, None],
             fun_slots: 0,
+            defend,
             // The rider's case comes first (`0x5467A0`).
             fixed: None,
             ..Self::of(slots, class)
@@ -147,12 +168,17 @@ impl ClipNames {
 
     /// The clips of a model of `slots` that holds what is of `class` (`motions::class`).
     pub(super) fn of(slots: &motions::Slots, class: u8) -> Self {
-        let clip = |action| slots.clip(action, class).map(|(name, _)| name.to_owned());
+        let walk = slots.clip(motions::Action::Walk, class);
+        let run = slots.clip(motions::Action::Run, class);
         let attacks = slots.attacks(class);
         Self {
-            stand: clip(motions::Action::Stand),
-            walk: clip(motions::Action::Walk),
-            run: clip(motions::Action::Run),
+            stand: slots
+                .clip(motions::Action::Stand, class)
+                .map(|(name, _)| name.to_owned()),
+            walk: walk.map(|(name, _)| name.to_owned()),
+            run: run.map(|(name, _)| name.to_owned()),
+            walk_runs: walk.is_some_and(|(_, gait)| gait == motions::Action::Run),
+            run_walks: run.is_some_and(|(_, gait)| gait == motions::Action::Walk),
             fly: slots.slot(FLY).map(str::to_owned),
             stance: slots.stance(class).map(str::to_owned),
             attacks: attacks.clips,
@@ -180,6 +206,12 @@ impl ClipNames {
                     .collect(),
             ),
         }
+    }
+
+    /// `[walk, run]` speeds adjusted for `0x5467A0`'s walk/run gait fallback
+    /// (`motions::gait_speeds`).
+    pub(super) fn speeds<T: Copy>(&self, speeds: [T; 2]) -> [T; 2] {
+        motions::gait_speeds(speeds, self.walk_runs, self.run_walks)
     }
 }
 
@@ -230,7 +262,7 @@ pub(super) const INSTRUMENTS: [(u32, u16); 4] =
 pub(super) const FUN: u16 = 180;
 /// The slot of a flyer's clip aloft (`0x546ABF`, `0x5967C0`): the crows' `CROW_FLY_LOOP`, the
 /// bats' `BATX_FLY_LOOP`.
-pub(super) const FLY: u16 = 179;
+pub(crate) const FLY: u16 = 179;
 
 /// An NPC's animation graph: its idle clip, and its walk, run and stance clips if it has them.
 #[derive(Clone)]
@@ -253,8 +285,8 @@ pub(super) struct Clips {
     /// The dying clips by their slots ([`ClipNames::dying`]).
     pub(super) dying: Vec<(u16, AnimationNodeIndex)>,
     /// The clips of the slots that the scripts' `PlayAnim`s played, added to its graph as they
-    /// come (#1277), each with its clip.
-    pub(super) scripted: HashMap<u16, (AnimationNodeIndex, Handle<AnimationClip>)>,
+    /// come (#1277), each with its clip and whether it is an `0x4118B0` stand-in.
+    pub(super) scripted: HashMap<u16, (AnimationNodeIndex, Handle<AnimationClip>, bool)>,
     /// Its hit clip's nodes laid over the clip in play, the first added the first time it plays,
     /// apart from the scripts' clips ([`hit_layer`], #3637).
     pub(super) layered: Option<crate::hit_clips::HitNodes>,
@@ -555,7 +587,8 @@ pub(super) fn first_clip(
 }
 
 /// Plays each creature's scripts' clip ([`ScriptClip`]): its slot's clip of its model, added to
-/// its graph the first time, blended in over 0.25 s at its own rate, else its attack speed's
+/// its graph the first time, blended in over `opensacred_rules::arts::clip_blend` (`0x593320`:
+/// wanted blend over raw rate, capped at 0.2 s) at its own rate, else its attack speed's
 /// hundredth (`0x584FE0`; 1.0 for a creature of none), looped its count of times; it ends at the
 /// clip's end, or 0.2 s before it for the slots 53 to 65 (`0x545204`), and the creature stands
 /// again (`stance`); one of the standing action, a script's, a parry, a fidget or an emerging
@@ -583,7 +616,11 @@ pub(super) fn script_clips(
         &mut ScriptClip,
         Option<&fight::Combat>,
         (Option<&ai::Mind>, Option<&Corpse>, Option<&Stashed>),
-        (Has<crate::backbreaker::Flung>, Has<crate::making::Knocked>),
+        (
+            Has<crate::backbreaker::Flung>,
+            Has<crate::making::Knocked>,
+            Has<Dies>,
+        ),
     )>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     (gltfs, clips): (Res<Assets<Gltf>>, Res<Assets<AnimationClip>>),
@@ -594,7 +631,8 @@ pub(super) fn script_clips(
         MessageWriter<ArtHit>,
     ),
 ) {
-    for (entity, mut npc, mut clip, combat, (mind, corpse, stashed), (flung, knocked)) in &mut npcs
+    for (entity, mut npc, mut clip, combat, (mind, corpse, stashed), (flung, knocked, dead)) in
+        &mut npcs
     {
         let Some(player_entity) = npc.player else {
             continue;
@@ -645,7 +683,7 @@ pub(super) fn script_clips(
             let acts = clip.acts_at.is_some_and(|share| {
                 player.animation(node).is_none_or(|active| {
                     active.is_finished()
-                        || (active.elapsed() >= CLIP_IN.as_secs_f32()
+                        || (active.elapsed() >= clip.blended_in
                             && active.seek_time() >= length * share)
                 })
             });
@@ -670,27 +708,33 @@ pub(super) fn script_clips(
                         && active.completions() + 1 >= clip.loops
                         && active.seek_time() >= length - DEFENDING_BACK * clip.played_rate)
             });
-            if acts {
+            if acts && !dead {
                 commands.entity(entity).insert(ClipActs);
                 clip.acts_at = None;
             }
-            // An art's hit points as the clip passes them, the last at its end at the latest.
+            // An art's hit points once its blend-in has run (`0x51D472`, `+0x241`), the last at
+            // its end at the latest.
             let at = player
                 .animation(node)
                 .map_or(length, |active| active.seek_time());
             let finished = player
                 .animation(node)
                 .is_none_or(|active| active.is_finished());
-            let shares = clip.hits.clone().unwrap_or_default();
-            while let Some(&share) = shares.get(clip.passed) {
-                if !finished && at < length * share {
-                    break;
+            let blended = player
+                .animation(node)
+                .is_none_or(|active| active.is_finished() || active.elapsed() >= clip.blended_in);
+            if blended && !dead {
+                let shares = clip.hits.clone().unwrap_or_default();
+                while let Some(&share) = shares.get(clip.passed) {
+                    if !finished && at < length * share {
+                        break;
+                    }
+                    art_hits.write(ArtHit {
+                        creature: entity,
+                        n: clip.passed,
+                    });
+                    clip.passed += 1;
                 }
-                art_hits.write(ArtHit {
-                    creature: entity,
-                    n: clip.passed,
-                });
-                clip.passed += 1;
             }
             let kept = mind.is_some_and(|mind| mind.held()) || flung || knocked;
             if ended && !kept && clip.turns(&tick) {
@@ -707,17 +751,31 @@ pub(super) fn script_clips(
             }
             continue;
         }
+        // Combat casts, weapon arts, parries and fidgets never start on a dead NPC, while a
+        // corpse's own script `PlayAnim` or thrown hit clip still plays.
+        if dead && (clip.acts_at.is_some() || clip.hits.is_some() || clip.parry || clip.fidget) {
+            commands.entity(entity).remove::<ScriptClip>();
+            continue;
+        }
         if !clip.turns(&tick) {
             continue;
         }
-        let name = data
+        let resolved = data
             .slots
             .get(&npc.model)
-            .and_then(|slots| slots.slot(clip.slot));
-        // An art's clip's hit points by its name, its half where it has none and asks it.
+            .and_then(|slots| slots.resolve_slot(clip.slot));
+        // An art's clip's hit points by its name (or `LACKING` record 0 for an `0x4118B0`
+        // stand-in), its half where it has none and asks it.
         if clip.hits.is_some() {
-            let floats = name
-                .and_then(|name| data.points.get(&name.to_ascii_uppercase()))
+            let floats = resolved
+                .and_then(|(name, stand_in)| {
+                    let key = if stand_in {
+                        motions::LACKING.to_owned()
+                    } else {
+                        name.to_ascii_uppercase()
+                    };
+                    data.points.get(&key)
+                })
                 .cloned()
                 .unwrap_or_default();
             let mut points = opensacred_rules::arts::hit_points(&floats);
@@ -730,7 +788,7 @@ pub(super) fn script_clips(
             continue;
         }
         let scripted = slot_clip(&mut npc, clip.slot, &data, (&gltfs, &mut graphs));
-        let Some((node, handle)) = scripted else {
+        let Some((node, handle, stand_in)) = scripted else {
             bevy::log::debug!(
                 "npcs: {entity} has no clip of the slot {} to play",
                 clip.slot
@@ -742,9 +800,10 @@ pub(super) fn script_clips(
             commands.entity(entity).remove::<ScriptClip>();
             continue;
         };
-        // Times its motion's own factor (`0x413610`, #3567), times 1.8 for slot 172 (`0x544B6A`,
-        // docs/re/netscript.md, "`PlayAnim`"); a standing-action clip with no prior clip starts
-        // unblended at 1.0, and carried slot 175 cuts in unblended (`0x5930B0`).
+        // Times its motion's own factor (`0x413610`, #3567; `1.0` for an `0x4118B0` stand-in),
+        // times 1.8 for slot 172 (`0x544B6A`, docs/re/netscript.md, "`PlayAnim`"); a
+        // standing-action clip with no prior clip starts unblended at 1.0, and carried slot 175
+        // cuts in unblended (`0x5930B0`).
         let no_prior = transitions.get_main_animation().is_none();
         let unblended_standing = no_prior && clip.ticks && clip.rate.is_none() && !clip.unblended;
         let slot_factor = if clip.slot == PICKUP_SLOT {
@@ -752,20 +811,25 @@ pub(super) fn script_clips(
         } else {
             1.0
         };
-        let rate = if unblended_standing {
+        let raw_rate = if unblended_standing {
             1.0
         } else {
             clip.rate
                 .unwrap_or_else(|| combat.map_or(1.0, |combat| combat.0.speed / 100.0))
                 * slot_factor
-                * factors.of(&handle)
         };
-        let blend = if clip.unblended || unblended_standing {
-            Duration::ZERO
+        let factor = if stand_in { 1.0 } else { factors.of(&handle) };
+        let rate = if unblended_standing {
+            1.0
         } else {
-            CLIP_IN
+            raw_rate * factor
         };
-        let active = transitions.play(&mut player, node, blend);
+        let blend_secs = if clip.unblended || unblended_standing {
+            0.0
+        } else {
+            opensacred_rules::arts::clip_blend(clip.blend, raw_rate * npc.time)
+        };
+        let active = transitions.play(&mut player, node, Duration::from_secs_f32(blend_secs));
         active.replay();
         let repeat = if clip.slot == opensacred_rules::shaddar::HELD_SLOT && is_shaddar {
             bevy::animation::RepeatAnimation::Forever
@@ -774,6 +838,7 @@ pub(super) fn script_clips(
         };
         active.set_repeat(repeat).set_speed(speed.0 * rate);
         clip.played_rate = rate;
+        clip.blended_in = blend_secs;
         clip.held_shift = 0.0;
         clip.playing = Some((node, handle));
     }
@@ -844,7 +909,7 @@ pub(super) fn hero_script_clips(
         let Some(gltf) = hero.gltf() else {
             continue;
         };
-        let Some((node, handle)) =
+        let Some((node, handle, stand_in)) =
             clips.script_clip(clip.slot, &hero.model, gltf, &data, (&gltfs, &mut graphs))
         else {
             commands.entity(entity).remove::<ScriptClip>();
@@ -855,29 +920,37 @@ pub(super) fn hero_script_clips(
         } else {
             1.0
         };
-        let rate = clip
+        let raw_rate = clip
             .rate
             .unwrap_or_else(|| combat.map_or(1.0, |combat| combat.0.speed / 100.0))
-            * slot_factor
-            * factors.of(&handle);
-        let active = transitions.play(&mut player, node, CLIP_IN);
+            * slot_factor;
+        let factor = if stand_in { 1.0 } else { factors.of(&handle) };
+        let rate = raw_rate * factor;
+        let blend_secs = if clip.unblended {
+            0.0
+        } else {
+            opensacred_rules::arts::clip_blend(clip.blend, raw_rate)
+        };
+        let active = transitions.play(&mut player, node, Duration::from_secs_f32(blend_secs));
         active.replay();
         active
             .set_repeat(bevy::animation::RepeatAnimation::Count(clip.loops))
             .set_speed(speed.0 * rate);
         clip.played_rate = rate;
+        clip.blended_in = blend_secs;
         clip.playing = Some((node, handle));
     }
 }
 
-/// The node and the clip of the slot `slot` of an NPC's model in its graph, added to it the first
-/// time it is asked (#1277); none where it has no graph or its model lacks the slot.
+/// The node, clip, and whether it is an `0x4118B0` stand-in for `slot` of an NPC's model in its
+/// graph, added to it the first time it is asked (#1277; `motions::Slots::resolve_slot`); none
+/// where it has no graph or its model lacks the slot and any stand-in.
 pub(super) fn slot_clip(
     npc: &mut Npc,
     slot: u16,
     data: &Npcs,
     (gltfs, graphs): (&Assets<Gltf>, &mut Assets<AnimationGraph>),
-) -> Option<(AnimationNodeIndex, Handle<AnimationClip>)> {
+) -> Option<(AnimationNodeIndex, Handle<AnimationClip>, bool)> {
     let Npc {
         graph, model, gltf, ..
     } = npc;
@@ -885,11 +958,15 @@ pub(super) fn slot_clip(
     if let Some(scripted) = graph.scripted.get(&slot) {
         return Some(scripted.clone());
     }
-    let name = data.slots.get(model.as_str())?.slot(slot)?;
+    let (name, stand_in) = data.slots.get(model.as_str())?.resolve_slot(slot)?;
     let handle = gltfs.get(&*gltf)?.named_animations.get(name)?.clone();
     let mut graph_asset = graphs.get_mut(&graph.graph)?;
     let root = graph_asset.root;
-    let added = (graph_asset.add_clip(handle.clone(), 1.0, root), handle);
+    let added = (
+        graph_asset.add_clip(handle.clone(), 1.0, root),
+        handle,
+        stand_in,
+    );
     graph.scripted.insert(slot, added.clone());
     Some(added)
 }
@@ -995,6 +1072,7 @@ pub(super) fn big_demons_stand(
 /// plays on, one of the flag `0x10000000`.
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Plays {
+    #[serde(with = "crate::saves::fixed::index")]
     pub instrument: usize,
     pub on: bool,
 }
@@ -1044,5 +1122,87 @@ pub(super) fn instrument(
             ready: true,
             waits: 0,
         }]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn riding_clips_use_slot_169_for_stand_walk_and_run_and_fall_back_to_166() {
+        // docs/re/horses.md, "The control and the gait" (`0x5467A0`): riding NPCs select slot 169 else
+        // 166 across standing, walking and running.
+        let both = motions::Slots::of([(RIDE_IDLE, "RIDE_IDLE"), (RIDE, "RIDE_MOVE")]);
+        let clips = ClipNames::riding(&both, 0);
+        assert_eq!(clips.stand.as_deref(), Some("RIDE_IDLE"));
+        assert_eq!(clips.walk.as_deref(), Some("RIDE_IDLE"));
+        assert_eq!(clips.run.as_deref(), Some("RIDE_IDLE"));
+
+        let fallback = motions::Slots::of([(RIDE, "RIDE_MOVE")]);
+        let clips = ClipNames::riding(&fallback, 0);
+        assert_eq!(clips.stand.as_deref(), Some("RIDE_MOVE"));
+        assert_eq!(clips.walk.as_deref(), Some("RIDE_MOVE"));
+        assert_eq!(clips.run.as_deref(), Some("RIDE_MOVE"));
+    }
+
+    #[test]
+    fn riding_clips_defend_with_169_or_166_never_on_foot_slots() {
+        // `0x5467A0(5)` on horseback returns 169 else 166, never 53..=65 (#6755).
+        let with_both = motions::Slots::of([
+            (54, "DEF_1H"),
+            (RIDE_IDLE, "RIDE_IDLE"),
+            (RIDE, "RIDE_MOVE"),
+        ]);
+        let clips = ClipNames::riding(&with_both, 1);
+        assert_eq!(clips.defend, Some(RIDE_IDLE));
+        assert!(!ScriptClip::parry(RIDE_IDLE).defends());
+
+        let with_ride = motions::Slots::of([(54, "DEF_1H"), (RIDE, "RIDE_MOVE")]);
+        let clips = ClipNames::riding(&with_ride, 1);
+        assert_eq!(clips.defend, Some(RIDE));
+        assert!(!ScriptClip::parry(RIDE).defends());
+
+        let on_foot_only = motions::Slots::of([(54, "DEF_1H")]);
+        let clips = ClipNames::riding(&on_foot_only, 1);
+        assert_eq!(clips.defend, None);
+    }
+
+    #[test]
+    fn hornets_clear_slot_179_fly_clip_while_bats_keep_it() {
+        // `0x5467A0` excludes hornets 190, 335 and 336 from flight slot 179 (#6760).
+        let slots = motions::Slots::of([(FLY, "FLY_LOOP")]);
+        for hornet in opensacred_rules::casts::HORNETS {
+            let clips = ClipNames::of(&slots, 0).of_creature(hornet);
+            assert_eq!(clips.fly, None, "hornet {hornet} should not keep slot 179");
+        }
+        let bat = ClipNames::of(&slots, 0).of_creature(514);
+        assert_eq!(bat.fly.as_deref(), Some("FLY_LOOP"));
+    }
+
+    #[test]
+    fn gait_fallback_speeds_substitute_walk_and_run_but_spare_small_spider() {
+        // `0x5467A0` walk->run (`40..=42`) and run->walk (`27..=29`) fallbacks overwrite `+0x1F8`
+        // gait speed, while small spider `71` returns `27` before any fallback (#6757).
+        let run_only = motions::Slots::of([(1, "IDLE"), (40, "RUN")]);
+        let clips = ClipNames::of(&run_only, 0).of_creature(76);
+        assert!(clips.walk_runs && !clips.run_walks);
+        assert_eq!(clips.speeds([70.0, 180.0]), [180.0, 180.0]);
+
+        let walk_only = motions::Slots::of([(1, "IDLE"), (27, "WALK")]);
+        let clips = ClipNames::of(&walk_only, 0).of_creature(76);
+        assert!(!clips.walk_runs && clips.run_walks);
+        assert_eq!(clips.speeds([70.0, 180.0]), [70.0, 70.0]);
+
+        // Small spider `71` has only slot `27` (`SMSP_WALK_BH`), yet keeps `[30, 200]`.
+        let spider = ClipNames::of(&walk_only, 0).of_creature(SMALL_SPIDER);
+        assert!(!spider.walk_runs && !spider.run_walks);
+        assert_eq!(spider.speeds([30.0, 200.0]), [30.0, 200.0]);
+
+        // Mounted rider `169`/`166` clears gait fallbacks as well.
+        let mounted = motions::Slots::of([(27, "WALK"), (RIDE_IDLE, "RIDE")]);
+        let rider = ClipNames::riding(&mounted, 0);
+        assert!(!rider.walk_runs && !rider.run_walks);
+        assert_eq!(rider.speeds([100.0, 200.0]), [100.0, 200.0]);
     }
 }

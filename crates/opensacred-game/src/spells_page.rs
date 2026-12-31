@@ -348,12 +348,13 @@ fn pick(
         Option<Res<crate::master::Master>>,
     ),
     (mut held, mut slots): (ResMut<HeldArt>, ResMut<ArtSlots>),
+    modals: crate::inventory::Modals,
 ) {
     let (left, right) = (
         buttons.just_pressed(MouseButton::Left),
         buttons.just_pressed(MouseButton::Right),
     );
-    if !shown.0 || page.0 != PAGE || !(left || right) {
+    if modals.blocks() || !shown.0 || page.0 != PAGE || !(left || right) {
         return;
     }
     let (Some(arts), Some(at)) = (
@@ -380,8 +381,10 @@ fn pick(
         held.0 = Some(art);
     } else if right && !refused_press(art, night, mastered, false) {
         let slot = slots.selected;
-        if slots.arts[slot] != Some(art) {
-            slots.arts[slot] = Some(art);
+        if let Some(entry) = slots.arts.get_mut(slot)
+            && *entry != Some(art)
+        {
+            *entry = Some(art);
         }
     }
 }
@@ -480,6 +483,7 @@ fn press(
     (pointer, ui_scale, windows): (Res<crate::hud::Pointer>, Res<UiScale>, Query<&Window>),
     (arts, forms): (Option<ResMut<HeroArts>>, Option<Res<crate::forms::Forms>>),
     master: Option<Res<crate::master::Master>>,
+    (modals, map): (crate::inventory::Modals, Option<Res<crate::world_map::Map>>),
     (mut list, mut slots): (ResMut<ArtKeys>, ResMut<ArtSlots>),
 ) {
     // The keys F1 to F6 by their numbers (`0x65DD10`: the codes `0x10F` to `0x114`, less
@@ -491,7 +495,10 @@ fn press(
     else {
         return;
     };
-    if console.is_some_and(|console| console.is_open()) {
+    if modals.blocks()
+        || map.is_some_and(|map| map.shown)
+        || console.is_some_and(|console| console.is_open())
+    {
         return;
     }
     let on = shown.0 && page.0 == PAGE;
@@ -520,8 +527,10 @@ fn press(
         }
         Keying::Selected(art) if !refused(art, night) => {
             let slot = slots.selected;
-            if slots.arts[slot] != Some(art) {
-                slots.arts[slot] = Some(art);
+            if let Some(entry) = slots.arts.get_mut(slot)
+                && *entry != Some(art)
+            {
+                *entry = Some(art);
                 info!("spells page: F{key} puts {art} into the slot {}", slot + 1);
             }
         }
@@ -1251,5 +1260,109 @@ mod tests {
         // Holding a combo: left press leaves it on the cursor, even on a held art's icon.
         assert_eq!(run(Some(0x200), icon(6, 1022)), Some(0x200));
         assert_eq!(run(Some(0x200), off), Some(0x200));
+    }
+
+    #[test]
+    fn covering_modals_and_world_map_block_spells_page_pick_and_f1_press() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        type Case = (&'static str, fn(&mut World));
+        let modal_cases: [Case; 8] = [
+            ("paused", |w| {
+                w.insert_resource(State::new(crate::pause::Play::Paused));
+            }),
+            ("esc_menu", |w| {
+                w.spawn(crate::esc_menu::Window);
+            }),
+            ("busy", |w| {
+                w.insert_resource(crate::pause::Busy(true));
+            }),
+            ("portals", |w| {
+                w.insert_resource(crate::portals::Menu(Some(
+                    opensacred_rules::portals::Mode::Ancaria,
+                )));
+            }),
+            ("purchase", |w| {
+                w.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Buy,
+                    price: 10,
+                });
+            }),
+            ("stables", |w| {
+                w.insert_resource(crate::stables::Opened::for_test(
+                    Entity::PLACEHOLDER,
+                    Entity::PLACEHOLDER,
+                ));
+            }),
+            ("exporting", |w| {
+                w.insert_resource(State::new(crate::pause::Exporting::Shown));
+            }),
+            ("halt", |w| {
+                w.insert_resource(crate::pause::Halt::for_test_held());
+            }),
+        ];
+
+        for (name, setup) in modal_cases {
+            let mut world = pressed(&[1022], None, MouseButton::Left, icon(6, 1022));
+            setup(&mut world);
+            world.run_system_once(pick).unwrap();
+            assert_eq!(
+                world.resource::<HeldArt>().0,
+                None,
+                "{name} must block spells_page::pick"
+            );
+        }
+        let mut unblocked_pick = pressed(&[1022], None, MouseButton::Left, icon(6, 1022));
+        unblocked_pick.run_system_once(pick).unwrap();
+        assert_eq!(unblocked_pick.resource::<HeldArt>().0, Some(1022));
+
+        let run_f1 = |shown: bool, setup: fn(&mut World)| -> (Option<u8>, Option<u16>) {
+            let mut world = pressed(&[1022], None, MouseButton::Left, icon(6, 1022));
+            world.insert_resource(Shown(shown));
+            world.insert_resource(crate::controls::Controls::default());
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::F1);
+            keys.clear();
+            keys.release(KeyCode::F1);
+            world.insert_resource(keys);
+            if !shown {
+                world.resource_mut::<HeroArts>().arts.bind(1022, 1);
+            }
+            world.insert_resource(ArtKeys::default());
+            setup(&mut world);
+            world.run_system_once(press).unwrap();
+            let bound = world
+                .resource::<HeroArts>()
+                .arts
+                .get(1022)
+                .map(|e| e.slot());
+            let selected = world.resource::<ArtSlots>().arts[0];
+            (bound, selected)
+        };
+
+        for (name, setup) in modal_cases {
+            assert_eq!(
+                run_f1(true, setup).0,
+                Some(0),
+                "{name} must block F1 binding while Shown(true)"
+            );
+            assert_eq!(
+                run_f1(false, setup).1,
+                None,
+                "{name} must block F1 slot selection while Shown(false)"
+            );
+        }
+        assert_eq!(
+            run_f1(false, |w| {
+                let mut map = crate::world_map::Map::default();
+                map.shown = true;
+                w.insert_resource(map);
+            })
+            .1,
+            None,
+            "world map must block F1 slot selection"
+        );
+        assert_eq!(run_f1(true, |_| {}).0, Some(1));
+        assert_eq!(run_f1(false, |_| {}).1, Some(1022));
     }
 }

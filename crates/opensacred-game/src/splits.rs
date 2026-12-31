@@ -1,7 +1,8 @@
 //! The split's new creature, made where the hero's items' bonus 846 split a creature that it
 //! struck (`fight::resolve`, `opensacred_rules::fight::split`): [`make`] spawns one of its type
 //! at its level, of its side and with its items, of the halved health, and marks both split
-//! with their white sparks (docs/re/fight.md, "The rare effects").
+//! with their white sparks (docs/re/fight.md, "The rare effects"; docs/decisions/fight.md, "The
+//! split places its new creature beside the struck one").
 
 use bevy::prelude::*;
 
@@ -9,14 +10,14 @@ use crate::ai::Mind;
 use crate::npcs::{Arms, Rearms, Spawn};
 
 /// A split as the resolution finds it: the struck creature, the point where its new one stands
-/// on the hero's level, and the health that each takes.
+/// on the struck creature's level, and the health that each takes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Split {
     /// The struck creature.
     pub struck: Entity,
     /// Where its new one stands.
     pub at: Vec3,
-    /// The level it stands on, the hero's.
+    /// The level it stands on, the struck creature's.
     pub level: crate::terrain::Level,
     /// The health of each of the two, the struck one's already set.
     pub health: u32,

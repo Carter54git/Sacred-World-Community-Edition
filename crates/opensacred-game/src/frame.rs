@@ -5,8 +5,8 @@
 
 use bevy::input::InputSystems;
 use bevy::prelude::{
-    App, First, In, IntoScheduleConfigs, IntoSystem, Plugin, PreUpdate, Res, ResMut, Resource,
-    SystemSet, Time, Update, in_state,
+    App, First, In, IntoScheduleConfigs, IntoSystem, Plugin, PostUpdate, PreUpdate, Res, ResMut,
+    Resource, SystemSet, Time, Update, in_state,
 };
 
 use crate::game::AppState;
@@ -214,6 +214,7 @@ impl Plugin for FramePlugin {
         held_back(app);
         app.init_resource::<WorldTick>()
             .configure_sets(Update, Playing.run_if(in_state(AppState::InGame)))
+            .configure_sets(PostUpdate, Playing.run_if(in_state(AppState::InGame)))
             .configure_sets(
                 Update,
                 (
@@ -233,7 +234,11 @@ impl Plugin for FramePlugin {
                     .chain()
                     .in_set(Playing),
             )
-            .add_systems(Update, tick.in_set(Step::Tick));
+            .add_systems(Update, tick.in_set(Step::Tick))
+            .add_systems(
+                bevy::prelude::OnExit(crate::game::AppState::InGame),
+                |mut tick: ResMut<WorldTick>| *tick = WorldTick::default(),
+            );
     }
 }
 
@@ -359,5 +364,238 @@ mod tests {
         app.world_mut().resource_mut::<Typing>().0 = false;
         assert_eq!(ran(&mut app), (2, 3));
         assert!(!app.world().resource::<HeldBack>().held());
+    }
+
+    #[test]
+    fn update_creature_commanding_systems_are_ordered_against_all_creature_despawners() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        use bevy::asset::AssetApp as _;
+        use bevy::ecs::schedule::{NodeId, SystemKey};
+        use bevy::prelude::{Mesh, MinimalPlugins};
+        use bevy::state::app::AppExtStates as _;
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+            FramePlugin,
+            crate::making::MakingPlugin,
+            crate::sectors::SectorsPlugin,
+            crate::npcs::NpcsPlugin,
+            crate::fight::FightPlugin,
+            crate::hit_clips::HitClipsPlugin,
+            crate::ai::AiPlugin,
+            crate::knock_down::KnockDownPlugin,
+        ))
+        .add_plugins((
+            crate::spells::SpellsPlugin,
+            crate::followers::FollowersPlugin,
+            crate::bodies::BodiesPlugin,
+            crate::undead::UndeadPlugin,
+            crate::rank_symbols::RankSymbolsPlugin,
+            crate::health_rings::HealthRingsPlugin,
+            crate::voices::VoicesPlugin,
+            crate::steps::StepsPlugin,
+            crate::creature_casts::CreatureCastsPlugin,
+            crate::creature_arts::CreatureArtsPlugin,
+            crate::skins::SkinsPlugin,
+        ))
+        .add_plugins((
+            crate::shaddar_slaves::ShaddarSlavesPlugin,
+            crate::shadow_dots::ShadowDotsPlugin,
+            crate::power_auras::PowerAurasPlugin,
+            crate::blood_fountains::BloodFountainsPlugin,
+            crate::bolt_hands::BoltHandsPlugin,
+            crate::knockouts::KnockoutsPlugin,
+            crate::mercenaries::MercenariesPlugin,
+            crate::riding::RidingPlugin,
+            crate::bolts::BoltsPlugin,
+            crate::hurled::HurledPlugin,
+            crate::script_attacks::ScriptAttacksPlugin,
+            crate::souls::SoulsPlugin,
+        ))
+        .add_plugins((
+            crate::scripts::ScriptsPlugin,
+            crate::talk::TalkPlugin,
+            crate::icons::IconsPlugin,
+            crate::lines::LinesPlugin,
+            crate::backbreaker::BackbreakerPlugin,
+            crate::flight::FlightPlugin,
+            crate::spider_leaps::SpiderLeapsPlugin,
+        ))
+        .init_state::<AppState>()
+        .init_asset::<Mesh>()
+        .init_asset::<crate::blended::Sorted>();
+
+        app.world_mut().schedule_scope(Update, |world, schedule| {
+            schedule.initialize(world).unwrap();
+            assert!(
+                schedule.get_build_settings().auto_insert_apply_deferred,
+                "Update schedule must auto-insert ApplyDeferred barriers along ordering edges"
+            );
+            let find = |needle: &str| -> SystemKey {
+                schedule
+                    .systems()
+                    .unwrap()
+                    .find_map(|(key, system)| {
+                        system.name().as_string().ends_with(needle).then_some(key)
+                    })
+                    .unwrap_or_else(|| panic!("no system ending with {needle}"))
+            };
+            let graph = schedule.graph();
+            let mut parents: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            for (parent, child) in graph.hierarchy().all_edges() {
+                parents.entry(child).or_default().push(parent);
+            }
+            let ancestors = |start: NodeId| -> Vec<NodeId> {
+                let mut out = Vec::new();
+                let mut seen = HashSet::from([start]);
+                let mut queue = VecDeque::from([start]);
+                while let Some(node) = queue.pop_front() {
+                    if let Some(ps) = parents.get(&node) {
+                        for &p in ps {
+                            if seen.insert(p) {
+                                out.push(p);
+                                queue.push_back(p);
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let reaches = |from: SystemKey, target: SystemKey| -> bool {
+                let mut seen = HashSet::new();
+                let mut queue = VecDeque::new();
+                for start in
+                    std::iter::once(NodeId::System(from)).chain(ancestors(NodeId::System(from)))
+                {
+                    if seen.insert((start, false)) {
+                        queue.push_back((start, false));
+                    }
+                }
+                while let Some((node, crossed_dep)) = queue.pop_front() {
+                    if crossed_dep && node == NodeId::System(target) {
+                        return true;
+                    }
+                    for next in graph.dependency().neighbors(node) {
+                        if seen.insert((next, true)) {
+                            queue.push_back((next, true));
+                        }
+                    }
+                    if crossed_dep {
+                        match node {
+                            NodeId::Set(_) => {
+                                for child in graph.hierarchy().neighbors(node) {
+                                    if seen.insert((child, true)) {
+                                        queue.push_back((child, true));
+                                    }
+                                }
+                            }
+                            NodeId::System(_) => {
+                                for anc in ancestors(node) {
+                                    if seen.insert((anc, false)) {
+                                        queue.push_back((anc, false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            };
+
+            let making_make = find("::making::styles::make");
+            let sectors_stream = find("::sectors::stream");
+            let script_records = find("::npcs::running::script_records");
+            let carry_riders = find("::npcs::riders::carry_riders");
+            let spells_changelings = find("::spells::changelings::changelings");
+            let followers_chain = find("::followers::chain");
+            let bodies_vanish = find("::bodies::vanish");
+            let undead_rise = find("::undead::rise");
+            let undead_destroy = find("::undead::destroy");
+
+            // Zone 1: fight, hit_clips, dash_knocks, knock_down, first_fight, earn run strictly
+            // between Step::HeroMove (`making::make`) and Step::Sectors (`sectors::stream`).
+            let zone1 = [
+                find("::fight::terrify"),
+                find("::npcs::levels::first_fight"),
+                find("::fight::resolve"),
+                find("::fight::keep_health"),
+                find("::fight::vanish"),
+                find("::npcs::levels::earn"),
+                find("::hit_clips::ask"),
+                find("::hit_clips::lay"),
+                find("::ai::dash_knocks"),
+                find("::knock_down::knocks"),
+                find("::knock_down::clear"),
+            ];
+            for sys in zone1 {
+                assert!(reaches(making_make, sys), "making::make -> {sys:?}");
+                assert!(reaches(sys, sectors_stream), "{sys:?} -> sectors::stream");
+            }
+
+            // Zone 2: post-Npcs creature despawners and corpse-mutating systems chain strictly
+            // after Step::Npcs and before Step::Models: spells -> followers -> bodies -> undead.
+            assert!(reaches(script_records, spells_changelings));
+            assert!(reaches(carry_riders, spells_changelings));
+            assert!(reaches(spells_changelings, followers_chain));
+            assert!(reaches(followers_chain, bodies_vanish));
+            assert!(reaches(bodies_vanish, undead_rise));
+            assert!(reaches(undead_rise, undead_destroy));
+
+            // Zone 3: every creature-commanding system after Step::Models runs strictly after all
+            // five creature despawners (making, sectors, npcs, spells, followers/undead).
+            let despawners = [
+                making_make,
+                sectors_stream,
+                script_records,
+                carry_riders,
+                spells_changelings,
+                followers_chain,
+                undead_rise,
+                undead_destroy,
+            ];
+            let zone3 = [
+                find("::rank_symbols::show"),
+                find("::health_rings::draw"),
+                find("::voices::speak"),
+                find("::voices::flight"),
+                find("::voices::idle"),
+                find("::steps::step"),
+                find("::creature_casts::begin"),
+                find("::creature_casts::act"),
+                find("::creature_casts::end"),
+                find("::creature_arts::at_range"),
+                find("::creature_arts::end"),
+                find("::creature_arts::volleys"),
+                find("::skins::ask"),
+                find("::skins::dress"),
+                find("::skins::run"),
+                find("::shaddar_slaves::mark"),
+                find("::shadow_dots::make"),
+                find("::shadow_dots::unmake"),
+                find("::power_auras::show"),
+                find("::blood_fountains::spurt"),
+                find("::bolt_hands::hands"),
+                find("::knockouts::knock_out"),
+                find("::mercenaries::press"),
+                find("::riding::bridle"),
+                find("::bolts::fly"),
+                find("::hurled::fly"),
+                find("::script_attacks::attack"),
+                find("::script_attacks::phase"),
+                find("::souls::catch"),
+            ];
+            for despawner in despawners {
+                for sys in zone3 {
+                    assert!(
+                        reaches(despawner, sys),
+                        "expected ordering edge from {despawner:?} to {sys:?}"
+                    );
+                }
+            }
+        });
     }
 }

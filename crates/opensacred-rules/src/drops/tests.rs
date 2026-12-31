@@ -24,6 +24,7 @@ fn dead(class: u8, level: u32, rank: Rank) -> Dead {
     Dead {
         id: 0,
         creature: 76,
+        is_player: false,
         class,
         level,
         worth: 0,
@@ -78,6 +79,7 @@ fn catalogue(types: &[(u32, u8, Record)]) -> Catalogue {
         uniques: HashMap::new(),
         owned: HashMap::new(),
         takers: HashMap::new(),
+        element_stones: HashSet::new(),
     }
 }
 
@@ -143,6 +145,7 @@ fn a_derived_type_is_listed_with_its_roots_entry_and_shows_its_model() {
     words.resize(53, 0);
     let templates = Templates::new(
         &[WeaponModifier {
+            id: 0,
             words,
             entries: Vec::new(),
         }],
@@ -173,8 +176,8 @@ fn a_derived_type_is_listed_with_its_roots_entry_and_shows_its_model() {
     assert!(catalogue.records[&2100].limits.is_none());
 }
 
-/// The unique sword 1712's record as its file holds it: the physical damage 23 to 35, the magic
-/// 16 to 25, `A` 50, the levels 6 and 10 (docs/re/items.md, "The sword 1712 raised").
+/// The unique dagger 1712's record as its file holds it: the physical damage 23 to 35, the magic
+/// 16 to 25, `A` 50, the levels 6 and 10 (docs/re/items.md, "The dagger 1712 raised").
 fn sword_1712() -> Weapon {
     let mut sword = weapon(DAGGER, 0);
     let words = &mut sword.words_84;
@@ -242,8 +245,8 @@ fn a_unique_is_raised_from_the_level_the_load_works_out() {
         )
         .unwrap()
     };
-    // At the hero's level 14 the sword stays at 30, its values times 50 over 49.5; at 40 it
-    // rises to 45, times 68.75 over 49.5 (docs/re/items.md, "The sword 1712 raised").
+    // At the hero's level 14 the dagger stays at 30, its values times 50 over 49.5; at 40 it
+    // rises to 45, times 68.75 over 49.5 (docs/re/items.md, "The dagger 1712 raised").
     for (hero, level, damage, attack) in [
         (14, 30, [[23.0, 35.0], [16.0, 25.0]], 51.0),
         (40, 45, [[32.0, 49.0], [22.0, 35.0]], 69.0),
@@ -347,6 +350,7 @@ fn a_champion_and_a_boss_make_more_calls_with_a_bonus() {
             treasure: 0,
             potions: false,
             alchemy: None,
+            killer: None,
         },
         ..of(Rank::Common, 5, 5)
     };
@@ -364,12 +368,12 @@ fn a_champion_and_a_boss_make_more_calls_with_a_bonus() {
 fn the_bonus_compounds_by_the_creatures_worth_at_each_pass() {
     let rules = Rules::default();
     // √(40·10)/40 = 0.5 a pass.
-    assert_eq!(rules.compound(35, 76, 10), 17);
-    assert_eq!(rules.compound(17, 76, 10), 8);
+    assert_eq!(rules.compound(35, false, 10), 17);
+    assert_eq!(rules.compound(17, false, 10), 8);
     // A worth of 40 keeps it; a player's or a worthless creature's stays.
-    assert_eq!(rules.compound(35, 76, 40), 35);
-    assert_eq!(rules.compound(35, 5, 10), 35);
-    assert_eq!(rules.compound(35, 76, 0), 35);
+    assert_eq!(rules.compound(35, false, 40), 35);
+    assert_eq!(rules.compound(35, true, 10), 35);
+    assert_eq!(rules.compound(35, false, 0), 35);
 }
 
 #[test]
@@ -810,6 +814,7 @@ fn dagger_template() -> WeaponModifier {
     let mut words = vec![1712, 0, 0, 0, 0, 1, 50, 10, 100, 64, 77];
     words.resize(53, 0);
     WeaponModifier {
+        id: 29,
         words,
         entries: Vec::new(),
     }
@@ -829,6 +834,7 @@ fn a_death_drops_the_dagger_where_no_weapon_is_found_and_gold_by_its_level() {
         ..catalogue(&[
             (DAGGER, 5, record(ANY, [1, 1], [1, 0, 0])),
             (GOLD[0], 15, pile),
+            (5171, 9, pile),
         ])
     };
     let death = death(dead(3, 1, Rank::Common), 1);
@@ -968,6 +974,7 @@ fn a_unique_and_a_set_piece_drop_raised_to_the_drops_level() {
         words[6] = 50;
         words[38] = 1;
         WeaponModifier {
+            id: 0,
             words,
             entries: Vec::new(),
         }
@@ -1030,8 +1037,8 @@ fn a_unique_and_a_set_piece_drop_raised_to_the_drops_level() {
 
 #[test]
 fn a_boss_of_a_type_adds_its_calls_its_treasure_and_its_own_drops() {
-    let case = |types: &[u16], more, treasure, special| BossDrop {
-        types: types.to_vec(),
+    let case = |creature: u16, more, treasure, special| BossDrop {
+        creature,
         bonus: None,
         more,
         treasure,
@@ -1039,9 +1046,9 @@ fn a_boss_of_a_type_adds_its_calls_its_treasure_and_its_own_drops() {
     };
     let rules = Rules::default().with_bosses(
         &[
-            case(&[52], Some([2, 3]), Some([500, 12, 14, 2]), None),
-            case(&[145], None, None, Some(BossSpecial::Undo)),
-            case(&[182], None, None, Some(BossSpecial::Anducar)),
+            case(52, Some([2, 3]), Some([500, 12, 14, 2]), None),
+            case(145, None, None, Some(BossSpecial::Undo)),
+            case(182, None, None, Some(BossSpecial::Anducar)),
         ],
         None,
     );
@@ -1059,7 +1066,7 @@ fn a_boss_of_a_type_adds_its_calls_its_treasure_and_its_own_drops() {
     assert_eq!(rules.calls(&boss(145), &mut script(&[3])).count, 1);
     assert_eq!(rules.calls(&boss(182), &mut script(&[3])).count, 0);
     // A treasure's eight gold piles, each a forced call, and its two rounds missed.
-    let catalogue = catalogue(&[]);
+    let catalogue = catalogue(&[(TREASURE_GOLD, 15, record(0, [1, 1], [0, 0, 0]))]);
     let templates = Templates::default();
     let death = boss(52);
     let mut dropping = Dropping {
@@ -1071,7 +1078,12 @@ fn a_boss_of_a_type_adds_its_calls_its_treasure_and_its_own_drops() {
     };
     let mut rng = Rng::of(1, 2, 3);
     let made = dropping.treasure([0, 12, 14, 2], &mut rng);
-    assert!(made.len() >= 8 && made.iter().all(|drop| drop.item == TREASURE_GOLD));
+    assert!(
+        made.len() >= 8
+            && made
+                .iter()
+                .all(|t| t.dropped.item == TREASURE_GOLD && !t.treasure)
+    );
     // A round's item made by the maker's own key, its pass's key `16 − key`, of no script's
     // name; none of a type that the table does not hold.
     let unlisted = unlisted();
@@ -1102,7 +1114,9 @@ fn a_hero_rising_pays_a_share_of_its_gold_by_the_difficulty() {
 #[test]
 fn the_scripts_drops_of_a_type_each_make_their_item_in_their_share_of_the_deaths() {
     let rules = Rules::default();
-    let (catalogue, templates) = (unlisted(), Templates::default());
+    let (mut catalogue, templates) = (unlisted(), Templates::default());
+    catalogue.categories.insert(6005, 14);
+    catalogue.categories.insert(4931, 14);
     let death = death(dead(3, 5, Rank::Common), 5);
     let mut rng = Rng::of(51, 39, 0);
     // Quests 15015 and 10259 on one type (#930): each item at its own chance, both in some
@@ -1148,7 +1162,9 @@ fn the_scripts_drops_of_a_type_each_make_their_item_in_their_share_of_the_deaths
 #[test]
 fn an_ordinary_creature_drops_in_35_per_cent_of_its_deaths_by_the_kinds_shares() {
     let rules = Rules::default();
-    let (catalogue, templates) = (unlisted(), Templates::default());
+    let (mut catalogue, templates) = (unlisted(), Templates::default());
+    catalogue.categories.insert(6005, 14);
+    catalogue.categories.insert(4931, 14);
     // A hero of many arts' levels, whose runes' chance is the least, 0.5 ‰: the kinds as they
     // share out without the runes.
     let death = Death {
@@ -1282,7 +1298,9 @@ fn a_creature_makes_one_jewel_over_its_deaths_until_another_makes_one() {
 #[test]
 fn a_bosss_calls_each_drop_in_70_per_cent() {
     let rules = Rules::default();
-    let (catalogue, templates) = (unlisted(), Templates::default());
+    let (mut catalogue, templates) = (unlisted(), Templates::default());
+    catalogue.categories.insert(6005, 14);
+    catalogue.categories.insert(4931, 14);
     let death = death(dead(3, 5, Rank::Boss), 5);
     let mut rng = Rng::of(51, 39, 1);
     let deaths = 20_000_u32;
@@ -1311,7 +1329,7 @@ fn flown(ground: impl Fn(f32, f32) -> f32) -> (Flight, f32) {
     let dt = 1.0 / 60.0;
     let mut t = 0.0;
     while !flight.resting && t < 5.0 {
-        flight.step(dt, &ground);
+        flight.step(dt, &ground, |_, _| true);
         t += dt;
     }
     (flight, t)
@@ -1328,7 +1346,7 @@ fn a_drop_rises_and_falls_in_place_after_about_1_3_s() {
     assert_eq!(peak.at[2], 0.0);
     let mut highest = 0.0_f32;
     for _ in 0..60 {
-        peak.step(1.0 / 60.0, |_, _| 0.0);
+        peak.step(1.0 / 60.0, |_, _| 0.0, |_, _| true);
         highest = highest.max(peak.at[2]);
     }
     assert!((63.5..63.8).contains(&highest), "{highest}");
@@ -1340,11 +1358,11 @@ fn a_drop_rises_and_falls_in_place_after_about_1_3_s() {
     assert_eq!(flight.angles, [0.0; 3]);
     // A frame takes it a tenth of the velocity on, and the next back.
     let mut first = Flight::thrown(0.0, 0.0, &mut script(&[150, 75, 6, 6, 6]));
-    first.step(0.1, |_, _| 0.0);
+    first.step(0.1, |_, _| 0.0, |_, _| true);
     assert!((first.at[0] - 7.5).abs() < 1e-4 && first.velocity[0] < 0.0);
     // The spin turns it as it flies.
     let mut spun = Flight::thrown(0.0, 0.0, &mut script(&[75, 75, 12, 0, 6]));
-    spun.step(0.5, |_, _| 0.0);
+    spun.step(0.5, |_, _| 0.0, |_, _| true);
     assert_eq!(spun.angles, [3.0, -3.0, 0.0]);
 }
 
@@ -1364,7 +1382,7 @@ fn an_item_without_room_jumps_40_to_70_over_its_ground_and_lands_where_it_lay() 
     let dt = 1.0 / 60.0;
     let mut t = 0.0;
     while !jump.resting && t < 5.0 {
-        jump.step(dt, |_, _| 12.0);
+        jump.step(dt, |_, _| 12.0, |_, _| true);
         t += dt;
     }
     assert!(jump.resting);
@@ -1379,7 +1397,7 @@ fn a_rewards_item_lies_at_its_point_from_its_first_step() {
     for dt in [1.0 / 60.0, 0.0] {
         let mut laid = Flight::laid([4.0, 5.0]);
         assert!(!laid.resting);
-        laid.step(dt, |x, y| x + y);
+        laid.step(dt, |x, y| x + y, |_, _| true);
         assert!(laid.resting);
         assert_eq!(laid.at, [4.0, 5.0, 9.0]);
         assert_eq!(laid.angles, [0.0; 3]);
@@ -1398,7 +1416,7 @@ fn a_part_thrown_off_flies_faster_and_spins_more() {
     let mut flung = flung;
     let mut t = 0.0;
     while !flung.resting && t < 5.0 {
-        flung.step(1.0 / 60.0, |_, _| 0.0);
+        flung.step(1.0 / 60.0, |_, _| 0.0, |_, _| true);
         t += 1.0 / 60.0;
     }
     let off = (flung.at[0] - 4.0).hypot(flung.at[1] - 5.0);
@@ -1417,7 +1435,7 @@ fn a_followers_given_item_is_thrown_from_its_feet_slower_than_a_drop() {
     let mut thrown = thrown;
     let mut t = 0.0;
     while !thrown.resting && t < 5.0 {
-        thrown.step(1.0 / 60.0, |_, _| 0.0);
+        thrown.step(1.0 / 60.0, |_, _| 0.0, |_, _| true);
         t += 1.0 / 60.0;
     }
     let off = (thrown.at[0] - 4.0).hypot(thrown.at[1] - 5.0);
@@ -1442,7 +1460,7 @@ fn a_drop_lies_on_ground_higher_than_its_first_step_at_once() {
 fn the_gold_and_the_runes_stay_upright_and_the_small_spiders_drop_nothing() {
     assert!(upright(5132) && upright(5135) && upright(5375) && upright(5631));
     assert!(!upright(5136) && !upright(DAGGER) && !upright(5171));
-    assert!(never_drops(71) && never_drops(75) && !never_drops(76));
+    assert!(never_drops(71, 2, false) && never_drops(75, 2, false) && !never_drops(76, 2, false));
 }
 
 #[test]
@@ -1897,16 +1915,110 @@ fn a_forced_set_piece_is_only_raised_to_its_droppers_level() {
         difficulty: Difficulty::Bronze,
         doll: false,
     };
-    // One pass of the chance 350: its key's roll, then the piece of the key 1, no made values.
+    // One forced pass: no quality-key roll, the set piece keeps key 1 and no made values.
     let made = forced(
         &death,
         (&rules, &catalogue, &templates),
         PIECE,
         &mut LastJewel::default(),
-        &mut script(&[9_999]),
+        &mut script(&[]),
     );
     assert_eq!(made.len(), 1);
     assert_eq!((made[0].item, made[0].key, made[0].quality), (PIECE, 1, 0));
+}
+
+#[test]
+fn forced_plain_item_keeps_key_16_and_low_creature_id_still_compounds() {
+    const MUSKET: u32 = 1853;
+    const UNIQUE_WEAPON: u32 = 1712;
+    const SET_PIECE: u32 = 4001;
+    let rules = Rules::default();
+    let templates = Templates::new(&[dagger_template()], &[]);
+    let plain = record(ANY, [1, 1], [1, 0, 0]);
+    let unique = record(ANY | (0xF << 16), [1, 1], [1, 0, 0]);
+    let piece = Record {
+        set: true,
+        ..record(ANY, [1, 1], [1, 0, 0])
+    };
+    let mut catalogue = catalogue(&[
+        (MUSKET, 5, plain),
+        (UNIQUE_WEAPON, 5, unique),
+        (SET_PIECE, 6, piece),
+    ]);
+    catalogue.uniques.insert(5, vec![UNIQUE_WEAPON]);
+    catalogue.sets = vec![vec![SET_PIECE]];
+    let death = Death {
+        dead: Dead {
+            creature: 5,
+            is_player: false,
+            level: 10,
+            worth: 10,
+            ..dead(1, 10, Rank::Common)
+        },
+        hero: hero(10),
+        ..Death::default()
+    };
+    // A forced non-unique, non-set weapon never rolls a quality key and stays key 16 / quality 0
+    // (never swapped for a unique or set piece).
+    let made = forced(
+        &death,
+        (&rules, &catalogue, &templates),
+        MUSKET,
+        &mut LastJewel::default(),
+        &mut script(&[]),
+    );
+    assert_eq!(made.len(), 1);
+    assert_eq!(
+        (made[0].item, made[0].key, made[0].quality),
+        (MUSKET, 16, 0)
+    );
+    // A forced unique takes key 0 without rolling a quality key.
+    let made_unique = forced(
+        &death,
+        (&rules, &catalogue, &templates),
+        UNIQUE_WEAPON,
+        &mut LastJewel::default(),
+        &mut script(&[]),
+    );
+    assert_eq!(made_unique.len(), 1);
+    assert_eq!(
+        (
+            made_unique[0].item,
+            made_unique[0].key,
+            made_unique[0].quality
+        ),
+        (UNIQUE_WEAPON, 0, 0)
+    );
+    // A non-player NPC whose Creature.pak type id is <= 16 still compounds its bonus when worth < 40,
+    // while a player hero (`is_player == true`) does not (`0x559BF0`).
+    let mut dropping = Dropping {
+        death: &death,
+        rules: &rules,
+        catalogue: &catalogue,
+        templates: &templates,
+        last: &mut LastJewel::default(),
+    };
+    let mut npc_bonus = 35;
+    let _ = dropping.forced(MUSKET, &mut npc_bonus, &mut 0, &mut script(&[]));
+    assert_eq!(npc_bonus, 17);
+
+    let player_death = Death {
+        dead: Dead {
+            is_player: true,
+            ..death.dead
+        },
+        ..death
+    };
+    let mut player_dropping = Dropping {
+        death: &player_death,
+        rules: &rules,
+        catalogue: &catalogue,
+        templates: &templates,
+        last: &mut LastJewel::default(),
+    };
+    let mut player_bonus = 35;
+    let _ = player_dropping.forced(MUSKET, &mut player_bonus, &mut 0, &mut script(&[]));
+    assert_eq!(player_bonus, 35);
 }
 
 #[test]
@@ -2036,6 +2148,7 @@ fn named_template(item: u32, word_38: i32) -> WeaponModifier {
     words.resize(53, 0);
     words[38] = word_38.cast_unsigned();
     WeaponModifier {
+        id: 0,
         words,
         entries: Vec::new(),
     }
@@ -2192,6 +2305,40 @@ fn a_made_items_bonuses_count_by_their_weight_into_its_names_digit() {
     // At most 5.
     let many = with(&[(0, 801, 500)]);
     assert_eq!(named(many, &texts).as_deref(), Some(texts[4]));
+    // Jewel factor (`record[5] = 2.0`), rounding (`+ 0.5`), and exact `SMALL` (`record[2] < 1e-5`)
+    // boundary: `38 * 2 * 100 / 200 + 0.5 = 38.5` -> `p = 38` -> `n = 2` (whereas `- 0.5` or
+    // `/ 2.0` gives `n = 1`), while `record[2] == 1e-5` yields `p = 0` -> `n = 1`.
+    let mut jewel_norms = vec![[1.0_f32; 6]; names::NORMS];
+    jewel_norms[1] = [200.0, 0.0, 0.0, 200.0, 0.0, 2.0];
+    let jewel_rules = Rules {
+        norms: jewel_norms,
+        ..Rules::default()
+    };
+    let ring = self::catalogue(&[(1221, 8, record(ANY, [1, 1], [27, 0, 0]))]);
+    assert_eq!(
+        made_name(
+            (&jewel_rules, &ring, &templates),
+            (1221, with(&[(0, 801, 38)]), false),
+            &texts
+        )
+        .as_deref(),
+        Some(texts[1])
+    );
+    let mut edge_norms = vec![[1.0_f32; 6]; names::NORMS];
+    edge_norms[1] = [200.0, 0.0, 0.000_01, 100.0, 0.0, 1.0];
+    let edge_rules = Rules {
+        norms: edge_norms,
+        ..Rules::default()
+    };
+    assert_eq!(
+        made_name(
+            (&edge_rules, &catalogue, &templates),
+            (1221, with(&[(0, 801, 38)]), false),
+            &texts
+        )
+        .as_deref(),
+        Some(texts[0])
+    );
 }
 
 #[test]
@@ -2389,31 +2536,97 @@ fn the_collect_modes_pass_gold_the_valuables_or_everything() {
     let mut two = none;
     two[..2].copy_from_slice(&[1, 2]);
     // Everything, and the element stones in every mode.
-    assert!(collects(0, (1712, 1), (0, none), 1));
-    assert!(collects(2, (6010, 0), (0, none), 1));
+    assert!(collects(0, (1712, 1, false), (0, none), 1));
+    assert!(collects(2, (6010, 0, true), (0, none), 1));
     // Gold alone.
-    assert!(collects(2, (5133, 0), (0, none), 1) && !collects(2, (1712, 1), (15, none), 1));
+    assert!(
+        collects(2, (5133, 0, false), (0, none), 1)
+            && !collects(2, (1712, 1, false), (15, none), 1)
+    );
     // The valuables: gold, runes, the named potions, but no other potion.
-    assert!(collects(1, (5132, 0), (0, none), 50) && collects(1, (900, 28), (0, none), 50));
-    assert!(collects(1, (5139, 9), (0, none), 1) && !collects(1, (5169, 9), (15, none), 1));
+    assert!(
+        collects(1, (5132, 0, false), (0, none), 50)
+            && collects(1, (900, 28, false), (0, none), 50)
+    );
+    assert!(
+        collects(1, (5139, 9, false), (0, none), 1)
+            && !collects(1, (5169, 9, false), (15, none), 1)
+    );
     // Another item by the bar: a quality above 6 below the level 10, above 9 below 25.
-    assert!(collects(1, (1712, 1), (7, none), 9) && !collects(1, (1712, 1), (7, none), 10));
-    assert!(collects(1, (1712, 1), (0, two), 24) && collects(1, (1712, 1), (0, two), 34));
-    assert!(!collects(1, (1712, 1), (12, two), 35) && collects(1, (1712, 1), (13, none), 35));
+    assert!(
+        collects(1, (1712, 1, false), (7, none), 9)
+            && !collects(1, (1712, 1, false), (7, none), 10)
+    );
+    assert!(
+        collects(1, (1712, 1, false), (0, two), 24) && collects(1, (1712, 1, false), (0, two), 34)
+    );
+    assert!(
+        !collects(1, (1712, 1, false), (12, two), 35)
+            && collects(1, (1712, 1, false), (13, none), 35)
+    );
 }
 
-/// The effects' records lie in the balance's image from `+0x9DC` on, six floats each
-/// (`0x5E22B0`); an image that ends before them gives none.
+/// The effects' records come from `Balance::effect_norms` (`0x5E22B0`); an empty list gives none,
+/// and `BossBonus::Queen` reads `Balance::queen_boss_bonus` (0 when missing or negative).
 #[test]
-fn the_effects_records_are_read_from_the_images_0x9dc() {
-    let first = 0x9DC / 4;
-    let mut image = vec![0_u32; first + 6 * names::NORMS];
-    image[first] = 1.5_f32.to_bits();
-    image[first + 6] = 2.5_f32.to_bits();
-    let norms = names::norms(&image);
+fn the_effects_records_and_queen_boss_bonus_read_typed_balance_fields() {
+    let balance = Balance {
+        effect_norms: vec![
+            opensacred_data::tables::EffectNorm {
+                slot: 0,
+                values: [1.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+            opensacred_data::tables::EffectNorm {
+                slot: 1,
+                values: [2.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+        ],
+        queen_boss_bonus: Some(25),
+        ..Balance::default()
+    };
+    let norms = balance.effect_norms_table();
     assert_eq!(norms.len(), names::NORMS);
     assert_eq!((norms[0][0], norms[1][0]), (1.5, 2.5));
-    assert!(names::norms(&image[..image.len() - 1]).is_empty());
+    assert!(Balance::default().effect_norms_table().is_empty());
+
+    let queen_drop = [
+        BossDrop {
+            creature: 247,
+            bonus: Some(BossBonus::Queen),
+            more: Some([1, 2]),
+            treasure: None,
+            special: None,
+        },
+        BossDrop {
+            creature: 354,
+            bonus: Some(BossBonus::Queen),
+            more: Some([1, 2]),
+            treasure: None,
+            special: None,
+        },
+    ];
+    let with_bonus = Rules::default().with_bosses(&queen_drop, Some(&balance));
+    let without_bonus = Rules::default().with_bosses(&queen_drop, Some(&Balance::default()));
+    let negative_bonus = Rules::default().with_bosses(
+        &queen_drop,
+        Some(&Balance {
+            queen_boss_bonus: Some(-5),
+            ..Balance::default()
+        }),
+    );
+    let queen_death = Death {
+        dead: Dead {
+            creature: 247,
+            ..dead(3, 30, Rank::Boss)
+        },
+        hero: hero(30),
+        ..Death::default()
+    };
+    let with = with_bonus.calls(&queen_death, &mut script(&[0, 0]));
+    let without = without_bonus.calls(&queen_death, &mut script(&[0, 0]));
+    let negative = negative_bonus.calls(&queen_death, &mut script(&[0, 0]));
+    assert_eq!(with.bonus, without.bonus + 25);
+    assert_eq!(negative.bonus, without.bonus);
 }
 
 #[test]
@@ -2471,7 +2684,7 @@ fn forced_setdrop_runes_report_zero_random_runes_while_random_runes_count() {
     assert!(
         forced_made
             .iter()
-            .any(|d| d.kind == Kind::Rune && d.item == RUNE)
+            .any(|t| t.dropped.kind == Kind::Rune && t.dropped.item == RUNE && !t.treasure)
     );
     assert_eq!(forced_random, 0);
 
@@ -2489,7 +2702,7 @@ fn forced_setdrop_runes_report_zero_random_runes_while_random_runes_count() {
             &mut LastJewel::default(),
             &mut rng,
         );
-        let rune_count = made.iter().filter(|drop| drop.kind == Kind::Rune).count();
+        let rune_count = made.iter().filter(|t| t.dropped.kind == Kind::Rune).count();
         assert_eq!(random_runes, rune_count);
         if rune_count > 0 {
             saw_random_rune = true;
@@ -2501,4 +2714,1284 @@ fn forced_setdrop_runes_report_zero_random_runes_while_random_runes_count() {
         }
     }
     assert!(saw_random_rune && saw_non_rune);
+}
+
+#[test]
+fn never_drops_and_counts_as_hero_killer_cover_companions_side_7_and_turned_killers() {
+    // Companions (`follower = true`), side-7 creatures (`SOLDIERS`), and spider types 71/75
+    // never drop (`0x533BA8`).
+    assert!(never_drops(71, 2, false));
+    assert!(never_drops(75, 2, false));
+    assert!(never_drops(76, crate::minds::SOLDIERS, false));
+    assert!(never_drops(76, 2, true));
+    assert!(!never_drops(76, 2, false));
+
+    // Effect-14-turned killers (`+0x1F4` bit `0x40000`) and side-7 type-71 spiders count as the
+    // local hero for drop credit (`0x533BA8`).
+    assert!(counts_as_hero_killer(76, 2, true));
+    assert!(counts_as_hero_killer(71, crate::minds::SOLDIERS, false));
+    assert!(!counts_as_hero_killer(71, 2, false));
+    assert!(!counts_as_hero_killer(76, crate::minds::SOLDIERS, false));
+    assert!(!counts_as_hero_killer(76, 2, false));
+}
+
+#[test]
+fn make_with_quality_runs_sockets_and_quality_pass_and_keeps_untemplated_records() {
+    use opensacred_data::tables::{
+        Balance, BalanceList, BalanceValue, BalanceVariable, Weapon, WeaponModifier,
+    };
+
+    let mut balance = Balance::default();
+    balance.variables.push(BalanceVariable {
+        name: "SlotFeasibility".into(),
+        offset: 0,
+        value: BalanceValue::I32(1000),
+    });
+    balance.variables.push(BalanceVariable {
+        name: "SlotFeasibility2".into(),
+        offset: 0,
+        value: BalanceValue::I32(0),
+    });
+    balance.item_families.push(BalanceList {
+        key: 0,
+        records: vec![[u32::MAX, u32::MAX, 2], [801, 820, 100], [840, 869, 100]],
+    });
+    // Populate all 74 norm records so every kind succeeds.
+    balance.effect_norms = (0..74u8)
+        .map(|slot| opensacred_data::tables::EffectNorm {
+            slot,
+            values: [0.0, 0.0, 20.0, 10.0, 1.0, 1.0],
+        })
+        .collect();
+    let sockets = Sockets::of(Some(&balance));
+
+    let mut words = vec![0_u32; 53];
+    words[0] = 1712;
+    words[5] = 1;
+    words[6] = 50;
+    words[8..11].copy_from_slice(&[100, 100, 100]);
+    words[38] = 0; // family 0
+    // Static Weapon.pak record for an untemplated armour piece (item 4053) with 25 physical res.
+    let mut static_words = vec![0_u16; 65];
+    static_words[23] = 25; // resistance[0] at +0x32 (word offset 23 in words_84)
+    let templates = Templates::new(
+        &[WeaponModifier {
+            id: 0,
+            words,
+            entries: Vec::new(),
+        }],
+        &[Weapon {
+            id: 4053,
+            parent: 0,
+            name: String::new(),
+            floats_00: [0.0; 5],
+            bytes_14: [0; 4],
+            float_18: 0.0,
+            bytes_1c: [0; 8],
+            words_84: static_words,
+        }],
+    )
+    .with_balance(Some(&balance));
+
+    let made = make_with_quality(
+        (&templates, &sockets),
+        (1712, 5, Some(1)),
+        (10, Difficulty::Bronze, 3),
+        &mut Rng::of(1, 2, 3),
+    )
+    .expect("templated weapon made");
+    // Socket roll (`SlotFeasibility = 1000`) and `quality::pass` (`key = 3`) ran on made weapon.
+    assert_ne!(made.sockets[0], 0);
+    assert!(made.quality > 0, "quality={}", made.quality);
+    assert!(
+        made.bonuses.iter().any(|b| b.effect != 0),
+        "bonuses={:?}",
+        made.bonuses
+    );
+
+    // An untemplated item falls back to its static `Weapon.pak` record unchanged.
+    let kept = make_with_quality(
+        (&templates, &sockets),
+        (4053, 6, None),
+        (10, Difficulty::Bronze, 3),
+        &mut Rng::of(1, 2, 3),
+    )
+    .expect("static record kept");
+    assert_eq!(kept.resistance[0], 25.0);
+    assert_eq!(kept.sockets, [0; 8]);
+    assert!(
+        make_with_quality(
+            (&templates, &sockets),
+            (9999, 5, None),
+            (10, Difficulty::Bronze, 3),
+            &mut Rng::of(1, 2, 3),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn catalogue_type_names_fallback_and_names_bonuses_range() {
+    use opensacred_data::tables::{Item, TypeName, Weapon};
+    let make_item = |slot: u32, category: u8, name: &str| Item {
+        slot,
+        kind: 2,
+        class: 0,
+        subclass: 0,
+        name: name.to_owned(),
+        texture: 0,
+        sprite: 0,
+        byte_03: 0,
+        words_08: [0; 2],
+        words_14: [0, 0, 0, 0, 0, 0, u32::from(category) << 16, 0],
+        bytes_34: [0; 3],
+        byte_57: 0,
+        words_58: [0; 10],
+    };
+    let make_weapon = |id: u32, kind: u8| {
+        let mut bytes_1c = [0_u8; 8];
+        bytes_1c[2] = kind;
+        Weapon {
+            id,
+            parent: 0,
+            name: String::new(),
+            floats_00: [0.0; 5],
+            bytes_14: [0; 4],
+            float_18: 0.0,
+            bytes_1c,
+            words_84: vec![0; 20],
+        }
+    };
+    let items = [
+        make_item(1800, 5, "Axe_bright.grn"),
+        make_item(2200, 6, "seraphim_armor.grn"),
+        make_item(2201, 6, "TYPE_ARMOR_SERA_UP.GRN"),
+        make_item(2202, 6, "TYPE_ARMOR_SERA_LO.grn"),
+        make_item(2203, 6, "TYPE_ARMOR_SERA_NO_EXT"),
+    ];
+    let weapons = [
+        make_weapon(1800, 1),
+        make_weapon(2200, 0),
+        make_weapon(2201, 0),
+        make_weapon(2202, 0),
+        make_weapon(2203, 0),
+    ];
+    let templates = Templates::new(&[named_template(1800, -1)], &weapons);
+    let type_names = [
+        TypeName {
+            kind: 1800,
+            name: "TYPE_WEAPON_GARDE_AXE".to_owned(),
+        },
+        TypeName {
+            kind: 2200,
+            name: "TYPE_ARMOR_SERA_PLATE".to_owned(),
+        },
+    ];
+    let catalogue = Catalogue::new(&items, &weapons, &[], &templates).with_type_names(&type_names);
+    let rules = Rules::default();
+    let values = ItemValues {
+        damage: [[10.0, 12.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+        ..ItemValues::default()
+    };
+    let words = ["Gen_st_ph_Schwert", "Gen_st_ph_Axt", "Gen_st_ph_Axt1"];
+    // `type_names` maps `1800` (`Axe_bright.grn`) to `TYPE_WEAPON_GARDE_AXE` -> `Axt` not `Schwert`.
+    assert_eq!(
+        made_name(
+            (&rules, &catalogue, &templates),
+            (1800, values, false),
+            &words
+        )
+        .as_deref(),
+        Some("Gen_st_ph_Axt")
+    );
+    // `type_names` maps unclassed `2200` to `TYPE_ARMOR_SERA_PLATE` -> Seraphim bit `0x1`.
+    assert_eq!(catalogue.made_classes(2200, 0), 0x1);
+    // Absent from `type_names`: `.GRN` and `.grn` keep `item.name`, else `"Bad_Item"` -> all classes.
+    assert_eq!(catalogue.made_classes(2201, 0), 0x1);
+    assert_eq!(catalogue.made_classes(2202, 0), 0x1);
+    assert_eq!(catalogue.made_classes(2203, 0), crate::equipment::CLASSES);
+
+    // `names::bonuses` delegates to `quality::kind_of`: 869 (kind 8) adds 1, 809 (kind 2) adds 0,
+    // 801 (kind 0) and 805 (kind 1) weigh >= 1.
+    let with_effect = |effect: u32| {
+        let mut v = values;
+        v.bonuses[0] = crate::fight::Bonus {
+            condition: 0,
+            effect,
+            value: 10,
+        };
+        made_name((&rules, &catalogue, &templates), (1800, v, false), &words)
+    };
+    assert_eq!(with_effect(869).as_deref(), Some("Gen_st_ph_Axt1"));
+    assert_eq!(with_effect(809).as_deref(), Some("Gen_st_ph_Axt"));
+    assert_eq!(with_effect(801).as_deref(), Some("Gen_st_ph_Axt1"));
+    assert_eq!(with_effect(805).as_deref(), Some("Gen_st_ph_Axt1"));
+}
+
+#[test]
+fn heroes_class_runs_set_drop_and_set_22_before_guard() {
+    let rules = Rules::default();
+    let templates = Templates::default();
+    let bare = Record {
+        limits: None,
+        ..record(0, [1, 1], [0, 0, 0])
+    };
+    let catalogue = catalogue(&[(DAGGER, 5, bare), (5137, 9, bare), (5171, 9, bare)]);
+    let base = death(dead(HEROES, 5, Rank::Common), 5);
+    // 1. Empty `scripted` + `potions = false` drops nothing.
+    let (empty, _) = drops_with_random_runes(
+        &base,
+        (&rules, &catalogue, &templates),
+        &[],
+        &mut LastJewel::default(),
+        &mut script(&[]),
+    );
+    assert!(empty.is_empty());
+    // 2. `SetDrop` drops even when `dead.class == HEROES`.
+    let (scripted_made, _) = drops_with_random_runes(
+        &base,
+        (&rules, &catalogue, &templates),
+        &[(DAGGER, 100)],
+        &mut LastJewel::default(),
+        &mut script(&[0]),
+    );
+    assert_eq!(scripted_made.len(), 1);
+    assert_eq!(scripted_made[0].dropped.item, DAGGER);
+    // 3. Set 22 potion (`potions = true`, roll 9 -> hits 1-in-10, roll 0 -> 5137) drops for HEROES.
+    let mut with_potions = base.clone();
+    with_potions.kill.potions = true;
+    let (potion_made, _) = drops_with_random_runes(
+        &with_potions,
+        (&rules, &catalogue, &templates),
+        &[],
+        &mut LastJewel::default(),
+        &mut script(&[9, 0]),
+    );
+    assert_eq!(potion_made.len(), 1);
+    assert_eq!(potion_made[0].dropped.item, 5137);
+    // 4. Alchemy with exact `chance = 1000` runs exactly one forced pass (`while p > 0`).
+    let rules_1000 = Rules {
+        chance: 1000.0,
+        ..Rules::default()
+    };
+    let mut with_alchemy = base;
+    with_alchemy.kill.alchemy = Some((10.0, [0.0, 1.0, 100.0]));
+    let (alchemy_made, _) = drops_with_random_runes(
+        &with_alchemy,
+        (&rules_1000, &catalogue, &templates),
+        &[],
+        &mut LastJewel::default(),
+        &mut script(&[0, 0]),
+    );
+    assert_eq!(alchemy_made.len(), 1);
+    assert_eq!(alchemy_made[0].dropped.item, 5171);
+}
+
+#[test]
+fn anducar_and_anducar_demon_use_killer_creature_and_level() {
+    let rules = Rules::default();
+    // 1. Anducar (set 33 in `CLASS_SETS`): non-hero follower killer (type 76) draws `R(1, 9)`.
+    let mut cat = catalogue(&[
+        (CLASS_ITEMS[0], 6, record(ANY, [1, 1], [0, 0, 0])),
+        (CLASS_ITEMS[3], 6, record(ANY, [1, 1], [0, 0, 0])),
+    ]);
+    cat.sets = vec![vec![DAGGER]; 65];
+    let templates = Templates::default();
+    let mut d = death(dead(3, 20, Rank::Boss), 50);
+    d.hero.creature = 1; // Local hero is Seraphim (`CLASS_ITEMS[0] = 7921`).
+    d.kill.by_player = false;
+    d.kill.killer = Some((76, 10)); // Follower creature type 76, level 10.
+    let mut last = LastJewel::default();
+    let mut dropping = Dropping {
+        death: &d,
+        rules: &rules,
+        catalogue: &cat,
+        templates: &templates,
+        last: &mut last,
+    };
+    // `r = 1 + 32 = 33` (in `33..=38`), then follower draws `R(1, 9)` -> `1 + 3 = 4` (`CLASS_ITEMS[3]`).
+    let mut dice = script(&[32, 3]);
+    let got = dropping.anducar(&mut dice);
+    assert!(dice.0.is_empty(), "{:?}", dice.0);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].item, CLASS_ITEMS[3]);
+
+    // 2. Anducar's demon: uses killer's class (0 for follower 76) and killer's level (10, not hero 50).
+    let glad_only = 0x2_u32; // Gladiator bit only (Seraphim `class = 1` would reject it!).
+    let unique_low = 7001_u32;
+    let unique_high = 7002_u32;
+    let mut dcat = catalogue(&[
+        (DAGGER, 5, record(glad_only, [1, 1], [1, 0, 0])),
+        (
+            unique_low,
+            5,
+            Record {
+                flags: UNIQUE,
+                levels: [10, 10],
+                ..record(0, [10, 10], [1, 0, 15])
+            },
+        ),
+        (
+            unique_high,
+            5,
+            Record {
+                flags: UNIQUE,
+                levels: [15, 15],
+                ..record(0, [15, 15], [1, 0, 15])
+            },
+        ),
+        (TREASURE_GOLD, 14, record(0, [1, 1], [0, 0, 0])),
+    ]);
+    dcat.lists.insert(5, vec![DAGGER]);
+    dcat.uniques.insert(1, vec![unique_low, unique_high]);
+    let mut dagger_tpl = dagger_template();
+    dagger_tpl.words[38] = 1;
+    let dtemplates = Templates::new(&[dagger_tpl], &[]);
+    // Verify follower killer (76, level 10) filters uniques by level <= 10 (never picks 7002)
+    // and chooses `DAGGER` (Gladiator-only) because `killer_class == 0` (unlike local hero 1).
+    let mut saw_low = false;
+    let mut rng = Rng::of(11, 22, 33);
+    for _ in 0..150 {
+        let mut last = LastJewel::default();
+        let mut drop_ctx = Dropping {
+            death: &d,
+            rules: &rules,
+            catalogue: &dcat,
+            templates: &dtemplates,
+            last: &mut last,
+        };
+        let made = drop_ctx.anducar_demon(&mut rng);
+        assert!(
+            made.iter().all(|t| t.dropped.item != unique_high),
+            "unique above killer level 10 must never drop"
+        );
+        if made.iter().any(|t| t.dropped.item == unique_low) {
+            saw_low = true;
+            break;
+        }
+    }
+    assert!(
+        saw_low,
+        "follower kill should drop unique at killer level 10"
+    );
+    // When local hero (Seraphim `1`, level `50`) kills Anducar's demon (`killer = None`),
+    // `unique_high` (level 15 <= 50) CAN drop when `between(0, 1) == 1` picks `class = 0`.
+    let mut hero_d = d.clone();
+    hero_d.kill.by_player = true;
+    hero_d.kill.killer = None;
+    let mut saw_high = false;
+    for _ in 0..200 {
+        let mut last = LastJewel::default();
+        let mut drop_ctx = Dropping {
+            death: &hero_d,
+            rules: &rules,
+            catalogue: &dcat,
+            templates: &dtemplates,
+            last: &mut last,
+        };
+        if drop_ctx
+            .anducar_demon(&mut rng)
+            .iter()
+            .any(|t| t.dropped.item == unique_high)
+        {
+            saw_high = true;
+            break;
+        }
+    }
+    assert!(
+        saw_high,
+        "hero level 50 kill should be able to drop level-15 unique"
+    );
+
+    // 3. Deterministic check on Anducar's demon: `between(0, 1) == 0` picks `killer_class`
+    // (Gladiator `2`), excluding Seraphim-only items, and filters out `7911..=7930` and set pieces.
+    struct ZeroDice;
+    impl Dice for ZeroDice {
+        fn below(&mut self, _: u32) -> u32 {
+            0
+        }
+    }
+    let (sera_item, glad_item) = (1701_u32, 1702_u32);
+    let (u_sera, u_excluded, u_set, u_glad) = (7010_u32, 7915_u32, 7011_u32, 7012_u32);
+    let mut det_cat = catalogue(&[
+        (sera_item, 5, record(0x1, [1, 1], [10, 0, 0])),
+        (glad_item, 5, record(0x2, [1, 1], [11, 0, 0])),
+        (
+            u_sera,
+            5,
+            Record {
+                flags: UNIQUE,
+                levels: [1, 1],
+                ..record(0, [1, 1], [10, 0, 15])
+            },
+        ),
+        (
+            u_excluded,
+            5,
+            Record {
+                flags: UNIQUE,
+                levels: [1, 1],
+                ..record(0, [1, 1], [11, 0, 15])
+            },
+        ),
+        (
+            u_set,
+            5,
+            Record {
+                flags: UNIQUE,
+                levels: [1, 1],
+                set: true,
+                ..record(0, [1, 1], [11, 0, 15])
+            },
+        ),
+        (
+            u_glad,
+            5,
+            Record {
+                flags: UNIQUE,
+                levels: [1, 1],
+                ..record(0, [1, 1], [11, 0, 15])
+            },
+        ),
+        (TREASURE_GOLD, 14, record(0, [1, 1], [0, 0, 0])),
+    ]);
+    det_cat.lists.insert(5, vec![sera_item, glad_item]);
+    det_cat.uniques.insert(10, vec![u_sera]);
+    det_cat.uniques.insert(11, vec![u_excluded, u_set, u_glad]);
+    let mut t_sera = dagger_template();
+    t_sera.words[0] = sera_item;
+    t_sera.words[38] = 10;
+    let mut t_glad = dagger_template();
+    t_glad.words[0] = glad_item;
+    t_glad.words[38] = 11;
+    let det_templates = Templates::new(&[t_sera, t_glad], &[]);
+    let mut glad_d = d;
+    glad_d.kill.killer = Some((2, 50)); // Gladiator, level 50.
+    let mut last = LastJewel::default();
+    let mut det_drop = Dropping {
+        death: &glad_d,
+        rules: &rules,
+        catalogue: &det_cat,
+        templates: &det_templates,
+        last: &mut last,
+    };
+    let det_made = det_drop.anducar_demon(&mut ZeroDice);
+    assert!(det_made.iter().any(|t| t.dropped.item == u_glad));
+    assert!(
+        det_made
+            .iter()
+            .all(|t| !matches!(t.dropped.item, 7010 | 7915 | 7011))
+    );
+}
+
+#[test]
+fn forced_checks_bounds_category_word_38_and_flag_0x40_retries() {
+    let rules = Rules::default();
+    let word38_neg = 4001_u32;
+    let flagged = 4002_u32;
+    let zero_cat = 4003_u32;
+    let out_of_bounds = 8192_u32;
+    let mut cat = catalogue(&[
+        (DAGGER, 5, record(ANY, [1, 1], [0, 0, 0])),
+        (word38_neg, 5, record(ANY, [1, 1], [-1, 0, 0])),
+        (flagged, 5, record(EXCLUDED, [1, 1], [0, 0, 0])),
+        (zero_cat, 0, record(ANY, [1, 1], [0, 0, 0])),
+        (0x1FFF, 5, record(ANY, [1, 1], [0, 0, 0])),
+    ]);
+    cat.categories.insert(out_of_bounds, 5);
+    let templates = Templates::default();
+    // `worth = 160` -> `compound(b)` computes `floor(b * sqrt(40*160)/40) = b * 2`.
+    let mut d = death(dead(3, 10, Rank::Common), 10);
+    d.dead.worth = 160;
+    let mut last = LastJewel::default();
+    let mut dropping = Dropping {
+        death: &d,
+        rules: &rules,
+        catalogue: &cat,
+        templates: &templates,
+        last: &mut last,
+    };
+
+    // 1. Category 0, absent from catalogue, and id > 0x1FFF all become dagger 1712 on try 1,
+    // while `0x1FFF` itself is still in bounds.
+    for bad in [zero_cat, 4999, out_of_bounds] {
+        let (mut bonus, mut misses) = (10, 0);
+        let got = dropping
+            .forced(bad, &mut bonus, &mut misses, &mut script(&[]))
+            .expect("replaced with dagger 1712");
+        assert_eq!((got.item, bonus, misses), (DAGGER, 20, 0), "{bad}");
+    }
+    let (mut bonus, mut misses) = (10, 0);
+    let max_valid = dropping
+        .forced(0x1FFF, &mut bonus, &mut misses, &mut script(&[]))
+        .expect("0x1FFF stays valid");
+    assert_eq!((max_valid.item, bonus, misses), (0x1FFF, 20, 0));
+
+    // 2. Template word 38 == -1 retries all 6 tries compounding bonus and returns `None`.
+    let (mut bonus, mut misses) = (10, 0);
+    assert!(
+        dropping
+            .forced(word38_neg, &mut bonus, &mut misses, &mut script(&[]))
+            .is_none()
+    );
+    assert_eq!((bonus, misses), (10 << 6, 0));
+
+    // 3. Flag 0x40 compounds 6 times on pass 1 (5 retries + make on try 6), then 1 time on pass 2.
+    let (mut bonus, mut misses) = (10, 0);
+    let pass1 = dropping
+        .forced(flagged, &mut bonus, &mut misses, &mut script(&[]))
+        .expect("made on try 6 once 5 misses spent");
+    assert_eq!((pass1.item, bonus, misses), (flagged, 10 << 6, 5));
+    let pass2 = dropping
+        .forced(flagged, &mut bonus, &mut misses, &mut script(&[]))
+        .expect("made on try 1 on pass 2");
+    assert_eq!((pass2.item, bonus, misses), (flagged, 10 << 7, 5));
+
+    // 4. `forced_call` with exact `chance = 1000` runs one pass (`while p > 0`), not two.
+    let rules_1000 = Rules {
+        chance: 1000.0,
+        ..Rules::default()
+    };
+    let once = forced(
+        &d,
+        (&rules_1000, &cat, &templates),
+        DAGGER,
+        &mut LastJewel::default(),
+        &mut script(&[]),
+    );
+    assert_eq!(once.len(), 1);
+}
+
+#[test]
+fn flight_dropped_starts_at_ground_plus_60() {
+    let mut dice = script(&[10, 10, 6, 6, 6]);
+    let mut flight = Flight::dropped([12.0, 34.0, 80.0], &mut dice);
+    assert_eq!(flight.at, [12.0, 34.0, 140.0]);
+    flight.step(0.016, |_, _| 80.0, |_, _| true);
+    assert!(!flight.resting);
+    assert!(flight.at[2] > 140.0, "at={:?}", flight.at);
+}
+
+#[test]
+fn min_level_factor_and_effective_level_apply_to_catalogue_set_piece_and_quality_pass() {
+    use opensacred_data::tables::{
+        Balance, BalanceList, BalanceValue, BalanceVariable, Item, Weapon, WeaponModifier,
+    };
+
+    let balance_with = |min_factor: f32, gold_lev: f32, gold_sq: f32| {
+        let mut balance = Balance::default();
+        balance.variables.push(BalanceVariable {
+            name: "MinLevelFactor".into(),
+            offset: 0,
+            value: BalanceValue::F32(min_factor),
+        });
+        balance.variables.push(BalanceVariable {
+            name: "GoldXLev".into(),
+            offset: 0,
+            value: BalanceValue::F32(gold_lev),
+        });
+        balance.variables.push(BalanceVariable {
+            name: "GoldX2Lev".into(),
+            offset: 0,
+            value: BalanceValue::F32(gold_sq),
+        });
+        balance.variables.push(BalanceVariable {
+            name: "SlotFeasibility".into(),
+            offset: 0,
+            value: BalanceValue::I32(0),
+        });
+        balance.item_families.push(BalanceList {
+            key: 0,
+            records: vec![[u32::MAX, u32::MAX, 2], [801, 801, 100]],
+        });
+        // Norm for effect 801 (index 1): `f3 = 500.0`, `f5 = 1.0` so quality bonus scales linearly
+        // with `making.level`.
+        balance.effect_norms = (0..74u8)
+            .map(|slot| opensacred_data::tables::EffectNorm {
+                slot,
+                values: [0.0, 0.0, 500.0, 0.0, 1.0, 1.0],
+            })
+            .collect();
+        balance
+    };
+
+    let bal_default = balance_with(0.8, 300.0, 0.6);
+    let bal_half = balance_with(0.5, 600.0, 1.2);
+    let bal_zero = balance_with(0.0, 300.0, 0.6);
+    let bal_neg = balance_with(-0.5, 300.0, 0.6);
+
+    let rules_default = Rules::of(Some(&bal_default));
+    let rules_half = Rules::of(Some(&bal_half));
+    assert_eq!(rules_default.min_level_factor(), 0.8);
+    assert_eq!(rules_half.min_level_factor(), 0.5);
+    assert_eq!(Rules::of(Some(&bal_zero)).min_level_factor(), 0.8);
+    assert_eq!(Rules::of(Some(&bal_neg)).min_level_factor(), 0.8);
+    assert_eq!(rules_half.trade_caps().by_level, 600.0);
+    assert!((rules_half.trade_caps().by_square - f64::from(1.2_f32)).abs() < 1e-9);
+
+    // 1. `Catalogue::new` uses `templates.min_level_factor()` for `record.levels[0]`.
+    let item_rec = Item {
+        slot: 1712,
+        kind: 2,
+        class: 0,
+        subclass: 0,
+        name: "SWORD.GRN".into(),
+        texture: 0,
+        sprite: 0,
+        byte_03: 0,
+        words_08: [0; 2],
+        words_14: [0, 0, 0, 0, 0, 0, 5 << 16, 0],
+        bytes_34: [0; 3],
+        byte_57: 0,
+        words_58: [0; 10],
+    };
+    let mut words_84 = vec![0_u16; 65];
+    words_84[12] = 50; // damage[0][0] = 50
+    words_84[16] = 50; // damage[0][1] = 50 -> D = 50, at scale 50 -> T = 100 -> own = 30
+    let weapon_rec = Weapon {
+        id: 1712,
+        parent: 0,
+        name: String::new(),
+        floats_00: [0.0; 5],
+        bytes_14: [0; 4],
+        float_18: 0.0,
+        bytes_1c: [0; 8],
+        words_84,
+    };
+    let mut tpl_words = vec![0_u32; 53];
+    tpl_words[0] = 1712;
+    tpl_words[5] = 1;
+    tpl_words[6] = 50;
+    tpl_words[8..11].copy_from_slice(&[100, 100, 100]);
+    tpl_words[38] = 0;
+    tpl_words[39] = 40;
+    let tpl_floored = WeaponModifier {
+        id: 0,
+        words: tpl_words.clone(),
+        entries: Vec::new(),
+    };
+    let mut tpl_plain_words = tpl_words;
+    tpl_plain_words[39] = 0;
+    let tpl_plain = WeaponModifier {
+        id: 1,
+        words: tpl_plain_words,
+        entries: Vec::new(),
+    };
+    let templates_default = Templates::new(
+        std::slice::from_ref(&tpl_floored),
+        std::slice::from_ref(&weapon_rec),
+    )
+    .with_balance(Some(&bal_default));
+    let templates_half = Templates::new(&[tpl_floored], std::slice::from_ref(&weapon_rec))
+        .with_balance(Some(&bal_half));
+    let templates_plain = Templates::new(&[tpl_plain], std::slice::from_ref(&weapon_rec))
+        .with_balance(Some(&bal_default));
+
+    let cat_default = Catalogue::new(
+        std::slice::from_ref(&item_rec),
+        std::slice::from_ref(&weapon_rec),
+        &[],
+        &templates_default,
+    );
+    let cat_half = Catalogue::new(&[item_rec], &[weapon_rec], &[], &templates_half);
+    assert_eq!(cat_default.records[&1712].levels, [22, 30]);
+    assert_eq!(cat_half.records[&1712].levels, [11, 30]);
+
+    // 2. `Dropping::set_piece` compares `own * min_level_factor < hero.level`:
+    // With `own = 20`, `hero.level = 15`: 0.8 gives `16 >= 15` (None), 0.5 gives `10 < 15` (Some).
+    let mut set_cat = catalogue(&[(
+        4001,
+        6,
+        Record {
+            set: true,
+            ..record(ANY, [10, 20], [0, 0, 0])
+        },
+    )]);
+    set_cat.sets = vec![vec![4001]];
+    let mut set_tpl = dagger_template();
+    set_tpl.words[0] = 4001;
+    let set_templates = Templates::new(&[set_tpl], &[]);
+    let d = death(dead(3, 15, Rank::Common), 15);
+    let mut last_a = LastJewel::default();
+    let drop_default = Dropping {
+        death: &d,
+        rules: &rules_default,
+        catalogue: &set_cat,
+        templates: &set_templates,
+        last: &mut last_a,
+    };
+    assert_eq!(drop_default.set_piece(&mut script(&[0])), None);
+    let d_eq = death(dead(3, 16, Rank::Common), 16);
+    let mut last_eq = LastJewel::default();
+    let drop_eq = Dropping {
+        death: &d_eq,
+        rules: &rules_default,
+        catalogue: &set_cat,
+        templates: &set_templates,
+        last: &mut last_eq,
+    };
+    assert_eq!(drop_eq.set_piece(&mut script(&[0])), None);
+    let mut last_b = LastJewel::default();
+    let drop_half = Dropping {
+        death: &d,
+        rules: &rules_half,
+        catalogue: &set_cat,
+        templates: &set_templates,
+        last: &mut last_b,
+    };
+    assert_eq!(drop_half.set_piece(&mut script(&[0])), Some(4001));
+
+    // 3. `drops::socket` (via `contained`) and `make_with_quality` pass `effective_level`:
+    // `words[39] = 40` at level 10 produces larger quality bonuses than `words[39] = 0` at 10,
+    // and level 300 clamps to 270 (matching level 270 identically).
+    let floored_drop = contained(
+        (&cat_default, &templates_default),
+        (rules_default.sockets(), Difficulty::Bronze),
+        (1712, 10, 6),
+        &mut Rng::of(7, 11, 13),
+    )
+    .unwrap();
+    let plain_drop = contained(
+        (&cat_default, &templates_plain),
+        (rules_default.sockets(), Difficulty::Bronze),
+        (1712, 10, 6),
+        &mut Rng::of(7, 11, 13),
+    )
+    .unwrap();
+    let sum_bonuses =
+        |v: &ItemValues| -> i32 { v.bonuses.iter().map(|b| i32::from(b.value)).sum() };
+    assert!(
+        sum_bonuses(&floored_drop.values.unwrap()) > sum_bonuses(&plain_drop.values.unwrap()),
+        "word-39 floor must raise quality pass level in drops::socket"
+    );
+    let at_270 = contained(
+        (&cat_default, &templates_plain),
+        (rules_default.sockets(), Difficulty::Bronze),
+        (1712, 270, 6),
+        &mut Rng::of(7, 11, 13),
+    )
+    .unwrap();
+    let at_300 = contained(
+        (&cat_default, &templates_plain),
+        (rules_default.sockets(), Difficulty::Bronze),
+        (1712, 300, 6),
+        &mut Rng::of(7, 11, 13),
+    )
+    .unwrap();
+    assert_eq!(at_300.values, at_270.values);
+
+    let mq_floored = make_with_quality(
+        (&templates_default, rules_default.sockets()),
+        (1712, 5, Some(1)),
+        (10, Difficulty::Bronze, 6),
+        &mut Rng::of(7, 11, 13),
+    )
+    .unwrap();
+    let mq_plain = make_with_quality(
+        (&templates_plain, rules_default.sockets()),
+        (1712, 5, Some(1)),
+        (10, Difficulty::Bronze, 6),
+        &mut Rng::of(7, 11, 13),
+    )
+    .unwrap();
+    assert!(sum_bonuses(&mq_floored) > sum_bonuses(&mq_plain));
+    let mq_270 = make_with_quality(
+        (&templates_plain, rules_default.sockets()),
+        (1712, 5, Some(1)),
+        (270, Difficulty::Bronze, 6),
+        &mut Rng::of(7, 11, 13),
+    )
+    .unwrap();
+    let mq_300 = make_with_quality(
+        (&templates_plain, rules_default.sockets()),
+        (1712, 5, Some(1)),
+        (300, Difficulty::Bronze, 6),
+        &mut Rng::of(7, 11, 13),
+    )
+    .unwrap();
+    assert_eq!(mq_300, mq_270);
+}
+
+#[test]
+fn flight_non_turning_bounces_off_unwalkable_cells_and_treasure_throws_wide() {
+    // 1. Non-turning flights (`Flight::flung`, `Flight::disarmed`) test `walkable(nx, ny)`:
+    // when blocked, position stays on the walkable side and horizontal velocity reverses.
+    let mut flung = Flight::flung(0.0, 0.0, &mut script(&[200, 150, 15, 15, 15]));
+    assert_eq!(flung.velocity, [1000.0, 500.0, 150.0]);
+    flung.step(0.1, |_, _| 0.0, |x, _| x < 5.0);
+    assert_eq!(flung.at[0], 0.0);
+    assert_eq!(flung.at[1], 0.0);
+    assert!((flung.velocity[0] - (-990.0)).abs() < 1e-3);
+    assert!((flung.velocity[1] - (-495.0)).abs() < 1e-3);
+    // Next step in the reversed direction is walkable and advances cleanly.
+    flung.step(0.1, |_, _| 0.0, |x, _| x < 5.0);
+    assert!((flung.at[0] - (-9.9)).abs() < 1e-3);
+    assert!((flung.at[1] - (-4.95)).abs() < 1e-3);
+    assert!(flung.velocity[0] < -900.0);
+
+    let mut disarmed = Flight::disarmed([0.0, 0.0, 50.0], &mut script(&[200, 100, 15, 15, 15]));
+    assert!(!disarmed.turns);
+    assert!(disarmed.velocity[0] > 0.0);
+    let vx0 = disarmed.velocity[0];
+    let vy0 = disarmed.velocity[1];
+    disarmed.step(0.1, |_, _| 0.0, |_, _| false);
+    assert_eq!(disarmed.at[0], 0.0);
+    assert_eq!(disarmed.at[1], 0.0);
+    assert!((disarmed.velocity[0] - (-vx0 * (1.0 - DRAG * 0.1))).abs() < 1e-3);
+    assert!((disarmed.velocity[1] - (-vy0 * (1.0 - DRAG * 0.1))).abs() < 1e-3);
+
+    // 2. `Flight::treasure` draws `10 * R(-150, 150)` (`[-1500, 1500]`), rises at `RISES`,
+    // spins at `R(-6, 6)`, and keeps `turns == true`.
+    let max_t = Flight::treasure(10.0, 20.0, &mut script(&[300, 0, 12, 6, 0]));
+    assert_eq!(max_t.at, [10.0, 20.0, 0.0]);
+    assert_eq!(max_t.velocity, [1500.0, -1500.0, RISES]);
+    assert_eq!(max_t.spin, [6.0, 0.0, -6.0]);
+    assert!(max_t.turns && !max_t.resting && max_t.arc.is_none());
+
+    // 3. `Dropping::treasure` flags the 2 keyed items `treasure: true` and the 8 gold
+    // piles `treasure: false`.
+    let rules = Rules::default();
+    let templates = Templates::default();
+    let mut cat = catalogue(&[
+        (DAGGER, 5, record(ANY, [1, 1], [0, 0, 0])),
+        (TREASURE_GOLD, 14, record(0, [1, 1], [0, 0, 0])),
+    ]);
+    for c in TREASURE_CATEGORIES {
+        cat.lists.insert(c, vec![DAGGER]);
+    }
+    let d = death(dead(3, 10, Rank::Boss), 10);
+    let mut last = LastJewel::default();
+    let mut dropping = Dropping {
+        death: &d,
+        rules: &rules,
+        catalogue: &cat,
+        templates: &templates,
+        last: &mut last,
+    };
+    let made = dropping.treasure([2000, 12, 14, 2], &mut Rng::of(5, 7, 11));
+    let keyed: Vec<_> = made
+        .iter()
+        .filter(|t| t.dropped.kind != Kind::Gold)
+        .collect();
+    let gold: Vec<_> = made
+        .iter()
+        .filter(|t| t.dropped.kind == Kind::Gold)
+        .collect();
+    assert_eq!(keyed.len(), 2);
+    assert!(keyed.iter().all(|t| t.treasure));
+    assert_eq!(gold.len(), 8);
+    assert!(gold.iter().all(|t| !t.treasure));
+}
+
+#[test]
+fn catalogue_element_stone_predicate_and_collects_follow_0x428680() {
+    use opensacred_data::tables::{Item, Weapon};
+    let make_item = |slot: u32, flag_hi: u32, w14_2: u32, w58_2: u32| Item {
+        slot,
+        kind: 2,
+        class: 0,
+        subclass: 0,
+        name: "STONE.GRN".into(),
+        texture: 0,
+        sprite: 0,
+        byte_03: u8::try_from((flag_hi >> 24) & 0xFF).unwrap(),
+        words_08: [0; 2],
+        words_14: [0, 0, w14_2, 0, 0, 0, 12 << 16, 0],
+        bytes_34: [0; 3],
+        byte_57: 0,
+        words_58: [0, 0, w58_2, 0, 0, 0, 0, 0, 0, 0],
+    };
+    let derived = Weapon {
+        id: 9500,
+        parent: 9001,
+        name: String::new(),
+        floats_00: [0.0; 5],
+        bytes_14: [0; 4],
+        float_18: 0.0,
+        bytes_1c: [0; 8],
+        words_84: vec![0; 20],
+    };
+    let items = [
+        make_item(9001, 0x0100_0000, 1, 0),
+        make_item(9002, 0x0100_0000, 0, 0x0000_0100),
+        make_item(9003, 0x0100_0000, 0, 0xFF00_00FF),
+        make_item(9004, 0, 1, 0x00FF_FF00),
+    ];
+    let templates = Templates::default();
+    let cat = Catalogue::new(&items, &[derived], &[], &templates);
+    assert!(cat.is_element_stone(9001));
+    assert!(cat.is_element_stone(9002));
+    assert!(cat.is_element_stone(9500)); // derived from 9001
+    assert!(!cat.is_element_stone(9003));
+    assert!(!cat.is_element_stone(9004));
+
+    // `collects` accepts any item with `element_stone == true` across all collect modes.
+    for mode in [0, 1, 2, 3, 4] {
+        assert!(collects(
+            mode,
+            (9001, 12, true),
+            (0, [0; fight::SOCKETS]),
+            1
+        ));
+    }
+    assert!(!collects(2, (9001, 12, false), (0, [0; fight::SOCKETS]), 1));
+}
+
+#[test]
+fn drops_with_random_runes_handles_doll_anducar_and_anducar_demon_boss_specials() {
+    let mut rules = Rules {
+        throws: 0,
+        boss: [0, 0],
+        ..Rules::default()
+    };
+    rules.bosses = vec![
+        Boss {
+            creature: 136,
+            bonus: 0,
+            more: None,
+            treasure: None,
+            special: Some(BossSpecial::Doll),
+        },
+        Boss {
+            creature: 182,
+            bonus: 0,
+            more: None,
+            treasure: None,
+            special: Some(BossSpecial::Anducar),
+        },
+        Boss {
+            creature: 183,
+            bonus: 0,
+            more: None,
+            treasure: None,
+            special: Some(BossSpecial::AnducarDemon),
+        },
+    ];
+    let mut cat = catalogue(&[
+        (DOLL, 15, record(0, [1, 1], [0, 0, 0])),
+        (DAGGER, 5, record(ANY, [1, 1], [0, 0, 0])),
+        (TREASURE_GOLD, 14, record(0, [1, 1], [0, 0, 0])),
+    ]);
+    cat.sets = vec![vec![DAGGER]; 65];
+    for c in TREASURE_CATEGORIES {
+        cat.lists.insert(c, vec![DAGGER]);
+    }
+    let templates = Templates::default();
+
+    // 1. `BossSpecial::Doll`: drops `DOLL` iff `between(0, 25, dice) == 0 && !death.doll`.
+    let doll_death = |creature: u32, has_doll: bool| {
+        let mut d = death(dead(3, 1, Rank::Boss), 50);
+        d.dead.creature = creature;
+        d.doll = has_doll;
+        d
+    };
+    let (got_doll, _) = drops_with_random_runes(
+        &doll_death(136, false),
+        (&rules, &cat, &templates),
+        &[],
+        &mut LastJewel::default(),
+        &mut script(&[0]),
+    );
+    assert_eq!(got_doll.len(), 1);
+    assert_eq!(got_doll[0].dropped.item, DOLL);
+    assert!(!got_doll[0].treasure);
+
+    let (missed_roll, _) = drops_with_random_runes(
+        &doll_death(136, false),
+        (&rules, &cat, &templates),
+        &[],
+        &mut LastJewel::default(),
+        &mut script(&[1]),
+    );
+    assert!(missed_roll.is_empty());
+
+    let (already_exists, _) = drops_with_random_runes(
+        &doll_death(136, true),
+        (&rules, &cat, &templates),
+        &[],
+        &mut LastJewel::default(),
+        &mut script(&[0]),
+    );
+    assert!(already_exists.is_empty());
+
+    // 2. `BossSpecial::Anducar`: drops Anducar's set item (`treasure: false`).
+    let (anducar_made, _) = drops_with_random_runes(
+        &doll_death(182, false),
+        (&rules, &cat, &templates),
+        &[],
+        &mut LastJewel::default(),
+        &mut script(&[0, 0]),
+    );
+    assert_eq!(anducar_made.len(), 1);
+    assert_eq!(anducar_made[0].dropped.item, DAGGER);
+    assert!(!anducar_made[0].treasure);
+
+    // 3. `BossSpecial::AnducarDemon`: drops treasure gold (`treasure: false`) and keyed items
+    // (`treasure: true`).
+    let (demon_made, _) = drops_with_random_runes(
+        &doll_death(183, false),
+        (&rules, &cat, &templates),
+        &[],
+        &mut LastJewel::default(),
+        &mut Rng::of(5, 7, 11),
+    );
+    assert!(demon_made.iter().any(|t| t.treasure));
+    assert!(
+        demon_made
+            .iter()
+            .any(|t| !t.treasure && t.dropped.item == TREASURE_GOLD)
+    );
+}
+
+#[test]
+fn catalogue_choose_compares_template_word_40_unsigned() {
+    use opensacred_data::tables::{Item, Weapon, WeaponModifier};
+    let make_item = |slot: u32| Item {
+        slot,
+        kind: 2,
+        class: 0,
+        subclass: 0,
+        name: "SWORD.GRN".into(),
+        texture: 0,
+        sprite: 0,
+        byte_03: 0,
+        words_08: [0; 2],
+        words_14: [0, 0, 0, 0, 0, 0, 5 << 16, 0],
+        bytes_34: [0; 3],
+        byte_57: 0,
+        words_58: [0; 10],
+    };
+    let make_weapon = |id: u32| Weapon {
+        id,
+        parent: 0,
+        name: String::new(),
+        floats_00: [0.0; 5],
+        bytes_14: [0; 4],
+        float_18: 0.0,
+        bytes_1c: [0; 8],
+        words_84: vec![0; 20],
+    };
+    let make_tpl = |id: u32, w40: u32| {
+        let mut words = vec![0_u32; 53];
+        words[0] = id;
+        words[5] = 1;
+        words[40] = w40;
+        WeaponModifier {
+            id: 0,
+            words,
+            entries: Vec::new(),
+        }
+    };
+    let items = [make_item(1712), make_item(1713), make_item(1714)];
+    let weapons = [make_weapon(1712), make_weapon(1713), make_weapon(1714)];
+    let templates = Templates::new(
+        &[
+            make_tpl(1712, u32::MAX),
+            make_tpl(1713, 0x8000_0000),
+            make_tpl(1714, 14),
+        ],
+        &weapons,
+    );
+    assert_eq!(templates.looked_up(1712), Some([0, 0, i64::from(u32::MAX)]));
+    assert_eq!(
+        templates.looked_up(1713),
+        Some([0, 0, i64::from(0x8000_0000_u32)])
+    );
+    let cat = Catalogue::new(&items, &weapons, &[], &templates);
+    let wanted = Wanted {
+        category: 5,
+        level: 20,
+        class: 0,
+        loose: true,
+        quality: 14,
+        kind: None,
+    };
+    // Only `1714` (word 40 == 14 <= 14) passes; `u32::MAX` and `0x8000_0000` are rejected unsigned.
+    assert_eq!(
+        cat.choose(wanted, &Hero::default(), &mut Rng::of(1, 2, 3)),
+        Some(1714)
+    );
+}
+
+#[test]
+fn rules_drop_all_reads_balance_and_rolls_below_threshold() {
+    use opensacred_data::tables::{Balance, BalanceValue, BalanceVariable};
+
+    // Shipped default `DropAll = 0` never triggers even when `R(0, 1000)` returns 0.
+    let default_rules = Rules::default();
+    assert!(!default_rules.drop_all(&mut script(&[0])));
+
+    let with_drop_all = |value: i32| {
+        let mut balance = Balance::default();
+        balance.variables.push(BalanceVariable {
+            name: "DropAll".into(),
+            offset: 0,
+            value: BalanceValue::I32(value),
+        });
+        Rules::of(Some(&balance))
+    };
+
+    let half = with_drop_all(500);
+    assert!(half.drop_all(&mut script(&[499])));
+    assert!(!half.drop_all(&mut script(&[500])));
+    assert!(!half.drop_all(&mut script(&[1000])));
+
+    let thousand = with_drop_all(1000);
+    assert!(thousand.drop_all(&mut script(&[999])));
+    assert!(!thousand.drop_all(&mut script(&[1000])));
+
+    let always = with_drop_all(1001);
+    assert!(always.drop_all(&mut script(&[1000])));
+}
+
+#[test]
+fn catalogue_keeps_all_non_zero_pieces_of_an_eleven_item_set() {
+    let pieces: Vec<u32> = (4001..=4011).collect();
+    let mut items = pieces.clone();
+    items.push(0);
+    let weapons: Vec<Weapon> = pieces.iter().map(|&id| weapon(id, 0)).collect();
+    let set = ItemSet {
+        slot: 66,
+        items,
+        hash: 0x8000_2345,
+        bytes: [5, 66, 0, 0],
+    };
+    let templates = Templates::new(&[], &weapons);
+    let catalogue = Catalogue::new(&[], &weapons, &[set], &templates);
+    assert_eq!(catalogue.sets, vec![pieces.clone()]);
+    for &piece in &pieces {
+        assert!(catalogue.set_piece(piece), "piece {piece} must be marked");
+    }
+    assert!(!catalogue.set_piece(0));
+}
+
+#[test]
+fn catalogue_is_empty_and_is_usable_rune_enforce_all_gates() {
+    assert!(Catalogue::default().is_empty());
+
+    let mut cat = catalogue(&[
+        (
+            5767,
+            RUNES,
+            Record {
+                flags: 0x0040_0000,
+                ..Record::default()
+            },
+        ),
+        (
+            5768,
+            RUNES,
+            Record {
+                flags: 0x0040_0000,
+                limits: Some([0, 0, 0]),
+                ..Record::default()
+            },
+        ),
+        (
+            5769,
+            RUNES,
+            Record {
+                flags: 0x0040_0000,
+                limits: Some([-1, 0, 0]),
+                ..Record::default()
+            },
+        ),
+        (
+            5776,
+            RUNES,
+            Record {
+                flags: EXCLUDED,
+                ..Record::default()
+            },
+        ),
+        (
+            5383,
+            RUNES,
+            Record {
+                flags: 0x0000_0004,
+                ..Record::default()
+            },
+        ),
+        (
+            1729,
+            5,
+            Record {
+                flags: 0x0000_0001,
+                ..Record::default()
+            },
+        ),
+    ]);
+    // 5622 is a category-28 rune with +0x6A != 0 but no Weapon.pak record.
+    cat.slots.insert(5622, 5622);
+    cat.categories.insert(5622, RUNES);
+    for id in [5767, 5768, 5769, 5776, 5622, 1729] {
+        cat.readable.insert(id);
+    }
+
+    assert!(!cat.is_empty());
+    // Valid rune without template and valid rune with template word 38 != -1.
+    assert!(cat.is_usable_rune(5767));
+    assert!(cat.is_usable_rune(5768));
+    // Rejected: wpmod word 38 == -1.
+    assert!(!cat.is_usable_rune(5769));
+    // Rejected: Weapon.pak EXCLUDED (0x40) bit set.
+    assert!(!cat.is_usable_rune(5776));
+    // Rejected: +0x6A == 0 (not in readable).
+    assert!(!cat.is_usable_rune(5383));
+    // Rejected: missing Weapon.pak record.
+    assert!(!cat.is_usable_rune(5622));
+    // Rejected: non-rune category (weapon).
+    assert!(!cat.is_usable_rune(1729));
+    // Rejected: unknown item not in catalogue.
+    assert!(!cat.is_usable_rune(9999));
+}
+
+#[test]
+fn resolve_item_slots_follows_0x4257a0_order_overwrite_clear_and_bounds() {
+    use opensacred_data::tables::Weapon;
+
+    let weapon = |id, parent| Weapon {
+        id,
+        parent,
+        name: String::new(),
+        floats_00: [0.0; 5],
+        bytes_14: [0; 4],
+        float_18: 0.0,
+        bytes_1c: [0; 8],
+        words_84: Vec::new(),
+    };
+    let slots = resolve_item_slots(
+        [1, 10, 20, 21, 1773, 500, TABLE - 1],
+        &[
+            // Overwrites occupied child slot 20 with parent 10.
+            weapon(20, 10),
+            // Clears occupied child slot 21 because parent 99 has no entry.
+            weapon(21, 99),
+            // Multi-hop in file order: 7908 -> 7803 -> 1773.
+            weapon(7803, 1773),
+            weapon(7908, 7803),
+            // Forward parent reference: 7910 appears before derived parent 7804 -> cleared.
+            weapon(7910, 7804),
+            weapon(7804, 1773),
+            // Exact 1..TABLE bounds: 0 and TABLE skipped; 1 and TABLE - 1 admitted.
+            weapon(0, 10),
+            weapon(500, 0),
+            weapon(TABLE, 10),
+            weapon(500, TABLE),
+            weapon(TABLE - 2, 1),
+            weapon(2, TABLE - 1),
+        ],
+    );
+    assert_eq!(slots.get(&10), Some(&10));
+    assert_eq!(slots.get(&20), Some(&10));
+    assert_eq!(slots.get(&21), None);
+    assert_eq!(slots.get(&7803), Some(&1773));
+    assert_eq!(slots.get(&7908), Some(&1773));
+    assert_eq!(slots.get(&7804), Some(&1773));
+    assert_eq!(slots.get(&7910), None);
+    assert_eq!(slots.get(&0), None);
+    assert_eq!(slots.get(&500), Some(&500));
+    assert_eq!(slots.get(&TABLE), None);
+    assert_eq!(slots.get(&(TABLE - 2)), Some(&1));
+    assert_eq!(slots.get(&2), Some(&(TABLE - 1)));
 }

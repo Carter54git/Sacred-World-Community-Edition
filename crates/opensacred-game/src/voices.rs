@@ -47,10 +47,9 @@ use bevy::prelude::{
 };
 use bevy_kira_audio::MainTrack;
 use bevy_kira_audio::prelude::{Audio, AudioChannel, AudioInstance, AudioTween};
-use opensacred_data::tables::{IDLE_NOISES, IdleNoise, IdleNoises, IdleSound, VOICES, Voice};
+use opensacred_data::tables::{IdleNoise, IdleSound, Voice};
 
 use crate::events::{PlayNoted, Played};
-use crate::files;
 use crate::frame::Unpaused;
 use crate::hero::{self, Body};
 use crate::npcs::Dies;
@@ -562,37 +561,30 @@ impl Voices {
     /// Reads `tables/voices.ron` and `tables/idle_noises.ron` through `tables`; without them
     /// (assets converted before they existed), no creature speaks or makes an idle noise.
     pub fn read(tables: &crate::tables::Tables) -> Result<Self> {
-        let voices = if files::exists(tables.path(VOICES)) {
-            tables
-                .voices()?
+        let voices = match tables.voices()? {
+            Some(voices) => voices
                 .voices
                 .iter()
                 .map(|v| (u32::from(v.creature), v.clone()))
-                .collect()
-        } else {
-            HashMap::new()
+                .collect(),
+            None => HashMap::new(),
         };
-        // Without `tables/idle_noises.ron` (assets converted before it), no creature makes one.
-        let idle = if files::exists(tables.path(IDLE_NOISES)) {
-            tables.idle_noises()?.clone()
-        } else {
-            IdleNoises {
-                hostile: Vec::new(),
-                peaceful: Vec::new(),
-            }
-        };
-        let by_type = |noises: Vec<IdleNoise>| {
+        let by_type = |noises: &[IdleNoise]| {
             noises
-                .into_iter()
-                .map(|n| (u32::from(n.creature), n))
+                .iter()
+                .map(|n| (u32::from(n.creature), n.clone()))
                 .collect()
+        };
+        let (hostile_idle, peaceful_idle) = match tables.idle_noises()? {
+            Some(idle) => (by_type(&idle.hostile), by_type(&idle.peaceful)),
+            None => (HashMap::new(), HashMap::new()),
         };
         Ok(Self {
             voices,
             waits: HashMap::new(),
             commented: 0.0,
-            hostile_idle: by_type(idle.hostile),
-            peaceful_idle: by_type(idle.peaceful),
+            hostile_idle,
+            peaceful_idle,
             dice: crate::seed::dice(3),
         })
     }
@@ -2055,7 +2047,13 @@ impl Plugin for VoicesPlugin {
                 bevy::prelude::OnEnter(crate::game::AppState::InGame),
                 (names, reset_clock),
             )
-            .add_systems(Update, (dies, speak).chain().in_set(Unpaused))
+            .add_systems(
+                Update,
+                (dies, speak)
+                    .chain()
+                    .after(crate::frame::Step::Models)
+                    .in_set(Unpaused),
+            )
             .init_resource::<Engaged>()
             .init_resource::<HeroMotions>()
             .init_resource::<Breath>()

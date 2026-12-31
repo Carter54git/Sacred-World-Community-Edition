@@ -66,10 +66,12 @@ pub(crate) fn leap(
         Option<&Body>,
         Option<&crate::crowd::InTheWay>,
         &mut Leap,
+        Option<&mut crate::shadows::Plane>,
+        Has<crate::flight::Aloft>,
     )>,
     mut sparks: MessageWriter<crate::hit_sparks::Spark>,
 ) {
-    for (hero, mut transform, body, way, mut leap) in &mut leapers {
+    for (hero, mut transform, body, way, mut leap, plane, aloft) in &mut leapers {
         let level = body.map_or_else(|| way.and_then(|way| way.level), Body::level);
         leap.flown += time.delta_secs();
         let t = if leap.time > 0.0 {
@@ -92,6 +94,9 @@ pub(crate) fn leap(
                 let y = heights.standing(at.x, at.z, level).unwrap_or(at.y);
                 transform.translation = Vec3::new(at.x, y, at.z);
                 commands.entity(hero).remove::<Leap>();
+                if !aloft {
+                    commands.entity(hero).remove::<crate::shadows::Plane>();
+                }
                 sparks.write(crate::hit_sparks::Spark {
                     art: FLIGHT_STOP_SPARKS,
                     by: hero,
@@ -109,7 +114,14 @@ pub(crate) fn leap(
         transform.translation = Vec3::new(ground.x, y + up, ground.z);
         if t >= 1.0 {
             commands.entity(hero).remove::<Leap>();
+            if !aloft {
+                commands.entity(hero).remove::<crate::shadows::Plane>();
+            }
             debug!("making: {hero}'s flight lands");
+        } else if let Some(mut plane) = plane {
+            plane.0 = y;
+        } else {
+            commands.entity(hero).insert(crate::shadows::Plane(y));
         }
     }
 }
@@ -205,6 +217,8 @@ pub(super) fn knock(
             Option<&crate::npcs::Corpse>,
         ),
         Option<&crate::arrows::Size>,
+        Option<&mut crate::shadows::Plane>,
+        Has<crate::flight::Aloft>,
     )>,
     others: Query<
         (
@@ -220,7 +234,7 @@ pub(super) fn knock(
     mut hits: MessageWriter<fight::Hit>,
 ) {
     let dt = time.delta_secs().min(arts::KNOCKBACK_STEP);
-    for (entity, mut transform, mut knock, (way, corpse), size) in &mut knocked {
+    for (entity, mut transform, mut knock, (way, corpse), size, plane, aloft) in &mut knocked {
         let Some(level) = way
             .map(|way| way.level)
             .or_else(|| corpse.map(|corpse| corpse.level))
@@ -292,8 +306,18 @@ pub(super) fn knock(
             if flight.landed() {
                 transform.translation.y = ground;
                 commands.entity(entity).remove::<Knocked>();
+                if !aloft {
+                    commands.entity(entity).remove::<crate::shadows::Plane>();
+                }
             } else {
                 knock.throw = Some(flight);
+                if let Some(mut plane) = plane {
+                    plane.0 = ground;
+                } else {
+                    commands
+                        .entity(entity)
+                        .insert(crate::shadows::Plane(ground));
+                }
             }
             continue;
         }

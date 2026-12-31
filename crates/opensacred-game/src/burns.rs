@@ -88,7 +88,7 @@ fn burn(
                     art: None,
                     fixed: Some(burn.damages()),
                     kind: fight::Kind::Plain,
-                    word: fight::Word::None,
+                    word: fight::Word::Burn,
                     ward: false,
                     object: false,
                     weapon: None,
@@ -147,8 +147,14 @@ mod tests {
         assert!(burns.add(struck, Burn::new(5.0, 0, 3.0)));
         world.spawn(burns);
         world.run_system_once(burn).unwrap();
-        // Both strike at once; the poison's blow glows at its target and at its horse alone.
-        assert_eq!(world.resource::<Messages<fight::Hit>>().len(), 2);
+        // Both strike at once with second word 18 (`Word::Burn`, `0x56387E`); the poison's blow
+        // glows at its target and at its horse alone.
+        let emitted: Vec<fight::Hit> = world
+            .resource_mut::<Messages<fight::Hit>>()
+            .drain()
+            .collect();
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted.iter().all(|hit| hit.word == fight::Word::Burn));
         let mut glows = world.query_filtered::<&Transform, With<crate::puffs::Unmade>>();
         let mut at: Vec<f32> = glows.iter(world).map(|at| at.translation.x).collect();
         at.sort_by(f32::total_cmp);

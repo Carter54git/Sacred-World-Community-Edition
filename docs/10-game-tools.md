@@ -70,7 +70,7 @@ The commands are the one way in: the console, the scripts and the remote protoco
 * `[graphics] gpu` (empty by default for automatic selection) names a preferred GPU adapter substring (`--gpu NAME` overrides it for one run, and `WGPU_ADAPTER_NAME` takes precedence over both).
   On multi-GPU Windows systems automatic selection prefers the primary display GPU, and startup logs every enumerated adapter alongside the chosen one.
 * `[gameplay] violence` (off by default, as the installation's `VIOLENCE`) lets the creatures bleed as they die: the blood fountains of docs/re/effects.md (#1964) and the puddles under their bodies (#2516).
-* The options window (#2340, docs/re/menus.md) writes its fifteen keys at its OK, each the original's key of `Settings.cfg`, its default the GOG installation's: `[graphics] detail` (`DETAILLEVEL`, 0 low to 2 high, 2) and `fsaa_filter` (`FSAA_FILTER`, on); `[interface] map_alpha` (`MINIMAP_ALPHA`, the overview map's transparency, 0 to 254, 127), `explore_map` (`EXPLOREMAP`, on) and `follow_foe` (`AUTOTRACKENEMY`, on); `[sound] on` (`SOUND`, on), `quality` (`SOUNDQUALITY`, 0 to 2, 1), `effects`, `speech` and `music` (`SFXVOLUME`, `VOICEVOLUME`, `MUSICVOLUME`, 0 to 125, 64); `[gameplay] autosave`, `violence`, `pickup_animation` (`PICKUPANIM`, on) and `collect` (`PICKUPAUTO`: `"all"`, `"valuables"` or `"gold"`, `"all"`); `[network] speed` (`NETWORK_SPEEDSETTINGS`: `"fast"` or `"slow"`, `"fast"`).
+* The options window (#2340, docs/re/menus.md) writes its fifteen keys at its OK, each the original's key of `Settings.cfg`, its default the GOG installation's: `[graphics] detail` (`DETAILLEVEL`, 0 low to 2 high, 2) and `fsaa_filter` (`FSAA_FILTER`, off); `[interface] map_alpha` (`MINIMAP_ALPHA`, the overview map's transparency, 0 to 254, 127), `explore_map` (`EXPLOREMAP`, on) and `follow_foe` (`AUTOTRACKENEMY`, on); `[sound] on` (`SOUND`, on), `quality` (`SOUNDQUALITY`, 0 to 2, 1), `effects`, `speech` and `music` (`SFXVOLUME`, `VOICEVOLUME`, `MUSICVOLUME`, 0 to 125, 64); `[gameplay] autosave`, `violence`, `pickup_animation` (`PICKUPANIM`, on) and `collect` (`PICKUPAUTO`: `"all"`, `"valuables"` or `"gold"`, `"all"`); `[network] speed` (`NETWORK_SPEEDSETTINGS`: `"fast"` or `"slow"`, `"fast"`).
   The volumes and the sound's switch act since #2341 (docs/re/sound.md, "The volumes"), the detail since #2342, and the map's transparency, the explored map, the pick-up's clip, the collect modes and the cursor that follows the foe since #2343 (docs/re/menus.md); the FSAA filter and the data flow change nothing (docs/decisions/interface.md).
 
 ## 4. States, the menus and the choice of the hero (#171, #172, #178)
@@ -168,8 +168,8 @@ The command line's options, the commands' among them: §1 there.
 * The build that the releases ship is the feature `packaged` (#1495, #1494): on Windows it opens no console window (the Windows subsystem `windows`), and its `--assets` is `assets` in the user's data directory, `%LOCALAPPDATA%\OpenSacred\assets` (`$XDG_DATA_HOME/OpenSacred/assets` elsewhere), where the converter writes the player's assets, not `assets` in the working directory.
   A native Linux build from source takes the same feature (docs/14 §4; #3854).
   The error it ends with, the command line's too (its usage, its help, its version), goes to `logs/opensacred-error.log` beside the log, as it may have no console to print it: Windows' never has one, and a Linux one started from a desktop's launcher shows none.
-* Its first start makes those assets (`first_start`, #1498): when they have no mark `converted.ron`, or the mark of another version (the game was updated), a window of its own runs the converter beside the game, `locate --json` and then `install --json` (docs/03 §1), and shows its stages, a bar that moves on within a stage by the run's pace (the development machine's before a fifth of the run is behind) and the time left; with no installation found, or one refused, a button opens a folder dialog for the player to pick it (`rfd`: the Windows shell's, modal; the desktop portal's on Linux, on a thread of its own so that the window keeps answering, #3854, #3876); a failure says what failed, Quit or Esc ends it and stops the converter.
-  The assets made, the game starts again with the same arguments, as one process makes one window's event loop alone.
+* Its first start makes those assets (`first_start`, #1498, #7071): when they have no mark `converted.ron`, a mark whose `asset_format` differs from `ASSET_FORMAT_VERSION`, or `--reconvert` is passed, a window of its own runs the converter beside the game, `locate --json` and then `install --json` (docs/03 §1), and shows its stages, a bar that moves on within a stage by the run's pace (the development machine's before a fifth of the run is behind) and the time left; with no installation found, or one refused, a button opens a folder dialog for the player to pick it (`rfd`: the Windows shell's, modal; the desktop portal's on Linux, on a thread of its own so that the window keeps answering, #3854, #3876); a failure says what failed, Quit or Esc ends it and stops the converter.
+  The assets made, the game starts again with the same arguments (minus `--reconvert`), as one process makes one window's event loop alone.
   With `--screenshot FILE`, it saves a frame of that window as `<FILE's stem>-first-start.png` after four seconds, for the checks.
 * `sector` and `cell` jump: the streamer drops the sectors beyond two of the new place and builds the 3 × 3 around it, and the hero lands once they are in (`hero::land`, `terrain::Heights::landing`, #458), and `wait ready` waits for it.
   After `sector` it lands in the room of a building's floor 1 where the cell is one, a cell that a hero who comes in by the building's entrances reaches, whatever doors are closed; else on the cell of the ground nearest it, the cell itself first, within a sector's side, that a hero may step into and walk on from, reaching 1,024 places through the doors and the floors (an estimate: by the building of 4,37 at (268, 2378) the nearest walkable cell is a pocket of one cell amid the masses), and the log says where when it is not the cell.
@@ -211,6 +211,7 @@ The command line's options, the commands' among them: §1 there.
   | Method | What it does |
   |---|---|
   | `opensacred/exec {line, format}` | runs a command (§6) and returns its output or its error: its lines, or with the format `json` its JSON |
+  | `opensacred/exec-batch {lines, format, stop_on_error}` | runs a sequence of commands in one round-trip and returns each command's `ok`, `output` or `error` |
   | `opensacred/state` | the overlay's values (§5) and whether the scene is ready |
   | `opensacred/input {…}` | a key, text typed, the cursor's move to a pixel, a mouse button or the wheel, sent into the window as if from the system, so that the menu, the clicks on the ground and the keys run through their own code |
   | `opensacred/screenshot {path}` | schedules a capture; the client waits for the file |
@@ -219,7 +220,7 @@ The command line's options, the commands' among them: §1 there.
 
 * `opensacred/exec` with the format `json` (#5743) answers a command's output as one JSON value, whose fields the command's help names (docs/12 §2), made from the structure its lines are made from, so that the two cannot part.
   A command without a JSON output of its own answers its lines there, as an array of strings, so that no call fails for the format alone; a format other than `text` and `json` is refused.
-  `creatures`, `stats`, `arts`, `skills`, `combos`, `wear`, `cell-info`, `saves`, `doings` and `stashes` have their JSON (#5744 to #5746); `tools/game/compare.py`, `conformance.py` and `arts.py` read the game's side of `creatures` and `stats` from it.
+  `creatures`, `stats`, `arts`, `skills`, `combos`, `wear`, `pack`, `socket`, `use`, `cell-info`, `saves`, `doings`, `unsaved`, `stashes`, `answer`, `script`, `quest`, `quests`, `vars`, `tooltip` and `bonus-list` have their JSON (#5744 to #5746, #7214, #7215); `tools/game/compare.py`, `conformance.py` and `arts.py` read the game's side of `creatures` and `stats` from it.
 * `opensacred/events` reads the channel of the game's events (`events`, #5321): the last 10,000, each numbered from 1, at the game's time in seconds, of a kind and a name with its fields.
   Its kinds, and the names of their events; each system's doc in `events` gives its fields, `stage::missing` the stand's:
   - `fight`: `hit`, `strike`, `death`, `experience`, named as the original's driver's traces of its group `fight` (docs/03 §3.8);
@@ -227,13 +228,14 @@ The command line's options, the commands' among them: §1 there.
   - `clip`: `begun`, with the type of the creature that plays it, none for the hero and the objects (#5760), `ended`, and the stand's `missing`, a clip that `stage TYPE --clip` or `stage hero` asked and the model has not (#5764, #5751);
   - `streaming`: `spawned`, `dropped`;
   - `command`: `ran`, `failed`;
-  - `art`: `made`; `effect`: `given`; `item`: `picked`, `worn`, `used` (#5758);
+  - `art`: `made`; `effect`: `given`; `item`: `picked`, `worn`, `used`, `set` (#5758, #7215);
+  - `skill`: `held`, each hero skill held or raised (#7215);
   - `window`: `shown`, `hidden`, a window by its name in `ui` (#5759);
   - `script`: `loaded`, the functions that the load ran, in one record, and `ran`, each function of the play by its name as it begins (#5759);
   - `sound`: `played`, a sample by its file under the assets (`sound/samples/…`, `sound/music/…`), whichever channel plays it, each play noted as it is made (`events::Played`, #5820).
   A `command` event is a line that a script or remote control's `exec` ran (`command::record`): `ran` with its `line` and its `output`, the command's JSON where it makes one, else its lines; or `failed` with its `line` and its `error`.
   Remote control takes `fight`, `quest` and `streaming` as it starts, the others on the command `events on` alone; a kind tells of what changes after it is turned on, and nothing of it runs while it is off.
-* The command `coverage` (`coverage`, #5756) counts the content run: `coverage on` takes the channel's kinds `fight`, `streaming`, `art`, `effect`, `item`, `window`, `script`, `clip`, `quest` and `sound` and from then on reads its events, and `coverage` reports each category's ids run of all that the assets' tables name and the ids not run.
+* The command `coverage` (`coverage`, #5756) counts the content run: `coverage on` takes the channel's kinds `fight`, `streaming`, `art`, `effect`, `item`, `window`, `script`, `clip`, `quest`, `sound` and `skill` and from then on reads its events, and `coverage` reports each category's ids run of all that the assets' tables name and the ids not run.
   Its categories, and what each counts of what:
   - `creatures`: the creature types killed, of `tables/creatures.ron`;
   - `sectors`: the sectors spawned, of the world's index;
@@ -245,7 +247,10 @@ The command line's options, the commands' among them: §1 there.
   - `functions`: the scripts' functions run, of the tree played, but those the runner refuses (#5759);
   - `clips`: the clips that each creature type began, `TYPE,CLIP`, of its model's, as `stage list TYPE` lists them, read at the first report (#5760);
   - `quests`: the quests' stages reached, `QUEST,STAGE`, of the tree played: each quest whose file `quests/<n>.luau` holds its trigger set up, triggered and won, and lost where it has its `OnLose` (#5761);
-  - `sounds`: the sounds' files played, of the sound index's samples and music (`sound/sound.ron`) that the assets hold, the dead ones left out by `build` (#2649, #5820).
+  - `sounds`: the sounds' files played, of the sound index's samples and music (`sound/sound.ron`) that the assets hold, the dead ones left out by `build` (#2649, #5820);
+  - `skills`: the hero skills held or raised, of the hero classes' records in `tables/creatures.ron` (#7215);
+  - `sets`: the item sets activated with at least two worn pieces, of `tables/item_sets.ron` (#7215);
+  - `items`: the specific item types picked up, worn or used, of `tables/weapons.ron` and `tables/runes.ron` (#7215).
 
   A content that cannot be reached is excluded with its reason in `crates/opensacred-game/coverage-exclusions.ron`, which the report counts apart, as `.cargo/mutants.toml` excludes a mutant.
   `--coverage FILE` (`coverage::Kept`, #5757) keeps the counts across runs: the counting is on from the start, `coverage` reports the ids that FILE held with the run's, and the run's are merged into FILE as the game ends, a union by category, the categories this game does not know kept as they are.
@@ -262,7 +267,7 @@ The command line's options, the commands' among them: §1 there.
   Its relations: a scene run twice gives the same frames and dump; a paused game's two frames in a row agree; the frame at twice the height, halved, shows the same world; a wider and a narrower one keep its centre; the camera moved by whole cells moves the still world by their pixels; the dump at twice the height is the first's times two within the rounding above.
   Each run is hidden, under the fixed step and one seed, its scene reached by a script within the game (`--script`); its frames are raw PPM (`screenshot FILE.ppm`), which Python reads with its standard library.
   Under the fixed step the streamer brings in the whole 3 × 3 about the hero at once, whatever the window shows (`sectors::Streamer::at_once`, #5331), so that one script with one seed walks the creatures alike at any width.
-  The rules of the play that read the screen themselves stay with the window, as the original's do, and the relation of a wider and a narrower width holds only where none acts: a scripted teleport's caster casts where it is drawn (`script_attacks::phase`), and only the lava's vents in view roll (`lava_bursts::vent`).
+  The rules of the play that read the screen themselves stay with the window, as the original's do, and the relation of a wider and a narrower width holds only where none acts: only the lava's vents in view roll (`lava_bursts::vent`).
   The world's comparisons use the screenshot test's blocks and tolerance and leave out what the dump says the interface draws, and the hero's place in a shift.
   The screenshot test of the synthetic world (`scene_tests`) checks the relations of twice the height and of a wider and a narrower width as well, at every run of CI.
 * Its relation 7 (#5477) compares the first frame of each size with its reference, interface and all, by the same blocks and tolerance; a frame that differs is written beside it with its blocks that differ marked, with the lines that run it again and that approve it.
@@ -290,8 +295,9 @@ The command line's options, the commands' among them: §1 there.
   Where the original's `PAK/models*.pak` is available (`--game-dir`), a bone whose original GRN first and last keys jump at the wrap passes while our clip's wrap stays within tolerance of the original's own wrap.
   A pose is set and applied within the command (Bevy's `animate_targets`), so that it needs no frame and no clock, and it places each node in the creature's model, its own placement left out.
   A type whose model and items held are an earlier type's is checked as that one; a failure prints its type, its clip and its rule with the line that checks the type again.
+* `tools/game/sweep.py` (#7217) provides eight independent, composable sweep subcommands (`items`, `sets`, `skills`, `arts`, `creatures`, `sectors`, `quests` and `saves`) that drive a hidden, muted `opensacred-game --remote` instance from `assets-src/` tables, merge into `--coverage FILE`, audit `ERROR` and `WARN` logs via `remote.py`, and write reports under `--out`.
 * Bevy's own methods (`rpc.discover`, `world.query`, `world.get_resources`, `world.mutate_resources`, …) see what is registered for reflection, which is none of the game's types yet.
-* `world.mutate_components` of `bevy_remote` 0.20 panics on an entity that is gone (`World::entity_mut`), so that a call on an object of a sector that has unloaded ended the game (#456, 2026-10-21).
+* `world.mutate_components` of `bevy_remote` 0.20 panics on an entity that is gone (`bevy_ecs::world::World::entity_mut`), so that a call on an object of a sector that has unloaded ended the game (#456, 2026-10-21).
   The game registers its own method under that name after Bevy's, which takes its place: it looks the entity up and answers `ENTITY_NOT_FOUND` (-23401) for one that is gone, as Bevy's other methods on an entity do, and hands the rest to Bevy's.
   Bevy fixed it in bevyengine/bevy#26438, which 0.20.1 does not carry; a test of `remote` fails once the Bevy in use does, and the game's method goes then (#4843).
 * The client, `tools/game/remote.py`, uses the standard library alone: `exec "zoom 1.5"`, `state`, `wait-state`, `wait-ready`, `key F11`, `type`, `click X Y`, `move`, `wheel`, `screenshot FILE`, `logs`, `wait-log PATTERN`, `events`, `wait-event KIND NAME [FIELD=VALUE…]`, `call METHOD`, `shell`, and `--port`; `state --json` gives the state as the method returns it, `exec --json` the command's JSON.

@@ -72,6 +72,7 @@
 * **Status 2026-12-06:** the fight's audit, the first subsystem's, filed about a hundred issues in M6 (#4344, #4418); the other subsystems follow by their churn (#4345).
   Before the play-through every subsystem is audited and the architecture reviewed as a whole, until the quality stands high and the bugs are cleaned out as far as they can be (the maintainer's decision of 2026-12-06, #4465).
 * **Status 2026-12-17:** the engine's part of the mods is M6's (PLAN.md ADR-14, docs/13 §10): the hero's skill slots by data, the statistics window's lists of any length, and modifiability among what the audits and the architect's review weigh; version 1.0 waits for none of the mods' loader.
+* **Status 2026-12-27:** all 33 subsystem audits are done, and the findings of the whole-architecture review are being landed in M6 before the maintainer's play-through and version 1.0 (PLAN.md G5, #4465).
 
 ### M7. HD assets and mods
 
@@ -137,7 +138,6 @@ Of item 4: Bevy has not broken yet, the game being on 0.20 since its first day, 
   Contributors' pull requests are merged by the maintainer.
 * **Definition of done:** formatting, clippy without warnings, tests, the mutants of the changed lines of the crates without Bevy (`AGENTS.md`, "Before finishing a task"), updated `docs/re/` notes when the original's behavior was studied, an entry in `docs/decisions/` when deviating from the original.
 * **Daily:** the dependency update, made by the Dependencies workflow without a session (#1550; `AGENTS.md`, "Work order").
-* **Weekly:** a usage review, the plan for the week.
 
 ## Open questions
 

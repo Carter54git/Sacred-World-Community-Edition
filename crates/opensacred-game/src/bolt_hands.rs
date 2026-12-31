@@ -135,6 +135,7 @@ impl Plugin for BoltHandsPlugin {
         app.init_resource::<Sparks>().add_systems(
             Update,
             hands
+                .after(crate::frame::Step::Models)
                 .in_set(Playing)
                 .in_set(Unpaused)
                 .run_if(in_state(AppState::InGame)),

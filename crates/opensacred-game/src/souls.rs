@@ -334,7 +334,7 @@ impl Plugin for SoulsPlugin {
             Update,
             (catch, home, absorb)
                 .chain()
-                .after(Step::Npcs)
+                .after(Step::Models)
                 .in_set(Playing),
         );
     }

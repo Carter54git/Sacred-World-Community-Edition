@@ -35,7 +35,8 @@ impl crate::doings::Saves for Teleporting {
 
 /// Puts each teleporting hero at its point as its departure's sight's hold ends
 /// (`teleports::Arrives`, #4079), or `teleports::LATE` past its time should that sight be gone,
-/// and counts the water form down.
+/// and counts the water form down (docs/decisions/spawning.md, "Following effects go with their
+/// bearers").
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its queries with their components"

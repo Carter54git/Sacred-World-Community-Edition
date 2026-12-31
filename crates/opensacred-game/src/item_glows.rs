@@ -62,7 +62,7 @@ struct Shown {
 /// Marks each item's model put on a creature, to look for its bones.
 fn mark(mut commands: Commands, pieces: Query<Entity, Added<Piece>>) {
     for piece in &pieces {
-        commands.entity(piece).insert(Unsought);
+        commands.entity(piece).try_insert(Unsought);
     }
 }
 
@@ -88,7 +88,7 @@ fn seek(
         if children.get(model).is_err() {
             continue;
         }
-        commands.entity(model).remove::<Unsought>();
+        commands.entity(model).try_remove::<Unsought>();
         let own = tables
             .as_ref()
             .map(|tables| tables.own_glows(piece.item()))
@@ -215,7 +215,7 @@ fn run(
     let s = iso::MODEL_SCALE;
     for (entity, look, (mut transform, mut global), mut visibility, parts) in &mut shown {
         let Ok(model) = places.get(look.model) else {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         };
         // Shown only while its model is drawn: a dead creature's go with its body as it vanishes

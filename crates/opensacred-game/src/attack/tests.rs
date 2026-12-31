@@ -558,8 +558,8 @@ fn the_heros_melee_comes_on_at_a_foe_on_another_level_and_strikes_on_its_level()
     // Between the ticks its way does not stop at the band.
     frame::<crate::voices::Speak>(&mut app, false);
     assert!(app.world().get::<Body>(hero).unwrap().ordered());
-    // Once it stands on that floor, it stands in its band at the next tick and strikes at the one
-    // after.
+    // Once it stands on that floor, already in sub-state 2 (`Phase::ComesOn`), it strikes at the
+    // very next tick (`0x4E4536`–`0x4E46C0`, `0x4E4953`).
     app.world_mut()
         .entity_mut(hero)
         .insert(Body::standing_on(floor));
@@ -569,7 +569,87 @@ fn the_heros_melee_comes_on_at_a_foe_on_another_level_and_strikes_on_its_level()
             striking(&app)
         })
         .unwrap();
-    assert_eq!(ticks, 2);
+    assert_eq!(ticks, 1);
+}
+
+#[test]
+fn melee_come_on_keeps_running_through_outer_band_between_ticks_and_strikes_at_once_on_tick() {
+    // docs/re/fight.md, "Where a creature that comes on stops" (`0x4E207D`, `0x5987E8`,
+    // `0x4E4536`–`0x4E46C0`): coming on keeps running between ticks inside `R..=R+45` (stopping
+    // only strictly nearer than `R` while keeping its gait clip), and strikes at once on the
+    // first world tick within `R + 45` with no extra `InBand` wait tick.
+    let r = reach();
+    let (mut app, hero, foe, _) = ordered_at(r + 60.0);
+    app.world_mut().get_mut::<Attack>(hero).unwrap().phase = Phase::ComesOn;
+    let mut body = Body::moving_with(hero::Gait::Run);
+    body.send(Vec3::X * (r + 60.0));
+    app.world_mut().entity_mut(hero).insert(body);
+    app.world_mut().run_system_once(hero::take_orders).unwrap();
+    assert!(app.world().get::<Body>(hero).unwrap().target().is_some());
+
+    // Between ticks at `R + 40` (just inside `R + 45`, still `>= R`): walk does NOT stop.
+    *app.world_mut().get_mut::<GlobalTransform>(foe).unwrap() =
+        GlobalTransform::from_translation(Vec3::X * (r + 40.0));
+    frame::<crate::voices::Speak>(&mut app, false);
+    assert!(app.world().get::<Body>(hero).unwrap().target().is_some());
+    assert!(!app.world().get::<Body>(hero).unwrap().is_stopping());
+    assert!(app.world().get::<Striking>(hero).is_none());
+
+    // Even at exact `R` between ticks: strict `< R` does not stop it yet.
+    *app.world_mut().get_mut::<GlobalTransform>(foe).unwrap() =
+        GlobalTransform::from_translation(Vec3::X * r);
+    frame::<crate::voices::Speak>(&mut app, false);
+    assert!(app.world().get::<Body>(hero).unwrap().target().is_some());
+    assert!(!app.world().get::<Body>(hero).unwrap().is_stopping());
+
+    // At the world tick, even if the retreating archer moved back out to `R + 44` (`<= R + 45`),
+    // the hero strikes immediately in that tick without waiting in `Phase::InBand`.
+    *app.world_mut().get_mut::<GlobalTransform>(foe).unwrap() =
+        GlobalTransform::from_translation(Vec3::X * (r + 44.0));
+    let spoken = frame::<crate::voices::Speak>(&mut app, true);
+    assert!(app.world().get::<Striking>(hero).is_some());
+    assert_eq!(spoken.len(), 1);
+}
+
+#[test]
+fn melee_come_on_stopping_nearer_than_reach_keeps_gait_clip_and_pushes_on_tick() {
+    // `0x5987E8`–`0x5989C1`: arriving strictly nearer than `R` between ticks stops advancing
+    // (`target = None`) while keeping the gait clip (`stopping = Some`), so `body.moving()`
+    // stays `Some` for `hero_pushes` and the next tick strikes at once.
+    let r = reach();
+    let (mut app, hero, foe, _) = ordered_at(r - 20.0);
+    app.world_mut().get_mut::<Attack>(hero).unwrap().phase = Phase::ComesOn;
+    let mut body = Body::moving_with(hero::Gait::Run);
+    body.send(Vec3::X * (r - 20.0));
+    app.world_mut().entity_mut(hero).insert(body);
+    app.world_mut().run_system_once(hero::take_orders).unwrap();
+
+    // Non-tick frame at `R - 20 < R`: clears `target`, sets `stopping`, keeps `moving`.
+    frame::<crate::ai::Push>(&mut app, false);
+    let body = app.world().get::<Body>(hero).unwrap();
+    assert!(body.target().is_none());
+    assert!(body.is_stopping());
+    assert!(body.moving().is_some());
+    assert!(app.world().get::<Striking>(hero).is_none());
+
+    // Next world tick: pushes foe back to `R - 15` and strikes immediately.
+    let pushes = frame::<crate::ai::Push>(&mut app, true);
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].creature, foe);
+    assert!(app.world().get::<Striking>(hero).is_some());
+}
+
+#[test]
+fn clicking_a_foe_while_chasing_preserves_comes_on_phase() {
+    // `0x52FD8F`–`0x52FDE3`: re-clicking a hostile target while already in AI state 4 updates
+    // the target without resetting sub-state back to `Phase::Ordered`.
+    let (mut app, hero, foe) = aiming(true);
+    click(&mut app, true, true);
+    app.world_mut().get_mut::<Attack>(hero).unwrap().phase = Phase::ComesOn;
+    click(&mut app, true, true);
+    let attack = app.world().get::<Attack>(hero).unwrap();
+    assert_eq!(attack.target, Some(foe));
+    assert_eq!(attack.phase, Phase::ComesOn);
 }
 
 /// The hero of [`ordered_at`] at a creature `distance` away, holding the Seraphim's effects
@@ -772,4 +852,245 @@ fn melee_swing_and_hit_suppressed_when_target_changes_floor_mid_swing() {
         .collect();
     assert!(blows.is_empty(), "{blows:?}");
     assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn mounted_melee_and_ranged_strikes_turn_mount_on_each_tick() {
+    for ranged in [false, true] {
+        let (mut app, hero, foe, _) = striking_at(reach(), false);
+        if ranged {
+            app.world_mut()
+                .entity_mut(hero)
+                .insert(crate::fight::Holding(opensacred_rules::fight::Holds {
+                    weapon: true,
+                    ranged: true,
+                    ..Default::default()
+                }));
+        }
+        let horse = app
+            .world_mut()
+            .spawn((
+                GlobalTransform::default(),
+                Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+                Mind::new(
+                    Vec3::ZERO,
+                    0,
+                    (false, false),
+                    None,
+                    [100.0, 200.0],
+                    (550, 4),
+                ),
+            ))
+            .id();
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(crate::riding::Seat::Riding {
+                horse,
+                speeds: [100.0, 200.0],
+                offset: Vec3::ZERO,
+            });
+        // Move target across ticks while `Striking` plays (`0x4E65D5`, `0x4DD7CC`).
+        for moved in [Vec3::new(0.0, 0.0, 80.0), Vec3::new(-80.0, 0.0, 40.0)] {
+            *app.world_mut().get_mut::<GlobalTransform>(foe).unwrap() =
+                GlobalTransform::from_translation(moved);
+            app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.1);
+            app.update();
+            let turn = if ranged {
+                opensacred_rules::horses::MountTurn::Shot
+            } else {
+                opensacred_rules::horses::MountTurn::Strike
+            };
+            let expected = crate::riding::mount_facing(moved, turn, (0, 550)).unwrap();
+            let actual = app.world().get::<Transform>(hero).unwrap().rotation;
+            assert!(
+                actual.dot(expected).abs() > 0.999,
+                "ranged={ranged} moved={moved:?} actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mounted_hero_melee_reach_uses_hero_size_not_horse_size() {
+    // docs/re/horses.md, "Fighting from horseback" (`0x4DBC60`): melee reach from horseback uses
+    // the rider's own size (`hero::Size`), never `horses::SIZE` (`130`).
+    let (mut app, hero, foe, _) = ordered_at(145.0);
+    // Mounted Wood Elf (`size = 70`) against a foe of size `100` (goblin 76 -> 100): real strike
+    // band upper bound is `(70 + 100) / 2 + 45 = 130`, whereas horse size 130 would wrongly reach
+    // `(130 + 100) / 2 + 45 = 160`.
+    let horse = app.world_mut().spawn_empty().id();
+    app.world_mut().entity_mut(hero).insert((
+        crate::hero::Size(70),
+        crate::riding::Seat::Riding {
+            horse,
+            speeds: [100.0, 200.0],
+            offset: Vec3::ZERO,
+        },
+    ));
+    app.world_mut().get_mut::<Attack>(hero).unwrap().phase = Phase::Deciding;
+    app.world_mut().get_mut::<Mind>(foe).unwrap().creature = 1;
+    assert_eq!(app.world().get::<Mind>(foe).unwrap().size(), 100);
+    frame::<crate::voices::Speak>(&mut app, true);
+    assert_eq!(
+        app.world().get::<Attack>(hero).unwrap().phase,
+        Phase::ComesOn
+    );
+    assert!(app.world().get::<Striking>(hero).is_none());
+}
+
+#[test]
+fn dwarf_opening_class_2_strike_uses_active_speed_for_chain_timing() {
+    // Dwarf (creature 8) holding class 2 plays his opening strike at `strike_clip_share = 0.65`
+    // (`0x4E5229`). With `GameSpeed(1.25)` and `rate = 1.0`, `active.speed() = 0.8125`.
+    // At `length = 1.18` and `seek_time = 1.18 - 0.25 * 0.8125 = 0.976875`, true remaining time is
+    // `0.25 s` (> `0.2 s` blend), whereas dividing by `speed.0 * rate * factor = 1.25` wrongly
+    // gave `0.1625 s` (< `0.2 s`) and chained early (#6756).
+    let (mut app, hero, foe, player) = ordered_at(reach() - 10.0);
+    app.world_mut().entity_mut(hero).insert((
+        crate::fight::Holding(opensacred_rules::fight::Holds {
+            class: 2,
+            weapon: true,
+            ..Default::default()
+        }),
+        Attack {
+            target: Some(foe),
+            point: Vec3::ZERO,
+            at_once: false,
+            ends: false,
+            held: true,
+            asked: true,
+            spoke: false,
+            phase: Phase::InBand,
+            special: None,
+            goes_on: false,
+        },
+        Striking {
+            node: AnimationNodeIndex::new(5),
+            length: 1.18,
+            factor: 1.0,
+            fractions: [0.5, 0.0],
+            release: None,
+            struck: 1,
+            loosed: false,
+            bolt: None,
+            rate: 0.8125,
+            resume: false,
+            after: None,
+            over: false,
+        },
+    ));
+    let mut anim = app.world_mut().get_mut::<AnimationPlayer>(player).unwrap();
+    let active = anim.start(AnimationNodeIndex::new(5));
+    active.set_speed(0.8125);
+    active.seek_to(1.18 - 0.25 * 0.8125);
+    frame::<fight::Hit>(&mut app, true);
+    // True `left = 0.25 s > 0.2 s`: must NOT chain early (stays on same `Striking`, `struck == 1`).
+    assert_eq!(app.world().get::<Striking>(hero).unwrap().struck, 1);
+
+    // Once true remaining time drops to `0.15 s <= 0.2 s`, the next strike chains cleanly (`struck == 0`).
+    app.world_mut()
+        .get_mut::<AnimationPlayer>(player)
+        .unwrap()
+        .animation_mut(AnimationNodeIndex::new(5))
+        .unwrap()
+        .seek_to(1.18 - 0.15 * 0.8125);
+    frame::<fight::Hit>(&mut app, true);
+    assert_eq!(app.world().get::<Striking>(hero).unwrap().struck, 0);
+}
+
+#[test]
+fn clicking_a_mounted_foes_horse_redirects_attack_to_its_rider_and_ignores_hero_mount() {
+    use bevy::camera::CameraProjection as _;
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::under_cursor::UnderCursor>()
+        .init_resource::<Aim>()
+        .add_systems(Update, aim);
+
+    let world = app.world_mut();
+    let mut projection = OrthographicProjection {
+        far: 5_000.0,
+        ..OrthographicProjection::default_3d()
+    };
+    projection.update(800.0, 600.0);
+    let mut camera = Camera::default();
+    camera.computed.clip_from_view = projection.get_clip_from_view();
+    camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+        physical_size: UVec2::new(800, 600),
+        scale_factor: 1.0,
+    });
+    world.spawn((
+        camera,
+        GlobalTransform::from(
+            Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+        ),
+    ));
+    let hero = world.spawn((Transform::default(), Body::standing())).id();
+    let mut hostile = Mind::new(Vec3::ZERO, 0, (true, false), None, [70.0, 180.0], (279, 0));
+    hostile.provoked = true;
+    let rider = world
+        .spawn((
+            hostile,
+            Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+        ))
+        .id();
+    let foe_horse = world
+        .spawn((
+            Mind::new(Vec3::ZERO, 0, (false, true), None, [70.0, 180.0], (56, 4)),
+            Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+            crate::riding::Ridden::by(rider, None),
+        ))
+        .id();
+    let hero_horse = world
+        .spawn((
+            Mind::new(Vec3::ZERO, 0, (false, true), None, [70.0, 180.0], (56, 4)),
+            Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+            crate::riding::Ridden::by(hero, None),
+        ))
+        .id();
+
+    world.resource_mut::<crate::hud::Pointer>().0 = Some(Vec2::new(400.0, 300.0));
+    world.resource_mut::<crate::under_cursor::UnderCursor>().0 = Some(foe_horse);
+    world
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    assert_eq!(
+        app.world().get::<Attack>(hero).and_then(|a| a.target),
+        Some(rider)
+    );
+
+    // Clicking the hero's own ridden horse does not target the hero.
+    app.world_mut().entity_mut(hero).remove::<Attack>();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .reset_all();
+    app.world_mut()
+        .resource_mut::<crate::under_cursor::UnderCursor>()
+        .0 = Some(hero_horse);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    assert!(app.world().get::<Attack>(hero).is_none());
 }

@@ -1,9 +1,9 @@
 # Spawning: how the world is peopled
 
-Recovered from the GOG `Sacred.exe` 2.28 with Ghidra 12.1.4 on 2026-10-20 (#215).
+Behaviour of GOG `Sacred.exe` 2.28.
 The record formats are in [docs/02 §7.3](../02-data-formats.md#73-the-opcode-space-141-and-113); the record walker in [docs/re/netscript.md](netscript.md).
 Status: **confirmed** on the code and on the trees' listings unless marked otherwise.
-Implemented in `opensacred-convert` (`text_repairs`), `opensacred-game` (`banishing_runes`, `npcs`, `npcs/fills`, `npcs/kept`, `npcs/levels`, `npcs/placing`, `npcs/reading`, `npcs/records`, `npcs/tests/arming`, `scripts`, `sectors`, `spells`, `spells/chains`) and `opensacred-rules` (`explored`, `fight/base`, `fight/levels`, `fight/rules`, `fight/templates`, `quests`, `spawning`) (generated from the code's citations of this note).
+Implemented in `opensacred-convert` (`text_repairs`), `opensacred-game` (`banishing_runes`, `npcs`, `npcs/entities`, `npcs/fills`, `npcs/kept`, `npcs/levels`, `npcs/placing`, `npcs/reading`, `npcs/records`, `npcs/tests/arming`, `scripts`, `sectors`, `spells`, `spells/chains`) and `opensacred-rules` (`explored`, `fight/base`, `fight/levels`, `fight/ranks`, `fight/rules`, `fight/templates`, `minds/idle`, `quests`, `spawning`) (generated from the code's citations of this note).
 
 ## The sectors' functions
 
@@ -13,13 +13,14 @@ Every NetScript tree has a function `Sector<x><yyy>Init` and a function `Sector<
 When the sector at the centre of the view changes (`0x6288F0`, `0x62A5C0`, both calling `0x6263B0`), the engine walks that sector and its eight neighbours in two passes.
 Each pass takes the nine places in the order of a sector's neighbours (docs/02 §5.1: (x − 1, y − 1), (x, y − 1), (x + 1, y − 1), (x + 1, y), (x + 1, y + 1), (x, y + 1), (x − 1, y + 1), (x − 1, y)) and the centre last.
 
-- The first pass: each sector of the new 3 × 3 whose record (`+0x30`) lacks bit `0x400` gets it and runs its `Init` function, once (`0x626430` to `0x62643B`, `0x493680`; `0x626130` does the same for a sector that a network game's message names, `0x7E57A1`);
-  before it, the runner runs its region's `Init` (`0x492880`, #585): the region of the sector's area (the byte `+0xD7` of its information, `0x622D50`, by the table at `0x95CBFC`, `0x602250`), named `Region%dInit`, once per region in a game of one player, whichever of its areas' sectors comes first (the regions run kept in a tree at the interpreter's `+0x350`), and none for a region that the tree has no function of;
-  of a name that the tree holds more than once (`Region2Init` and `Region2Init#2` of the converter), the cache of the sectors' and the regions' names (`+0x7534`, filled at `0x46A5C3`) keeps the first in its low word and the last in its high, and the runner runs the high one first, then the low; a sector's own runner runs only the low one;
-  the regions' `Enter` and `Exit` (below, "The regions' `Enter` and `Exit`") run theirs the same way, so that a name held three times runs its last and its first and never its middle one (`Region13Enter#2` of the converter);
-  **seen**: `Region110Init` ran its second function and then its first, and `Region21Enter` its `#2` and then its first (docs/re/evidence/spawning.md, "Regions entered and left");
-  the first `Init` of each area not flagged before sets the area's flag (below, "The areas' flag") and logs `cInterpretSQW::initRegion(%d)` with the region, a region already run or not;
-  the runner sets neither the current sector (`0x94E08C`, `0x94E090`) nor the `Init`'s byte `+0x13`, which the sector's own `Init` sets after it, so a region's `Init` runs outside any sector's (all **confirmed** by code 2026-10-25);
+- The first pass: each sector of the new 3 × 3 whose record (`+0x30`) lacks bit `0x400` gets it and runs its `Init` function, once (`0x626430` to `0x62643B`, `0x493680`; `0x626130` does the same for a sector that a network game's message names, `0x7E57A1`).
+  Before it, the runner runs its region's `Init` (`0x492880`): the region of the sector's area (the byte `+0xD7` of its information, `0x622D50`, by the table at `0x95CBFC`, `0x602250`), named `Region%dInit`, once per region in a game of one player, whichever of its areas' sectors comes first.
+  The regions run are kept in a tree at the interpreter's `+0x350`, into which `0x492880` still enters a region whose `Region<n>Init` is absent while running no function for it (below, "The regions' `Enter` and `Exit`").
+  Of a name that the tree defines more than once (such as `Region2Init`), the cache of the sectors' and the regions' names (`+0x7534`, filled at `0x46A5C3`) keeps the first definition in its low word and the last in its high, and the runner runs the high one first, then the low; a sector's own runner runs only the low one.
+  The regions' `Enter` and `Exit` (below, "The regions' `Enter` and `Exit`") run theirs the same way, so that a name defined three times (such as `Region13Enter`) runs its last and its first definitions and never its middle one.
+  **Seen**: `Region110Init` and `Region21Enter` each ran their second definition and then their first (docs/re/evidence/spawning.md, "Regions entered and left").
+  The first `Init` of each area not flagged before sets the area's flag (below, "The areas' flag") and logs `cInterpretSQW::initRegion(%d)` with the region, whether the region has run or not.
+  The runner sets neither the current sector (`0x94E08C`, `0x94E090`) nor the `Init`'s byte `+0x13`, which the sector's own `Init` sets after it, so a region's `Init` runs outside any sector's (**confirmed**).
 - The second pass, place by place: the new 3 × 3's sector at the place runs its `Enter` function where it comes into the 3 × 3 (`0x6261A0`, `0x4939F0`, which sets bit `0x800` and posts a weather event), then the old 3 × 3's sector at the same place runs the exit handler where it leaves it (`0x6262A0`, `0x4954C0`).
 
 So every `Init` of a walk, its regions' among them, runs before the walk's first `Enter`, and the `Enter`s and the exits alternate by place.
@@ -42,7 +43,7 @@ What they hold:
 - `Init`: the sector's `SpawnValues`, its placed monsters (1,053 `CreateNPC` records, 909 of them hostile with tag `0x08`), which persist, and closed triggers with their cells (`CreateTrigger`, `TriggerPatch`, docs/re/movement.md, "The chests' cells");
 - `Enter`: the sector's `SpawnValues`, its villagers and animals (1,764 `CreateNPC` records and `CreateObj` records), made again at every `Enter`, its `MakeGroup` rules and its `FillSector` records.
 
-`FillSector`'s creature maker `0x480D40` (its one caller is `0x47E6A8`) marks a creature made during an `Enter` with `+0x2B8` bit `0x80` and `+0x14` bit `0x80000000` (`0x4811B7`), and `CreateNPC` (`0x482510`) marks its own with `+0x14` bit `0x80000000` alone (`0x485022`); the objects made during an `Enter` carry `+0x14` bit `0x10000000` too (seen in the original, #1103).
+`FillSector`'s creature maker `0x480D40` (its one caller is `0x47E6A8`) marks a creature made during an `Enter` with `+0x2B8` bit `0x80` and `+0x14` bit `0x80000000` (`0x4811B7`), and `CreateNPC` (`0x482510`) marks its own with `+0x14` bit `0x80000000` alone (`0x485022`); the objects made during an `Enter` carry `+0x14` bit `0x10000000` too.
 The maker's object takes that bit from `sdk_CREATE`'s last argument, which the maker gives the interpreter's `Enter` byte (`0x480DE1`; the bit set at `0x5FB695`).
 `CreateObj` gives `sdk_CREATE` the same byte (`0x48728B`–`0x48729D`) and marks its object of an `Enter` with `+0x14` bit `0x80000000` too (`0x48877D`).
 An effect of an `Enter` so carries both bits, whatever its type: `sdk_CREATE` sets `0x10000000` after the FX set-up has cleared it for a persistent type (docs/re/effects.md, "The set-up: one system per type").
@@ -54,7 +55,7 @@ An object is the leaving sector's by where it stands as the sector leaves: in th
 Every move of an object (`0x5FCCB0`) writes that word for its new place (`sdk_SECTOR_RESOLVE`, `0x635C40`), so that an object that walks, or is carried, out of the sector that made it belongs to the sector it stands in from its first step there.
 No trace of the sector that made an object counts: the exit reads neither a creature's home (`+0x2B9`, a position with its sector's word, which its maker sets, docs/re/ai.md) nor the object manager's lists of each sector's objects (its `+0x10`), which each move keeps by the place too (`0x5FCB70`).
 An object out of the world (`+0x14` bit 2) counts as the leaving sector's at every sector's exit, whatever its word, where its query `0x52` answers other than 0 (`0x49567C`): a creature's `+0x200` bit 1 (`0x55D260`'s case at `0x55DEA9`, of the virtual table `0x891184` that every creature takes), every other class 0.
-Nothing in `Sacred.exe` sets that bit: the creature's constructor clears the word (`0x52DE40`), and of the 315 stores at the displacement `0x200` none sets it (a scan of the executable, each store of a register traced to its value).
+Nothing in `Sacred.exe` sets that bit: the creature's constructor clears the word (`0x52DE40`), and none of the 315 stores at the displacement `0x200` sets it.
 The word is otherwise only copied whole from a creature's own: from a sector's kept record (`0x493C87`, `0x493EFD`) and from a creature's stream as it is read (`0x54B6F1`, and `0x54C06F`, `0x54C9EC`, which take every bit but those of `0xE2009C` from the stream).
 So the query answers 0 for every creature, and no creature out of the world is ever the leaving sector's by it: a rider in the saddle, out of the world (docs/re/horses.md, "The types and the links"), goes with his mount alone (below).
 Of its objects the exit destroys (`0x5FC8B0`, `sdk_DESTROY` at `0x495E7B`) each that carries one of the three marks, each creature's body that has no dialogue and lacks `+0x1F4` bit `0x2000` (`0x4956D2`–`0x4956F1`; docs/re/ai.md, "The kept body's bit"), and each object of the types 771, 787, 810 to 813, 876 to 879, 881, 882 and 884 to 886 (`0x495711`).
@@ -81,8 +82,8 @@ The class 5 holds 49 types (`Creature.pak`'s class byte, docs/02 §6.2):
 | 325 | a female vampire |
 | 524, 526, 528 | three of the six cows |
 
-A rider, out of the world and no fill's creature himself (`FillSector` sets `+0x2B8` bit `0x80` at the maker alone, `0x4811B7`, by a scan of the stores at that displacement), is kept with his horse whatever his class: the black rider 256 on a fill's horse 261, of the class 4, comes back with it (docs/re/horses.md, "The black riders").
-The time is the real clock in milliseconds that the respawn's gate reads too (below, "The respawn's gate"), written as each creature is kept (`0x495A12`, the one store of `+0x59C` in the exit handler by a scan of the stores at that displacement), so that an exit that keeps none leaves the time of an earlier one as it was (**confirmed** by code 2026-11-25, #3786).
+A rider, out of the world and no fill's creature himself (`FillSector` sets `+0x2B8` bit `0x80` at the maker alone, `0x4811B7`), is kept with his horse whatever his class: the black rider 256 on a fill's horse 261, of the class 4, comes back with it (docs/re/horses.md, "The black riders").
+The time is the real clock in milliseconds that the respawn's gate reads too (below, "The respawn's gate"), written as each creature is kept (`0x495A12`, the one store of `+0x59C` in the exit handler), so that an exit that keeps none leaves the time of an earlier one as it was (**confirmed**).
 The other objects of the sector stay: an `Init`'s and the start script's living creatures and objects, and a dryad ghost's living dummy, among them.
 A creature so spared stands off the timer until its sector comes back into the 3 × 3, its walk, its decisions, its script's queue and its effects' seconds with it, and takes up its doings there with its time away lost; a hero's follower or summoned creature runs on (docs/re/movement.md, "The active sectors").
 At any sector's exit it also destroys each object of the types above that lies in a sector not about the hero (the sector record's `+0x30` bit `0x800` clear, `0x634840`; `0x495D7F`–`0x495DC4`), whatever sector leaves.
@@ -103,10 +104,11 @@ So of the FX objects standing in the leaving sector, in a game of one player:
 The sector's leave then takes what the exit spared off the timer (docs/re/movement.md, "The active sectors"), so that a spared effect waits there until the sector's return (docs/re/effects.md, "The set-up: one system per type").
 So a spell's effect on the ground that follows nothing (a pentagram, the ground's poison, a demon fire, a mine, the banishing circle's runes, a battle fog) ends as its sector leaves the 3 × 3 about the hero, and one that follows its bearer waits at the place it was made, which its bearer may have left (docs/re/effects.md).
 **Seen** (docs/re/evidence/spawning.md, "Effects at their sectors' exits"): the Seraphim's holy light (804, of the system flags `0x400`) was destroyed as the sector it stood in left, its `+0x14` `0x10000002`; her blades of light (814, `0x600`) were spared and taken off the timer.
-Of the scripts' objects, the sectors' `Enter`s alone make those of the 15 types above (**confirmed** by the scripts' trees, docs/re/netscript.md).
-The persistent types that a script makes outside an `Enter` are the gates 802 and 1180, the prisons 853 and 854, the hell gates 1160 and 1161 and the glyphs 1175 to 1179: the start's, the quests' and other functions', and one region's `Init`'s gate 802 (**confirmed**, the same reading).
+Of the scripts' objects, the sectors' `Enter`s alone make those of the 15 types above (**confirmed**, docs/re/netscript.md).
+The persistent types that a script makes outside an `Enter` are the gates 802 and 1180, the prisons 853 and 854, the hell gates 1160 and 1161 and the glyphs 1175 to 1179: the start's, the quests' and other functions', and one region's `Init`'s gate 802 (**confirmed**).
 
-Past its gate of the respawn (below, "The respawn's gate"), `FillSector` returns at once where its sector kept a time (`+0x59C` not 0) and the sector's area is the area last filled (`0x94E080`, `0x47CCEC`…`0x47CDEF`); else it empties the sector's list, and where the area is another, the lists and the times of every sector of another area too, takes the area for the last filled, and fills (**confirmed** by code).
+Past its gate of the respawn (below, "The respawn's gate"), `FillSector` returns at once where its sector kept a time (`+0x59C` not 0) and the sector's area is the area last filled (`0x94E080`, `0x47CCEC`…`0x47CDEF`).
+Otherwise it empties the sector's list, and where the area is another, the lists and the times of every sector of another area too, takes the area for the last filled, and fills (**confirmed**).
 The area is the byte `+0xD7` of the sector's information (`0x622D50`, keyx `+0x2C0`, docs/02 §5.1), not the region that the table at `0x95CBFC` makes of it (`0x602250`): a region of several areas counts as several.
 **Seen**: the test read the area 15 for 53,49 and 18 for the other sectors about 54,48, all nine of the region 24 (docs/re/evidence/spawning.md, "A fill's undead and wounded at a sector's exit").
 At the next `Enter`, after the sector's function, `0x4939F0` makes the list's creatures again (below, "The waters' crabs and fish", for a sector of none).
@@ -115,22 +117,24 @@ So too a sector whose living fills were all undead as it left keeps none and no 
 A sector of the undead and of other fills comes back with the others alone, whole, until a sector of another area is filled.
 **Seen** (docs/re/evidence/spawning.md, "A fill's undead and wounded at a sector's exit"): as 55,48 left, its fill's five living skeleton warriors 32, one at 200 of 485, were refused at the test of the class and its crow 513 at 1 health at the test of the health, while its crows at 2 and 50 health, its other crows and an orc champion 37 at 600 of 1,343 were kept.
   At its coming back, within the area last filled, the sector made no fill and put back the kept ones alone, each a new object of a fill's marks at its place, level and rank, and at its most health; no skeleton stood within 60 cells.
-Seen in the original with the driver (#1103): at 37,32, the same 15 creatures within 40 cells at each of three comings from 52,39, all of them `CreateNPC`s' of the `Enter`s, made anew each time, while the exits of the 3 × 3 about it kept three rabbits (516) of the fills alone; what the driver had listed as two of each was the destroyed objects of the coming before, which stay in the object manager's table until new objects take their slots (`cObjectManager::destroy`, `0x5FBDB0`, sets `+0x14` bit `0x10`; #1105).
+Destroyed objects stay in the object manager's table until new objects take their slots (`cObjectManager::destroy`, `0x5FBDB0`, sets `+0x14` bit `0x10`).
+**Seen**: at 37,32, the 15 `CreateNPC`s of the `Enter`s were made anew at each of three comings while the exits kept three fill rabbits alone (docs/re/evidence/spawning.md, "Sector 37,32 entered three times from 52,39").
 A sector entered without such a list gets crabs and fish (the types 163 to 165) in its waters (below, "The waters' crabs and fish").
 
-Through a save (read 2026-11-25 for #3750, **confirmed** by code and **seen**; docs/re/saves.md, "A creature killed far away"): the world's save writes a sector's list and its age by the real clock only where the list is not empty, holds fewer than 5,000 records and left less than `Respawn` ago (300 s, `0xAD4C30`, for a dungeon's sector too), and otherwise empties the list and clears its time in the running game as well (`0x623240`); the load sets the time again from the age.
+Through a save (**confirmed** and **seen**: docs/re/saves.md, "A creature killed far away"; docs/re/evidence/saves.md, "A creature killed far away through a save and load"): the world's save writes a sector's list and its age by the real clock only where the list is not empty, holds fewer than 5,000 records and left less than `Respawn` ago (300 s, `0xAD4C30`, for a dungeon's sector too).
+Otherwise it empties the list and clears its time in the running game as well (`0x623240`); the load sets the time again from the age.
 So a save made within 300 s of a sector's exit keeps its living fills, which its next `Enter` puts back where they stood, as new objects; a later save drops them, and the sector fills anew at its next `Enter`, with whatever the rolls give.
-The load reads the sectors' information again, which clears the respawn gate's times (below, "The respawn's gate", **seen**).
+The load reads the sectors' information again, which clears the respawn gate's times (below, "The respawn's gate"; **seen**: docs/re/evidence/spawning.md, "The respawn's gate cleared by a load").
 The `Init`s' and the start script's creatures are objects that stay as their sectors leave, so a killed one stays dead through a save and a load, as its object does.
-**Seen**: a fill's creature killed by the driver's effect 55 just before its sector left lay dead where it fell after a save and a load in a new run, its object kept.
+**Seen**: a fill's creature killed just before its sector left lay dead where it fell after a save and a load in a new run, its object kept (docs/re/evidence/saves.md, "A creature killed far away through a save and load").
 The exit destroys a fill's body that lies in the leaving sector (above), so that body lay in another sector as its own left, or died after the exit (**hypothesis**).
 
-The area last filled (`0x94E080`, 0xFFFF as the program starts, read and written by `FillSector` alone) is no part of the save, so that a load in a new run empties, at its first fill, the lists of every sector of another area than the one filled (**confirmed** by code).
-After the first load above, which put the hero in 53,38, the list of 50,38 came back, both sectors of the area 1.
+The area last filled (`0x94E080`, `0xFFFF` as the program starts, read and written by `FillSector` alone) is no part of the save, so that a load in a new run empties, at its first fill, the lists of every sector of another area than the one filled (**confirmed**).
+**Seen**: after a load in 53,38, the kept list of 50,38 (both area 1) came back on return (docs/re/evidence/saves.md, "A creature killed far away through a save and load").
 
 ### The regions' `Enter` and `Exit`
 
-**Confirmed** by code, and **seen** where marked (docs/re/evidence/spawning.md, "Regions entered and left").
+**Confirmed**, and **seen** where marked (docs/re/evidence/spawning.md, "Regions entered and left").
 
 - **Where they run.** A region's `Enter` (`0x492C90`, a `__thiscall` on the interpreter, the sector's word and the world on the stack) runs first in every sector's `Enter` (`0x4939F0`, at `0x493A27`), before the current sector, the `Enter`'s byte `+0x12` or anything of the sector's own is set.
   A region's `Exit` (`0x493040`) runs first in every sector's exit (`0x4954C0`, at `0x4954E2`), before the handler touches the leaving sector.
@@ -146,7 +150,7 @@ After the first load above, which put the hero in 53,38, the list of 50,38 came 
 - **A region without functions.** A region's `Init` enters its region into the tree whether the tree defines its function or not (`0x492880`, the missing name's index 0xFFFF run as nothing), so that its `Enter` and `Exit` keep its bytes and the current region all the same.
   The region 0, of the areas 0, 12, 19, 23, 25, 26, 28, 29, 35, 40 and 41 by the table, is such a region: no tree defines `Region0Init`, `Region0Enter` or `Region0Exit`.
   **Seen** (docs/re/evidence/spawning.md, "Regions entered and left"): the `Exit` of the region 1, which no tree defines, logged and ran the index 65535 twice.
-- **In a network game** a client (the active class's `+1` 0) runs a region's `Enter` only where the entering sector's region is 20, 21 or 26, and no region's `Exit` (**confirmed** by code, not seen).
+- **In a network game** a client (the active class's `+1` 0) runs a region's `Enter` only where the entering sector's region is 20, 21 or 26, and no region's `Exit` (**confirmed**).
 
 So, in a game of one player:
 
@@ -160,7 +164,7 @@ So, in a game of one player:
   **Seen** (docs/re/evidence/spawning.md, "Regions entered and left"): after a load in 55,30, of the region 20, a step to 55,31, of the region 21, ran `Region21Enter` and no `Exit`, and the next step, to 56,31, ran `Region20Exit` at its first exit.
 - At a new game the hero's region becomes the current one only at the first `Enter` of another region, since no region but its own has its byte entered: that walk, or the next where it leaves first, runs the first region's `Exit`.
   **Seen** (docs/re/evidence/spawning.md, "Regions entered and left"): the Seraphim's `Region1Enter` ran at the new game's second walk and no `Exit`; the teleport above ran the region 1's `Exit`.
-- Where the hero steps back from the region entered into the region left before the left one's delayed `Exit` has run, the region entered runs no `Exit`, its byte entered stays set, and its next entry runs no `Enter` (**confirmed** by code, not seen).
+- Where the hero steps back from the region entered into the region left before the left one's delayed `Exit` has run, the region entered runs no `Exit`, its byte entered stays set, and its next entry runs no `Enter` (**confirmed**).
 - A region's `Enter` runs while the interpreter's `Enter` byte `+0x12` is clear, so that `CreateNPC` and `CreateObj` mark nothing of what it makes (`0x485022`, `0x485C10`), and the exits keep it as they keep an `Init`'s.
   **Seen** (docs/re/evidence/spawning.md, "Regions entered and left"): the camp of `Region21Enter` stood with the same objects on the same cells after the hero had left the region and come back, and after a save and its load.
 
@@ -170,7 +174,7 @@ Beside them stand five hostile creatures of the types 125 and 126 at the level 2
 
 **The new game's first walk** (**seen** for the Seraphim and the Gladiator, docs/re/evidence/spawning.md, "Regions entered and left"): it is about the sector 33,39, of the areas 24 and 6, before the walk about the hero's sector (50,39 for the Seraphim, 59,5 for the Gladiator).
 It runs the `Init`s of the regions 110 and 10 and the `Init`s and `Enter`s of the nine sectors 32 to 34 by 38 to 40, the hero's region being none of them, so that no region's `Enter` runs; the next walk's exits leave those sectors.
-It is the walk about the world's default view (**confirmed** by code): in the campaign the engine's set-up of a new game (`0x60DB60`) makes the world view (`0x6100D0`) at the world's default point (`+0x27C`, `+0x280`; the log's `theWorld->getDefaultView`), then places the hero.
+It is the walk about the world's default view (**confirmed**): in the campaign the engine's set-up of a new game (`0x60DB60`) makes the world view (`0x6100D0`) at the world's default point (`+0x27C`, `+0x280`; the log's `theWorld->getDefaultView`), then places the hero.
 The world's loader takes that point from `World/sectors.keyx`'s header (`0x638160`; `0x637D30` for the older `SECTORS.KEY`): (−18432, 112152) on the iso plane, the cell (2144, 2528) of the sector 33,39 (docs/02 §5.1).
 The view's first update (`0x62A5C0`) walks about it (`0x62AC1C`) before the view follows the hero; a network game's engine makes the view there too (`0x60B14F`), and a load makes it at the saved place (`0x61C09E`).
 **Seen** (docs/re/evidence/maps.md, "The people at a new game's start"): the first walk of the Seraphim's and of the Daemon's new game began with the view at (−18432, 112151), called from `0x62AC1C`.
@@ -185,34 +189,35 @@ A sector's flags (`+0x30`) are saved and loaded whole with its record (`0x623240
 
 ### The respawn's gate
 
-Read 2026-11-25 for #3786 (**confirmed** by code, and **seen** where marked in the running original: the driver of #448, a Seraphim's new game, probes at `0x47CC1E`, `0x47CC8C`, `0x47CCC3` and `0x47CD02` through the new game's first fills, a teleport four sectors away and back, and a save and its load in the same run).
+**Confirmed**, and **seen** where marked (docs/re/evidence/spawning.md, "The respawn's gate probed").
 
 - **Where it stands.** `FillSector` tests it once it has read its record's tags and taken its area, before the test of the time kept and the area last filled above (`0x47CC1E`…`0x47CCC3`), and only while an `Enter` runs (the interpreter's byte `+0x12`) and where the sector of the area's first cell, the record's own sector, has its information (`0x63D010`).
   So a `FillRegion` of a quest's or a region's function, run outside an `Enter`, meets no gate.
 - **The clock.** The engine's timer (`0x6413E0`) holds the performance counter's count at its last tick (`+0x10`, taken from `QueryPerformanceCounter` at each tick, `0x641520`) and its frequency (`+0x20`); the gate makes them milliseconds, keeps the low 32 bits and takes the whole seconds of them.
   It is the machine's real time since its boot, which runs on while the game is paused, in its menus and while it loads: no clock of the game's (not `m_SimSec`, nor the time played).
-  **Seen**: the gate read 86,551 s at the new game's first fills and 86,712 s some three minutes later, the machine having been up 86,763 s just after.
-- **What it keeps.** The sector information's `+0x9A`, a `u32`: the clock in milliseconds at the gate's last pass, written right after the gate passes (`0x47CCC3`) and before the test of the time kept, so that a coming whose sector then puts back its kept creatures writes it as well as one that fills anew; nothing else writes it (a scan of the stores at the displacement `0x9A`).
+  **Seen**: the gate's clock matched machine uptime in seconds (docs/re/evidence/spawning.md, "The respawn's gate clock against machine uptime").
+- **What it keeps.** The sector information's `+0x9A`, a `u32`: the clock in milliseconds at the gate's last pass, written right after the gate passes (`0x47CCC3`) and before the test of the time kept, so that a coming whose sector then puts back its kept creatures writes it as well as one that fills anew; nothing else writes it.
   The information is the 256 bytes from `+0x1E9` of the sector's record of `World/sectors.keyx`, copied as the world is read (`0x638160`), whose `+0x283`, the information's `+0x9A`, is 0 in every record (docs/02 §5.1).
   The world's load reads the file again (`0x63B580` through `0x633AE0`), and the world's save writes the sector's record and not its information (`0x623240`), so no save keeps the gate's time and every load clears it.
-  **Seen**: after a save and its load in the same run, each sector's first fill read `+0x9A` 0.
+  **Seen**: after a save and load in the same run, each sector's first fill read `+0x9A` 0 (docs/re/evidence/spawning.md, "The respawn's gate cleared by a load").
 - **What it compares.** The seconds kept (`+0x9A` over 1,000) plus the dungeon's test of the area's first cell (`0x63D1C0`, 1 for a dungeon's sector, below) choose the bound: `DungeonRespawn` (1,000 s, `0xAD4E5C`) where that sum is not 0, else `Respawn` (300 s, `0xAD4C30`), made whole.
   The fill goes on only where the clock in seconds is above the bound, the two compared unsigned (`0x47CC8C`), and else `FillSector` returns at once (`0x47F673`).
   So the bound is a constant, 300 for a sector not a dungeon's whose gate has not passed since the world was read and 1,000 for any other, and the clock is compared with it alone, never with the time kept.
   The gate holds only while the machine has been up no more than 300 or 1,000 s, and for as long after each wrap of the 32-bit milliseconds, every 49.7 days; else it passes at every `Enter`, every `FillSector` record of the `Enter` passing it.
-  **Seen**: each sector's first record read `+0x9A` 0 and the bound 300; its second and third records of the same `Enter` read the first's time and the bound 1,000; at the coming back 31 s after the first fills, each record read the bound 1,000 against 86,582 s, passed, wrote the new time and went on to the test of the time kept, which found the time of the sector's exit.
+  **Seen**: each sector's first fill read `+0x9A` 0 and bound 300, later records of the same `Enter` and of a return 31 s later read bound 1,000, passed, and reached the kept-time test (docs/re/evidence/spawning.md, "The respawn's gate bounds across fills and return").
 - **What was meant** (**hypothesis**): a slip in the bound's expression, the choice taken over the sum of the time kept and the dungeon's test where the time kept was meant to be added to the bound chosen by the test: a sector would fill again only more than `Respawn` seconds after its gate's last pass, more than `DungeonRespawn` for a dungeon's.
   The reading fits the constants' names, the time kept beside them and the otherwise idle sum; nothing in the program confirms it, as the gate built holds nothing in play.
   Read literally, record by record, that gate would hold every `FillSector` of an `Enter` after the first, whose pass has just written the time: 1,460 of the Seraphim's tree's 2,740 sectors with fills have two or three records (a monsters' and the animals'), which would fill by their first alone (**hypothesis**: unmeant too, a gate meant once a coming).
-- **A dungeon's sector.** The dungeon's test (`0x622E20`) of the sector of the area's first cell: a sector whose information's mask (`+4`, keyx `+0x1ED`) sets the bit of one of its four entries of 28 bytes (from `+5`, keyx `+0x1EE`) whose type word is 4 (docs/02 §5.1: 2,428 sectors, `world.ron`'s `dungeon`); a sector found to be none is marked so by bit `0x8000` of its record's flags and not tested again.
+- **A dungeon's sector.** The dungeon's test (`0x622E20`) of the sector of the area's first cell: a sector whose information's mask (`+4`, keyx `+0x1ED`) sets the bit of one of its four entries of 28 bytes (from `+5`, keyx `+0x1EE`) whose type word is 4 (2,428 dungeon sectors in `World/sectors.keyx`, docs/02 §5.1).
+  A sector found to be none is marked so by bit `0x8000` of its record's flags and not tested again.
 - **Where it holds.** `FillSector` returns before it touches anything: the record makes nothing, the sector's list of kept creatures and its time stay, the area last filled and the other areas' lists and times stay, and `+0x9A` keeps the time of the last pass, so that the bound counts from the last pass and not from the last coming.
   The `Enter`'s other records run as ever, and after its function the runner puts back the list's creatures, or, where the list is empty, makes crabs and fish in the sector's waters (`0x4939F0`, "The waters' crabs and fish" below).
   A sector that keeps a time and whose area filled last fills nothing either way.
-  So under the gate meant, a sector that keeps no time, its fills all killed before an exit kept one or its list and time cleared by the fill of another area, would come back within the bound of its last pass without its fills, its crabs and fish made instead, and fill anew only once the bound had passed, where the gate built fills it anew at once (neither seen, the gate built never holding).
+  So under the gate meant, a sector that keeps no time, its fills all killed before an exit kept one or its list and time cleared by the fill of another area, would come back within the bound of its last pass without its fills, its crabs and fish made instead, and fill anew only once the bound had passed, where the gate built fills it anew at once (the gate built never holding in normal play).
 
 ## The sector's level
 
-`SpawnValues` (type 100, `0x4A9670`), the first record of every sector function, sets three words of the sector's information (`0x63D010`, the world record's `+0x17C`): `+0xD1` a density in percent (50 in every record), `+0xD3` and `+0xD5` the lowest and the highest level of the sector's creatures (1 to 45, 4 to 80).
+`SpawnValues` (type 100, `0x4A9670`), the first record of nearly every sector function (5,666 sectors in the Seraphim's tree), sets three words of the sector's information (`0x63D010`, the world record's `+0x17C`): `+0xD1` a density in percent (50 in every record), `+0xD3` and `+0xD5` the lowest and the highest level of the sector's creatures (1 to 45, 4 to 80).
 `CreateNPC`, `CreateObj`, `0x564D60` and the message of an area's danger (`0x622D70`) read them.
 The difficulty adds to them from the balance table (its image's `+0x788` and `+0x98C`, indexed 0 to 3 for the difficulties 1 to 4, silver to niobium, and nothing on bronze; docs/re/fight.md, "What the difficulty changes"): 0, 35, 70 and 128 to the lowest, 50, 120, 190 and 250 to the highest.
 A creature's level is the hero's (`+0x3FE`) held within those bounds.
@@ -220,7 +225,7 @@ A creature's level is the hero's (`+0x3FE`) held within those bounds.
 
 ### `CreateNPC`'s level
 
-`CreateNPC` (`0x482510`) gives its creature a level by the record's level tag `0x1F`, the last of its tags, `T` (`0x4843C2` to `0x484761`, read 2026-10-22, #530, #540):
+`CreateNPC` (`0x482510`) gives its creature a level by the record's level tag `0x1F`, the last of its tags, `T` (`0x4843C2` to `0x484761`):
 
 - `T` of 1000 (`0x4843C9`) makes the creature a boss (`+0x1F4` bit `0x80000`, docs/re/fight.md, "Bosses and champions") of the marker level 1, set by the level's setter without its scaling (`0x549500`), which its first fight levels (`0x550E50`);
 - any other `T` above 0 (`0x4843F1`, compared without its sign; 1 to 165 in the scripts) is given to the level's setter with its scaling (below), without the hero's level, the sector's lowest or the time played;
@@ -229,33 +234,38 @@ A creature's level is the hero's (`+0x3FE`) held within those bounds.
 1. `L` is the local hero's level, in a network game the highest of the party's;
 2. where the sector of the creature's position (its `+0x18`, `0x63CFC0`) has its information with both `+0xD3` and `+0xD5` above 0, `L` is held within them, each raised by the difficulty's addition: their lowest below them, their highest above, and between them `L + rand() % 2`, the hero's level or one more (so a hero at the highest makes one of one more, which the setter holds at the highest);
 3. a horse (`Creature.pak` class 4, `0x4266F0`) takes that plus an eighth of the level of the hero's skill 22 (`0x582450`), the riding (docs/re/horses.md, "The price and the horse data");
-4. any other creature takes it through the difficulty's scaling of the levels (`0x552230`): `⌊L·(1 + (P + x)/100) + B + 0.5⌋`, at least 1, with `P` and `B` the difficulty's `OffLevelProz` and `BaseOffLevel` (0 and 0 on bronze, docs/re/fight.md) and `x` the tenth of the curve `0x565D70` of the survival counter's minutes `m` (the statistics' `+0x570C` over 1,000 and over 60: the time that the hero has stood in its fight stance since its last death, docs/re/questbook.md, "The statistics' book"; **confirmed** by code and **seen** 2026-11-25 for #3749), `100·(1 − 1/(1 + (m − 1)/120))` from a minute on, truncated: 0 below 15 minutes, 1 from 15, 5 from 121, never 10.
-   A local hero whose count of `+0x4F8` at `0x1C` is 6 or more, six pieces of set 28 worn (docs/re/sets.md, M12), adds the difficulty's factor `D`, 1 to 2.34, to the whole `x`, the sum truncated (`0x47D2E2`–`0x47D339`, **confirmed** by code 2026-11-02): one more per cent up to gold, two above;
+4. any other creature takes it through the difficulty's scaling of the levels (`0x552230`): `⌊L·(1 + (P + x)/100) + B + 0.5⌋`, at least 1, with `P` and `B` the difficulty's `OffLevelProz` and `BaseOffLevel` (0 and 0 on bronze, docs/re/fight.md) and `x` the tenth of the curve `0x565D70` of the survival counter's minutes `m`.
+   The counter is the statistics' `+0x570C` over 1,000 and over 60: the time that the hero has stood in its fight stance since its last death (**confirmed** and **seen**: docs/re/questbook.md, "The statistics' book"); `100·(1 − 1/(1 + (m − 1)/120))` from a minute on, truncated: 0 below 15 minutes, 1 from 15, 5 from 121, never 10.
+   A local hero whose count of `+0x4F8` at `0x1C` is 6 or more, six pieces of set 28 worn (docs/re/sets.md, M12), adds the difficulty's factor `D`, 1 to 2.34, to the whole `x`, the sum truncated (`0x47D2E2`–`0x47D339`, **confirmed**): one more per cent up to gold, two above;
 5. the level's setter `0x564D60` takes it without its scaling.
 
-**The level's setter** `0x564D60` (`0x565326` to `0x565523`, read 2026-10-22, #540) takes a level, and two flags that turn off its scaling and its hold; for an NPC (an id above 16):
+**The level's setter** `0x564D60` (`0x56531F` to `0x565523`, **confirmed**) takes a 16-bit level `L` and two flags `a` and `b` (`a` turns off its scaling; `b` skips the sector hold and takes raw `L` up to 250); for an NPC (an id above 16):
 
-1. a level of 0 becomes 1 unless the creature is a boss or a champion;
-2. its scaling, unless the creature is a boss or a champion set to 1 or 1000: the level plus the difficulty's `OffLevel` (the balance image's `+0x788`, 0 in bronze's column) through the difficulty's scaling `0x552230` with no time played, plus the global `0xAB4680`, which nothing writes, for one neither a boss nor a champion; on bronze the level itself;
-3. its hold: at most the difficulty's addition to the highest (`+0x98C`, `LevelKap`, 0 in bronze's column) plus the highest of the sector's information at the creature's position (`+0xD5`, `0x63D0C0`) where that is above 0, else that addition alone; 300 for the type 701; for a boss or a champion that plus `LevelUpBoss` or `LevelUpChamp`, and no hold for one of a big type (`Creature.pak` flag `0x02`);
-4. a horse instead keeps the level it was given, at most 250.
+1. after saving the raw `L` (`0x565326`–`0x56532E`), a level of 0 becomes 1 unless the creature is a boss (`+0x1F4` bit `0x80000`) or a champion (`+0x2B8` bit `0x40`);
+2. when `a` is 0, unless the creature is a boss or a champion passed 1 or 1000 (`0x565389`–`0x565419`): the level plus the difficulty's `OffLevel` (the balance image's `+0x788`, 0 in bronze's column; plus `0xAD4C28` in multiplayer) through `0x552230` with no time played, plus `0xAB4680` (which nothing writes) for one neither a boss nor a champion; on bronze the level itself;
+3. when `b` is 0 (`0x565419`–`0x5654EB`): at most the difficulty's addition to the highest (`+0x98C`, `LevelKap`, 0 in bronze's column) plus the highest of the sector's information at the creature's position (`+0xD5`, `0x63D0C0`) where that is above 0, else that addition alone.
+   It is 300 for the type 701; a common creature of a big type is still held, while for a boss or a champion the cap adds `LevelUpBoss` or `LevelUpChamp`, and a boss or a champion of a big type (`Creature.pak` flag `0x02`, `0x426CB0`) has no hold;
+4. for a horse (`Creature.pak` class 4, `0x4266F0`) or when `b` is non-zero (`0x5654EB`–`0x56551F`), steps 1 to 3 are discarded and the creature takes the raw `L` passed in, at most 250 (even on silver and above when `a` is 0, and without step 1's 0-to-1 floor).
 
-`FillSector`'s creature maker `0x480D40` sets the level it is given through `0x549500` (at `0x4812F8`), the setter without its scaling; `FillSector` sets its bosses' and champions' marker level 1 likewise (`0x47E6FE`…`0x47EA52`).
-So on bronze a tag is its creature's level up to its sector's highest, and a creature of the rule above or of a fill is at most at its sector's highest; where the sector's information has no highest the hold is 0 on bronze, which no tagged record's sector of the scripts meets, and 16 untagged records of the Seraphim's tree stand in such sectors (8 of the start script's at 4877,2905 in 76,45, 2 of a quest's in 25,95, 6 of the `Enter` of 83,54, which has no `SpawnValues`).
-**Seen** 2026-11-21 in the running original (#2870): the six of 83,54 at level 0, their attributes `b + (L − 1)·b/10` truncated toward 0, a tenth of each less (21 is 19, 8 stays 8), their most health of them (55 for the type 307), and their strikes at a player held at the player's cap, the levels' factor infinite at level 0 (docs/re/fight.md, "A strike's resolution").
-**Confirmed** in the original (2026-10-23, a fresh start of the Seraphim on bronze): the start script's garrison of 52,39 (1 to 4) with the tag 5, the four 288 and the 295 of 3383 to 3388, 2524 to 2529, the captain 297 of 3349,2534 and the 295 of 3347,2535, is at level 4; by the code the 692 of 60,75 (6 to 10) with the tag 6 is at 6.
-**Confirmed** too, the hold of the rule's level: the `Enter`'s untagged 297 of 3378,2517 in that sector is at level 2 with the hero at level 1, and made again at 4 with the hero at level 4 and at 4, held, with the hero at level 6.
+`FillSector`'s creature maker `0x480D40` sets no level for a `cCreature` (`0x480E30`–`0x4811C3`); its call to `0x549500(L, 0)` at `0x4812F8` runs only on the non-`cCreature` branch for a dryad ghost `cObjectFX` of type 1162 (`0x4811C8`–`0x4812FF`), levelling the dummy 1249 it spawned before returning it.
+`FillSector` then calls `0x564D60` directly on every creature `0x480D40` returns: `(L, 1, 0)` at `0x47E80C` (or `(L + 1 + rand() % 2, 1, 0)` in a dungeon at `0x47E7F7`) for common creatures, `(1, 1, 0)` at `0x47E6FE`, `0x47E835` and `0x47E851` for bosses, champions and levelled-only types, and `(L, 1, 0)` at `0x47EA52` for a black horse's rider 256.
+So on bronze a tag is its creature's level up to its sector's highest, and a creature of the rule above or of a fill is at most at its sector's highest.
+Where the sector's information has no highest the hold is 0 on bronze, which no tagged record's sector of the scripts meets, and 16 untagged records of the Seraphim's tree stand in such sectors (8 of the start script's at 4877,2905 in 76,45, 2 of a quest's in 25,95, 6 of the `Enter` of 83,54, which has no `SpawnValues`).
+**Seen**: the six creatures of 83,54 stand at level 0, with attributes `b + (L − 1)·b/10` truncated toward 0 and strikes at a player held at the player's cap (docs/re/fight.md, "A strike's resolution"; docs/re/evidence/spawning.md, "Sector 83,54 creatures at level 0").
+**Seen**: in 52,39 (levels 1 to 4), the start script's tag-5 garrison stood at level 4 and the `Enter`'s untagged 297 at level 2 for a level-1 hero and held at 4 for a level-6 hero (docs/re/evidence/spawning.md, "Sector 52,39 tagged and untagged creature levels").
 
 The record's tag `0x90` (the stables' horses', 1 to 9) raises the creature's level to its value earlier in the handler and is kept in its byte `+0x400`; the rule above sets the level again after it.
 The start script's creatures take the bounds of their sectors however far from the hero's start, so their sectors' information holds the values by then (which code writes it first is not read).
-**Confirmed** in the original's fresh start of the Seraphim, the hero at level 1 (#530): the blacksmith 688 and the 692 of the start script in 50,44 (4 to 7), a sector without a `FillSector`, are at level 4, and the trader 656 of the start script in 64,41 (29 to 45) at 29; in the start's sector 50,39 (1 to 4), where a teleport away and back left two of each of an `Enter`'s novices 677 and chicken 560 on the same cells, one of each pair is at level 1 and the other at 2.
+**Seen**: at the Seraphim's start at level 1, start-script NPCs in 50,44 and 64,41 stood at 4 and 29, and `Enter` creatures in 50,39 at 1 or 2 (docs/re/evidence/spawning.md, "Start script and Enter creature levels at Seraphim start").
 
 ### `SetNPCState`'s level
 
-`SetNPCState` (type 3, the handler `0x48BB40`, which applies its tags through `0x461540`; read 2026-10-23, #541) sets the level of the creature its `01` names by its level tag `0x1F` as `CreateNPC`'s tag does: 1000 makes it a boss of the marker level 1 (`+0x1F4 |= 0x80000`, its bit `0x200` cleared, `0x549500(1, 0)`), any other level goes to the level's setter with its scaling and its hold (`(L, 0, 0)`, at `0x46213D`): on bronze a horse takes it as it is, at most 250, and any other creature at most its sector's highest.
-The class trees and `netscriptcamp` have 156 `SetNPCState` records with a level tag, 89 of them of 1000, the others of 1 to 35 (`netscript` 156 and 86, the add-on's trees 79 and 11, up to 40); in the Seraphim's tree the start script has 62, the levels 1 to 25 of the stables' horses and a few others', each after the horse's `CreateNPC` (its tag `0x90` and the rule) and `EquipNPC`, and the quests' `OnEnter` functions 2 of 1000.
+`SetNPCState` (type 3, the handler `0x48BB40`, which applies its tags through `0x461540`) sets the level of the creature its `01` names by its level tag `0x1F` as `CreateNPC`'s tag does: 1000 makes it a boss of the marker level 1 (`+0x1F4 |= 0x80000`, its bit `0x200` cleared, `0x549500(1, 0)`).
+Any other level goes to the level's setter with its scaling and its hold (`(L, 0, 0)`, at `0x46213D`): on every difficulty a horse takes it as it is, at most 250, and any other creature takes it scaled and held by its sector's highest and the difficulty.
+The class trees and `netscriptcamp` have 156 `SetNPCState` records with a level tag, 89 of them of 1000, the others of 1 to 35 (`netscript` 156 and 86, the add-on's trees 79 and 11, up to 40).
+In the Seraphim's tree the start script has 62, the levels 1 to 25 of the stables' horses and a few others', each after the horse's `CreateNPC` (its tag `0x90` and the rule) and `EquipNPC`, and the quests' `OnEnter` functions 2 of 1000.
 So a stable's horse takes its level last from its `SetNPCState`, and one whose `SetNPCState` has no level keeps the rule's.
-**Confirmed** in the original (2026-10-23, a fresh start of the Seraphim on bronze): the horses of the stable of 64,41, 551, 550, 558, 552, 555 and 554, are at 13, 16, 19, 25, 10 and 22, their `SetNPCState`s' levels, by the trader 656 at the rule's 29.
+**Seen**: the six stable horses of 64,41 stood at their `SetNPCState` levels (10 to 25) beside the trader at the rule's 29 (docs/re/evidence/spawning.md, "Stable horses of 64,41 at Seraphim start").
 
 ## `FillSector`
 
@@ -265,26 +275,40 @@ So a stable's horse takes its level last from its `SetNPCState`, and one whose `
 2. times the balance variable `SpawnAnimalsSP` (0.8) when the record's first type's `Creature.pak` class is 3, 4 or 6, else `SpawnEnemysSP` (1.2) (the network game's `…MP` by the players' count);
 3. the count: the area's cells times the density over `area`, at least 1;
 4. each creature a type at random by the weights of the record's `19:(type, weight, hostile)` entries (a bare `02:type` weighs 100 and is peaceful; `08` and `0E` make every entry hostile or peaceful): `r` at random below their sum, then the first entry whose weights so far reach `r`, which gives the first one more chance than its weight;
-   The roll, the weights' sum, the side and a `ReplaceSpawn`'s changes all walk the record's lines from its first by the count of its `19` lines alone (`0x47C8F3`, `0x47D55D`, `0x47D112`, `0x47D13F`, `0x47D00B`), so that a record's last lines, as many as it has bare `02` ones, would never be reached, and a record of bare lines alone makes nothing (`0x47D176`); no fill of the 20 trees has a bare line (5,309 `FillSector`s a tree and at most three `FillRegion`s, every line a `19`; read 2026-11-22 for #3073, **confirmed** by code and on the files).
-5. whether it leads a pack (read 2026-10-20, #229, `0x47D755` to `0x47DD6B`): three counters of the run, at 0 when it starts, each count down the creatures of their kinds, and the one that finds its counter spent leads and sets it to its slots: the counter of the classes 9 and 14 (the thieves, the black magicians, the priests, the prince's guards, the pirates, some demons and spiders) with three or four slots, that of the dark and the ice elves (319 to 321, 327, 140, 141; four to eight) and of the goblin warriors (76, 118; four or five), and that of the wolves (512, 568 to 570; two to four); the elves' champions (326, 146; four to eight), the wolf 567 (three or four) and the types 37, 43, 48, 67, 258, 342, 343, 349 and 212 (three to six) always lead; in a dungeon (`0x63D1C0`, the dungeon test of the area's corner) the slots and the counter are halved;
-6. a cell at random of the area, tried up to 50 times: one that may be walked on (`0x636C10`) with three more in a row after it along `+x`, `-x`, `+y` or `-y`, tried in that order (`0x45EF70`), whose flags' bit 1 is clear unless the creature's class has a low nibble of 0; a leader's also no nearer than 2,000 to an earlier leader of the run, a distance in cells (`0x47DEE5`), which no two cells of a sector are, so that a run places its first leader alone and drops the later ones; a creature that finds no cell is dropped;
-7. then each creature that does not lead goes by the first leader of its class (`0x43ADC0`) with slots left, on one of 50 cells tried within two cells of it that may be walked on and that its flags allow, taking a slot and joining its group (`+0x249`, a group's number at random from 5,000 to 10,000, `0x4A9EF0`); else on one of 50 cells of the area that may be walked on; else it stays (`0x47E120` to `0x47E4C0`);
-8. last (`0x47E551`), a quarter of the rabbits (516) become one of their variants 592 and 593, a sixth of those another of the three, and a ninth of the crows (513) their variants 589 and 590; the creature maker turns a fifth of the type 344 into 359, for `CreateNPC` too (`0x480D68`: `rand() % 5` 0; read 2026-11-08 for #1370, **confirmed** by code);
-9. a hostile entry sets bit 0 of the creature's flags word (`+0x1F4`, docs/re/movement.md, "The objects in the way"), a peaceful one clears it, and the farm and wild animals take bit `0x20` of `+0x200` and bit `0x40` or `0x10` of `+0x1F4`; each faces a heading at random (`rand() % 361`);
-   Before that the maker adds the run's flags word to the creature's (`0x480FB2`–`0x480FBE`, a word of −1 left out): the word of the record's own mode tags, one mode in its low half as `CreateNPC`'s (`12` 1, `14` none, `2B` 8, `2E` `0x10`, `30` `0x20`, `31` `0x40`, `32` `0x80`, `42` `0x400`, `43` `0x800`, `44` `0x1000`, `46` `0x4000`, `4C` `0x8000`, with `13` 2, `45` `0x2000` and `74` `0x8000000` added to it; `0x47C7FD`–`0x47CA85`), which is 0 in every `FillSector` of the 20 trees and 1 in their `FillRegion`s, of `08 12`, or the word of the `ReplaceSpawn` entry that changed the run ("A run that a `ReplaceSpawn` changes" below).
-   A peaceful creature of a word above 0 takes neither animals' bit of `+0x1F4` (`0x481048`), and the maker's choice of a side reads no word (read 2026-11-22 for #3073, **confirmed** by code).
+   The roll, the weights' sum, the side and a `ReplaceSpawn`'s changes all walk the record's lines from its first by the count of its `19` lines alone (`0x47C8F3`, `0x47D55D`, `0x47D112`, `0x47D13F`, `0x47D00B`), so that a record's last lines, as many as it has bare `02` ones, would never be reached, and a record of bare lines alone makes nothing (`0x47D176`).
+   No fill of the 20 trees has a bare line (5,309 `FillSector`s a tree and at most three `FillRegion`s, every line a `19`; **confirmed**).
+5. whether it leads a pack (`0x47D755` to `0x47DD6B`): three counters of the run, at 0 when it starts, each count down the creatures of their kinds, and the one that finds its counter spent leads and sets it to its slots.
+   Those are the counter of the classes 9 and 14 (the thieves, the black magicians, the priests, the prince's guards, the pirates, some demons and spiders) with three or four slots, that of the dark and the ice elves (319 to 321, 327, 140, 141; four to eight) and of the goblin warriors (76, 118; four or five), and that of the wolves (512, 568 to 570; two to four).
+   The elves' champions (326, 146; four to eight), the wolf 567 (three or four) and the types 37, 43, 48, 67, 258, 342, 343, 349 and 212 (three to six) always lead.
+   In a dungeon (`0x63D1C0`, the dungeon test of the area's corner) the slots and the counter are halved.
+6. a cell at random of the area, tried up to 50 times: one that may be walked on (`0x636C10`) with three more in a row after it along `+x`, `-x`, `+y` or `-y`, tried in that order (`0x45EF70`), whose flags' bit 1 is clear unless the creature's class has a low nibble of 0.
+   A leader's is also no nearer than 2,000 to an earlier leader of the run, a distance in cells (`0x47DEE5`), which no two cells of a sector are, so that a run places its first leader alone and drops the later ones.
+   A creature that finds no cell is dropped.
+7. then each creature that does not lead goes by the first leader of its class (`0x43ADC0`) with slots left, on one of 50 cells tried within two cells of it that may be walked on and that its flags allow, taking a slot and joining its group (`+0x249`, a group's number at random from 5,000 to 10,000, `0x4A9EF0`).
+   Otherwise, when no leader of its class has slots left or all 50 tries near the leader fail, it tries up to 50 cells at random of the area and moves to the first that fits, or else stays on its cell from step 6 (`0x47E130` to `0x47E516`, fallback `0x47E3CF`–`0x47E4E5`).
+   Each fallback try checks both single-cell ground walkability (`0x636C10` at `0x47E464`) and the cell's flags (`0x634AF0` at `0x47E487`, rejecting an absent cell or byte `+0x1E` bit 1 set when the creature's class `0x43ADC0` has a non-zero low nibble, `0x47E490`–`0x47E4B0`), as in the tries near a leader (`0x47E22C`–`0x47E27F`).
+   Neither `0x45EF70` nor `0x47C610` tests walkability connectivity or static objects such as trees, checking only `0x636C10` walkability and cell flags bit 1 (`+0x1E`) for terrain suitability, and `0x480D40` and `sdk_CREATE` (`0x5FBA40`) perform no such check either.
+   So even a 4 × 4 enclosed walkable pocket satisfies step 6 on all 12 perimeter cells, and any enclosed walkable cell allowed by its flags satisfies step 7.
+8. last (`0x47E551`), a quarter of the rabbits (516) become one of their variants 592 and 593, a sixth of those another of the three, and a ninth of the crows (513) their variants 589 and 590; the creature maker turns a fifth of the type 344 into 359, for `CreateNPC` too (`0x480D68`: `rand() % 5` 0; **confirmed**);
+9. a hostile entry sets bit 0 of the creature's flags word (`+0x1F4`, docs/re/movement.md, "The objects in the way"), a peaceful one clears it, and the farm and wild animals take bit `0x20` of `+0x200` and bit `0x40` or `0x10` of `+0x1F4`; each faces a heading at random (`rand() % 361`).
+   Before that the maker adds the run's flags word to the creature's (`0x480FB2`–`0x480FBE`, a word of −1 left out): the word of the record's own mode tags, or the word of the `ReplaceSpawn` entry that changed the run ("A run that a `ReplaceSpawn` changes" below).
+   The record's own word takes one mode in its low half as `CreateNPC`'s (`12` 1, `14` none, `2B` 8, `2E` `0x10`, `30` `0x20`, `31` `0x40`, `32` `0x80`, `42` `0x400`, `43` `0x800`, `44` `0x1000`, `46` `0x4000`, `4C` `0x8000`, with `13` 2, `45` `0x2000` and `74` `0x8000000` added to it; `0x47C7FD`–`0x47CA85`).
+   That word is 0 in every `FillSector` of the 20 trees and 1 in their `FillRegion`s, of `08 12`.
+   A peaceful creature of a word above 0 takes neither animals' bit of `+0x1F4` (`0x481048`), and the maker's choice of a side reads no word (**confirmed**).
 10. at the `DETAILLEVEL` 0 (`0x182EE78`), 30 types of farm and wild animals (513 to 593: crows, bats, rabbits, pigs, cows, deer, bulls, sheep, chickens; listed in docs/re/menus.md, "What the settings change in play") are left out unless the record has `08`.
 
 `34:(x, y)` names the record's sector, always its own function's; `33:(lowest, highest)` a level range, which the sector's `SpawnValues` overrides (always, in the files); `36:n`, 100 for the animals' records and 310 for the monsters', goes to the creature's `+0x255`, whose one reader, a branch of the group's alarm (`0x46AE70`), none of its callers takes: it serves nothing in 2.28.
 
 A group's alarm (`0x46AE70`, called at `0x54EB19`, `0x5337CE`, `0x535DD3` and `0x5442DC`: as a member stands while another fights, dies of a strike, lives through one in one case of three, or takes a target up in one case of two, docs/re/ai.md, "Groups") sends the group's other idle members to the alerter's target (the creature event `0x100`) or wakes them.
-A run's creatures share one level, which `FillSector` takes before its loop over them (from `0x47D187`, read 2026-10-23, #582): the hero's, raised to the sector's lowest when below it (to the highest where the lowest is not below it), but not held at the highest; moved once by a roll of its band, `rand() % 2` below 6, then two rolls averaged, `(r % 4 + r % 4)/2 − 1` below 30 (0 in 7 cases of 16), `(r % 6 + r % 6)/2 − 2` below 90 and `(r % 10 + r % 10)/2 − 3` below 250, none from 250; then raised by the survival counter's minutes through the difficulty's scaling `0x552230`, as `CreateNPC`'s rule, and at most 300, the level of the run's items too (docs/re/items.md).
-Each creature that its rank's roll leaves common takes that level through the level's setter (`0x47E7FE`, `(L, 1, 0)`), which holds it at the sector's highest ("`CreateNPC`'s level"); on a dungeon's sector (`0x63D260`, the sector of the creature's position, as `0x63D1C0`'s) it takes one or two more by a roll of its own after its rank's (`0x47E7C0`…`0x47E7F7`; #570), held so too.
-**Confirmed** in the original (2026-10-23, the setter's calls from `FillSector` probed, #582): one level a run, 14 bandits 279 at 24, the thieves 307 of two runs at 24 and 25, each run of rabbits at one of 24 to 27 in sectors of 25 to 38, the ranks' creatures at the marker level 1.
+A run's creatures share one level, which `FillSector` takes before its loop over them (from `0x47D187`): the hero's, raised to the sector's lowest when below it (to the highest where the lowest is not below it), but not held at the highest.
+It is moved once by a roll of its band: `rand() % 2` below 6, then two rolls averaged, `(r % 4 + r % 4)/2 − 1` below 30 (0 in 7 cases of 16), `(r % 6 + r % 6)/2 − 2` below 90 and `(r % 10 + r % 10)/2 − 3` below 250, none from 250.
+It is then raised by the survival counter's minutes through the difficulty's scaling `0x552230`, as `CreateNPC`'s rule, and held at most at 300, the level of the run's items too (docs/re/items.md).
+Each creature that its rank's roll leaves common takes that level through the level's setter (`0x47E7FE`, `(L, 1, 0)`), which holds it at the sector's highest ("`CreateNPC`'s level"); on a dungeon's sector (`0x63D260`, the sector of the creature's position, as `0x63D1C0`'s) it takes one or two more by a roll of its own after its rank's (`0x47E7C0`…`0x47E7F7`), held so too.
+**Seen**: each fill run took one shared level while ranked creatures took marker level 1 (docs/re/evidence/spawning.md, "FillSector level setter calls probed").
 Some types and about 2 % of the creatures hostile to a living hero are made champions (`HarteSau`, 20 in 1,001), the types 37, 48, 55 and 84 a boss or a champion by a coin, 127 and 49 so in one case of two; they are made at the level 1, which their first fight raises (docs/re/fight.md, "Bosses and champions").
 A black rider's horse (261) brings its rider (256), hostile, a boss, with the magic short bow 1811 or the tribal axe 1778 (docs/re/horses.md, "The black riders").
 
-**A run that a `ReplaceSpawn` changes** (read 2026-11-22 for #3073 in Ghidra alone, **confirmed** by code; the entries are docs/re/netscript.md, "`ReplaceSpawn`: the fills of an area"): while an `Enter` runs, the fill walks the interpreter's entries in their order (`0x47CF39`–`0x47D10C`), and an entry of its sector, or of its sector's area, changes each line whose type is one of the entry's replaced types and has a replacement there.
+**A run that a `ReplaceSpawn` changes** (**confirmed**; docs/re/netscript.md, "`ReplaceSpawn`: the fills of an area"): while an `Enter` runs, the fill walks the interpreter's entries in their order (`0x47CF39`–`0x47D10C`), and an entry of its sector, or of its sector's area, changes each line whose type is one of the entry's replaced types and has a replacement there.
 The line takes the replacement, and the entry's weight and hostile flag where it gives them, which a pair does not; and the run takes the entry's side and its flags word in place of its own (`0x47D096`–`0x47D0A6`), those of the last entry that changed a line.
 Only a run with a line changed takes them: an entry of the area that names none of the run's types leaves the run as its record has it.
 The entries change only the runs of an `Enter` that fills, so a sector that puts its kept creatures back keeps them as they were until its fill runs anew ("The sectors' functions" above).
@@ -292,24 +316,23 @@ The side, 1 or 0 and never the record's −1, then makes every line of the run h
 The word reaches each creature as in 9, bit 0 by its line: a hostile run's creatures carry `0x4001` for an entry of `08 46`, a peaceful run's `0x4000` for one of `0E 46`, the guards' mode either way (docs/re/ai.md, "The guards' mode on a hostile creature").
 The tag `12` gives the word 1, bit 0, which a hostile creature takes anyway, so that an entry of `08 12` changes the types and the side alone; and an entry of no tag makes its runs peaceful with the word 0.
 The entries of the 20 trees carry no other tag of the word than `46` and `12` (docs/re/netscript.md, "In the Seraphim's tree").
-**Seen** 2026-11-22 in the running original: after `script Init58` and a coming into 52,44 anew, the driver's `creatures` gave every hostile creature of the area's fills the word `0x4001`, 18 of them of the types 32, 34, 80, 313 and 567, and a hostile one of the next sector's fill the word `0x1` (docs/re/ai.md, "The guards' mode on a hostile creature").
+**Seen**: after `Init58`, hostile fill creatures in the replaced area carried `0x4001` while those in the next sector carried `0x1` (docs/re/ai.md, "The guards' mode on a hostile creature"; docs/re/evidence/ai.md, "Quest 58's undead of the guards' mode about the Seraphim").
 
 ## `MakeGroup`
 
 `MakeGroup` (type 115, `0x4AB940`) is not a group of creatures but a rule of their equipment: its record adds an entry of `0xA0` bytes, up to 20 creature types (`02`), three items each by a pool and a chance in percent (`87`, `88`, `89`), a byte for the item maker (`8B`), a name (`1D`, `1E` or `16`) and up to ten spells (`67`), of which a creature takes one at random (`+0x2B6`, `+0x261`).
 A spell's `+0x261` is a summon's type, named after an `ECS_BIGSUMMON` (docs/re/ai.md, "The creatures' spells"), which no rule of any tree names.
-The name becomes the creature's key `+0x3C` (below), which its panel and its labels show and by which it takes no idle action (docs/re/ai.md, "The idle action"): the 260 functions whose `FillSector` makes the type 146, which has no name of its own, all name it in their first rule for it, and the 1,000 that make the 140 name it by the 140's own name (docs/02 §8, #684).
-Its one reader is `0x47F8E0`, which `FillSector` calls for each creature it makes of those types; the items come from the start script's `Waffenpool` pools, which `wea.bin` then replaces (below).
-
-Read 2026-10-20 (#228):
+The name becomes the creature's key `+0x3C` (below), which its panel and its labels show and by which it takes no idle action (docs/re/ai.md, "The idle action"): the 260 functions whose `FillSector` makes the type 146, which has no name of its own, all name it in their first rule for it, and the 1,000 that make the 140 name it by the 140's own name (docs/02 §8).
+For items, `0x47F8E0` reads the rules (called by `FillSector` for every creature at `0x47D625` and by `CreateNPC` of operand `54` at `0x484903`), taking items from the start script's `Waffenpool` pools, which `wea.bin` then replaces (below); `FillSector` (`0x47EFE7`–`0x47F0E2`) reads the spells and names.
 
 - `Waffenpool` (type 114, inline in the record walker at `0x475F1A`) adds its record's last `02` item to its `0B` pool (0 to 254) of the interpreter (`+0x448 + pool · 0xC`), duplicates kept, so a repeated item weighs more; the Seraphim's start script makes 114 pools of 1 to 32 items (706 weapons, 158 pieces of armour, 38 shields, 2 helmets, 2 arm pieces) by 906 records, the same in every tree.
-- Once the start script has run, the engine's start (`0x46F9B0`, a new game's and a load's) reads `bin\wea.bin` over the pools (`0x470B20`; read 2026-11-13, #2651): each of its 256 lists `{u32 k; u32 items[k]}` becomes the whole of its pool, the vector sized to `k` and overwritten, so an empty list empties its pool.
+- Once the start script has run, the engine's start (`0x46F9B0`, a new game's and a load's) reads `bin\wea.bin` over the pools (`0x470B20`): each of its 256 lists `{u32 k; u32 items[k]}` becomes the whole of its pool, the vector sized to `k` and overwritten, so an empty list empties its pool.
   Its other path, where the start script does not run (`0x470CC8`), and `0x4A9C70` read it the same way; nothing writes it.
   In 2.28 it differs from the 16 trees' start scripts in pool 200 alone: the item 1833 for their 1773, which the rules of the types 210 and 346 give as the first item at 30 % (139 rules in the Seraphim's tree).
 - A rule's slots default to the pool −1 for the first and the third, 0 for the second, all of chance 0.
-- For a creature of the first rule in the sector's order that names its type (the rules of the `Enter` that runs; a later rule for the same type gives nothing), `0x47F8E0` rolls each of the three slots in order, `rand() % 100` below its chance, and takes an item of its pool at random among its entries; after a matching rule, the creature takes no item of the general maker even with all its chances 0.
-- The first item: a crossbow or a musket (kinds 12 and 14, `0x427E80`) whose wielder's model lacks the motion slot `0x8B` is replaced by a random weapon of kind 1, or 7 where the model has the slot `0x72` (`0x5C7FA0`); then, for a first item made, the type's own list (`0x4805E0` to `0x480787`, read 2026-11-20, #3070, **confirmed** by code), each choice a draw of `rand()`:
+- For a creature of the first rule in the sector's order that names its type (the rules of the `Enter` that runs; a later rule for the same type gives nothing), `0x47F8E0` rolls each of the three slots in order, `rand() % 100` below its chance, and takes an item of its pool at random among its entries.
+  After a matching rule, the creature takes no item of the general maker even with all its chances 0.
+- The first item: a crossbow or a musket (kinds 12 and 14, `0x427E80`) whose wielder's model lacks the motion slot `0x8B` is replaced by a random weapon of kind 1, or 7 where the model has the slot `0x72` (`0x5C7FA0`); then, for a first item made, the type's own list (`0x4805E0` to `0x480787`, **confirmed**), each choice a draw of `rand()`:
   - the ogres 39 and 40 (`TYPE_NPC_OGRE_CLOTH`, `_METAL`): whatever the first item, one of the ogres' weapons 1800 to 1804 (`rand() % 5`);
   - the trolls 49 and 51: the ogres' club 1801 for an odd draw, else their mace 1802 (`rand()` odd or not);
   - the Fetzer 202 and its champions 344 and 359: the ogres' axe 1800 or a sword, 1803 or 1804 (`rand() % 3`), the 202 drawing once more before (its draw's club or mace is never used);
@@ -318,29 +341,32 @@ Read 2026-10-20 (#228):
   - every other type: the ogres' weapons 1800 to 1804 become 1723, 1720, 1759, 1729 and 1752 (`TYPE_WEAPON_AXE_BARBARIAN`, `_HAMMER_WAR`, `_HAMMER_RABENSCHNABEL`, `_SWORD`, `_SWORD_SKLAVENTODE`).
   The list follows the crossbows' change, so an ogre's crossbow becomes an ogre's weapon; in the Seraphim's tree the 372 rules whose first pool holds the ogres' weapons (75 and 130) name the ogres and the trolls alone.
 - The second is made only after a first item that is a weapon of a kind other than 2, 3, 4, 7 and 12.
-- The third, a worn piece, goes through the armour switch (`0x43CA20`, the lists of `Rust.bin`, `tables/armour_switches.ron`), by the creature's type folded (304 to 306 as 314, 307 and 308 as 313, and others): the type's piece where the item's list names it, nothing where the list lacks the type, the item itself where it has no list.
+- The third, a worn piece, goes through the armour switch (`0x43CA20`, the lists of `Rust.bin`), by the creature's type folded (304 to 306 as 314, 307 and 308 as 313, and others): the type's piece where the item's list names it, nothing where the list lacks the type, the item itself where it has no list.
 - The creature maker equips them in order as `CreateNPC`'s items (`0x54B130`, the hand by `0x54ACC0`), and an item left without a place is destroyed; `8B`, passed to the items' maker (`0x5D5080`), is never read (**hypothesis**: it does nothing in 2.28).
-- `FillSector` gives each creature one spell at random of every rule that names its type, the last rule's counting, and the rule's name (`0x47EFE7` to `0x47F0E2`).
-  A rule's spells count only where its first is not 0; one of them is drawn by `rand() % n`, no draw for one alone, and a drawn 255, a name the reader does not know, clears the creature's mark instead (`+0x25F` 0, `0x47F08A`; docs/re/ai.md, "The creatures' spells").
-  The name is the text that the rule's `1D` (a `res:` number), `1E` or `16` names, kept at the rule's `+0x74` as the field reader's value (`sdk_FIELD_READER`, `0x472BC0`): a `1D`'s number itself, a `1E`'s text's id with the bit `0x80000000` (`sdk_QB_RESOLVE`, `0x672740`, 0 where the texts lack it), a `16`'s 0, no name.
-  Walking every rule, `FillSector` puts a matching rule's name, where it has one, in the creature's key `+0x3C` (`0x44A1B0` at `0x47F0C2`), so that the last named rule of the type wins and a later rule of no name leaves it (read 2026-11-20, #3071, **confirmed** by code).
+- `FillSector` walks every `MakeGroup` rule (`0x47EFE7` to `0x47F10A`, **confirmed**), giving each creature whose type a rule names one spell at random from that rule and its name (`0x47F8E0` reads items alone and touches neither spells nor names).
+  A rule's spells run only where its spell count is above 0 and its first spell (`+0x78`) is not 0 (`0x47F048`–`0x47F052`), so a later rule without spells leaves an earlier rule's spell.
+  One is drawn by `rand() % n` (no draw for one alone): a drawn 255 (`0xFF`, a name the reader does not know) clears `+0x25F` to 0 (`0x47F08A`; docs/re/ai.md, "The creatures' spells") without overwriting `+0x2B6` or `+0x261`, and any other writes `+0x2B6` and `+0x261` (`0x47F09B`–`0x47F0A6`, the last such rule winning).
+  The name is the value `MakeGroup` (`0x4AB940` at `0x4ABA15`) stores at `+0x74` from `sdk_FIELD_READER` (`0x472BC0`) for each `1D` (a `res:` number), `1E` or `16` in order: a `1D`'s raw integer, a `1E`'s text's id with bit `0x80000000` (`sdk_QB_RESOLVE`, `0x672740`, 0 where `global.res` lacks it), or 0 for `16`.
+  A later `16`, `1D(0)` or unresolved `1E` in the same record overwrites `+0x74` with 0.
+  Walking every rule, `FillSector` puts a matching rule's `+0x74`, where non-zero, into the creature's key `+0x3C` (`0x44A1B0` at `0x47F0B7`–`0x47F0C2`), so the last matching rule with a non-zero `+0x74` wins and a later rule with `+0x74` of 0 leaves an earlier rule's key intact (**confirmed**).
   `sdk_REFKEY` (`0x44A1C0`) answers that key before the type's name, so the foe's panel, the labels and the character sheets show the rule's name (docs/re/cursor.md, "The foe's panel"): 3,320 of the Seraphim's tree's 22,762 rules carry one, the ice elf champion 146, which has no name of its own, among them.
 - `CreateNPC` takes items by the rules too when its record has an operand `54` of 0 or more (23 records of the quest functions), by the rules the last `Enter` left.
   The rules' vector (`0xAB7850`) is the last `Enter`'s: the sectors' runner (`0x4939F0`) empties it before it runs a sector's `Enter`, whose `MakeGroup` records fill it again, and `sdk_CREATENPC` calls `0x47F8E0` with it at `0x484903` once the creature is made.
-  So the bounty targets of `Kopfgeldauswahl`, made far away, take the rules of a sector about the bounty's object (**confirmed** by code).
-  `FillSector` calls `0x47F8E0` for every creature it makes (`0x47D625`), and a creature whose type no rule of the vector names takes its items by a general maker of its own, by its model's motion slots (#3185).
-- The two levels that both callers pass `0x47F8E0` (**confirmed** by code), its fifth and sixth arguments on the stack:
+  So the bounty targets of `Kopfgeldauswahl`, made far away, take the rules of a sector about the bounty's object (**confirmed**).
+  `FillSector` calls `0x47F8E0` for every creature it makes (`0x47D625`), and a creature whose type no rule of the vector names takes its items by a general maker of its own, by its model's motion slots.
+- The two levels that both callers pass `0x47F8E0` (**confirmed**), its fifth and sixth arguments on the stack:
   - `h`, the hero's level: `FillSector`'s the local hero's (`+0x3FE`), in a network game the highest of the party's (`0x47C6BA`–`0x47C78E`), `CreateNPC`'s the local hero's alone (`0x4848AB`);
   - `L`, the items' level: `FillSector`'s the run's level, held at 300 (`0x47D34B`); `CreateNPC`'s a byte of its tag `0x33`'s pair `(a, b)` against `h`, `a` where `a ≥ h`, else the least of `b` and `h` (`0x4848AB`–`0x4848E9`).
   - The pair defaults to `(−1, 0)` (`0x4825F3`), and no `CreateNPC` of the 20 trees carries the tag `0x33`, so that `CreateNPC`'s `L` is 0.
 
-**The general maker** (`0x47F8E0` from `0x47FD20` to `0x4807D6`, read 2026-11-23 for #3185, **confirmed** by code; not seen), for a creature whose type no rule of the vector names, `L` the level passed (the run's, held at 300, or `CreateNPC`'s):
+**The general maker** (`0x47F8E0` from `0x47FD20` to `0x4807D6`, **confirmed**), for a creature whose type no rule of the vector names, `L` the level passed (the run's, held at 300, or `CreateNPC`'s):
 
-- First a log line alone, `Spawncreature ohne Waffenpool` with the type's name and the fill's sector, where `0x423460` of the sides' table (`0x422820`) answers no for the type's class (`0x43ADC0`) and 1, `0x47F7E0` passes the type and the fill's sector (`0x94E08C`, `0x94E090`) is set (none of the three read further); nothing of the items depends on it, and the rule's path has a log line of its own, alike, where its three slots gave nothing.
+- First a log line alone, `Spawncreature ohne Waffenpool` with the type's name and the fill's sector, where `0x423460` of the sides' table (`0x422820`) answers no for the type's class (`0x43ADC0`) and 1, `0x47F7E0` passes the type and the fill's sector (`0x94E08C`, `0x94E090`) is set (none of the three read further).
+  Nothing of the items depends on it, and the rule's path has a log line of its own, alike, where its three slots gave nothing.
 - The model's slots (`0x426250` of the type, `0x4117B0`): `0x8B` (139, the crossbow's attack), `0x54` (84), `0x59` (89), `0x5E` (94), `0x68` (104), `0x6D` (109), `0x72` (114, the bow's) and `0x77` (119), the first attacks of the classes 12, 1, 2, 3, 5, 6, 7 and 8 (docs/re/motions.md, "The slots of the actions"); `0x4F` and `0x63` are asked and not used.
 - The kind, by `rand()` draws taken in this order and only where the slot asks them, the first that holds winning:
   1. with `0x8B`, `rand() % 7` 2: the kind 12, a crossbow;
-  2. with `0x72`: where the type's name (`0x43CED0`, the types' catalogue, `tables/type_names.ron`) holds `ELVE` (the elves: 4, 5, 105, 108, 133, 134, 319 to 321, 326, 327, 693), an odd `rand()` gives the kind 7, a bow; then `rand() % 7` 2 gives it;
+  2. with `0x72`: where the type's name (`0x43CED0`, the types' catalogue) holds `ELVE` (the elves: 4, 5, 105, 108, 133, 134, 319 to 321, 326, 327, 693), an odd `rand()` gives the kind 7, a bow; then `rand() % 7` 2 gives it;
   3. with `0x54`, `rand() % 5` 2: the kind 1;
   4. else with `0x59`: `rand() % 5` 2 the kind 2; else `rand() % 3` 2 with `0x54` the kind 1; else on to 5;
   5. with `0x77`, an odd `rand()`: the kind 8, two weapons; else with `0x5E`, an odd one: the kind 3; else with `0x68`, an odd one: the kind 5, or else, `0x6D` asked only there, with `0x6D` an odd one: the kind 5;
@@ -352,7 +378,7 @@ Read 2026-10-20 (#228):
 - A worn piece of the type's own list, `rand() % 21` drawn among its pieces, nothing for the rest of the 21: the types 259 and 304 to 306 one of 3810 to 3825 (16), 260, 307 and 308 one of 3826 to 3836 (11), 4 and 319 to 321 one of 3754 to 3761 and 3160 to 3164 (13), 38 one of 3785 to 3792 (8), 39 and 40 one of 3776 to 3784 (9), 76, 118 and 127 to 129 one of 3089 to 3094 (6); every other type none.
 - Then the paths join: the crossbows' change and the types' own lists of the first item (above), the second item only after a first of a kind other than 2, 3, 4, 7 and 12, the worn piece through the armour switch, and the items' maker at `L` with the quality key 0 and the rule's byte, 0 here (`0x4808E3`, `0x480969`, `0x4809E9`).
 
-**At `CreateNPC`'s items' level 0** (**confirmed** by code and on the converter's tables):
+**At `CreateNPC`'s items' level 0** (**confirmed**):
 
 - At `L` = 0 the chooser holds the level 0, its jitter 1, and wants each type's record levels `+0x94` and `+0x99` below 1, a test that the general maker's calls never leave out (their flags 0, docs/re/items.md, "A pass: what it makes").
 - Every type of its lists of weapons (1,199) and shields (168) has a record level `+0x99` of 1 or more, and `+0x94` too, so that no kind finds a type at 0 and no shield is found.
@@ -361,7 +387,7 @@ Read 2026-10-20 (#228):
 - The crossbows' change of a rule's first item finds no type at 0 either, so a rule's crossbow or musket that its wielder's model cannot shoot leaves no first item, and so no second.
 - The joining maker makes each item at the level 0, whose factor `f` is the maker's least, 25 (docs/re/items.md, "The item maker `0x5D5080`").
 
-**`CreateNPC`'s second making** (`sdk_CREATENPC`, `0x484908`–`0x484C15`; **confirmed** by code):
+**`CreateNPC`'s second making** (`sdk_CREATENPC`, `0x484908`–`0x484C15`; **confirmed**):
 
 - For each of the three items that `0x47F8E0` gave, in their order, `CreateNPC` takes the item's object, makes an item anew where the `CreateNPC` record's tag `0x7B` sets no flag and the creature is no hero (an id above 16), and equips the item's own object (`0x54B130`).
 - The item made anew is the first item in each of the three blocks (its id `[esp+0x2C]` read at `0x484957`, `0x484A5A` and `0x484B5D`), by its own record (`0x5BEB30` with −1), at the creature's level brought back to bronze (`0x5522D0` of `+0x3FE`) with a quality key `rand() % 4` and the unread fourth argument `rand() % 4` drawn before it.
@@ -370,21 +396,26 @@ Read 2026-10-20 (#228):
   **Seen**: a golem's first item made at the level 0 with the key 0, then at the level 1 with the key 2; a thief's worn piece made at the level 0 and not again, its block reaching the equipping without the maker (docs/re/evidence/spawning.md, "`CreateNPC`'s items at the items' level 0").
 - Every `CreateNPC` of the operand `54` in the Seraphim's tree is a boss of the level tag 1000 (21 of `Kopfgeldauswahl`, 2 of `grab_uw`), whose first raise brings its items to its new level (docs/re/fight.md, "Bosses and champions"); the add-on's quest 54 has four that are no boss, two of the type 184 and two of 197.
 
-**How many go by it** (counted 2026-11-23 for #3185 over the converted trees, `assets-src/netscript/<tree>/sectors/*.luau`, each `Enter`'s records in their order: a fill's line goes by a rule where a `MakeGroup` before it in that `Enter` names its type, and every rule of the trees comes before its fills; the models' slots of the converted models, the union of each glb's animations' slots; **estimate** of the creatures by each record's density, `(a + b)/2` times the sector's 50 % times 1.2, or 0.8 for the animals' records, shared by the lines' weights): in the Seraphim's tree, the same in the Underworld's, the 5,309 fills hold 14,000 lines, some 16,300 creatures; 5,294 lines, some 6,500 creatures, go by a rule, and 8,706, some 9,700, by the general maker, of which 8,226 (some 9,250, the animals and the beasts, whose models have none of the eight slots and whose types have no list) take nothing and 480, some 480 creatures, of a model with one of the slots or a type with a list, may take items by the draws: among them the soldiers 274 to 277 and 290, the princes' guards 187, 253 and 254, the black rider 256, the dryad 238, the dark elves 319, 320, 327 and 693, the Fetzer 202 and 344, the terror sprinters 211, 212 and 349, the magic skeletons 48 and 80, the zombies 33, 34, 711 and 712, the skeleton warriors 713 and 714, the orc warrior 85, the minotaur 43, the thieves 260 and 308, the black magicians 272 and 273, the priests 311 and 312, the nobles 597 and 598, the goblin 127 and the type 199.
+**How many go by it**: in the Seraphim's tree, and the same in the Underworld's, every `MakeGroup` rule of a sector's `Enter` comes before its `FillSector` records, and a fill's line goes by a rule where an earlier `MakeGroup` in that `Enter` names its type.
+The 5,309 fills hold 14,000 lines: 5,294 lines go by a rule and 8,706 by the general maker, of which 8,226 (the animals and the beasts, whose `ModelDesc` lacks the eight slots and whose types have no worn list) take nothing and 480 (of a model with one of the slots or a type with a worn list) may take items by the draws.
+By each record's density (`(a + b)/2` times the sector's 50 % times 1.2, or 0.8 for animals' records, shared by the lines' weights; **estimate**): some 16,300 creatures in all — some 6,500 by a rule and 9,700 by the general maker (some 9,250 taking nothing and some 480 able to take items).
+The types in those 480 lines include the soldiers 274 to 277 and 290, the princes' guards 187, 253 and 254, the black rider 256, the dryad 238, the dark elves 319, 320, 327 and 693, the Fetzer 202 and 344, and the terror sprinters 211, 212 and 349.
+They also include the magic skeletons 48 and 80, the zombies 33, 34, 711 and 712, the skeleton warriors 713 and 714, the orc warrior 85, the minotaur 43, the thieves 260 and 308, the black magicians 272 and 273, the priests 311 and 312, the nobles 597 and 598, the goblin 127 and the type 199.
 
-The weapon that replaces the first item is `0x5C7FA0`'s (the client's `TypeManager::getRandomItem`, the drops' choice of a type, docs/re/items.md, "Drops") of the category 5 at the items' level `L` that `0x47F8E0` is given (`FillSector`'s run level held at 300, `0x47D34F`, or `CreateNPC`'s), of the kind asked, the quality 14, any class and no set piece (`0x480547`–`0x4805C6`); none where no type fits, and then no item at all, the second item following the new first's kind.
+The weapon that replaces the first item is `0x5C7FA0`'s (the client's `TypeManager::getRandomItem`, the drops' choice of a type, docs/re/items.md, "Drops") of the category 5 at the items' level `L` that `0x47F8E0` is given (`FillSector`'s run level held at 300, `0x47D34F`, or `CreateNPC`'s), of the kind asked, the quality 14, any class and no set piece (`0x480547`–`0x4805C6`).
+Where no type fits it gives none, and then no item at all, the second item following the new first's kind.
 
-`CreateNPC` (`sdk_CREATENPC`, `0x484C44` to `0x484CE8`) changes each of its record's items so too, after the creature's level is set (`+0x3FE`, `0x48475B`; a boss's raise comes at its first fight, `0x550E50`), read 2026-10-27 (#1217):
+`CreateNPC` (`sdk_CREATENPC`, `0x484C44` to `0x484CE8`) changes each of its record's items so too, after the creature's level is set (`+0x3FE`, `0x48475B`; a boss's raise comes at its first fight, `0x550E50`):
 
 - a crossbow or a musket (`0x427E80`) whose model lacks the slot `0x8B` becomes a bow, `0x5C7FA0`'s weapon of kind 7 at the creature's level;
 - then a ranged weapon (`0x427ED0`, kinds 7, 12, 13 and 14), the new bow among them, whose model lacks the slot `0x72` becomes a weapon of kind 1;
-- the thieves' models (`THIEF_MAL`, `THIEF_FEM`, `THIEF2_MAL`, `THIEF2_FEM`) have `0x72` and not `0x8B`, so a thief of a record's crossbow holds a bow and shoots arrows: the bandit of 54,39 (`create_npc { _02 = { 260, 1730 } }` of `Sector54039Init`) among them.
+- the thieves' models (`THIEF_MAL`, `THIEF_FEM`, `THIEF2_MAL`, `THIEF2_FEM`) have `0x72` and not `0x8B`, so a thief of a record's crossbow holds a bow and shoots arrows: `Sector54039Init`'s `CreateNPC` of type 260 with crossbow 1730 in 54,39 among them.
 
 About the start, the thieves of 48,37, 48,38, 49,37 and 50,37 take a bow, half of them a shirt; those of 48,39 to 48,41 a sword or a bow, the swordsmen sometimes a round shield, and the black magicians a staff.
 
 ## The waters' crabs and fish
 
-Status: **confirmed** by code (`0x4939F0`, read 2026-10-23, #575) unless marked otherwise.
+Status: **confirmed** (`0x4939F0`) unless marked otherwise.
 After the sector's `Enter` function, the runner looks at the sector's list of kept creatures: with none, or more than 4,999, or the network-game flag `0x182EBEC` set (docs/re/netscript.md, "In the Seraphim's tree"; docs/re/saves.md, "The file"), it puts crabs and fish in the sector's waters; else it puts the kept ones back.
 A sector with no `Enter` function does the same.
 
@@ -397,47 +428,40 @@ A sector with no `Enter` function does the same.
   In a dungeon out of the areas 13, 16, 17 and 55 it makes none.
   Otherwise it makes a 164 in three (`rand() % 3`), else a 165, after one more `rand()` whose number is not used.
   In those four areas it makes a crab, the type 163, in their dungeons always and elsewhere in three.
-- The object maker `0x5FBA40` makes it on the ground at the cell's centre, `(cell + 0.5) · 53.66563` truncated, with the bits `0x90000000` of `+0x14`, bit 31 the mark of a creature made during an `Enter`, which the exit handler keeps.
+- The object maker `0x5FBA40` makes it on the ground at the cell's centre, `(cell + 0.5) · 53.66563` truncated, with the bits `0x90000000` of `+0x14`, bit 31 the mark of a creature made during an `Enter`, which the exit handler destroys (only `+0x2B8` bit `0x80` keeps a fill creature).
   It faces `((s − 50) · 0.02, (r − 50) · 0.02)` on the grid, `r` and `s` two rolls of 0 to 100 (`0x44DD90`).
-- The crab's type 163 is `items.pak`'s `krabbe.grn`, which no record of `Creature.pak` describes (#603, "A type without a record" below).
+- The crab's type 163 is `items.pak`'s `krabbe.grn`, which no record of `Creature.pak` describes ("A type without a record" below).
   The fish 164 and 165 are `fisc_01.grn` and `fisc_02.grn`, of class 6, the base 5, 10, 20, 10, 0, 3 and the skills 8 and 9; the 166 of `fisc_03.grn` is never made.
 
-Seen in the original on 2026-10-23, at the Seraphim's start with its world paused, five fish:
+**Seen**: at the Seraphim's start, five fish (four 165s and one 164) stood in the shallow shore waters of 49,39, 51,38 and 51,39 (docs/re/evidence/spawning.md, "Five fish at the Seraphim's start").
 
-- the 165s at 3182,2526 and 3170,2550 (49,39), at 3298,2465 (51,38) and at 3321,2526 (51,39);
-- the 164 at 3325,2469 (51,38).
-
-Each is at level 1 with 100/100 health, peaceful, its AI's state and action 0, and its attributes are its base.
+Each fish is at level 1 with 100/100 health, peaceful, its AI's state and action 0, and its attributes are its base.
 Its `A` is 12.5 times 1.07 and its `D` 17 times 1.28: its two skill slots at level 1, as `0x586C00` makes the stats with no level's setter after it.
 Its most health is the stats' own 100 (**hypothesis**: `0x5658F0` never runs for it).
-The rule above fits their cells on the sector files, and also the 165 at 3398,2515 in 53,39 and the 164 and 165 at 3214,2827 and 3234,2843 in 50,44 seen earlier (#575).
-Over the world, 27,618 cells of 700 sectors fit it (counted on the sector files 2026-10-23).
+**Seen**: the rule fits those cells and fish cells in 53,39 and 50,44 (docs/re/evidence/spawning.md, "Fish cells in 53,39 and 50,44").
+Over the world, 27,618 cells of 700 sectors fit it.
 A quarter of the cells is visited, and one in 11 of those takes a creature, so the original makes about 630 crabs and fish when every sector comes in once with an empty list.
-A sector does not keep its crabs and fish as it leaves: they lack the fills' mark `+0x2B8` bit `0x80`, which only `FillSector`'s creature maker sets (`0x4811B7`, the one `or` of the bit in the code by a scan of its stores, 2026-10-26, #1107), so the next `Enter` with an empty list makes them again.
-They never leave their cells (**confirmed** 2026-10-25, #967, docs/re/ai.md, "The peaceful creatures' behaviours"): the items' loader gives the types 163 to 166 the category `0x20`, whose creatures take no behaviour and whose walks stop as they start.
-The fish 1334 (type 164) at 3182,2526 stood on its cell over two minutes with the Seraphim on the next cell, its AI between the states 0 and 2.
+A sector does not keep its crabs and fish as it leaves: they lack the fills' mark `+0x2B8` bit `0x80`, which only `FillSector`'s creature maker sets (`0x4811B7`, the one `or` of the bit in the code), so the next `Enter` with an empty list makes them again.
+They never leave their cells (**confirmed**, docs/re/ai.md, "The peaceful creatures' behaviours"): the items' loader gives the types 163 to 166 the category `0x20`, whose creatures take no behaviour and whose walks stop as they start.
+**Seen**: fish 1334 (type 164) stayed on its cell over two minutes with the Seraphim beside it (docs/re/evidence/spawning.md, "Fish 1334 standing on its cell over two minutes").
 A save keeps the crabs and fish of the sectors about the hero, and a load gives them back on their cells and makes none anew (docs/re/saves.md, "The waters' fish"); those of a sector that left the 3 × 3 were destroyed with its exit and are in no save.
 
 ### A type without a record
 
-Read 2026-10-23 (#603); **confirmed** by code and in the original unless marked otherwise.
+Status: **confirmed** unless marked otherwise.
 The client finds a type's `Creature.pak` record through its items table: the word `+0x1A` of the type's 128-byte entry is the record's place in the table of `Creature.pak`'s records, as the file holds them (`+0x563008` of the items table, 86 bytes each), which the loader `0x4371C0` writes for the id of every record; `0x43AD80` gives the record, or none where the word is 0.
-`items.pak` holds 0 there for every type (its 17,409 entries), so the type 163, which no record names, keeps 0 and the crab has none:
+`Items.pak` (17,408 occupied entries) and `Items03.pak` (slot 3999; 17,409 combined) hold 0 there for every type, so the type 163, which no record names, keeps 0 and the crab has none:
 
 - its class is 0 (`0x43ADC0`), the side its constructor `0x52DE40` gives it, a friend of every side but 13 (docs/re/fight.md, "Sides"), so it is peaceful;
 - the stats' maker `0x586C00` gives it the level 1, the base attributes 25, 15, 20, 20, 10 and 5 and no skill slot (its defaults for a type without a record, as a record gives a fish its base and its two skills);
 - its speed is `0x4F73C0`'s, the default of `0x4F75F0` for a type whose record gives none: 100 walking and 200 running for the type 163, as for any type out of that function's list;
 - the functions that take the record's place without `0x43AD80`'s test, as the shadow's `0x426D30` does, read the table's first record, of the id 0, whose flags are 0: the crab casts its shadow;
-- its model `krabbe.grn` has no motion slot (its `ModelDesc`, docs/02 §4.5), so it plays no motion (**hypothesis** by the data: it stands as its model is made); the `KRAB_*`, `KRA1_*` and `KRA2_*` motions are the killer crabs' (`Killerkrabbe*.grn`, the types 209, 347 and 348, 20 of which stood about the hero in 50,9).
-  Like a fish it takes its flags at its first update (docs/re/ai.md, by code): 8, the townsfolk's, being made by the waters' runner as by an `Enter` function, of class 0 and not hostile.
+- its model `krabbe.grn` has no motion slot (its `ModelDesc`, docs/02 §4.5), so it plays no motion (**hypothesis**: it stands as its model is made); the `KRAB_*`, `KRA1_*` and `KRA2_*` motions are the killer crabs' (`Killerkrabbe*.grn`, the types 209, 347 and 348, 20 of which stood about the hero in 50,9).
+  Like a fish it takes its flags at its first update (docs/re/ai.md): 8, the townsfolk's, being made by the waters' runner as by an `Enter` function, of class 0 and not hostile.
 
-Seen in the original on 2026-10-23 under the driver of #448, the Seraphim at level 1 on bronze:
+**Seen**: 21 crabs and no fish stood in coastal dungeon 50,9 (area 55), and 5 crabs and 5 fish in 44,67 (area 13), each crab peaceful at level 1 with 100/100 health and base stats 25, 15, 20, 20, 10 and 5, leaving no cell over 40 s (docs/re/evidence/spawning.md, "Crabs in 50,9 and 44,67 at Seraphim start").
 
-- in 50,9 (area 55, a dungeon by its keyx, docs/02 §5.1), 21 crabs and no fish, all crabs as in a coast's dungeon; in 44,67 (area 13, no dungeon) 5 crabs and 5 fish;
-- each crab of the type 163, peaceful, at level 1 with 100/100 health, its attributes its base 25, 15, 20, 20, 10 and 5, `A` 22.5 and `D` 21, each times 1 (no skill), its attack speed 140, then 120 and 130, its least and most physical damage 8.375 and 11, its resistances 1.59, 1.18, 0.59 and 0.8 before their multipliers;
-- with the world running, none of the five crabs within 40 cells of the hero in 44,67 left its cell over 40 s of play, the cells about them water that no creature may walk on.
-
-Of the 163 sectors of the four areas whose waters fit the rule, 31 are dungeons, whose waters take crabs alone (counted on the sector files 2026-10-23).
+Of the 163 sectors of the four areas whose waters fit the rule, 31 are dungeons, whose waters take crabs alone.
 
 ## The start of the Seraphim
 

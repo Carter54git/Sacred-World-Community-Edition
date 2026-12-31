@@ -19,7 +19,8 @@ pub enum Spread {
 }
 
 /// Upper bound on threads used by the waiting work pool so high-core-count CPUs avoid
-/// cross-CCD and OS-scheduler contention during sector-build waits.
+/// cross-CCD and OS-scheduler contention during sector-build waits (docs/decisions/drawing.md,
+/// "Sectors built in the background").
 const MAX_WAITING_THREADS: usize = 8;
 
 /// The thread count for a machine with `cores` logical cores: half the cores, clamped to

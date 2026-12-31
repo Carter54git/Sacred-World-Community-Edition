@@ -307,9 +307,9 @@ impl Burn {
 /// (`0x8907E4`).
 pub const DAEMON_ACTS: f32 = 0.3;
 
-/// How far from the Daemon her ring of poison reaches, besides a creature's size: its type's size
-/// (`items.pak +0x14` of 1008).
-pub const RING_REACH: f32 = 350.0;
+/// The item type of the Daemon's ring of poison (`FX_RINGOFPOISON`, `0x51B46E`), whose
+/// `items.pak +0x14` size (`tables/items.ron`) sets the ring's reach besides a creature's size.
+pub const RING_ITEM: u32 = 1008;
 
 /// The Daemon's 1101's, 1102's and 1103's ratio `⌊([+0x60] + [+0x64]·L)/([+0x68] + [+0x6C]·L)⌋`
 /// of `record` at the level in play `level`, 0 for a divisor not above 2⁻²³ (`0x5537B0`, the

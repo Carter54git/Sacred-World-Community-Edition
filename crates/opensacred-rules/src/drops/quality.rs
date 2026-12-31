@@ -221,8 +221,9 @@ fn short(x: i64) -> i16 {
 
 /// The quality of a fresh made record (`0x42BF40`, before the pass): each bonus slot of an
 /// effect counted, the first only for a ring or an amulet or an effect of 840 to 870, its value
-/// held at its record's cap and weighed as its steps (`v·φ/r₁`, `v·φ/r₄`, or `v·φ/((ℓ + 9)·r₄)`
-/// by its record's branch, at least 1); their sum times one and the sockets' parts gives the
+/// held at its record's cap and weighed as its steps (`max(v·φ/step + 0.5, 1.0)` for `step` of
+/// `r₁`, `r₄`, or `(ℓ + 9)·r₄` by its record's branch, accumulated without per-slot truncation);
+/// their sum times one and the sockets' parts gives the
 /// quality ([`Quality::quality_of`]); the record is fresh, of no sockets yet, which would raise it.
 fn estimate(values: &mut ItemValues, making: &Making, quality: &Quality) -> u8 {
     let ring = making.ring();
@@ -717,11 +718,11 @@ pub fn pass(
                 break;
             }
             let slot = slot.saturating_sub(fails).max(1);
-            if kind == 1 {
-                kind_1 = Some(slot);
-            }
             let steps_u = u32::try_from(steps).unwrap_or(u32::MAX);
             if give(kind, values, (slot, steps_u), making, dice) {
+                if kind == 1 {
+                    kind_1 = Some(slot);
+                }
                 values.bonuses[slot].value = 0;
                 total += float(worth(values, slot, steps, making, quality)) * m + 0.5;
             } else {
@@ -741,10 +742,12 @@ pub fn pass(
                 values.bonuses[1].condition = 0;
                 let rest_u = u32::try_from(rest).unwrap_or(u32::MAX);
                 if give(kind, values, (1, rest_u), making, dice) {
-                    values.bonuses.copy_within(2..6, 3);
+                    values.bonuses.copy_within(2..5, 3);
                     values.bonuses[2] = saved;
                     values.bonuses[1].value = 0;
                     total += float(worth(values, worth_slot, divided, making, quality));
+                } else {
+                    values.bonuses[1].condition = saved.condition;
                 }
             }
         }
@@ -817,5 +820,120 @@ mod tests {
         let mut plain = values;
         pass(&mut plain, 0, &making, &quality, &mut rng);
         assert!(plain.bonuses[1..].iter().all(|bonus| bonus.effect == 0));
+    }
+
+    /// Scripted dice for deterministic quality pass tests.
+    struct Fixed(Vec<u32>);
+
+    impl Dice for Fixed {
+        fn below(&mut self, n: u32) -> u32 {
+            let roll = if self.0.is_empty() {
+                0
+            } else {
+                self.0.remove(0)
+            };
+            roll % n.max(1)
+        }
+    }
+
+    #[test]
+    fn failed_kind_1_is_not_raised_by_rest_and_rest_slip_in_keeps_slot_6_and_restores_condition() {
+        let mut norms = norms();
+        // Kind 2 (809/810) and kind 3 (811/812) affordable at 1 step; kind 1 (805..=808) needs
+        // item damage/resistance to succeed.
+        norms[9..=10].fill([40.0, 4.0, 1.0, 0.0, 1.0, 5.0]);
+        norms[11..=12].fill([0.0, 0.0, 0.0, 25.0, 2.5, 5.0]);
+        norms[70..74].fill([0.0; 6]);
+        let quality = Quality::default();
+
+        // 1. No damage/resistance on the item: kind 1 fails `give`, so `kind_1` stays `None` and
+        //    the rest block must NOT raise slot 1 (which took kind 2 instead) AND failing the
+        //    rest slip-in must restore `bonuses[1].condition`!
+        let making = making(&norms);
+        let mut values = ItemValues::default();
+        values.bonuses[0] = Bonus {
+            condition: 0,
+            effect: 820,
+            value: 1,
+        };
+        values.bonuses[1].condition = 0x1234;
+        values.classes = EVERY;
+        // Budget q = 8 (`m = 1.0`, `v0 = 0`, `share = 8`): script `elements = [(1, 6), (2, 2)]`.
+        // First kind roll (`j == 0`): `999` (not kind 8), then `1` (kind 1 -> fails because no
+        // damage/resistance) and `2` (kind 2 -> succeeds at slot 1 with `809` for 2 steps = 8).
+        // `rest = trunc(8.0 - 2.5) = 5 > 0`; since kind 1 failed, `kind_1` must stay `None` so
+        // slot 1 is NOT raised from 8 to 20!
+        let mut dice = Fixed(vec![
+            50, // iter 2: element 1 declines -> push element 2
+            0, 0, // iter 3: (1, 2), (2, 2)
+            0, 50, // iter 4: (1, 3), (2, 2)
+            0, 50, // iter 5: (1, 4), (2, 2)
+            0, 50, // iter 6: (1, 5), (2, 2)
+            0, 50,  // iter 7: (1, 6), (2, 2)
+            999, // j == 0: not kind 8
+            1,   // kind 1 (will fail)
+            2,   // kind 2 (will succeed at slot 1)
+            0,   // kind 2: 809
+        ]);
+        pass(&mut values, 8, &making, &quality, &mut dice);
+        let after_slot1 = values.bonuses[1];
+        assert_eq!(after_slot1.effect, 809);
+        assert_eq!(
+            after_slot1.value, 8,
+            "slot 1 was wrongly raised by rest: {after_slot1:?}"
+        );
+
+        // 2. Slip-in on failure restores `bonuses[1].condition` when `rest > 0` and kind 1 fails.
+        //    Pick kind 6 (combat art with hero condition `!= 0`) on a ring with zero-norm art
+        //    record (`norms[70..74] = 0`) so kind 6 succeeds with `worth == 0` leaving `rest > 0`
+        //    and `bonuses[1].condition != 0`; then slip-in tries kind 1, fails (no damage or
+        //    resistance on the ring), and must restore `bonuses[1].condition` to its non-zero
+        //    hero condition.
+        let mut ring_making = making;
+        ring_making.category = RINGS;
+        let mut ring = ItemValues {
+            classes: EVERY,
+            ..ItemValues::default()
+        };
+        // `dice.below(100) = 99` (not kind 8), `dice.below(8) = 6` (kind 6), `c = 1` (`LISTS[14]`),
+        // `pick = 0` (`36`, Wood Elf spell -> `art_hero(36) == 5`, `condition == 0x0500`).
+        let mut ring_dice = Fixed(vec![99, 6, 1, 0]);
+        pass(&mut ring, 14, &ring_making, &quality, &mut ring_dice);
+        assert_eq!(
+            ring.bonuses[0].effect, 820,
+            "quality pass must have entered"
+        );
+        assert_eq!(
+            ring.bonuses[1].condition, 0x0500,
+            "failed rest slip-in must restore bonuses[1].condition: {:?}",
+            ring.bonuses[1]
+        );
+
+        // 3. Successful rest slip-in shifts slots `1..=4` to `2..=5` (dropping old slot 5) and
+        //    leaves `bonuses[6]` intact!
+        let mut armed_ring = ItemValues {
+            damage: [[10.0, 20.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+            classes: EVERY,
+            ..ItemValues::default()
+        };
+        for (i, bonus) in armed_ring.bonuses.iter_mut().enumerate().skip(1).take(6) {
+            *bonus = Bonus {
+                condition: u16::try_from(i).unwrap(),
+                effect: 899,
+                value: i16::try_from(i).unwrap(),
+            };
+        }
+        // `kinds = [8]` fails (empty table), leaving `bonuses[1..=6]` values intact and `rest > 0`;
+        // slip-in succeeds with kind 1 (`805`), shifting old `1..=4` -> `2..=5` and keeping
+        // `bonuses[6]` untouched!
+        let mut slip_dice = Fixed(vec![0, 0, 0, 0]);
+        pass(&mut armed_ring, 14, &ring_making, &quality, &mut slip_dice);
+        assert_eq!(armed_ring.bonuses[0].effect, 820);
+        assert_eq!(armed_ring.bonuses[1].effect, 805);
+        assert_eq!(armed_ring.bonuses[2].value, 1);
+        assert_eq!(armed_ring.bonuses[3].condition, 2);
+        assert_eq!(armed_ring.bonuses[4].condition, 3);
+        assert_eq!(armed_ring.bonuses[5].condition, 4);
+        assert_eq!(armed_ring.bonuses[6].condition, 6);
     }
 }

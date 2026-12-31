@@ -10,7 +10,7 @@
 //!
 //! The awe made on a follower of his shows at that friend (#3124).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{GLAD_BONE, GLAD_GREEN, GLAD_TEXTURES, GladSight, glad_green};
 
@@ -243,8 +243,15 @@ impl Plugin for GladSightsPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (start, run)
-                    .chain()
+                start
+                    .in_set(Running)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Running)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

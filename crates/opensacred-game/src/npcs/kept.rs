@@ -38,6 +38,16 @@ impl Stood {
     }
 }
 
+/// A creature made by a `FillRegion` (`0x47C610`, outside an `Enter`) waiting for its sector to
+/// come in: spawned anew at `level` on first entry (`stood == None`), or respawned where it stood
+/// (`stood == Some(stood)`) after sector exits and saves, persisting across area changes.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct RegionCreature {
+    pub(super) placement: Placement,
+    pub(super) level: u32,
+    pub(super) stood: Option<Stood>,
+}
+
 /// What became of the placed creatures ([`Placed`]) that went with their sectors
 /// (docs/decisions/spawning.md, "Sectors' fills kept through a save").
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -47,14 +57,19 @@ impl Stood {
 pub(super) struct Kept {
     /// The kept placements that went, by index: where each stood or its held body lies, or
     /// `None` once killed.
-    #[serde(serialize_with = "crate::saves::sorted::map")]
+    #[serde(with = "crate::saves::fixed::sorted_map")]
     pub(super) went: HashMap<usize, Option<Stood>>,
     /// The kept placements spawned, living somewhere: not placed again while they are.
-    #[serde(serialize_with = "crate::saves::sorted::set")]
+    #[serde(with = "crate::saves::fixed::sorted_set")]
     pub(super) out: HashSet<usize>,
     /// The living creatures of the fills that stood in each sector as it went.
     #[serde(serialize_with = "crate::saves::sorted::map")]
     pub(super) filled: HashMap<(u32, u32), Vec<(Placement, Stood)>>,
+    /// The persistent creatures made by `FillRegion` (`0x47C610`, outside an `Enter`) waiting for
+    /// their sectors, by sector: never evicted by `FillSector` area switches (`0x94E080`), never
+    /// setting a sector's fill time (`+0x59C`), and dropped once killed.
+    #[serde(default, serialize_with = "crate::saves::sorted::map")]
+    pub(super) region_kept: HashMap<(u32, u32), Vec<RegionCreature>>,
     /// The sectors that kept a time, keeping a fill's living creature as they went (`+0x59C`).
     #[serde(serialize_with = "crate::saves::sorted::set")]
     pub(super) times: HashSet<(u32, u32)>,
@@ -256,6 +271,22 @@ impl Kept {
                     self.times.insert(sector);
                 }
             }
+            Source::RegionFilled(placement) => {
+                // Lacks the `Enter` fill mark (`+0x2B8` bit `0x80`, `0x4811B7`): persists across
+                // sector exits and area changes in the sector it stood in without setting a
+                // sector fill time.
+                if let Some(stood) = stood {
+                    let sector = stood.sector();
+                    self.region_kept
+                        .entry(sector)
+                        .or_default()
+                        .push(RegionCreature {
+                            placement: (**placement).clone(),
+                            level: stood.health.level,
+                            stood: Some(stood),
+                        });
+                }
+            }
         }
     }
 
@@ -273,10 +304,18 @@ impl Kept {
     }
 }
 
-/// Counts the respawn's gate's clock, on the world's time, which a pause stands (#3786).
+/// Counts the respawn's gate's clock and trigger latch timers, on the world's time, which a pause
+/// stands (#3786; `cEvent_trigger` mode 2 `0x8092F0`).
 pub(super) fn tick(time: Res<Time>, npcs: Option<ResMut<Npcs>>) {
     if let Some(mut npcs) = npcs {
         npcs.kept.clock += time.delta_secs_f64();
+        let dt = time.delta_secs();
+        if !npcs.latched.is_empty() {
+            npcs.latched.retain(|_, left| {
+                *left -= dt;
+                *left > 0.0
+            });
+        }
     }
 }
 
@@ -288,7 +327,11 @@ pub(super) fn respawn(
     placement: &Placement,
     stood: Stood,
     (heights, states, assets): (&Heights, &buildings::Buildings, &AssetServer),
-    (rules, templates, horses): (&fight::Rules, &fight::Templates, &HorseRows),
+    (rules, items, horses): (
+        &fight::Rules,
+        (&fight::Templates, &opensacred_rules::drops::Sockets),
+        &HorseRows,
+    ),
 ) -> Entity {
     let mut there = placement.clone();
     there.cell = stood.cell;
@@ -304,7 +347,7 @@ pub(super) fn respawn(
         heights,
         states,
         assets,
-        (stood.health.level, rules, templates, horses),
+        (stood.health.level, rules, items, horses),
     );
     commands.entity(entity).insert(stood.health);
     if stood.lies() {
@@ -330,11 +373,11 @@ pub(super) fn stood_kept(placed: &Placed, stood: Option<Stood>) -> Option<Stood>
 }
 
 /// Notes what a placed creature leaves as it goes with its sector, or with the game (#329): a
-/// kept one's place, floor and health, or where its body lies that its dialogue holds (#2457),
-/// or that it was killed, the death's functions it still has (#656), the scripts' mark to rise
-/// again as the play left it, and the steps of its script queue and what it did ([`leave`]),
-/// which it takes again as it comes back, as a save keeps them (#5300, #5293); a fill's living
-/// one, with its sector.
+/// kept one's place, floor and health, or where its body lies that its dialogue or the kept-body
+/// bit (`undead::LIES_ON`, `0x4956D2`–`0x4956F1`) holds (#2457), or that it was killed, the
+/// death's functions it still has (#656), the scripts' mark to rise again as the play left it,
+/// and the steps of its script queue and what it did ([`leave`]), which it takes again as it
+/// comes back, as a save keeps them (#5300, #5293); a fill's living one, with its sector.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
@@ -364,7 +407,7 @@ pub(super) fn keep(
             transform,
             (way, ridden, corpse, changed),
             health,
-            dying,
+            (dying, talk),
             (on_death, queue),
             (remade, marked, rises),
         )),
@@ -376,7 +419,7 @@ pub(super) fn keep(
     // What it did as it went ([`leave`]), kept below where it goes living.
     let left = match placed.source {
         Source::Kept(index) => npcs.left.remove(&index),
-        Source::Filled(_) => None,
+        Source::Filled(_) | Source::RegionFilled(_) => None,
     };
     // A creature changed into an animal stands where it is hidden (#3767).
     let way = way.or_else(|| changed.map(crate::spells::Changed::way));
@@ -398,8 +441,13 @@ pub(super) fn keep(
     }
     let stood = stood_kept(
         placed,
-        stood_of((transform, level), health, dying, heights.as_deref())
-            .map(|stood| Stood { marked, ..stood }),
+        stood_of(
+            (transform, level),
+            health,
+            (dying, body_held(talk, corpse)),
+            heights.as_deref(),
+        )
+        .map(|stood| Stood { marked, ..stood }),
     );
     // Its queue's steps and what it did, which the original's spared object keeps off the timer
     // and takes up at its sector's return (docs/re/movement.md, "The active sectors"): a quest's
@@ -519,9 +567,16 @@ pub(crate) fn level_of(
         .or_else(|| corpse.map(|corpse| corpse.level))
 }
 
+/// Whether a dead creature's body is held by a dialogue or the kept-body bit (`+0x1F4` bit
+/// `0x2000`, `0x4956D2`–`0x4956F1`; docs/re/ai.md, "The kept body's bit"; docs/re/spawning.md,
+/// "The sectors' functions").
+pub(super) fn body_held(talk: bool, corpse: Option<&Corpse>) -> bool {
+    talk || corpse.is_some_and(|corpse| corpse.flags & opensacred_rules::undead::LIES_ON != 0)
+}
+
 /// Where a creature at `transform` on `level` stands as it goes, on its floor with its `health`;
-/// none once killed or dying, but a dead one's body that its dialogue holds (`dying` with a
-/// dialogue: the dying action's hold, `0x53ECA0`; #2457), which lies there with no health
+/// none once killed or dying, but a dead one's body held by a dialogue or `undead::LIES_ON`
+/// (`0x53ECA0`, `0x4956D2`–`0x4956F1`; [`body_held`], #2457), which lies there with no health
 /// ([`Stood::lies`]).
 pub(super) fn stood_of(
     (transform, level): (&Transform, Level),

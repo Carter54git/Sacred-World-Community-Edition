@@ -634,11 +634,10 @@ fn set_32_keeps_the_mages_spring_going_until_a_piece_is_taken_off() {
     use opensacred_rules::set_bonuses::SPRING_FLAG;
     let (mut world, hero) = spring_world(3, SPRING_FLAG);
     world.run_system_once(set_spring).unwrap();
-    // The marker for a second and the spring at the level 0, the items' bonus alone, held at
-    // 10 s.
+    // The marker for a second and the spring at level 1 (unlearnt clamped to 1..=100), held at 10 s.
     assert_eq!(
         springs(&world, hero),
-        [(40, 31, 0.0, 1.0), (11, 31, 0.95, 10.0)]
+        [(40, 31, 0.0, 1.0), (11, 31, 1.0, 10.0)]
     );
     assert!(world.get::<SpringKept>(hero).is_some());
     // Its sight's loop at the hero (docs/re/sound.md, "Spells and arts").
@@ -650,7 +649,7 @@ fn set_32_keeps_the_mages_spring_going_until_a_piece_is_taken_off() {
     world.run_system_once(set_spring).unwrap();
     assert_eq!(
         springs(&world, hero),
-        [(40, 31, 0.0, 1.0), (11, 31, 0.95, 10.0)]
+        [(40, 31, 0.0, 1.0), (11, 31, 1.0, 10.0)]
     );
     assert_eq!(hums_at(&mut world, hero), [2028]);
     // A piece taken off ends the marker, the spring and the loop at once.
@@ -664,6 +663,34 @@ fn set_32_keeps_the_mages_spring_going_until_a_piece_is_taken_off() {
     assert_eq!(springs(&world, hero), []);
     assert!(world.get::<SpringKept>(hero).is_none());
     assert!(hums_at(&mut world, hero).is_empty());
+}
+
+#[test]
+fn set_32_caps_the_mages_spring_at_level_100() {
+    use bevy::ecs::system::RunSystemOnce;
+    use opensacred_rules::arts::{Context, Shortening, Table};
+    use opensacred_rules::set_bonuses::SPRING_FLAG;
+    let (mut world, hero) = spring_world(3, SPRING_FLAG);
+    // Teach spell 31 at base 120 (`95 + 5*100 = 595` -> `5.95`, not `6.95`).
+    let shortening = Shortening::default();
+    let mut hero_arts = world.resource_mut::<crate::arts::HeroArts>();
+    let tables = hero_arts.tables.clone();
+    hero_arts.arts.teach(
+        Table::Spells,
+        SPRING,
+        120,
+        &Context {
+            tables: &tables,
+            kind: 3,
+            skills: &[],
+            shortening: &shortening,
+        },
+    );
+    world.run_system_once(set_spring).unwrap();
+    assert_eq!(
+        springs(&world, hero),
+        [(40, 31, 0.0, 1.0), (11, 31, 5.95, 10.0)]
+    );
 }
 
 #[test]
@@ -1676,6 +1703,7 @@ fn set_61_shoots_a_fireball_from_the_hero_at_the_struck_one() {
                 target,
                 level: 10,
                 multipliers: [1.0, 2.0, 1.0, 1.0],
+                daemon_magic: 1.0,
                 object: false,
             });
         world.run_system_once(set_fireballs).unwrap();
@@ -1727,7 +1755,7 @@ fn set_64_fans_the_daemons_bolts_at_the_struck_one_by_1103s_count_and_damages_at
     };
     // The struck one along the world's x from the hero.
     let toward = Vec3::new(200.0, 0.0, 0.0);
-    let make = |flags, level, object| {
+    let make = |flags, level, daemon_magic, object| {
         let mut world = World::new();
         world.insert_resource(crate::arts::HeroArts {
             tables: std::sync::Arc::new(opensacred_data::tables::Arts {
@@ -1757,6 +1785,7 @@ fn set_64_fans_the_daemons_bolts_at_the_struck_one_by_1103s_count_and_damages_at
                 target,
                 level,
                 multipliers: [1.0; 4],
+                daemon_magic,
                 object,
             });
         world.run_system_once(set_bolts).unwrap();
@@ -1788,17 +1817,21 @@ fn set_64_fans_the_daemons_bolts_at_the_struck_one_by_1103s_count_and_damages_at
         }
     };
     // The struck one's level 10 gives the level 3: one on each side and the middle one, 40 magic.
-    let (hero, launched) = make(BOLTS, 10, false);
+    let (hero, launched) = make(BOLTS, 10, 1.0, false);
     assert_eq!(launched.len(), 3);
     fanned(hero, &launched, 40.0);
+    // Struck Daemon's `0x4D22B0` magic multiplier (`2.5`) scales `fan_magic` to `40 * 2.5 = 100`.
+    let (hero, scaled) = make(BOLTS, 10, 2.5, false);
+    assert_eq!(scaled.len(), 3);
+    fanned(hero, &scaled, 100.0);
     // Its level 31 the level 10: three on each side, 110 magic.
-    let (hero, launched) = make(BOLTS, 31, false);
+    let (hero, launched) = make(BOLTS, 31, 1.0, false);
     assert_eq!(launched.len(), 7);
     fanned(hero, &launched, 110.0);
     // An effect's object's strike, the bolts' own, makes none, nor set 61's flag alone, nor none.
-    assert!(make(BOLTS, 10, true).1.is_empty());
-    assert!(make(FIREBALLS, 10, false).1.is_empty());
-    assert!(make(0, 10, false).1.is_empty());
+    assert!(make(BOLTS, 10, 1.0, true).1.is_empty());
+    assert!(make(FIREBALLS, 10, 1.0, false).1.is_empty());
+    assert!(make(0, 10, 1.0, false).1.is_empty());
 }
 
 #[test]

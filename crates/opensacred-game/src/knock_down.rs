@@ -47,6 +47,7 @@ impl Plugin for KnockDownPlugin {
                     .chain()
                     .after(crate::fight::resolve)
                     .after(crate::hero::run)
+                    .before(crate::frame::Step::Sectors)
                     .in_set(Unpaused),
             );
     }
@@ -58,8 +59,11 @@ impl Plugin for KnockDownPlugin {
 /// (`0x54E6D0(1, 0)` on each of `0xAD3CE0`, `opensacred_rules::minds::Mind::hero_falls`).
 fn fall(
     mut commands: Commands,
-    clips: Option<Res<Clips>>,
-    speed: Res<GameSpeed>,
+    (clips, speed, factors): (
+        Option<Res<Clips>>,
+        Res<GameSpeed>,
+        Option<Res<crate::motions::Factors>>,
+    ),
     nearest: Res<crate::crowd::Nearest>,
     mut heroes: Query<(Entity, &mut Body, &mut Transform, &Downed), Added<Downed>>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
@@ -77,13 +81,14 @@ fn fall(
         if toward != Vec3::ZERO {
             transform.rotation = crate::hero::facing(toward);
         }
-        if let Some((node, _)) = clips.as_deref().and_then(|clips| clips.knocked.clone())
+        if let Some((node, clip)) = clips.as_deref().and_then(|clips| clips.knocked.clone())
             && let Some(player) = clips.as_deref().and_then(|clips| clips.player)
             && let Ok((mut player, mut transitions)) = players.get_mut(player)
         {
+            let factor = factors.as_deref().map_or(1.0, |factors| factors.of(&clip));
             transitions
                 .play(&mut player, node, BLEND)
-                .set_speed(speed.0);
+                .set_speed(speed.0 * factor);
         }
         for &creature in &nearest.hostiles {
             commands
@@ -146,6 +151,7 @@ pub(crate) fn hold(commands: &mut Commands, hero: Entity, by: Entity, left: f32)
 /// §5, #3437), else its items' stonewall by its roll and the balance's parameters `params`
 /// ([`opensacred_rules::fight::stands_firm`]).
 pub(crate) fn refuses(
+    holder: u32,
     holding: Option<&crate::fight::Holding>,
     (attributes, params): ([f32; 6], [f32; 3]),
     dice: &mut impl opensacred_rules::spawning::Dice,
@@ -159,6 +165,7 @@ pub(crate) fn refuses(
     }
     let value = opensacred_rules::fight::item_effect(
         &holding.0.items,
+        holder,
         opensacred_rules::fight::STONEWALL,
         attributes,
         None,
@@ -174,11 +181,16 @@ pub(crate) fn refuses(
 
 /// Knocks each hero sent a [`Knock`] back and holds it ([`hold`]), unless it refuses the
 /// knock-back ([`refuses`]).
+#[expect(
+    clippy::type_complexity,
+    reason = "Bevy query tuple of the hero's optional combat components"
+)]
 fn knocks(
     mut commands: Commands,
     mut knocks: MessageReader<Knock>,
     holdings: Query<
         (
+            Option<&crate::fight::Base>,
             Option<&crate::fight::Holding>,
             Option<&crate::fight::Combat>,
         ),
@@ -191,11 +203,16 @@ fn knocks(
         rules.rare(opensacred_rules::fight::STONEWALL)
     });
     for knock in knocks.read() {
-        let Ok((holding, combat)) = holdings.get(knock.hero) else {
+        let Ok((base, holding, combat)) = holdings.get(knock.hero) else {
             continue;
         };
         let attributes = combat.map_or([0.0; 6], |combat| combat.attributes);
-        if refuses(holding, (attributes, params), &mut dice.0) {
+        if refuses(
+            base.map_or(0, |b| b.id),
+            holding,
+            (attributes, params),
+            &mut dice.0,
+        ) {
             continue;
         }
         hold(&mut commands, knock.hero, knock.by, knock.left);
@@ -224,6 +241,10 @@ fn pushed(
     mut commands: Commands,
     clips: Option<Res<Clips>>,
     speed: Res<GameSpeed>,
+    (graphs, factors): (
+        Option<Res<Assets<AnimationGraph>>>,
+        Option<Res<crate::motions::Factors>>,
+    ),
     nearest: Option<Res<crate::crowd::Nearest>>,
     mut heroes: Query<
         (
@@ -233,6 +254,7 @@ fn pushed(
             Option<&crate::fight::Holding>,
             Option<&crate::riding::Seat>,
             Option<&crate::effects::Effects>,
+            Has<crate::ai::Shoos>,
             (
                 Has<crate::attack::Attack>,
                 Has<crate::attack::Striking>,
@@ -246,8 +268,16 @@ fn pushed(
 ) {
     let empty_nearest = crate::crowd::Nearest::default();
     let nearest = nearest.as_deref().unwrap_or(&empty_nearest);
-    for (hero, mut body, health, holding, seat, effects, (attack, striking, making, playing)) in
-        &mut heroes
+    for (
+        hero,
+        mut body,
+        health,
+        holding,
+        seat,
+        effects,
+        shooed,
+        (attack, striking, making, playing),
+    ) in &mut heroes
     {
         let idle = body.moving().is_none()
             && !body.ordered()
@@ -267,12 +297,18 @@ fn pushed(
             && let Some(player) = clips.player
             && let Ok((mut player, mut transitions)) = players.get_mut(player)
         {
-            let standing = clips.standing(nearest, holding, (seat.is_some(), effects));
+            let riding = seat.and_then(crate::riding::Seat::ridden).is_some();
+            let standing = clips.standing(nearest, holding, (riding, effects, shooed));
             if transitions.get_main_animation() != Some(standing) {
+                let factor = factors.as_deref().map_or(1.0, |factors| {
+                    factors.of_node(graphs.as_deref(), clips.graph(), standing)
+                });
+                // Unblended knock-stop exception (docs/decisions/motions.md, "Gaits' and stances'
+                // clips blended over 0.15 s").
                 transitions
                     .play(&mut player, standing, std::time::Duration::ZERO)
                     .repeat()
-                    .set_speed(speed.0);
+                    .set_speed(speed.0 * factor);
             }
         }
     }
@@ -537,7 +573,11 @@ mod tests {
                 .seek_to(0.25);
             let player = app.world_mut().spawn((anim_player, transitions)).id();
             let clips = Clips::played_by(player);
-            let idle = clips.standing(&crate::crowd::Nearest::default(), None, (false, None));
+            let idle = clips.standing(
+                &crate::crowd::Nearest::default(),
+                None,
+                (false, None, false),
+            );
             app.insert_resource(clips);
             let mut body = Body::standing();
             if moving {
@@ -658,13 +698,13 @@ mod tests {
         });
         let mut dice = crate::spawning::Rng::of(0, 0, 0);
         let refused = (0..200)
-            .filter(|_| refuses(Some(&holding), ([0.0; 6], params), &mut dice))
+            .filter(|_| refuses(1, Some(&holding), ([0.0; 6], params), &mut dice))
             .count();
         assert!((150..200).contains(&refused), "{refused}");
         // With no item of it, or no holding, none.
         let bare = crate::fight::Holding(opensacred_rules::fight::Holds::default());
-        assert!((0..50).all(|_| !refuses(Some(&bare), ([0.0; 6], params), &mut dice)));
-        assert!(!refuses(None, ([0.0; 6], params), &mut dice));
+        assert!((0..50).all(|_| !refuses(1, Some(&bare), ([0.0; 6], params), &mut dice)));
+        assert!(!refuses(1, None, ([0.0; 6], params), &mut dice));
     }
 
     #[test]
@@ -779,5 +819,71 @@ mod tests {
             app.world().get::<Transform>(hero).unwrap().translation,
             edge
         );
+    }
+
+    #[test]
+    fn pushed_uses_seat_ridden_not_approaching_and_forwards_shooed_to_standing() {
+        // `0x5467A0` plays the riding clip only while mounted (`Seat::ridden`, #6762) and
+        // respects `+0x200` bit `0x8000` (`ai::Shoos`, #6763).
+        let run = |seat: Option<crate::riding::Seat>, shooed: bool| -> Option<AnimationNodeIndex> {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(crate::hero::GameSpeed(1.0))
+                .init_resource::<crate::crowd::Nearest>()
+                .add_systems(Update, pushed);
+            let mut player = AnimationPlayer::default();
+            let mut transitions = AnimationTransitions::new();
+            let walk_node = AnimationNodeIndex::new(9);
+            transitions.play(&mut player, walk_node, Duration::ZERO);
+            let player_entity = app.world_mut().spawn((player, transitions)).id();
+            let (stance, ride) = (AnimationNodeIndex::new(2), AnimationNodeIndex::new(3));
+            let clips = crate::hero::Clips::played_by(player_entity)
+                .with_stance(stance, Handle::default())
+                .with_riding(ride, Handle::default());
+            app.insert_resource(clips);
+
+            let sender = app.world_mut().spawn_empty().id();
+            let mut body = Body::standing();
+            body.send(Vec3::new(100.0, 0.0, 0.0));
+            let mut entity = app.world_mut().spawn((
+                body,
+                Pushed {
+                    by: sender,
+                    left: 100.0,
+                },
+            ));
+            if let Some(seat) = seat {
+                entity.insert(seat);
+            }
+            if shooed {
+                entity.insert(crate::ai::Shoos { toward: Vec3::X });
+            }
+            app.update();
+            app.world()
+                .get::<AnimationTransitions>(player_entity)
+                .and_then(AnimationTransitions::get_main_animation)
+        };
+
+        let horse = Entity::from_bits(42);
+        let approaching = crate::riding::Seat::Approaching {
+            horse,
+            point: Vec3::ZERO,
+            heading: Vec3::X,
+            tries: 0,
+        };
+        let riding = crate::riding::Seat::Riding {
+            horse,
+            speeds: [100.0, 200.0],
+            offset: Vec3::ZERO,
+        };
+        assert_eq!(
+            run(Some(approaching), false),
+            Some(AnimationNodeIndex::new(0))
+        );
+        assert_eq!(
+            run(Some(approaching), true),
+            Some(AnimationNodeIndex::new(2))
+        );
+        assert_eq!(run(Some(riding), false), Some(AnimationNodeIndex::new(3)));
     }
 }

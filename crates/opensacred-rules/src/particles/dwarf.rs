@@ -193,6 +193,7 @@ pub struct Burrow {
     seconds: f32,
     stage: u8,
     progress: f32,
+    #[serde(with = "crate::fixed::index")]
     phase: usize,
 }
 

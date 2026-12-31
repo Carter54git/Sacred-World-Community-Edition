@@ -212,10 +212,7 @@ fn make(
         let ground = |(x, y): (i32, i32), floor: u8| {
             let at = crate::iso::ground(x as f32 + 0.5, y as f32 + 0.5);
             let level = (floor > 0)
-                .then(|| {
-                    let building = heights.building_on_floor((x, y), usize::from(floor))?;
-                    heights.floor_level(building, usize::from(floor))
-                })
+                .then(|| heights.on_floor((x, y), usize::from(floor)))
                 .flatten();
             let y = heights.standing(at.x, at.z, level).unwrap_or(at.y);
             (Vec3::new(at.x, y, at.z), On::Level(level), None)
@@ -504,8 +501,7 @@ mod tests {
         let floor_level = app
             .world()
             .resource::<Heights>()
-            .building_on_floor((5, 5), 1)
-            .and_then(|b| app.world().resource::<Heights>().floor_level(b, 1))
+            .on_floor((5, 5), 1)
             .expect("house has floor 1 at (5, 5)");
         let expected_y = app
             .world()

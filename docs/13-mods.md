@@ -93,8 +93,22 @@ It has the table's own shape with what it leaves alone left out: a record is nam
 | a field that is a list of keyed records | is merged by key |
 | any other list, a tuple or a plain value | is replaced whole |
 
-Each table names its key: a record's `id`, a balance variable's `name`.
+Each keyed table names its key: a single field such as `id`, `slot`, `group`, `creature`, `class`, `kind`, or `name`, or a composite key where two fields together identify a row.
 A patch adds and changes; it takes no record out, which other records may name.
+
+| Table (`opensacred_data::tables`) | Key |
+|---|---|
+| `tables/creatures.ron` (`Creature`), `tables/weapons.ron` (`Weapon`), `tables/motions.ron` (`Motion`), `tables/weapon_modifiers.ron` (`WeaponModifier`), `tables/weapon_groups.ron` (`WeaponGroup`), `tables/ui_images.ron` (`UiImage`) | `id` |
+| `tables/arts.ron` (`Arts`: `spells`, `weapon_arts`) | `id` |
+| `tables/items.ron` (`Item`), `tables/item_sets.ron` (`ItemSet`) | `slot` |
+| `tables/boss_drops.ron` (`BossDrop`), `tables/voices.ron` (`Voices`: `voices`), `tables/idle_noises.ron` (`IdleNoises`: `hostile`, `peaceful`), `tables/portraits.ron` (`Portraits`: `creatures`, `column`) | `creature` |
+| `tables/armour_switches.ron` (`ArmourSwitch`) | `group` |
+| `tables/figures.ron` (`Figure`) | `class` |
+| `tables/type_names.ron` (`TypeName`) | `kind` |
+| `tables/balance.ron` (`Balance`) | `variables` by `name`, `horse_prices` by `class`, `effect_norms` by `slot`, `effect_chances` by `effect`, `regions` by `index`, and `item_families`, `quality_weights`, `quality_passes`, `horse_data`, `item_lists` by `key` |
+| `tables/stairs.ron` (`Stair`) | `(cell, floor)` |
+| `tables/mercenaries.ron` (`Mercenary`) | `(x, y)` |
+| `tables/runes.ron`, `tables/weather_rolls.ron` | plain lists (replaced whole) |
 
 ```ron
 // patches/tables/balance.ron: one variable of the balance, by its name
@@ -290,7 +304,7 @@ Its patch, its whole data layer, by the fields of `opensacred_rules::hero::Skill
 (
     skills: (
         opens_at: Some([5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65]),
-        offered: 13,
+        offered: 15,
     ),
 )
 ```
@@ -302,19 +316,18 @@ A row leaves this table with the pull request that does its work, which brings t
 
 | Milestone | Work | After |
 |---|---|---|
-| M6 | the statistics window's lists of any length (§9) | |
 | M7 | the loader: the manifest, the places, the set and its order, the asset layers, the refusals of §6 | |
 | M7 | the patches, and the rules' own tables through them (§2.2) | the loader |
 | M7 | the saves' and the heroes' record of their mods, the load's question, the choice's line (§3, §4) | the patches |
 | M7 | the menus' Mods entry | the loader |
 | M7 | the release's own mods in its archive | the loader; the record before any rule mod ships |
-| M7 | the fifteen skill slots, a mod (§9) | the patches, the record, M6's window |
+| M7 | the fifteen skill slots, a mod (§9) | the patches, the record |
 | M7 | the HD packs as mods (§2.1) | the loader; the upscaling (docs/05 §5) |
 | M7 | the API's reference, generated (§7) | the patches |
 | M9 | the host's and the clients' agreement (§5) | M9's design |
 
 Version 1.0 waits for none of M7's rows.
-M6's rows come before it so that the maintainer's play-through plays the window and the rules that stay, and so that the audits still to come apply §8.
+M6's engine work (the hero's skill slots by data, the statistics window's lists of any length and modifiability in the audits) is done.
 
 ## Open questions
 

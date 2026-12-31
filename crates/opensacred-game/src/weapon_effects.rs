@@ -139,7 +139,8 @@ struct Shown {
 /// Marks each model put on, to look for its bones.
 fn mark(mut commands: Commands, pieces: Query<Entity, Added<Piece>>) {
     for piece in &pieces {
-        commands.entity(piece).insert(Unsought);
+        // A piece may be despawned in the same frame when swapping or unequipping weapons (#7231).
+        commands.entity(piece).try_insert(Unsought);
     }
 }
 
@@ -213,7 +214,7 @@ fn seek(
         if children.get(model).is_err() {
             continue;
         }
-        commands.entity(model).remove::<Unsought>();
+        commands.entity(model).try_remove::<Unsought>();
         let named = |name: &str| {
             children
                 .iter_descendants(model)
@@ -327,7 +328,7 @@ fn run(
     for (entity, mut look, (mut transform, mut global), mut visibility, lit, parts) in &mut shown {
         let look = &mut *look;
         let Ok(model) = places.get(look.model) else {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         };
         // Shown and lighting while its model is drawn alone: a dead creature's glows go with its
@@ -345,9 +346,11 @@ fn run(
             if shows {
                 commands
                     .entity(entity)
-                    .insert(crate::daynight::Light(rules::GLOW_LIGHT));
+                    .try_insert(crate::daynight::Light(rules::GLOW_LIGHT));
             } else {
-                commands.entity(entity).remove::<crate::daynight::Light>();
+                commands
+                    .entity(entity)
+                    .try_remove::<crate::daynight::Light>();
             }
         }
         if !shows {
@@ -517,5 +520,17 @@ mod tests {
         let points = WORMS_LINE.points([0.0, 0.0, -52.0], [0.0, 0.0, -4.8]);
         assert_eq!(points.len(), 23);
         assert_eq!(points[0], [0.0, 0.0, -52.0]);
+    }
+
+    #[test]
+    fn mark_ignores_a_piece_despawned_in_the_same_schedule() {
+        let mut app = App::new();
+        let piece = app.world_mut().spawn(Piece::in_hand(7551)).id();
+        let despawn = move |mut commands: Commands| {
+            commands.entity(piece).despawn();
+        };
+        app.add_systems(Update, (despawn, mark));
+        app.update();
+        assert!(app.world().get_entity(piece).is_err());
     }
 }

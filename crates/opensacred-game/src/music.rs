@@ -48,7 +48,7 @@ use std::time::Duration;
 use bevy::log::debug;
 use bevy::prelude::{
     Added, App, AssetServer, Assets, GlobalTransform, Handle, IntoScheduleConfigs, MessageReader,
-    NonSend, OnExit, Plugin, Query, Res, ResMut, Resource, Time, Transform, Update, With, Without,
+    OnExit, Plugin, Query, Res, ResMut, Resource, Time, Transform, Update, With, Without,
     resource_exists,
 };
 use bevy_kira_audio::prelude::{
@@ -649,7 +649,7 @@ pub fn alternate(
     (once, assets, scripts): (
         Res<AudioChannel<Once>>,
         Res<AssetServer>,
-        Option<NonSend<crate::scripts::Live>>,
+        Option<Res<crate::scripts::ScriptState>>,
     ),
     (played, settings): (Res<Played>, Option<Res<crate::settings::Settings>>),
 ) {
@@ -733,28 +733,60 @@ pub fn alternate(
     }
 }
 
-/// Plays on the music's channel what the stream asks of it ([`wanted`]): a track that changes
-/// crossfades over 7 s using Kira's linear tween (docs/decisions/sound.md, "Music crossfades use
-/// Kira's linear tween"), following sector crossings even during a running crossfade or jingle
-/// (docs/decisions/sound.md, "Peace track follows sector crossings during crossfades and
-/// jingles"), the one before falling as the new one rises, both linear, but a fight's
-/// music, which cuts in at once; the tracks loop. The track left keeps its place in calm (spot
-/// loops too, docs/decisions/sound.md, "Peace stream's ambient and spot loops"), and a crossfade
-/// opens the new one where it was so left (`0x69498E`, `0x694F28`; #3067); a cut opens it at its
-/// beginning. While the scripts hold the stream, only their music and the spot loops change it.
-pub fn play(
-    mut music: ResMut<Music>,
-    (audio, played): (Res<AudioChannel<Channel>>, Res<Played>),
-    mut instances: ResMut<Assets<AudioInstance>>,
-    sources: Res<Assets<AudioSource>>,
-    assets: Res<AssetServer>,
-    time: Res<Time>,
-    bodies: Query<(), With<hero::Body>>,
-) {
-    if bodies.is_empty() {
-        return;
+/// Channel operations needed by [`play`], abstracted so unit tests can observe queued-track
+/// cancellation without an OS audio device.
+trait MusicAudio {
+    /// Stops all playing and queued tracks on the channel over `fade`.
+    fn stop_channel(&self, fade: AudioTween);
+    /// Starts `track` looping at `factor` (and `place` / `fade` when present), returning its
+    /// instance handle.
+    fn play_track(
+        &self,
+        track: Handle<AudioSource>,
+        played: &Played,
+        factor: f32,
+        place: Option<f64>,
+        fade: Option<AudioTween>,
+    ) -> Handle<AudioInstance>;
+}
+
+impl MusicAudio for AudioChannel<Channel> {
+    fn stop_channel(&self, fade: AudioTween) {
+        self.stop().fade_out(fade);
     }
-    let want = wanted(&music, music.region);
+
+    fn play_track(
+        &self,
+        track: Handle<AudioSource>,
+        played: &Played,
+        factor: f32,
+        place: Option<f64>,
+        fade: Option<AudioTween>,
+    ) -> Handle<AudioInstance> {
+        let mut playing = self.play_noted(track, played);
+        playing.looped().miles(factor, 0.0);
+        if let Some(place) = place {
+            playing.start_from(place);
+        }
+        if let Some(fade) = fade {
+            playing.fade_in(fade);
+        }
+        playing.handle()
+    }
+}
+
+/// Applies the track switch for [`play`] on `audio`, stopping the whole channel over `fade` so
+/// still-decoding (`Queued`) tracks whose `AudioInstance` does not exist yet are cleared from
+/// `bevy_kira_audio`'s retry queue instead of starting later as orphaned loops, and cut-ins stop
+/// any still-fading track immediately.
+fn play_on<A: MusicAudio>(
+    music: &mut Music,
+    (audio, played): (&A, &Played),
+    (instances, sources): (&Assets<AudioInstance>, &Assets<AudioSource>),
+    assets: &AssetServer,
+    elapsed: Duration,
+) {
+    let want = wanted(music, music.region);
     if music.stream.controlled()
         && music.scripted.is_none()
         && !want.is_some_and(|id| SPOTS.contains(&id))
@@ -768,11 +800,7 @@ pub fn play(
     // A fight's music cuts in at once, the track before stopped (`playMusic(id, 1, 0)`), clearing
     // any running crossfade.
     let cut = std::mem::take(&mut music.cut) && music.fighting.is_some();
-    music.fading = if cut {
-        Duration::ZERO
-    } else {
-        time.elapsed() + FADE
-    };
+    music.fading = if cut { Duration::ZERO } else { elapsed + FADE };
     let fade = if cut {
         AudioTween::default()
     } else {
@@ -786,10 +814,8 @@ pub fn play(
                 sources.get(&playing.track),
             ),
         );
-        if let Some(mut instance) = instances.get_mut(&playing.instance) {
-            instance.stop(fade);
-        }
     }
+    audio.stop_channel(fade);
     let Some(file) = file else {
         return;
     };
@@ -799,22 +825,52 @@ pub fn play(
     // the ambient loops, the others at the music's (`volumes`, `0x694510`).
     let id = want.unwrap_or_default();
     let place = music.place(id).filter(|_| !cut);
-    let mut playing = audio.play_noted(track.clone(), &played);
-    playing.looped().miles(music.factor(id), 0.0);
     if let Some(place) = place {
         debug!("music: {id} opens at {place:.1} s");
-        playing.start_from(place);
     }
-    if !cut {
-        playing.fade_in(fade);
-    }
-    let instance = playing.handle();
+    let instance = audio.play_track(
+        track.clone(),
+        played,
+        music.factor(id),
+        place,
+        (!cut).then_some(fade),
+    );
     music.playing = Some(Playing {
         id,
         track,
         instance,
         file,
     });
+}
+
+/// Plays on the music's channel what the stream asks of it ([`wanted`]): a track that changes
+/// crossfades over 7 s using Kira's linear tween (docs/decisions/sound.md, "Music crossfades use
+/// Kira's linear tween"), following sector crossings even during a running crossfade or jingle
+/// (docs/decisions/sound.md, "Peace track follows sector crossings during crossfades and
+/// jingles"), the one before falling as the new one rises, both linear, but a fight's
+/// music, which cuts in at once; the tracks loop. The track left keeps its place in calm (spot
+/// loops too, docs/decisions/sound.md, "Peace stream's ambient and spot loops"), and a crossfade
+/// opens the new one where it was so left (`0x69498E`, `0x694F28`; #3067); a cut opens it at its
+/// beginning. While the scripts hold the stream, only their music and the spot loops change it.
+pub fn play(
+    mut music: ResMut<Music>,
+    (audio, played): (Res<AudioChannel<Channel>>, Res<Played>),
+    instances: Res<Assets<AudioInstance>>,
+    sources: Res<Assets<AudioSource>>,
+    assets: Res<AssetServer>,
+    time: Res<Time>,
+    bodies: Query<(), With<hero::Body>>,
+) {
+    if bodies.is_empty() {
+        return;
+    }
+    play_on(
+        &mut music,
+        (&*audio, &played),
+        (&instances, &sources),
+        &assets,
+        time.elapsed(),
+    );
 }
 
 /// The foes that the fights' weighing hears, within the sound manager's first list's reach in
@@ -1277,8 +1333,8 @@ mod tests {
         .insert_resource(AudioChannel::<Once>::default())
         .init_resource::<Played>()
         .insert_resource(music)
-        // 19:00 is Dusk (`daynight::Phase::Dusk`).
-        .insert_resource(Clock::at(19, 0))
+        // 21:00 is Dusk (`daynight::Phase::Dusk`, 20:20–22:20).
+        .insert_resource(Clock::at(21, 0))
         .add_message::<crate::fight::Hit>()
         .add_systems(Update, (alternate, fight).chain());
         let start = iso::ground(50.0 * 64.0 + 10.0, 39.0 * 64.0 + 10.0);
@@ -1315,7 +1371,12 @@ mod tests {
             let cues = m.fight.update(1.1, &scene, false, &mut dice);
             assert!(cues.iter().any(|c| matches!(c, Cue::Fight(..))));
         }
-        // At Dusk, Cue::End restores Phase::Music (`0x697710`: `+0xA34 != 2`).
+        // At Dusk, Cue::End restores Phase::Music (`0x697710`: `+0xA34 != 2`) and stays on music
+        // across subsequent Dusk ticks until Night.
+        assert_eq!(
+            app.world().resource::<Clock>().phase(),
+            crate::daynight::Phase::Dusk
+        );
         app.world_mut()
             .resource_mut::<Time>()
             .advance_by(std::time::Duration::from_secs(2));
@@ -1325,8 +1386,17 @@ mod tests {
             app.world().resource::<Music>().stream.plays(),
             Some(Phase::Music)
         );
+        app.update();
+        assert_eq!(
+            app.world().resource::<Music>().stream.plays(),
+            Some(Phase::Music)
+        );
         // Entering Night from Dusk fires `stream.now()` (`(3, 3)`) and switches to Phase::Ambient.
         *app.world_mut().resource_mut::<Clock>() = Clock::at(23, 0);
+        assert_eq!(
+            app.world().resource::<Clock>().phase(),
+            crate::daynight::Phase::Night
+        );
         app.update();
         assert_eq!(
             app.world().resource::<Music>().stream.plays(),
@@ -1805,5 +1875,183 @@ mod tests {
         assert_eq!(m.fighting, None);
         assert!(matches!(m.fallback, Some(6560 | 6561)), "{:?}", m.fallback);
         assert_eq!(wanted(m, m.region), m.fallback);
+    }
+
+    #[test]
+    fn cancelling_queued_fight_track_before_load_clears_retry_queue() {
+        use std::cell::RefCell;
+
+        enum Cmd {
+            Stop(AudioTween),
+            Play(Handle<AudioSource>, Handle<AudioInstance>),
+        }
+
+        /// Mirrors `bevy_kira_audio`'s `AudioOutput::play_channel`: `Play` retries while its
+        /// `AudioSource` is not loaded yet, and `Stop` both stops active instances and clears all
+        /// pending retry commands.
+        #[derive(Default)]
+        struct TestAudio {
+            commands: RefCell<std::collections::VecDeque<Cmd>>,
+            active: RefCell<Vec<Handle<AudioSource>>>,
+            stop_fades: RefCell<Vec<AudioTween>>,
+        }
+
+        impl TestAudio {
+            fn flush(&self, loaded: &HashSet<bevy::asset::AssetId<AudioSource>>) {
+                let mut commands = self.commands.borrow_mut();
+                let len = commands.len();
+                let mut retry = Vec::new();
+                for _ in 0..len {
+                    match commands.pop_back().unwrap() {
+                        Cmd::Stop(fade) => {
+                            self.stop_fades.borrow_mut().push(fade);
+                            self.active.borrow_mut().clear();
+                            retry.clear();
+                        }
+                        Cmd::Play(source, instance) => {
+                            if loaded.contains(&source.id()) {
+                                self.active.borrow_mut().push(source);
+                            } else {
+                                retry.push(Cmd::Play(source, instance));
+                            }
+                        }
+                    }
+                }
+                for cmd in retry {
+                    commands.push_front(cmd);
+                }
+            }
+        }
+
+        impl MusicAudio for TestAudio {
+            fn stop_channel(&self, fade: AudioTween) {
+                self.commands.borrow_mut().push_front(Cmd::Stop(fade));
+            }
+
+            fn play_track(
+                &self,
+                track: Handle<AudioSource>,
+                played: &Played,
+                _factor: f32,
+                _place: Option<f64>,
+                _fade: Option<AudioTween>,
+            ) -> Handle<AudioInstance> {
+                let _ = played;
+                let instance =
+                    Handle::Uuid(bevy::asset::uuid::Uuid::new_v4(), std::marker::PhantomData);
+                self.commands
+                    .borrow_mut()
+                    .push_front(Cmd::Play(track, instance.clone()));
+                instance
+            }
+        }
+
+        use bevy::asset::AssetApp;
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::prelude::MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+        ))
+        .init_asset::<AudioSource>();
+        let assets = app.world().resource::<AssetServer>().clone();
+        let instances = Assets::<AudioInstance>::default();
+        let sources = Assets::<AudioSource>::default();
+        let played = Played::default();
+
+        // 1. Fight starts in Ambient phase while fight track is still decoding (`Queued`), then
+        // ends before decoding completes: `Stop` clears the retry queue so finishing load never
+        // starts an orphaned looped fight track.
+        let mut m = music();
+        m.tracks.insert(6530, "sound/fight01.opus".into());
+        m.stream.begin(1);
+        assert_eq!(m.stream.plays(), Some(Phase::Ambient));
+        m.fighting = Some(6530);
+        m.cut = true;
+
+        let audio = TestAudio::default();
+        let mut loaded = HashSet::new();
+        play_on(
+            &mut m,
+            (&audio, &played),
+            (&instances, &sources),
+            &assets,
+            Duration::from_secs(10),
+        );
+        let fight_source = m.playing.as_ref().unwrap().track.id();
+        audio.flush(&loaded);
+        assert!(audio.active.borrow().is_empty());
+
+        // Fight ends while `fight01.opus` is still decoding.
+        m.fighting = None;
+        play_on(
+            &mut m,
+            (&audio, &played),
+            (&instances, &sources),
+            &assets,
+            Duration::from_secs(11),
+        );
+        assert!(m.playing.is_none());
+        audio.flush(&loaded);
+
+        // Now `fight01.opus` finishes decoding: it must NOT start playing.
+        loaded.insert(fight_source);
+        audio.flush(&loaded);
+        assert!(audio.active.borrow().is_empty());
+
+        // 2. Same race in Music phase: switching back to region music clears queued fight track
+        // and starts only the region track once both finish decoding.
+        let mut m = music();
+        m.tracks.insert(6530, "sound/fight01.opus".into());
+        m.stream.begin(0);
+        m.region = Some(0x1980);
+        let audio = TestAudio::default();
+        let mut loaded = HashSet::new();
+
+        m.fighting = Some(6530);
+        m.cut = true;
+        play_on(
+            &mut m,
+            (&audio, &played),
+            (&instances, &sources),
+            &assets,
+            Duration::from_secs(20),
+        );
+        let fight_source = m.playing.as_ref().unwrap().track.id();
+        audio.flush(&loaded);
+
+        m.fighting = None;
+        play_on(
+            &mut m,
+            (&audio, &played),
+            (&instances, &sources),
+            &assets,
+            Duration::from_secs(21),
+        );
+        let wood_source = m.playing.as_ref().unwrap().track.id();
+        audio.flush(&loaded);
+
+        loaded.insert(fight_source);
+        loaded.insert(wood_source);
+        audio.flush(&loaded);
+        let active: Vec<_> = audio.active.borrow().iter().map(Handle::id).collect();
+        assert_eq!(active, [wood_source]);
+
+        // 3. Cut-in after `music.playing` became `None` (e.g. during a 7 s fade-out into Ambient)
+        // still issues a channel stop with an immediate cut-in tween before playing fight music.
+        let mut m = music();
+        m.tracks.insert(6530, "sound/fight01.opus".into());
+        m.stream.begin(1);
+        let audio = TestAudio::default();
+        m.fighting = Some(6530);
+        m.cut = true;
+        play_on(
+            &mut m,
+            (&audio, &played),
+            (&instances, &sources),
+            &assets,
+            Duration::from_secs(30),
+        );
+        audio.flush(&HashSet::new());
+        assert_eq!(audio.stop_fades.borrow().len(), 1);
     }
 }

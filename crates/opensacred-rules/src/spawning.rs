@@ -4,8 +4,11 @@
 //! places what they make; this module is the rule alone.
 //!
 //! The original rolls with the C library's `rand()` at every `Enter` and keeps the living
-//! creatures while the region is the same; the game rolls with a generator seeded by the sector
-//! and the record, so that a sector that comes back has the same creatures where they were.
+//! creatures while the area is the same (`+0xD7`, `0x47CCEC`–`0x47CDEF`); the game rolls with a
+//! generator seeded by the sector and the record, so that a sector that comes back has the same
+//! creatures where they were (docs/decisions/spawning.md, "Sectors' creatures kept and seeded"),
+//! and skips small enclosed walkable pockets ([`is_open`]; docs/decisions/spawning.md, "Fills skip
+//! isolated walkable pockets").
 //!
 //! Also the crabs and fish that a sector entered with no creatures kept puts in its waters
 //! (`0x4939F0`, docs/re/spawning.md, "The waters' crabs and fish"): [`swimmers`].
@@ -19,6 +22,9 @@ const TRIES: u32 = 50;
 const ROW: i32 = 3;
 /// The cell flag that refuses a creature, a settlement's ground (`+0x1E` bit 1, docs/02 §5.2).
 const REFUSED: u8 = 0x2;
+/// Minimum size of a 4-connected walkable component for a fill creature to spawn in it
+/// (docs/decisions/spawning.md, "Fills skip isolated walkable pockets").
+pub const MIN_OPEN_CELLS: usize = 160;
 /// The `Creature.pak` classes whose records' density takes `SpawnAnimalsSP` rather than
 /// `SpawnEnemysSP`.
 const ANIMALS: [u8; 3] = [3, 4, 6];
@@ -176,6 +182,29 @@ const ROWS: [Cell; 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 /// every class whose low nibble is not 0 (`0x47C610`).
 fn allowed(cell: Cell, class: u8, flags: &impl Fn(Cell) -> Option<u8>) -> bool {
     flags(cell).is_some_and(|f| f & REFUSED == 0 || class & 0xF == 0)
+}
+
+/// Whether `start` is walkable and belongs to a 4-connected walkable region of at least
+/// [`MIN_OPEN_CELLS`] cells rather than an enclosed pocket (docs/decisions/spawning.md,
+/// "Fills skip isolated walkable pockets").
+pub fn is_open(start: Cell, walkable: &impl Fn(Cell) -> bool) -> bool {
+    if !walkable(start) {
+        return false;
+    }
+    let mut visited = std::collections::HashSet::with_capacity(MIN_OPEN_CELLS);
+    visited.insert(start);
+    let mut stack = vec![start];
+    while let Some((x, y)) = stack.pop() {
+        for next in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+            if walkable(next) && visited.insert(next) {
+                if visited.len() == MIN_OPEN_CELLS {
+                    return true;
+                }
+                stack.push(next);
+            }
+        }
+    }
+    false
 }
 
 /// A cell at random inside the box of origin `(x0, y0)` and dimensions `(w, h)`.
@@ -338,12 +367,14 @@ where
 }
 
 /// The creatures a `FillSector` or `FillRegion` makes in the box of origin `ground.origin` and
-/// dimensions `size` (`(width, height)` in cells), `count` of them (`0x47C610`): first each one's
-/// type by the weights, whether it leads a pack ([`lead`]), and a cell ([`spot_in`]; a leader's
-/// also no nearer an earlier leader than [`LEADERS_APART`]), a creature without one dropped; then
-/// each one that does not lead put by the first leader of its class with slots left, within two
-/// cells of it, and joined to its pack, or else on any walkable cell of the box, or else left
-/// where it was; last, some of them made of their type's variants ([`variant`]).
+/// dimensions `size` (`(width, height)` in cells), `count` of them (`0x47C610`;
+/// docs/decisions/spawning.md, "Fills skip isolated walkable pockets"): first each one's
+/// type by the weights, whether it leads a pack ([`lead`]), and an open cell ([`spot_in`] and
+/// [`is_open`]; a leader's also no nearer an earlier leader than [`LEADERS_APART`]), a creature
+/// without one dropped; then each one that does not lead put by the first leader of its class with
+/// slots left, within two cells of it on an open cell its flags allow, and joined to its pack, or
+/// else on any open cell of the box that its flags allow, or else left where it was; last, some of
+/// them made of their type's variants ([`variant`]).
 pub fn make_in<C, W, F>(
     fill: &Fill,
     count: u32,
@@ -380,7 +411,7 @@ where
             rng,
             &ground.walkable,
             &ground.flags,
-            apart,
+            |cell| apart(cell) && is_open(cell, &ground.walkable),
         );
         if let Some(cell) = cell {
             placed.push((entry, cell, leads.map_or(Role::Alone, Role::Leader)));
@@ -402,8 +433,9 @@ where
                 let dx = i32::try_from(rng.below(5)).ok()? - 2;
                 let dy = i32::try_from(rng.below(5)).ok()? - 2;
                 let cell = (at.0 + dx, at.1 + dy);
-                ((ground.walkable)(cell) && allowed(cell, class.unwrap_or(0), &ground.flags))
-                    .then_some((leader, cell))
+                (allowed(cell, class.unwrap_or(0), &ground.flags)
+                    && is_open(cell, &ground.walkable))
+                .then_some((leader, cell))
             })
         });
         if let Some((leader, cell)) = near {
@@ -412,7 +444,9 @@ where
             }
             placed[index] = (entry, cell, Role::Follower(leader));
         } else if let Some(cell) = (0..TRIES).find_map(|_| {
-            anywhere_in(ground.origin, size, rng).filter(|&cell| (ground.walkable)(cell))
+            anywhere_in(ground.origin, size, rng).filter(|&cell| {
+                allowed(cell, class.unwrap_or(0), &ground.flags) && is_open(cell, &ground.walkable)
+            })
         }) {
             placed[index].1 = cell;
         }
@@ -487,9 +521,23 @@ const WATER: (i8, i8) = (-25, -2);
 /// Of the 16 cells two away about it, at most 13 water: a cell near a shore.
 const SHORE: usize = 14;
 
+/// What a cell holds under [`Waters::bed`]: a loaded liquid cell's four first corner heights
+/// (`+0x10`), loaded dry land (or drained liquid), or a cell outside the loaded sectors (which
+/// [`swimmers`] never mistakes for a dry shore; docs/decisions/spawning.md, "Crabs and fish by
+/// the loaded sectors").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bed {
+    /// The cell's sector is not loaded.
+    Unloaded,
+    /// The cell is loaded dry land (or drained liquid).
+    Dry,
+    /// The cell is loaded under a liquid with these four first corner heights.
+    Water([i8; 4]),
+}
+
 /// What a sector's waters are made of for [`swimmers`]: its first cell, its two liquid materials
-/// (docs/02 §5.1), its area, whether it is a dungeon (`0x622E20`), and the four first corner
-/// heights (`+0x10`) of a cell whose nature is a liquid's (`0x90`, `0xA0`), `None` for any other.
+/// (docs/02 §5.1), its area, whether it is a dungeon (`0x622E20`), and what each cell holds
+/// ([`Bed`]).
 pub struct Waters<B> {
     pub origin: Cell,
     pub liquids: [u8; 2],
@@ -512,11 +560,11 @@ pub struct Swimmer {
 /// anew, a cell of shallow water ([`SHALLOW`]) takes one in 11 when its eight neighbours are water
 /// ([`WATER`]) and fewer than 14 of the 16 cells about them are, near a shore. In a coast's area
 /// one in three is a crab, in its dungeon every one; out of the coasts a dungeon takes none, and
-/// a fish is a 164 in three, else a 165. Each faces `((r − 50)/50, (s − 50)/50)` of two rolls of
+/// a fish is a 164 in three, else a 165. Each faces `((s − 50)/50, (r − 50)/50)` of two rolls of
 /// 0 to 100. The cells may lie in the next sectors, as the original's position names them.
 pub fn swimmers<B, D>(waters: &Waters<B>, rng: &mut D) -> Vec<Swimmer>
 where
-    B: Fn(Cell) -> Option<[i8; 4]>,
+    B: Fn(Cell) -> Bed,
     D: Dice,
 {
     let mut made = Vec::new();
@@ -524,7 +572,10 @@ where
         return made;
     }
     let between = |cell: Cell, (low, high): (i8, i8)| {
-        (waters.bed)(cell).is_some_and(|bed| bed.iter().all(|&h| low < h && h < high))
+        matches!(
+            (waters.bed)(cell),
+            Bed::Water(bed) if bed.iter().all(|&h| low < h && h < high)
+        )
     };
     let coast = COASTS.contains(&waters.area);
     let (x0, y0) = waters.origin;
@@ -539,14 +590,22 @@ where
             if !between((x, y), SHALLOW) || rng.below(11) != 0 {
                 continue;
             }
-            let about = |ring: i32| {
-                (-ring..=ring)
-                    .flat_map(move |dy| (-ring..=ring).map(move |dx| (dx, dy)))
-                    .filter(move |&(dx, dy)| dx.abs().max(dy.abs()) == ring)
-                    .filter(|&(dx, dy)| between((x + dx, y + dy), WATER))
-                    .count()
-            };
-            if about(1) != 8 || about(2) >= SHORE {
+            let about1 = ((y - 1)..=(y + 1))
+                .flat_map(|cy| ((x - 1)..=(x + 1)).map(move |cx| (cx, cy)))
+                .filter(|&(cx, cy)| (cx, cy) != (x, y))
+                .filter(|&cell| between(cell, WATER))
+                .count();
+            let ring2: Option<usize> = ((y - 2)..=(y + 2))
+                .flat_map(|cy| ((x - 2)..=(x + 2)).map(move |cx| (cx, cy)))
+                .filter(|&(cx, cy)| (cx - x).abs().max((cy - y).abs()) == 2)
+                .try_fold(0usize, |water, cell| match (waters.bed)(cell) {
+                    Bed::Unloaded => None,
+                    Bed::Water(bed) if bed.iter().all(|&h| WATER.0 < h && h < WATER.1) => {
+                        Some(water + 1)
+                    }
+                    Bed::Water(_) | Bed::Dry => Some(water),
+                });
+            if about1 != 8 || ring2.is_none_or(|water| water >= SHORE) {
                 continue;
             }
             if waters.dungeon && !coast {
@@ -571,12 +630,13 @@ where
     made
 }
 
-/// The types a fill may make, its entries' and their variants.
+/// The types a fill may make, its entries', their variants, and a black horse's rider (`256`).
 pub fn types(fill: &Fill) -> impl Iterator<Item = u32> + '_ {
     fill.entries.iter().flat_map(|entry| match entry.creature {
         516 | 592 | 593 => vec![516, 592, 593],
         513 => vec![513, 589, 590],
         344 => vec![344, 359],
+        crate::minds::BLACK_HORSE => vec![crate::minds::BLACK_HORSE, crate::minds::BLACK_RIDER],
         other => vec![other],
     })
 }
@@ -705,23 +765,26 @@ pub const GENERAL_TWO_WEAPONS: u16 = 0x77;
 pub const KIND_CROSSBOW: u8 = 12;
 pub const KIND_TWO_WEAPONS: u8 = 8;
 
-/// The types whose name holds `ELVE` (the types' catalogue, `0x43CED0`), whose model's bow the
-/// general maker takes first at an odd draw.
-pub const NAMED_ELVES: [u32; 12] = [4, 5, 105, 108, 133, 134, 319, 320, 321, 326, 327, 693];
+/// Whether a creature type's name from the types' catalogue (`0x43CED0`, `tables/type_names.ron`)
+/// contains `ELVE`, so the general maker gives its model's bow an odd draw first (`0x47FD20`;
+/// docs/re/spawning.md, "The general maker").
+pub fn is_named_elf(type_name: &str) -> bool {
+    type_name.contains("ELVE")
+}
 
-/// The weapon kind that the general maker chooses for a creature of the type `creature` whose
-/// type no rule names, its model of the slots that `has` answers (`0x47F8E0` from `0x47FD20`;
-/// docs/re/spawning.md, "The general maker"), each draw taken only where its slot asks it, the
-/// first that holds winning: a crossbow at a `% 7` of 2; a bow at an odd draw for an elf, then at
-/// a `% 7` of 2; the kind 1 at a `% 5` of 2; else with the two-handed slot the kind 2 at a `% 5`
-/// of 2, else the kind 1 at a `% 3` of 2 where the one-handed slot is; the two weapons, the staff
-/// or the kind 5 each at an odd draw; else none.
-pub fn general_kind(creature: u32, has: impl Fn(u16) -> bool, dice: &mut impl Dice) -> Option<u8> {
+/// The weapon kind that the general maker chooses for a creature whose type no rule names, `elf`
+/// whether its catalogue name holds `ELVE` ([`is_named_elf`]), its model of the slots that `has`
+/// answers (`0x47F8E0` from `0x47FD20`; docs/re/spawning.md, "The general maker"), each draw
+/// taken only where its slot asks it, the first that holds winning: a crossbow at a `% 7` of 2; a
+/// bow at an odd draw for an elf, then at a `% 7` of 2; the kind 1 at a `% 5` of 2; else with the
+/// two-handed slot the kind 2 at a `% 5` of 2, else the kind 1 at a `% 3` of 2 where the
+/// one-handed slot is; the two weapons, the staff or the kind 5 each at an odd draw; else none.
+pub fn general_kind(elf: bool, has: impl Fn(u16) -> bool, dice: &mut impl Dice) -> Option<u8> {
     if has(GENERAL_CROSSBOW) && dice.below(7) == 2 {
         return Some(KIND_CROSSBOW);
     }
     if has(GENERAL_BOW) {
-        if NAMED_ELVES.contains(&creature) && dice.below(2) == 1 {
+        if elf && dice.below(2) == 1 {
             return Some(BOW);
         }
         if dice.below(7) == 2 {
@@ -947,40 +1010,58 @@ mod tests {
     fn the_general_maker_draws_a_kind_by_its_models_slots() {
         let all = |_: u16| true;
         let only = |slots: &'static [u16]| move |slot: u16| slots.contains(&slot);
-        let kind = |creature, has: &dyn Fn(u16) -> bool, values: Vec<u32>| {
+        let kind = |elf, has: &dyn Fn(u16) -> bool, values: Vec<u32>| {
             let mut dice = Script::new(values);
-            let kind = general_kind(creature, has, &mut dice);
+            let kind = general_kind(elf, has, &mut dice);
             (kind, dice.taken())
         };
+        assert!(is_named_elf("TYPE_NPC_DARK_ELVE"));
+        assert!(!is_named_elf("TYPE_NPC_GOBLIN"));
+        assert!(!is_named_elf("type_npc_elve"));
         // A crossbow at a % 7 of 2.
-        assert_eq!(kind(1, &all, vec![2]), (Some(12), 1));
+        assert_eq!(kind(false, &all, vec![2]), (Some(12), 1));
         // An elf's bow at an odd draw, another's at a % 7 of 2.
-        assert_eq!(kind(320, &all, vec![0, 1]), (Some(7), 2));
-        assert_eq!(kind(320, &all, vec![0, 0, 2]), (Some(7), 3));
-        assert_eq!(kind(1, &all, vec![0, 2]), (Some(7), 2));
+        assert_eq!(kind(true, &all, vec![0, 1]), (Some(7), 2));
+        assert_eq!(kind(true, &all, vec![0, 0, 2]), (Some(7), 3));
+        assert_eq!(kind(false, &all, vec![0, 2]), (Some(7), 2));
         // The kind 1, then the two-handed slot's 2 or 1.
-        assert_eq!(kind(1, &all, vec![0, 0, 2]), (Some(1), 3));
-        assert_eq!(kind(1, &all, vec![0, 0, 0, 2]), (Some(2), 4));
-        assert_eq!(kind(1, &all, vec![0, 0, 0, 0, 2]), (Some(1), 5));
+        assert_eq!(kind(false, &all, vec![0, 0, 2]), (Some(1), 3));
+        assert_eq!(kind(false, &all, vec![0, 0, 0, 2]), (Some(2), 4));
+        assert_eq!(kind(false, &all, vec![0, 0, 0, 0, 2]), (Some(1), 5));
         let two_handed = only(&[GENERAL_TWO_HANDED]);
-        assert_eq!(kind(1, &two_handed, vec![0, 2]), (None, 2));
+        assert_eq!(kind(false, &two_handed, vec![0, 2]), (None, 2));
         // The two weapons, the staff and the kind 5 at odd draws.
-        assert_eq!(kind(1, &all, vec![0, 0, 0, 0, 0, 1]), (Some(8), 6));
-        assert_eq!(kind(1, &all, vec![0, 0, 0, 0, 0, 0, 1]), (Some(3), 7));
-        assert_eq!(kind(1, &all, vec![0, 0, 0, 0, 0, 0, 0, 1]), (Some(5), 8));
-        assert_eq!(kind(1, &all, vec![0, 0, 0, 0, 0, 0, 0, 0, 1]), (Some(5), 9));
-        assert_eq!(kind(1, &all, vec![0; 9]), (None, 9));
-        // A slot that is not there takes no draw.
-        assert_eq!(kind(1, &only(&[GENERAL_CLASS_6]), vec![1]), (Some(5), 1));
-        assert_eq!(kind(1, &only(&[GENERAL_STAFF]), vec![1]), (Some(3), 1));
-        assert_eq!(kind(1, &only(&[GENERAL_CLASS_5]), vec![1]), (Some(5), 1));
+        assert_eq!(kind(false, &all, vec![0, 0, 0, 0, 0, 1]), (Some(8), 6));
+        assert_eq!(kind(false, &all, vec![0, 0, 0, 0, 0, 0, 1]), (Some(3), 7));
         assert_eq!(
-            kind(1, &only(&[GENERAL_TWO_WEAPONS]), vec![1]),
+            kind(false, &all, vec![0, 0, 0, 0, 0, 0, 0, 1]),
+            (Some(5), 8)
+        );
+        assert_eq!(
+            kind(false, &all, vec![0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            (Some(5), 9)
+        );
+        assert_eq!(kind(false, &all, vec![0; 9]), (None, 9));
+        // A slot that is not there takes no draw.
+        assert_eq!(
+            kind(false, &only(&[GENERAL_CLASS_6]), vec![1]),
+            (Some(5), 1)
+        );
+        assert_eq!(kind(false, &only(&[GENERAL_STAFF]), vec![1]), (Some(3), 1));
+        assert_eq!(
+            kind(false, &only(&[GENERAL_CLASS_5]), vec![1]),
+            (Some(5), 1)
+        );
+        assert_eq!(
+            kind(false, &only(&[GENERAL_TWO_WEAPONS]), vec![1]),
             (Some(8), 1)
         );
-        assert_eq!(kind(1, &only(&[GENERAL_ONE_HANDED]), vec![2]), (Some(1), 1));
-        assert_eq!(kind(1, &only(&[GENERAL_BOW]), vec![2]), (Some(7), 1));
-        assert_eq!(kind(1, &|_| false, vec![]), (None, 0));
+        assert_eq!(
+            kind(false, &only(&[GENERAL_ONE_HANDED]), vec![2]),
+            (Some(1), 1)
+        );
+        assert_eq!(kind(false, &only(&[GENERAL_BOW]), vec![2]), (Some(7), 1));
+        assert_eq!(kind(false, &|_| false, vec![]), (None, 0));
         // A shield at a draw % 4 of 1; else, the items' level below the hero's, at an odd second.
         assert!(general_shield(300, 40, &mut Script::new(vec![1])));
         assert!(!general_shield(300, 40, &mut Script::new(vec![2, 1])));
@@ -1079,12 +1160,12 @@ mod tests {
     }
 
     /// A river three cells wide across the sector of origin `(0, 0)`, the rows 21 to 23, its bed
-    /// at `deep` in the middle row and −10 in the others.
-    fn river(deep: i8) -> impl Fn(Cell) -> Option<[i8; 4]> {
+    /// at `deep` in the middle row and −10 in the others, with loaded dry land around.
+    fn river(deep: i8) -> impl Fn(Cell) -> Bed {
         move |(_, y)| match y {
-            22 => Some([deep; 4]),
-            21 | 23 => Some([-10; 4]),
-            _ => None,
+            22 => Bed::Water([deep; 4]),
+            21 | 23 => Bed::Water([-10; 4]),
+            _ => Bed::Dry,
         }
     }
 
@@ -1133,38 +1214,134 @@ mod tests {
             swimmers(&waters, &mut Fixed(0)).len()
         };
         // A bed of −5 fits as −10 does; −15 or −2 is out, and −20 only about it.
-        assert_eq!(
-            made(Box::new(river(-5)) as Box<dyn Fn(Cell) -> Option<[i8; 4]>>),
-            32
-        );
+        assert_eq!(made(Box::new(river(-5)) as Box<dyn Fn(Cell) -> Bed>), 32);
         assert_eq!(made(Box::new(river(-15))), 0);
         assert_eq!(made(Box::new(river(-2))), 0);
         // Its neighbours down to −20: a middle row of −10 between rows of −20 fits.
         assert_eq!(
             made(Box::new(|(_, y): Cell| match y {
-                22 => Some([-10; 4]),
-                21 | 23 => Some([-20; 4]),
-                _ => None,
+                22 => Bed::Water([-10; 4]),
+                21 | 23 => Bed::Water([-20; 4]),
+                _ => Bed::Dry,
             })),
             32
         );
         // Open water: a lake whose every cell is −10 has no shore near, and takes none; a river
         // four wide, 21 to 24, has 11 of the 16 cells two away from its row 22 in water.
-        assert_eq!(made(Box::new(|_: Cell| Some([-10; 4]))), 0);
+        assert_eq!(made(Box::new(|_: Cell| Bed::Water([-10; 4]))), 0);
         assert_eq!(
-            made(Box::new(|(_, y): Cell| (21..=24)
-                .contains(&y)
-                .then_some([-10; 4]))),
+            made(Box::new(|(_, y): Cell| if (21..=24).contains(&y) {
+                Bed::Water([-10; 4])
+            } else {
+                Bed::Dry
+            })),
             32
         );
         // One corner too deep is enough to refuse a cell.
         assert_eq!(
             made(Box::new(|(_, y): Cell| match y {
-                22 => Some([-10, -10, -15, -10]),
-                21 | 23 => Some([-10; 4]),
-                _ => None,
+                22 => Bed::Water([-10, -10, -15, -10]),
+                21 | 23 => Bed::Water([-10; 4]),
+                _ => Bed::Dry,
             })),
             0
+        );
+        // Open-water border rows next to unloaded neighbouring sectors spawn nothing (`#6499`):
+        // ring-2 cells outside `64..128 × 0..64` are `Unloaded`, never mistaken for dry land.
+        let open_water = |outside: Bed| Waters {
+            origin: (64, 0),
+            liquids: [0, 0],
+            area: 1,
+            dungeon: false,
+            bed: move |(x, y): Cell| {
+                if (64..128).contains(&x) && (0..64).contains(&y) {
+                    Bed::Water([-5; 4])
+                } else {
+                    outside
+                }
+            },
+        };
+        assert!(swimmers(&open_water(Bed::Unloaded), &mut Rng::of(1, 0, 0)).is_empty());
+        assert!(
+            swimmers(
+                &open_water(Bed::Unloaded),
+                &mut Script::new(vec![1, 1, 0, 0, 0, 0])
+            )
+            .is_empty()
+        );
+        // Loaded dry shore around the same open-water sector allows swimmers on row/col 1 and 62.
+        let near_shore = swimmers(
+            &open_water(Bed::Dry),
+            &mut Script::new(vec![1, 1, 0, 0, 0, 0]),
+        );
+        assert!(near_shore.iter().any(|s| s.cell == (65, 1)));
+        assert!(!swimmers(&open_water(Bed::Dry), &mut Rng::of(1, 0, 0)).is_empty());
+        // Exact ring-2 shore threshold (`SHORE = 14`) and `Unloaded` / non-water ring-2 handling:
+        // for candidate `(70, 10)`, ring-2 has 16 cells; 13 water + 3 dry spawns (13 < 14),
+        // 14 water + 2 dry rejects (14 >= 14), 13 water + 2 dry + 1 unloaded rejects, and
+        // 13 water + 3 too-deep/too-shallow (`-25`, `-2`) spawns.
+        let single_candidate = |ring2_tail: [Bed; 3]| {
+            let w = Waters {
+                origin: (64, 0),
+                liquids: [0, 0],
+                area: 1,
+                dungeon: false,
+                bed: move |(x, y): Cell| {
+                    if (x, y) == (70, 10) || ((x - 70).abs() <= 1 && (y - 10).abs() <= 1) {
+                        Bed::Water([-5; 4])
+                    } else if (x, y) == (68, 8) {
+                        ring2_tail[0]
+                    } else if (x, y) == (69, 8) {
+                        ring2_tail[1]
+                    } else if (x, y) == (70, 8) {
+                        ring2_tail[2]
+                    } else {
+                        Bed::Water([-5; 4])
+                    }
+                },
+            };
+            swimmers(&w, &mut Fixed(0))
+                .into_iter()
+                .filter(|s| s.cell == (70, 10))
+                .count()
+        };
+        assert_eq!(single_candidate([Bed::Dry, Bed::Dry, Bed::Dry]), 1);
+        assert_eq!(
+            single_candidate([Bed::Water([-5; 4]), Bed::Dry, Bed::Dry]),
+            0
+        );
+        assert_eq!(single_candidate([Bed::Unloaded, Bed::Dry, Bed::Dry]), 0);
+        assert_eq!(
+            single_candidate([Bed::Water([-25; 4]), Bed::Water([-2; 4]), Bed::Dry]),
+            1
+        );
+        // Endless water at `(0, 0)` spawns nothing even on `x = 0` or `y = 0`.
+        let all_water = Waters {
+            origin: (0, 0),
+            liquids: [0, 0],
+            area: 1,
+            dungeon: false,
+            bed: |_| Bed::Water([-5; 4]),
+        };
+        assert!(swimmers(&all_water, &mut Fixed(0)).is_empty());
+    }
+
+    #[test]
+    fn types_includes_black_rider_for_black_horse() {
+        let fill = Fill {
+            per_area: (1, 1, 4096),
+            entries: vec![Entry {
+                creature: crate::minds::BLACK_HORSE,
+                weight: 100,
+                hostile: true,
+            }],
+            hostile: true,
+            word: 0,
+        };
+        let list: Vec<u32> = types(&fill).collect();
+        assert_eq!(
+            list,
+            vec![crate::minds::BLACK_HORSE, crate::minds::BLACK_RIDER]
         );
     }
 
@@ -1458,5 +1635,170 @@ mod tests {
         assert_eq!(s1.taken(), 0);
         assert_eq!(anywhere_in((10, 20), (0, 5), &mut rng), None);
         assert_eq!(anywhere_in((10, 20), (5, 0), &mut rng), None);
+    }
+
+    #[test]
+    fn pass_two_fallback_respects_settlement_flag_bit_one() {
+        // Non-leader creature (type 275, class 7: low nibble != 0).
+        let fill = Fill {
+            per_area: (1, 1, 4096),
+            entries: vec![Entry {
+                creature: 275,
+                weight: 100,
+                hostile: true,
+            }],
+            hostile: true,
+            word: 0,
+        };
+        // Only (0..4, 0) and (20, 20) lack settlement bit 1; (10, 10) carries REFUSED (0x2).
+        let flags = |cell: Cell| {
+            if (cell.1 == 0 && (0..4).contains(&cell.0)) || cell == (20, 20) {
+                Some(0)
+            } else {
+                Some(REFUSED)
+            }
+        };
+        let ground = Ground {
+            origin: (0, 0),
+            dungeon: false,
+            class: |_| Some(7),
+            walkable: |_| true,
+            flags,
+        };
+        // Rolls: choose=0; pass-1 spot=(0, 0); pass-2 fallback tries (10, 10) [refused],
+        // then (20, 20) [allowed].
+        let mut dice = Script::new(vec![0, 0, 0, 10, 10, 20, 20]);
+        let made = make(&fill, 1, &ground, &mut dice);
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].cell, (20, 20));
+        // When every fallback try lands on a refused cell, pass 2 keeps the pass-1 cell.
+        let mut refused_all = vec![0, 0, 0];
+        refused_all.extend(std::iter::repeat_n(10, 100));
+        let made = make(&fill, 1, &ground, &mut Script::new(refused_all));
+        assert_eq!(made[0].cell, (0, 0));
+        // A creature with unknown class (`None`, defaulted to 0) has low nibble 0 and accepts
+        // a refused settlement cell in pass 2.
+        let classless = Ground {
+            origin: (0, 0),
+            dungeon: false,
+            class: |_| None,
+            walkable: |_| true,
+            flags,
+        };
+        let made = make(
+            &fill,
+            1,
+            &classless,
+            &mut Script::new(vec![0, 0, 0, 10, 10]),
+        );
+        assert_eq!(made[0].cell, (10, 10));
+    }
+
+    #[test]
+    fn is_open_distinguishes_enclosed_pockets_from_open_areas() {
+        let span = i32::try_from(MIN_OPEN_CELLS).expect("fits in i32");
+        // Unwalkable start next to an open area returns false.
+        assert!(!is_open((0, 0), &|cell| cell != (0, 0)));
+        // Exact boundary: MIN_OPEN_CELLS - 1 cells fails; MIN_OPEN_CELLS cells passes.
+        assert!(!is_open((0, 0), &|(x, y)| y == 0 && (0..(span - 1)).contains(&x)));
+        assert!(is_open((0, 0), &|(x, y)| y == 0 && (0..span).contains(&x)));
+        // A 4 × 4 enclosed pocket (like sector 27,47's pine forest hole) fails even though
+        // its 12 perimeter cells have 4 walkable cells in a row.
+        assert!(!is_open((24, 20), &|(x, y)| {
+            (24..28).contains(&x) && (20..24).contains(&y)
+        }));
+        // A 2-cell pocket fails (kills `==` -> `!=` mutation on MIN_OPEN_CELLS).
+        assert!(!is_open((0, 0), &|(x, y)| y == 0 && (0..=1).contains(&x)));
+        // Four directional 1-wide corridors of length MIN_OPEN_CELLS starting at (0, 0) verify
+        // every orthogonal neighbour step (+x, -x, +y, -y).
+        assert!(is_open((0, 0), &|(x, y)| y == 0 && (0..span).contains(&x)));
+        assert!(is_open((0, 0), &|(x, y)| y == 0 && (1 - span..=0).contains(&x)));
+        assert!(is_open((0, 0), &|(x, y)| x == 0 && (0..span).contains(&y)));
+        assert!(is_open((0, 0), &|(x, y)| x == 0 && (1 - span..=0).contains(&y)));
+    }
+
+    #[test]
+    fn make_in_skips_isolated_pockets_in_every_pass() {
+        // Layout in sector (0, 0):
+        // - Open area: x in 40..60, y in 0..10 (200 walkable cells >= MIN_OPEN_CELLS).
+        // - Isolated 4 × 4 forest pocket: x in 24..28, y in 20..24 (16 walkable cells, passes
+        //   4-in-a-row on its perimeter, completely enclosed).
+        // - Isolated 1-cell pocket at (38, 5), across a 1-cell wall (x = 39) from open cell
+        //   (40, 5), within ±2 of a leader standing at (40, 5).
+        let is_pocket =
+            |(x, y): Cell| ((24..28).contains(&x) && (20..24).contains(&y)) || (x, y) == (38, 5);
+        let is_open_area = |(x, y): Cell| (40..60).contains(&x) && (0..10).contains(&y);
+        let walkable = move |cell: Cell| is_open_area(cell) || is_pocket(cell);
+
+        // Pass 1 and pass-2 fallback (non-leader class 7, type 275):
+        // Rolls: choose=0; pass-1 tries pocket (24, 20) [rejected] then open (40, 0) [accepted];
+        // pass-2 fallback tries pocket (24, 20) [rejected], pocket (27, 23) [rejected], then open
+        // (45, 5) [accepted].
+        let non_leader = Fill {
+            per_area: (1, 1, 4096),
+            entries: vec![Entry {
+                creature: 275,
+                weight: 100,
+                hostile: true,
+            }],
+            hostile: true,
+            word: 0,
+        };
+        let ground_non_leader = Ground {
+            origin: (0, 0),
+            dungeon: false,
+            class: |_| Some(7),
+            walkable,
+            flags: |_| Some(0),
+        };
+        let mut dice = Script::new(vec![0, 24, 20, 40, 0, 24, 20, 27, 23, 45, 5]);
+        let made = make(&non_leader, 1, &ground_non_leader, &mut dice);
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].cell, (45, 5));
+
+        // When only the 4 × 4 pocket is walkable, pass 1 drops the creature.
+        let pocket_only = Ground {
+            origin: (0, 0),
+            dungeon: false,
+            class: |_| Some(7),
+            walkable: is_pocket,
+            flags: |_| Some(0),
+        };
+        assert!(make(&non_leader, 3, &pocket_only, &mut Rng::of(27, 47, 0)).is_empty());
+
+        // Pass-2 follower near an open leader at (40, 5) must reject both:
+        // - the 1-cell pocket at (38, 5) (dx=-2, dy=0 -> rolls 0, 2), and
+        // - a settlement-refused open cell at (41, 5) (dx=+1, dy=0 -> rolls 3, 2),
+        // before accepting open allowed cell (40, 6) (dx=0, dy=+1 -> rolls 2, 3).
+        let pack_fill = Fill {
+            per_area: (2, 2, 4096),
+            entries: vec![Entry {
+                creature: 304,
+                weight: 100,
+                hostile: true,
+            }],
+            hostile: true,
+            word: 0,
+        };
+        let ground_pack = Ground {
+            origin: (0, 0),
+            dungeon: false,
+            class: |_| Some(14),
+            walkable,
+            flags: |cell| Some(if cell == (41, 5) { REFUSED } else { 0 }),
+        };
+        // Rolls:
+        // creature 0 (leader, class 14): choose=0, slots_roll=0 (3 slots), pass-1 cell=(40, 5)
+        // creature 1 (non-leader): choose=0, slots_roll=0 (counter>0), pass-1 cell=(40, 0)
+        // pass-2 near leader (40, 5):
+        //   try 0: dx=0-2=-2, dy=2-2=0 -> (38, 5) [pocket, rejected]
+        //   try 1: dx=3-2=+1, dy=2-2=0 -> (41, 5) [refused, rejected]
+        //   try 2: dx=2-2=0,  dy=3-2=+1 -> (40, 6) [open & allowed, accepted]
+        let mut pack_dice = Script::new(vec![0, 0, 40, 5, 0, 0, 40, 0, 0, 2, 3, 2, 2, 3]);
+        let pack = make(&pack_fill, 2, &ground_pack, &mut pack_dice);
+        assert_eq!(pack.len(), 2);
+        assert_eq!(pack[0].cell, (40, 5));
+        assert_eq!(pack[1].cell, (40, 6));
+        assert_eq!(pack[1].pack, Some(0));
     }
 }

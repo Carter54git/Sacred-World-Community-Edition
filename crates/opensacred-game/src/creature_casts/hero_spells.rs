@@ -89,10 +89,17 @@ pub(super) fn lightning(acts: &mut Acts, caster: &Caster, spelled: &Spelled) {
 }
 
 /// The flesh to stone or the plant cage on the target as a creature's cast acts, unless one
-/// holds it already.
+/// holds it already or stone targets a big creature type (`0x52494F`, `0x426CB0`).
 pub(super) fn hold(acts: &mut Acts, caster: &Caster, spelled: &Spelled) {
-    let Acts { commands, held, .. } = acts;
-    let Caster { cast, .. } = *caster;
+    let Acts {
+        commands,
+        held,
+        target_minds,
+        ..
+    } = acts;
+    let Caster {
+        entity, cast, mind, ..
+    } = *caster;
     let Spelled { record, level, .. } = *spelled;
     // The stone, or the plant cage about the hero (its objects 849, `0x52494F`): the
     // effect 15 keyed by its spell, refused on a hero held by it already, 3 s as a
@@ -101,6 +108,14 @@ pub(super) fn hold(acts: &mut Acts, caster: &Caster, spelled: &Spelled) {
         return;
     };
     if effects.is_some_and(|effects| effects.holds_any(&[cast.spell])) {
+        return;
+    }
+    let target_big = if cast.target == entity {
+        mind.big
+    } else {
+        target_minds.get(cast.target).is_ok_and(|target| target.big)
+    };
+    if cast.spell == spells::STONE && target_big {
         return;
     }
     let seconds = f32::from(u16::try_from(spells::holds(record, level, false)).unwrap_or(3));

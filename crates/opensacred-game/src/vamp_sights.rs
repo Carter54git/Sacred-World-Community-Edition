@@ -10,7 +10,7 @@
 //! #3458) (`opensacred_rules::particles::{Domination, Raising}`). A raising sounds
 //! [`RAISE_SOUND`] as it starts, whoever raises.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     DOMINATION_GLOW, DOMINATION_GLOW_HALF, DOMINATION_HALF_HEIGHT, DOMINATION_LIGHT,
@@ -20,8 +20,8 @@ use opensacred_rules::particles::{
 
 use crate::frame::{Playing, Unpaused};
 use crate::fx::{
-    Effect, InOrder, Orders, Quads, empty, particle_material, particle_texture, repeated_texture,
-    whole_material,
+    BoneMesh, BoneMeshes, Effect, InOrder, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture, repeated_texture, whole_material,
 };
 use crate::game::{AppState, Data};
 use crate::iso;
@@ -264,6 +264,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -341,19 +342,31 @@ fn turned([x, y, z]: [f32; 3], turn: f32) -> Vec3 {
 fn ring_on(
     mut commands: Commands,
     time: Res<Time>,
-    mut rings: Query<(Entity, &mut Ring, &mut Transform)>,
-    mut lights: Query<&mut Transform, (With<crate::fx_lights::FxLight>, Without<Ring>)>,
+    mut rings: Query<
+        (Entity, &mut Ring, (&mut Transform, &mut GlobalTransform)),
+        (Without<crate::fx_lights::FxLight>, LaidApart),
+    >,
+    mut lights: Query<
+        (&mut Transform, &mut GlobalTransform),
+        (With<crate::fx_lights::FxLight>, Without<Ring>, LaidApart),
+    >,
     (places, children, bones, worn): (
-        Query<&GlobalTransform>,
+        Query<
+            &GlobalTransform,
+            (
+                Without<Ring>,
+                Without<BoneMesh>,
+                Without<crate::fx_lights::FxLight>,
+            ),
+        >,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs();
-    for (entity, mut ring, mut transform) in &mut rings {
+    for (entity, mut ring, (mut transform, mut global)) in &mut rings {
         let ring = &mut *ring;
         let Ok(at) = places.get(ring.target) else {
             commands.entity(entity).despawn();
@@ -366,7 +379,12 @@ fn ring_on(
         }
         let neck = crate::making::bone(ring.target, &NECK, &children, (&bones, &worn))
             .unwrap_or(at.translation());
-        transform.translation = neck;
+        crate::fx::lay(
+            neck,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         let (radius, growth, turn) = (ring.look.radius(), ring.look.growth(), ring.look.turn());
         let half = DOMINATION_HALF_HEIGHT * growth;
         let point = |column: u8, z: f32| {
@@ -410,8 +428,9 @@ fn ring_on(
             (Vec2::ZERO, 1.0),
             DOMINATION_GLOW,
         );
-        if let Ok(mut light) = lights.get_mut(ring.light) {
+        if let Ok((mut light, mut light_global)) = lights.get_mut(ring.light) {
             light.translation = head;
+            *light_global = GlobalTransform::from_translation(neck + head);
         }
         let order = orders.borne_by(ring.target);
         for (handle, mut part) in ring.parts.iter().zip([runes, glows, glow]) {
@@ -427,16 +446,27 @@ fn ring_on(
 /// creature's root, the pentagram and the ring of runes flat on the ground, laid over in white at
 /// its fade's alpha, then their glows added in its fade's grey, the pentagram turned by its turn
 /// and the ring by minus it; it goes once it has faded out.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn pentagram_on(
     mut commands: Commands,
     time: Res<Time>,
-    mut pentagrams: Query<(Entity, &mut Pentagram, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    mut pentagrams: Query<
+        (
+            Entity,
+            &mut Pentagram,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Pentagram>, Without<BoneMesh>)>,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs();
-    for (entity, mut sight, mut transform) in &mut pentagrams {
+    for (entity, mut sight, (mut transform, mut global), parts) in &mut pentagrams {
         let sight = &mut *sight;
         // At its creature while it is there, else at its place, before a creature standing on it.
         if let Ok(at) = places.get(sight.target) {
@@ -450,7 +480,7 @@ fn pentagram_on(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation = sight.place;
+        crate::fx::lay(sight.place, (&mut transform, &mut global), parts, &mut laid);
         let (fade, turn) = (sight.look.fade(), sight.look.turn());
         let flat = |half: f32, angle: f32, colour: [f32; 4]| {
             let mut quads = Quads::default();
@@ -488,14 +518,22 @@ pub struct VampSightsPlugin;
 
 impl Plugin for VampSightsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Looks>().add_systems(
-            Update,
-            (make, ring_on, pentagram_on)
-                .chain()
-                .in_set(Playing)
-                .in_set(Unpaused)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Looks>()
+            .add_systems(
+                Update,
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                (ring_on, pentagram_on)
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 

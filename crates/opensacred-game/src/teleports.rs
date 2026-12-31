@@ -7,7 +7,7 @@
 //! arrival's rides on him from then (`0x771410`, `opensacred_rules::particles::TeleportSight`).
 //! Each lights the night by 170; none is tinted by it.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     TELEPORT_CORNERS, TELEPORT_LIGHT, TELEPORT_TEXTURE, TeleportSight,
@@ -15,7 +15,9 @@ use opensacred_rules::particles::{
 
 use crate::bolt_looks::world;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Quads, empty, particle_material, particle_texture,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::spawning::Rng;
@@ -184,36 +186,35 @@ fn make(
                 Transform::IDENTITY,
                 NoFrustumCulling,
                 RenderLayers::layer(iso::UNTINTED),
+                BoneMesh,
             ));
         }
     }
 }
 
-/// Runs each sight a frame on (`0x771410`, `0x771C10`): on its caster's feet while it rides; as
-/// the departure's hold ends its caster is put at the arrival ([`Arrives`]) and it stays where he
-/// was, and the arrival's rides on him from then; its sparks face the camera in its blue corners;
+/// Advances each sight a frame on (`0x771410`): as the departure's hold ends its caster is put at
+/// the arrival ([`Arrives`]) and it stays where he was, and the arrival's rides on him from then;
 /// it goes once it is closed.
-fn run(
+fn step(
     mut commands: Commands,
     time: Res<Time>,
     mut sights: Query<(Entity, &mut Shown, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    (mut meshes, mut dice, mut arrives): (
-        ResMut<Assets<Mesh>>,
-        ResMut<Dice>,
-        MessageWriter<Arrives>,
-    ),
-    orders: crate::fx::Orders,
+    places: Query<(Option<&Transform>, Option<&GlobalTransform>), Without<Shown>>,
+    (mut dice, mut arrives): (ResMut<Dice>, MessageWriter<Arrives>),
 ) {
     let dt = time.delta_secs();
     for (entity, mut shown, mut transform) in &mut sights {
         let shown = &mut *shown;
-        if shown.rides
-            && let Ok(at) = places.get(shown.caster)
-        {
-            transform.translation = at.translation();
-        }
         if shown.look.update(dt, 0.0, &mut dice.0) {
+            if shown.rides
+                && shown.departure
+                && let Ok((at, global)) = places.get(shown.caster)
+                && let Some(place) = at
+                    .map(|at| at.translation)
+                    .or_else(|| global.map(GlobalTransform::translation))
+            {
+                transform.translation = place;
+            }
             shown.rides = !shown.departure;
             if shown.departure {
                 arrives.write(Arrives(shown.caster));
@@ -221,7 +222,43 @@ fn run(
         }
         if shown.look.done() {
             commands.entity(entity).despawn();
-            continue;
+        }
+    }
+}
+
+/// Lays each sight's sparks (`0x771C10`) after transform propagation: on its caster's feet while
+/// it rides (`fx::lay`, `fx::Orders::borne_by`), else at its own place (`fx::Orders::at`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
+fn run(
+    mut sights: Query<
+        (
+            &Shown,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
+    (mut meshes, mut dice, orders, mut laid): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Dice>,
+        crate::fx::Orders,
+        BoneMeshes,
+    ),
+) {
+    for (shown, (mut transform, mut global), parts) in &mut sights {
+        if shown.rides
+            && let Ok(at) = places.get(shown.caster)
+        {
+            crate::fx::lay(
+                at.translation(),
+                (&mut transform, &mut global),
+                parts,
+                &mut laid,
+            );
         }
         let mut quads = Quads::default();
         for (at, half, turn) in shown.look.sparks(&mut dice.0) {
@@ -252,8 +289,16 @@ impl Plugin for TeleportsPlugin {
             .add_message::<Arrives>()
             .add_systems(
                 Update,
-                (make, run)
+                (make, step)
                     .chain()
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
@@ -294,7 +339,8 @@ mod tests {
             .init_resource::<Dice>()
             .init_resource::<Jumps>()
             .add_message::<Arrives>()
-            .add_systems(Update, (make, run, collect).chain());
+            .add_systems(Update, (make, step, collect).chain())
+            .add_systems(PostUpdate, run);
         app
     }
 

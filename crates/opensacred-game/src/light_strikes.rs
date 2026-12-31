@@ -9,14 +9,17 @@
 //! before their bearer's model in the order (`fx::Orders::before`, `fx::Quads::at_order`, #3156,
 //! #4081): over the whole bearer and what the order draws before it, under what it draws after.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     ICE_STRIKES, LIGHT_STRIKE_GLOW, LIGHT_STRIKE_LIGHT, LIGHT_STRIKE_QUAD, LightStrike, StrikeKind,
 };
 
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Quads, empty, particle_material, particle_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Quads, empty, particle_material, particle_texture,
+    whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::spawning::Rng;
 use crate::{daynight, iso};
@@ -212,6 +215,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -228,21 +232,25 @@ fn make(
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut strikes: Query<(Entity, &mut Shown, &mut Transform)>,
+    mut strikes: Query<(Entity, &mut Shown, (&mut Transform, &mut GlobalTransform)), LaidApart>,
     (places, children, bones, worn): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    (mut meshes, mut dice): (ResMut<Assets<Mesh>>, ResMut<Dice>),
-    orders: crate::fx::Orders,
+    (mut meshes, mut dice, orders, mut laid): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Dice>,
+        crate::fx::Orders,
+        BoneMeshes,
+    ),
 ) {
     let dt = time.delta_secs();
     let s = iso::MODEL_SCALE;
     let (across, depth) = iso::fx_axes();
     let frame = |[x, y, z]: [f32; 3]| (across * x + depth * y + Vec3::Y * z) * s;
-    for (entity, mut shown, mut transform) in &mut strikes {
+    for (entity, mut shown, (mut transform, mut global)) in &mut strikes {
         let shown = &mut *shown;
         shown.look.update(dt, &mut dice.0);
         let place = places.get(shown.bearer).map(GlobalTransform::translation);
@@ -251,10 +259,15 @@ fn run(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation =
-            crate::making::bone(shown.bearer, &NECK, &children, (&bones, &worn))
-                .or(place.ok())
-                .unwrap_or(transform.translation);
+        let origin = crate::making::bone(shown.bearer, &NECK, &children, (&bones, &worn))
+            .or(place.ok())
+            .unwrap_or(transform.translation);
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         let mut quads: [Quads; 5] = std::array::from_fn(|_| Quads::default());
         let (texture, [left, right]) = shown.look.strike();
         let [x0, x1, z0, z1] = LIGHT_STRIKE_QUAD;
@@ -306,8 +319,14 @@ impl Plugin for LightStrikesPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

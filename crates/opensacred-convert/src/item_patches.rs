@@ -70,8 +70,9 @@ const SOUNDS: [(u32, &[u32]); 10] = [
     (0, &[3105, 3106, 3107, 3108, 3109, 3110, 3111, 3113]),
 ];
 
-/// The changes of the type `slot`'s record, in the client's order.
-fn changes(slot: u32) -> Vec<Change> {
+/// The changes of the type `slot`'s record made before `0x429190` loads the overlays
+/// (`0x4293B0`).
+fn pre_overlay_changes(slot: u32) -> Vec<Change> {
     let mut out = Vec::new();
     match slot {
         // The heroes' angle, 90° but the Wood Elf's 0.
@@ -82,7 +83,7 @@ fn changes(slot: u32) -> Vec<Change> {
     if matches!(slot, 536..=538 | 543 | 545 | 591 | 600) {
         out.push(Change::Clear(FLAG_26));
     }
-    if matches!(slot, 802 | 1338..=1341) {
+    if matches!(slot, 1338..=1341) {
         out.push(Change::Set(FLAG_26));
     }
     // Their own slots as their ids.
@@ -119,8 +120,15 @@ fn changes(slot: u32) -> Vec<Change> {
             out.push(Change::U32(SOUND, sound));
         }
     }
-    // After the overlays.
+    out
+}
+
+/// The changes of the type `slot`'s record made after `0x429190` loads the overlays: the tail of
+/// `0x4293B0` (`802`, `3240`, `4304`, `5776`, `5635`, `5769`) and the second pass (`0x429950`).
+fn post_overlay_changes(slot: u32) -> Vec<Change> {
+    let mut out = Vec::new();
     match slot {
+        802 => out.push(Change::Set(FLAG_26)),
         3240 => out.push(Change::U8(CATEGORY, 22)),
         4304 => out.extend([
             Change::U8(FIELD_61, 2),
@@ -165,11 +173,9 @@ fn own_id(slot: u32, record: &mut [u8]) -> bool {
     true
 }
 
-/// Makes the client's changes to the record of the type `slot`, its 128 bytes `record`; how many
-/// it made.
-pub fn apply(slot: u32, record: &mut [u8]) -> usize {
-    let changes = changes(slot);
-    for change in &changes {
+/// Applies `changes` to `record` and returns how many were applied.
+fn run_changes(changes: &[Change], record: &mut [u8]) -> usize {
+    for change in changes {
         match *change {
             Change::F32(at, value) => put(record, at, &value.to_le_bytes()),
             Change::U32(at, value) => put(record, at, &value.to_le_bytes()),
@@ -190,7 +196,26 @@ pub fn apply(slot: u32, record: &mut [u8]) -> usize {
             }
         }
     }
-    changes.len() + usize::from(own_id(slot, record))
+    changes.len()
+}
+
+/// Makes the client's pre-overlay changes to the base record of the type `slot` (`0x4293B0`); how
+/// many it made.
+pub fn apply_pre_overlay(slot: u32, record: &mut [u8]) -> usize {
+    run_changes(&pre_overlay_changes(slot), record)
+}
+
+/// Makes the client's post-overlay changes to the record of the type `slot` (`0x4293B0` after
+/// `0x429190` and `0x429950`); how many it made.
+pub fn apply_post_overlay(slot: u32, record: &mut [u8]) -> usize {
+    run_changes(&post_overlay_changes(slot), record) + usize::from(own_id(slot, record))
+}
+
+/// Makes all of the client's changes to the record of the type `slot`, its 128 bytes `record`;
+/// how many it made.
+#[cfg(test)]
+pub fn apply(slot: u32, record: &mut [u8]) -> usize {
+    apply_pre_overlay(slot, record) + apply_post_overlay(slot, record)
 }
 
 /// The offsets of the textures and of the model's index of a record.
@@ -230,7 +255,9 @@ fn put(record: &mut [u8], at: usize, bytes: &[u8]) {
 #[cfg(test)]
 fn changed() -> Vec<u32> {
     (0..32_768)
-        .filter(|&slot| !changes(slot).is_empty())
+        .filter(|&slot| {
+            !pre_overlay_changes(slot).is_empty() || !post_overlay_changes(slot).is_empty()
+        })
         .collect()
 }
 
@@ -419,19 +446,35 @@ mod tests {
             |record: &[u8], at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
 
         let recorded = recorded();
+        let mut overlays = std::collections::HashMap::new();
+        for index in 0..overlaid.len() {
+            if overlaid.get(index).unwrap().is_some() {
+                let mut record = overlaid.bytes(index).unwrap().to_vec();
+                if record[CATEGORY] != 0 {
+                    let dest = usize::try_from(u32_at(&record, 0x76)).unwrap();
+                    overlay(&mut record, opensacred_data::texture::TEXTURE03_BASE);
+                    overlays.insert(dest, record);
+                }
+            }
+        }
         let mut checked = 0;
         for slot in 0..base.len() {
             // The file's record as `tables` takes it, and ours with the changes.
             let mut file = vec![0u8; 128];
             let mut ours = file.clone();
-            if base.get(slot).unwrap().is_some() {
+            let has_base =
+                base.get(slot).unwrap().is_some() && base.bytes(slot).unwrap()[CATEGORY] != 0;
+            if has_base {
                 file.copy_from_slice(base.bytes(slot).unwrap());
                 ours.copy_from_slice(&file);
-                apply(u32::try_from(slot).unwrap(), &mut ours);
-            } else if slot < overlaid.len() && overlaid.get(slot).unwrap().is_some() {
-                file.copy_from_slice(overlaid.bytes(slot).unwrap());
-                overlay(&mut file, opensacred_data::texture::TEXTURE03_BASE);
-                ours.copy_from_slice(&file);
+                apply_pre_overlay(u32::try_from(slot).unwrap(), &mut ours);
+            }
+            if let Some(extra) = overlays.get(&slot) {
+                file.copy_from_slice(extra);
+                ours.copy_from_slice(extra);
+            }
+            if has_base || overlays.contains_key(&slot) {
+                apply_post_overlay(u32::try_from(slot).unwrap(), &mut ours);
             }
             // The load's record: the file's with the recorded changes.
             let mut theirs = file.clone();

@@ -26,11 +26,18 @@ pub enum Hands {
     Either,
 }
 
-/// The type by which [`hands`] and [`two_handed`] tell a fist weapon, of a weapon of the type
-/// `item` whose record's parent (`Weapon.pak +0x24`) is `parent`, 0 for none (`0x5CEC00`,
-/// `0x5CECD0`): the parent where its record has one, else the type.
+/// The type by which [`hands`], [`two_handed`] and [`is_fist`] tell a fist weapon, of a weapon
+/// of the type `item` whose record's parent (`Weapon.pak +0x24`) is `parent`, 0 for none
+/// (`0x5CEC00`, `0x5CECD0`, `0x43EE30`): the parent where its record has one, else the type.
 pub fn grip_type(item: u32, parent: u32) -> u32 {
     if parent == 0 { item } else { parent }
+}
+
+/// Whether a weapon of the type `item` whose record's parent (`Weapon.pak +0x24`) is `parent`,
+/// 0 for none, is a fist weapon (`4067..=4072` or derived from one, `0x43EE30`), worn on the
+/// skeleton via `GrannyWearSequence` rather than rigidly attached to a hand bone.
+pub fn is_fist(item: u32, parent: u32) -> bool {
+    FISTS.contains(&grip_type(item, parent))
 }
 
 /// The hands of a weapon of the kind `kind` (`Weapon.pak +0x1E`) and the type `item` as
@@ -345,5 +352,17 @@ mod tests {
         );
         assert_eq!(take([Some(bow), None], 0), ([None, None], Some(bow)));
         assert_eq!(take([None, None], 1), ([None, None], None));
+    }
+
+    #[test]
+    fn fist_weapons_are_identified_by_parent_else_type() {
+        assert!(is_fist(4067, 0));
+        assert!(is_fist(4072, 0));
+        assert!(is_fist(2885, 4067));
+        assert!(is_fist(2885, 4072));
+        assert!(!is_fist(4066, 0));
+        assert!(!is_fist(4073, 0));
+        assert!(!is_fist(1777, 0));
+        assert!(!is_fist(4067, 1729));
     }
 }

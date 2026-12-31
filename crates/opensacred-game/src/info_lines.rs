@@ -133,7 +133,7 @@ fn add(
     }
     let texts = std::mem::take(&mut shown.0);
     if font.is_none() {
-        *font = crate::files::read(crate::game::FONT).ok();
+        *font = crate::files::read(crate::files::path(crate::game::FONT)).ok();
     }
     let Some(font) = font.as_deref() else {
         warn!("info lines: no font {}", crate::game::FONT);
@@ -422,6 +422,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
             .insert_state(AppState::InGame)
+            .add_sub_state::<crate::pause::Play>()
             .add_sub_state::<crate::pause::Exporting>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<Glow>>()
@@ -452,12 +453,19 @@ mod tests {
         };
 
         // Enter Export hero window: column hides while the line's age keeps advancing.
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::ZERO,
+        ));
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Paused);
+        app.update();
         app.world_mut()
             .resource_mut::<NextState<crate::pause::Exporting>>()
             .set(crate::pause::Exporting::Shown);
-        app.world_mut()
-            .resource_mut::<Time<Real>>()
-            .advance_by(std::time::Duration::from_secs_f32(0.5));
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f32(0.5),
+        ));
         app.update();
         assert_eq!(
             app.world().get::<Visibility>(column),
@@ -468,8 +476,8 @@ mod tests {
 
         // Leave Export hero window: column becomes visible again.
         app.world_mut()
-            .resource_mut::<NextState<crate::pause::Exporting>>()
-            .set(crate::pause::Exporting::Hidden);
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Running);
         app.update();
         assert_eq!(
             app.world().get::<Visibility>(column),

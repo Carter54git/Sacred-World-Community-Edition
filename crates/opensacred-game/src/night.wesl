@@ -1,4 +1,5 @@
-// The night's darkness (`daynight::Night`): the frame, drawn, multiplied by the colour the original
+// The night's darkness (`daynight::Night`; docs/decisions/drawing.md, "Night as a pass over the
+// frame"): the frame, drawn, multiplied by the colour the original
 // gives the world by night (`light.wesl`, docs/re/daynight.md), in the sRGB values the frame holds
 // (`srgb::Frame`), as the original multiplies the art's 8-bit values by its vertices' colour; the
 // frame's alpha is the share of a pixel that it darkens, 0 where a lit model took the colour at its

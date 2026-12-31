@@ -212,6 +212,7 @@ fn sector() -> Sector {
             type_flags,
             mask: 0,
             sprite,
+            animation: None,
             miniature: None,
             shadow: None,
             floor: None,
@@ -370,6 +371,8 @@ fn spawn_scene(
             &assets,
             &mut meshes,
             &mut materials,
+            2,
+            None,
         );
     }
     if let Some(statics) = scene.statics.take() {

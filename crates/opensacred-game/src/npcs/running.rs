@@ -1,8 +1,41 @@
 //! The scripts' records carried out during the play: those that place, change and move the creatures
-//! and objects ([`script_records`]), the objects' states ([`script_states`]), and the townsfolk put
-//! into their houses at once ([`PutAt`], [`put`]).
+//! and objects ([`script_records`]), their group moves ([`PendingGroupGotos`], [`group_gotos`];
+//! docs/re/netscript.md, "`GroupGoto`"), the objects' states ([`script_states`]), and the
+//! townsfolk put into their houses at once ([`PutAt`], [`put`]).
 
 use super::*;
+
+/// Resolved `GroupGoto` (`74`, `0x49FC50`; docs/re/netscript.md, "`GroupGoto`") orders collected
+/// by [`script_records`] and executed by [`group_gotos`] after `place` so same-batch `CreateNPC`
+/// members have already joined `groups::Lists`.
+#[derive(Resource, Default)]
+pub(crate) struct PendingGroupGotos(pub(super) Vec<ResolvedGroupGoto>);
+
+/// Deterministic PRNG for `GroupGoto` walk-mode member angles (`0x49FF40`) and `0x8A` ring
+/// bursts (`0x4A0120`).
+#[derive(Resource)]
+struct GroupGotoDice(opensacred_rules::spawning::Rng);
+
+impl Default for GroupGotoDice {
+    fn default() -> Self {
+        Self(crate::seed::dice(0x49FC))
+    }
+}
+
+/// A `GroupGoto` order with its target resolved against places and live entities as its script
+/// batch ran (`0x49FC50`).
+#[derive(Clone, Debug)]
+pub(super) struct ResolvedGroupGoto {
+    /// Script group id tagged with [`SCRIPT_GROUP`].
+    group: u32,
+    /// `(world_x, world_z, explicit_floor)`: `None` floor for literal `0x04` or `DefPos`
+    /// (`0x49FD02`), `Some(floor)` for `0x20` or `CPOS:` (`0x49FCE2`, `0x47427D`).
+    target: Option<(f32, f32, Option<i32>)>,
+    /// Teleport mode (`0x7B`, `0x49FD59`).
+    teleport: bool,
+    /// Per-member `FX_GENERIC` variant 1 marker (`0x8A`, `0x49FD60`).
+    fx: bool,
+}
 
 /// Places the records of the world that the scripts ran during the play (#1014,
 /// [`Npcs::add`]), and carries out on the creatures and the objects in the world what their
@@ -18,7 +51,7 @@ pub(crate) fn script_records(
     mut commands: Commands,
     records: Option<ResMut<crate::scripts::WorldRecords>>,
     mut npcs: ResMut<Npcs>,
-    (mut heights, heroes, mut bodies, streamer, mut changes, crowd, passes): (
+    (mut heights, heroes, mut bodies, streamer, mut changes, crowd, passes, dungeons): (
         ResMut<Heights>,
         Query<&Transform, With<hero::Body>>,
         Query<(Entity, &mut hero::Body)>,
@@ -26,6 +59,7 @@ pub(crate) fn script_records(
         ResMut<AreaChanges>,
         Option<Res<crowd::Crowd>>,
         hero::HeroPasses,
+        Option<Res<crate::daynight::Dungeons>>,
     ),
     mut creatures: Query<
         (
@@ -42,11 +76,22 @@ pub(crate) fn script_records(
                 Option<&Called>,
                 Has<crate::riding::OwnHorse>,
                 Option<&crate::followers::Follower>,
+                Option<&crate::riding::Ridden>,
             ),
         ),
         (Without<Dies>, Without<hero::Body>, Without<ObjectName>),
     >,
-    (mut queues, real, sounds, mut lines, mut states, mut morphed, mut attacks, mut pending): (
+    (
+        mut queues,
+        real,
+        sounds,
+        mut lines,
+        mut states,
+        mut morphed,
+        mut attacks,
+        mut pending,
+        mut pending_groups,
+    ): (
         Query<&mut ScriptQueue>,
         Res<Time<bevy::time::Real>>,
         Option<Res<sfx::Sfx>>,
@@ -55,6 +100,7 @@ pub(crate) fn script_records(
         ResMut<Morphs>,
         ResMut<ScriptAttacks>,
         ResMut<crate::creature_casts::PendingCasts>,
+        Option<ResMut<PendingGroupGotos>>,
     ),
     (mut dying, mut particles, traders, objects, indexed, giving): (
         Query<
@@ -103,7 +149,21 @@ pub(crate) fn script_records(
     let Some(mut records) = records else {
         return;
     };
-    let mut records = std::mem::take(&mut records.0);
+    let records = std::mem::take(&mut records.0);
+    if records.is_empty() {
+        return;
+    }
+    // `FillChest` (78, `0x4A02A0`) emitted outside a container's `Take:` function goes to
+    // `containers::run_fills` so named-container fills run instead of being dropped or persisted
+    // in `npcs.records`.
+    let (fills, mut records): (Vec<Record>, Vec<Record>) = records
+        .into_iter()
+        .partition(|record| record.kind == crate::containers::FILL_CHEST);
+    if !fills.is_empty() {
+        commands.queue(move |world: &mut bevy::prelude::World| {
+            crate::containers::run_fills(world, None, fills);
+        });
+    }
     if records.is_empty() {
         return;
     }
@@ -248,8 +308,7 @@ pub(crate) fn script_records(
                 let floor = usize::try_from(*layer).ok().filter(|&f| f > 0);
                 let level = floor.and_then(|floor| {
                     let cell = (i32::try_from(*x).ok()?, i32::try_from(*y).ok()?);
-                    let building = heights.building_on_floor(cell, floor)?;
-                    heights.floor_level(building, floor)
+                    heights.on_floor(cell, floor)
                 });
                 let mut at = iso::ground(*x as f32 + 0.5, *y as f32 + 0.5);
                 if let Some(h) = heights.standing(at.x, at.z, level) {
@@ -294,8 +353,17 @@ pub(crate) fn script_records(
             .as_deref()
             .is_some_and(|items| items.category(item) == KEY)
         {
-            bevy::log::info!("npcs: the scripts give the key {item} to the hero's keys");
-            npcs.taken.insert(index);
+            if let Some(pack) = pack.as_deref_mut()
+                && pack.grid.first_fit(size).is_some()
+            {
+                bevy::log::info!("npcs: the scripts give the key {item} to the hero's keys");
+                pack.add_key(item);
+                npcs.taken.insert(index);
+            } else {
+                bevy::log::info!(
+                    "npcs: no room in the hero's backpack for key {item}, which lies where its record put it"
+                );
+            }
         } else if pack
             .as_deref_mut()
             .is_some_and(|pack| pack.give_marked(dropped, size, uses))
@@ -312,6 +380,107 @@ pub(crate) fn script_records(
     // Kept for a save, whose load places them again (`Npcs::resume`, #1958).
     if !records.is_empty() {
         npcs.records.push(records.clone());
+    }
+    // `GroupGoto` (74, `0x49FC50`; docs/re/netscript.md, "`GroupGoto`") never queues under anim
+    // or cinema mode; resolve its destinations now (after `add_with` defines any same-batch
+    // `DefPos`) and apply after `place` so same-batch `CreateNPC` members have joined
+    // `groups::Lists`.
+    if let Some(pending_groups) = pending_groups.as_deref_mut() {
+        let floor_number = |level| {
+            heights
+                .floor(level)
+                .map_or(0, |(_, floor)| i32::from(floor))
+        };
+        for record in records.iter().filter(|r| r.kind == GROUP_GOTO) {
+            let Body::Operands(ops) = &record.body else {
+                continue;
+            };
+            let Some(order) = GroupGoto::of(ops) else {
+                continue;
+            };
+            let target = match order.target {
+                Some(GroupGotoTarget::Cell(x, y)) => {
+                    let point = iso::ground(x as f32 + 0.5, y as f32 + 0.5);
+                    Some((point.x.trunc(), point.z.trunc(), None))
+                }
+                Some(GroupGotoTarget::World(wx, wy, floor)) => {
+                    Some((wx as f32, wy as f32, Some(floor)))
+                }
+                Some(GroupGotoTarget::Named(name)) => {
+                    let lower = name.to_ascii_lowercase();
+                    if let Some(who) = lower.strip_prefix(CREATURE_POSITION) {
+                        if who == HERO {
+                            heroes.iter().next().map(|at| {
+                                let (hero, level) = bodies
+                                    .iter()
+                                    .next()
+                                    .map_or((Entity::PLACEHOLDER, None), |(hero, body)| {
+                                        (hero, body.level())
+                                    });
+                                let ((x, y), floor) = crate::paths::about_hero(
+                                    (passes.of(hero), at.translation, level),
+                                    (&heights, crowd.as_deref()),
+                                    true,
+                                );
+                                let point = iso::ground(x as f32 + 0.5, y as f32 + 0.5);
+                                (point.x.trunc(), point.z.trunc(), Some(floor))
+                            })
+                        } else {
+                            creatures
+                                .iter()
+                                .find(|(_, named, ..)| named.is_some_and(|named| named.0 == who))
+                                .map(|(_, _, _, at, _, way, ..)| {
+                                    (
+                                        at.translation.x.trunc(),
+                                        at.translation.z.trunc(),
+                                        Some(way.map_or(0, |way| floor_number(way.level))),
+                                    )
+                                })
+                                .or_else(|| {
+                                    dying
+                                        .iter()
+                                        .find(|(_, named, ..)| {
+                                            named.is_some_and(|named| named.0 == who)
+                                        })
+                                        .map(|(_, _, at, _, _, way, stashed, ..)| {
+                                            let level =
+                                                way.and_then(|way| way.level).or_else(|| {
+                                                    stashed.and_then(|stashed| stashed.way.level)
+                                                });
+                                            (
+                                                at.translation.x.trunc(),
+                                                at.translation.z.trunc(),
+                                                Some(floor_number(level)),
+                                            )
+                                        })
+                                })
+                                .or_else(|| {
+                                    object_at(who).map(|(pos, level, layer)| {
+                                        (
+                                            pos.x.trunc(),
+                                            pos.z.trunc(),
+                                            Some(layer.unwrap_or_else(|| floor_number(level))),
+                                        )
+                                    })
+                                })
+                        }
+                    } else {
+                        npcs.places.place(&name).map(|place| {
+                            let point =
+                                iso::ground(place.cell.0 as f32 + 0.5, place.cell.1 as f32 + 0.5);
+                            (point.x.trunc(), point.z.trunc(), None)
+                        })
+                    }
+                }
+                None => None,
+            };
+            pending_groups.0.push(ResolvedGroupGoto {
+                group: order.group,
+                target,
+                teleport: order.teleport,
+                fx: order.fx,
+            });
+        }
     }
     let icons = set_icons(&records);
     let npcs = &mut *npcs;
@@ -414,7 +583,7 @@ pub(crate) fn script_records(
             }
         }
         let mut follower_sides: Vec<(Entity, bool)> = Vec::new();
-        for (entity, _, on_death, mut transform, mut mind, way, _, talk, _, (_, own_horse, _)) in
+        for (entity, _, on_death, mut transform, mut mind, way, _, talk, _, (_, own_horse, _, _)) in
             creatures
                 .iter_mut()
                 .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == name))
@@ -485,6 +654,8 @@ pub(crate) fn script_records(
                 if state.stocked {
                     mind.dialogue = false;
                 }
+                // Each horse keeps its own trader link without unlinking the trader's previous
+                // horse (docs/decisions/interface.md, "Horse window of its own state").
                 if let Some(trader) = &state.stock
                     && !own_horse
                 {
@@ -569,7 +740,7 @@ pub(crate) fn script_records(
         // Followers' side updates (`0x461BCC`–`0x461CD5`): `0x08` always sets side `2`, `0x0E`
         // sets `7` when `(flags & 0x4000) != 0 || side == 7` else `3`, with no recursion or flash.
         for (leader, hostile) in follower_sides {
-            for (_, _, _, _, mind, _, _, _, _, (_, _, follower)) in &mut creatures {
+            for (_, _, _, _, mind, _, _, _, _, (_, _, follower, _)) in &mut creatures {
                 if let (Some(follower), Some(mut mind)) = (follower, mind)
                     && follower.master == leader
                 {
@@ -595,7 +766,7 @@ pub(crate) fn script_records(
                 crate::pickup::take_named(world, &name);
             });
         }
-        for (entity, named, on_death, transform, mind, way, health, _, _, (called, _, _)) in
+        for (entity, named, on_death, transform, mind, way, health, _, _, (called, _, _, _)) in
             &mut creatures
         {
             let member = match &change {
@@ -1110,9 +1281,14 @@ pub(crate) fn script_records(
                     // One away from the world goes there all the same, which its sector places
                     // as it comes in, as a `Teleport` puts it (#2448, #2470): the Underworld's
                     // quest 11 sends Valor's ghost from his throne to the hero. A cell of
-                    // negative numbers is the cell `|c| − 1`, on the ground (`0x522742`).
+                    // negative numbers is the cell `|c| − 1`, keeping `|layer|` (`0x522742`,
+                    // `0x4A3E75`).
                     let unsigned = |c: i32| if c < 0 { -c - 1 } else { c };
-                    let layer = if x < 0 || y < 0 { 0 } else { layer };
+                    let layer = if x < 0 && y < 0 {
+                        layer.saturating_abs()
+                    } else {
+                        layer
+                    };
                     if npcs.put_away(&moved.name, (unsigned(x), unsigned(y)), layer, None) {
                         bevy::log::info!(
                             "npcs: the scripts teleport {} to {},{}, away from the world",
@@ -1301,10 +1477,7 @@ pub(crate) fn script_records(
         let spot = match &whither {
             Whither::Cell((x, y, layer)) => {
                 let floor = usize::try_from(*layer).ok().filter(|&f| f > 0);
-                let level = floor.and_then(|floor| {
-                    let building = heights.building_on_floor((*x, *y), floor)?;
-                    heights.floor_level(building, floor)
-                });
+                let level = floor.and_then(|floor| heights.on_floor((*x, *y), floor));
                 Some((iso::ground(*x as f32 + 0.5, *y as f32 + 0.5), level, *layer))
             }
             Whither::Creature(None) => heroes.iter().next().map(|at| (at.translation, None, 1)),
@@ -1374,9 +1547,10 @@ pub(crate) fn script_records(
             continue;
         }
         let mut in_world = false;
-        for (entity, _, _, mut transform, mind, way, _, _, layered, _) in creatures
-            .iter_mut()
-            .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == moved.name))
+        for (entity, _, _, mut transform, mind, way, _, _, layered, (_, own_horse, _, ridden)) in
+            creatures
+                .iter_mut()
+                .filter(|(_, named, ..)| named.is_some_and(|named| named.0 == moved.name))
         {
             in_world = true;
             // Under the anim mode, a step of its queue, in its turn (#1220): a walk to a cell
@@ -1423,7 +1597,22 @@ pub(crate) fn script_records(
                 commands.entity(entity).insert(walk.onto(onto).idle());
             } else {
                 // Lands directly on the cell (docs/decisions/netscript.md, "Creatures' script
-                // teleports land on their cell").
+                // teleports land on their cell"), refusing dungeon cells for a player-owned or
+                // hero-ridden horse (`0x4921BE`–`0x49225B`; docs/re/horses.md, "Saves, loads and
+                // teleports").
+                let player_horse =
+                    own_horse || ridden.is_some_and(|ridden| bodies.contains(ridden.rider));
+                if player_horse
+                    && dungeons
+                        .as_deref()
+                        .is_some_and(|dungeons| dungeons.holds(to.x, to.z))
+                {
+                    bevy::log::info!(
+                        "npcs: script Teleport of {} refused: dungeon cell for player horse",
+                        moved.name
+                    );
+                    continue;
+                }
                 let mut at = to;
                 if let Some(y) = heights.standing(at.x, at.z, level) {
                     at.y = y;
@@ -1490,6 +1679,310 @@ pub(crate) fn script_records(
     }
 }
 
+/// Carries out the scripts' `GroupGoto` orders (`74`, `0x49FC50`; docs/re/netscript.md,
+/// "`GroupGoto`") collected by [`script_records`], running after `place` so same-batch
+/// `CreateNPC` members have joined `groups::Lists`.
+pub(super) fn group_gotos(world: &mut bevy::prelude::World) {
+    let orders = {
+        let Some(mut pending) = world.get_resource_mut::<PendingGroupGotos>() else {
+            return;
+        };
+        if pending.0.is_empty() {
+            return;
+        }
+        std::mem::take(&mut pending.0)
+    };
+    let mut dice = world.remove_resource::<GroupGotoDice>().unwrap_or_default();
+    for order in orders {
+        let Some(members) = world
+            .get_resource::<crate::groups::Lists>()
+            .map(|lists| lists.members(order.group).to_vec())
+        else {
+            continue;
+        };
+        if members.is_empty() {
+            continue;
+        }
+        // `0x49FDC8`–`0x49FDDE`: groups past 1,000 members clear their list and move nobody.
+        if members.len() > GROUP_GOTO_CAP {
+            if let Some(mut lists) = world.get_resource_mut::<crate::groups::Lists>() {
+                lists.clear(order.group);
+            }
+            bevy::log::warn!(
+                "npcs: GroupGoto cleared group {} with {} members (cap {})",
+                order.group & !SCRIPT_GROUP,
+                members.len(),
+                GROUP_GOTO_CAP
+            );
+            continue;
+        }
+        if order.teleport {
+            if let Some((wx, wz, explicit_floor)) = order.target {
+                group_goto_teleport(world, &members, (wx, wz), explicit_floor);
+            }
+        } else if let Some((wx, wz, explicit_floor)) = order.target {
+            group_goto_walk(world, &members, (wx, wz), explicit_floor, &mut dice.0);
+        }
+        // `0x4A0107`–`0x4A01BD`: tag `0x8A` spawns `FX_GENERIC` (`856`) variant 1 in
+        // `0x000080FF` at each member (docs/re/effects.md, "The generic system's flashes").
+        if order.fx {
+            for &member in &members {
+                let Some(at) = world
+                    .get::<Transform>(member)
+                    .map(|transform| transform.translation)
+                else {
+                    continue;
+                };
+                if let Some(burst) = opensacred_rules::particles::generic_ring(
+                    opensacred_rules::particles::RISING_RING,
+                    GROUP_GOTO_FX_COLOUR,
+                    &mut dice.0,
+                ) {
+                    crate::puffs::spawn_in(world, burst, at, crate::puffs::On::LayerOf(member));
+                }
+            }
+        }
+        bevy::log::info!(
+            "npcs: GroupGoto {} group {} ({} members)",
+            if order.teleport { "teleports" } else { "sends" },
+            order.group & !SCRIPT_GROUP,
+            members.len()
+        );
+    }
+    world.insert_resource(dice);
+}
+
+/// Walk-mode `GroupGoto` (`0x7B` absent, `0x49FF40`–`0x4A00FF`): sends member `0` to `(wx, wz)`
+/// and `i >= 1` to isometric ring offsets, always running, capturing member 0's floor when
+/// `explicit_floor` is `None`, and mirroring `cCreature::receive` event `4` (`0x52EE60`–
+/// `0x52F19A`).
+fn group_goto_walk(
+    world: &mut bevy::prelude::World,
+    members: &[Entity],
+    (wx, wz): (f32, f32),
+    explicit_floor: Option<i32>,
+    rng: &mut opensacred_rules::spawning::Rng,
+) {
+    let mut captured_floor: Level = None;
+    let mut floor_captured = false;
+    for (index, &member) in members.iter().enumerate() {
+        if world.get_entity(member).is_err()
+            || world.get::<hero::Body>(member).is_some()
+            || world.get::<ObjectName>(member).is_some()
+        {
+            continue;
+        }
+        // `0x49FFF6`: when `floor < 0` (`0x04` literal / `DefPos`), the first member's floor is
+        // written back to the shared local and reused for all later members.
+        if explicit_floor.is_none() && !floor_captured {
+            captured_floor = world
+                .get::<crowd::InTheWay>(member)
+                .map(|way| way.level)
+                .or_else(|| {
+                    world
+                        .get::<Stashed>(member)
+                        .map(|stashed| stashed.way.level)
+                })
+                .flatten();
+            floor_captured = true;
+        }
+        let deg = if index == 0 { 0 } else { rng.below(360) };
+        let [tx, tz] = group_goto_walk_point([wx, wz], index, deg);
+        // `0x52E62B` (dead) and `0x52EE6B` (deaf): drop event 4.
+        if world.get::<Dies>(member).is_some()
+            || world
+                .get::<ai::Mind>(member)
+                .is_some_and(|mind| mind.thinks.deaf())
+        {
+            continue;
+        }
+        // `0x52EF87`–`0x52EFE9`: a mounted rider forwards event 4 to its mount.
+        let mover = world
+            .get::<crate::riding::Seat>(member)
+            .and_then(crate::riding::Seat::ridden)
+            .unwrap_or(member);
+        if mover != member
+            && (world.get_entity(mover).is_err()
+                || world.get::<Dies>(mover).is_some()
+                || world
+                    .get::<ai::Mind>(mover)
+                    .is_some_and(|mind| mind.thinks.deaf()))
+        {
+            continue;
+        }
+        let Some(here) = world
+            .get::<Transform>(mover)
+            .map(|transform| transform.translation)
+        else {
+            continue;
+        };
+        let from_level = world
+            .get::<crowd::InTheWay>(mover)
+            .and_then(|way| way.level);
+        let walking = world.get::<Walk>(mover).is_some();
+        let is_horse = world.get::<crate::riding::Horse>(mover).is_some()
+            || world
+                .get::<ai::Mind>(mover)
+                .is_some_and(|mind| mind.class == 4);
+        let run_speed = world.get::<ai::Mind>(mover).map_or(0.0, |mind| mind.run);
+        // `0x52F03F`–`0x52F074`: a horse drops a point within `< 60` along both axes.
+        if is_horse && group_goto_close_turn(tx - here.x, tz - here.z, true) {
+            continue;
+        }
+        // `0x52F07A`–`0x52F0E9`: a standing creature within `< 30` along each axis turns in place
+        // toward `(tx, tz)` without walking.
+        if !walking && group_goto_close_turn(tx - here.x, tz - here.z, false) {
+            if let Some(dir) = Vec3::new(tx - here.x, 0.0, tz - here.z).try_normalize()
+                && let Ok(mut entity) = world.get_entity_mut(mover)
+                && let Some(mut transform) = entity.get_mut::<Transform>()
+            {
+                transform.rotation = hero::facing(dir);
+            }
+            continue;
+        }
+        let (onto, y) = match world.get_resource::<Heights>() {
+            Some(heights) => {
+                let onto = match explicit_floor {
+                    Some(floor) => usize::try_from(floor)
+                        .ok()
+                        .filter(|&floor| floor > 0)
+                        .and_then(|floor| heights.on_floor(paths::cell_of(tx, tz), floor)),
+                    None => captured_floor,
+                };
+                let y = heights.standing(tx, tz, onto).unwrap_or(here.y);
+                (onto, y)
+            }
+            None => (captured_floor, here.y),
+        };
+        let to = Vec3::new(tx, y, tz);
+        if let Ok(mut entity) = world.get_entity_mut(mover) {
+            // `0x52F13D`: event 4 sets AI state 2 (interrupting idle or combat) while leaving
+            // `ScriptQueue` and `home` untouched.
+            if let Some(mut mind) = entity.get_mut::<ai::Mind>() {
+                mind.stop();
+            }
+            entity.insert(Walk::run(to, from_level, run_speed).onto(onto).idle());
+        }
+    }
+}
+
+/// Teleport-mode `GroupGoto` (`0x7B`, `0x49FE64`–`0x49FF3B`): places member `i` onto its 3-wide
+/// grid slot or 5 × 5 fallback cell via `sdk_ENGINE_TP` semantics, syncing followers and mounts
+/// and stamping fog explored.
+fn group_goto_teleport(
+    world: &mut bevy::prelude::World,
+    members: &[Entity],
+    (wx, wz): (f32, f32),
+    explicit_floor: Option<i32>,
+) {
+    let floor_num = usize::try_from(explicit_floor.unwrap_or(0))
+        .ok()
+        .filter(|&floor| floor > 0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "world coordinate divided by CELL fits easily in i32"
+    )]
+    let center = (
+        (wx / iso::CELL).trunc() as i32,
+        (wz / iso::CELL).trunc() as i32,
+    );
+    for (index, &member) in members.iter().enumerate() {
+        if world.get_entity(member).is_err()
+            || world.get::<hero::Body>(member).is_some()
+            || world.get::<ObjectName>(member).is_some()
+        {
+            continue;
+        }
+        // `sdk_ENGINE_TP` (`0x54D9D0`) delegates a mounted rider to its mount.
+        let mover = world
+            .get::<crate::riding::Seat>(member)
+            .and_then(crate::riding::Seat::ridden)
+            .unwrap_or(member);
+        if world.get_entity(mover).is_err() {
+            continue;
+        }
+        let player_horse = world.get::<crate::riding::OwnHorse>(mover).is_some()
+            || world
+                .get::<crate::riding::Ridden>(mover)
+                .is_some_and(|ridden| world.get::<hero::Body>(ridden.rider).is_some());
+        let landed = group_goto_teleport_cell(center, index, |cell| {
+            if let Some(heights) = world.get_resource::<Heights>()
+                && heights.loaded(cell)
+            {
+                let level = floor_num.and_then(|floor| heights.on_floor(cell, floor));
+                if floor_num.is_some() && level.is_none() {
+                    return false;
+                }
+                if !heights.walkable_on(cell, level) {
+                    return false;
+                }
+            }
+            if player_horse {
+                let point = iso::ground(cell.0 as f32 + 0.5, cell.1 as f32 + 0.5);
+                if world
+                    .get_resource::<daynight::Dungeons>()
+                    .is_some_and(|dungeons| dungeons.holds(point.x, point.z))
+                {
+                    return false;
+                }
+            }
+            true
+        });
+        let Some(cell) = landed else {
+            continue;
+        };
+        let (at, level, layered) = match world.get_resource::<Heights>() {
+            Some(heights) => {
+                let level = floor_num.and_then(|floor| heights.on_floor(cell, floor));
+                let mut at = iso::ground(cell.0 as f32 + 0.5, cell.1 as f32 + 0.5);
+                if let Some(y) = heights.standing(at.x, at.z, level) {
+                    at.y = y;
+                }
+                let layered = buildings::Layered::at(heights, at.x, at.z, level);
+                (at, level, Some(layered))
+            }
+            None => (
+                iso::ground(cell.0 as f32 + 0.5, cell.1 as f32 + 0.5),
+                None,
+                None,
+            ),
+        };
+        let mut rotation = Quat::IDENTITY;
+        if let Ok(mut entity) = world.get_entity_mut(mover) {
+            if let Some(mut transform) = entity.get_mut::<Transform>() {
+                transform.translation = at;
+                rotation = transform.rotation;
+            }
+            if let Some(mut way) = entity.get_mut::<crowd::InTheWay>() {
+                way.level = level;
+            }
+            if let (Some(layered), Some(mut current)) =
+                (layered, entity.get_mut::<buildings::Layered>())
+            {
+                *current = layered;
+            }
+            if let Some(mut mind) = entity.get_mut::<ai::Mind>() {
+                mind.stop();
+            }
+            entity.remove::<Walk>().insert(JustPlaced);
+        }
+        // `0x5997C0`: `sdk_ENGINE_TP` stamps fog explored about the landing cell.
+        if world.contains_resource::<crate::explored::Land>() {
+            world.resource_scope(
+                |world, mut land: bevy::prelude::Mut<crate::explored::Land>| {
+                    crate::explored::stamp_about(
+                        &mut land,
+                        cell,
+                        world.get_resource::<daynight::Clock>(),
+                        world.get_resource::<daynight::Dungeons>(),
+                    );
+                },
+            );
+        }
+        sync_teleported_party(world, mover, at, rotation, level);
+    }
+}
+
 /// Carries out the scripts' `SetObjState`s (`0x48AE90`, #952): each names an object, whose
 /// trigger it bars or unbars and opens or closes, its doors in the world turning with it. The
 /// state goes to the trigger by the object's name whether the object is in the world or gone
@@ -1523,9 +2016,6 @@ pub(super) fn script_states(
         if state.signal {
             signals.write(crate::forge_elements::Signal(state.name.clone()));
         }
-        if state.barred.is_none() && state.open.is_none() {
-            continue;
-        }
         // A `SetTriggerState` names a registered trigger (`+0x765C`, `0x4968A0`, #2450), a
         // `SetObjState` its object.
         let trigger = if state.trigger {
@@ -1536,6 +2026,9 @@ pub(super) fn script_states(
             npcs.named.get(&state.name).cloned()
         };
         let Some(trigger) = trigger else {
+            if state.barred.is_none() && state.open.is_none() {
+                continue;
+            }
             if !state.trigger {
                 // Keep the first pending state for an object not yet registered (`0x48AE90`,
                 // `this+0x7520`; docs/decisions/netscript.md, "Object states kept for a gone
@@ -1557,6 +2050,20 @@ pub(super) fn script_states(
             }
             continue;
         };
+        // Every `SetObjState` targeting a live palisade gate (`5676..=5679`) with a trigger sets
+        // trigger flag `0x04` and clears `0x08` (`0x48B079`), arming the 1,000 ms `0x4000` latch
+        // on subsequent bit-0 state changes (`0x415F00`, `0x416280`).
+        if !state.trigger
+            && doors.iter().any(|(_, door)| {
+                door.trigger.as_deref() == Some(trigger.as_str())
+                    && PALISADE_GATES.contains(&door.kind)
+            })
+        {
+            npcs.latching.insert(trigger.clone());
+        }
+        if state.barred.is_none() && state.open.is_none() {
+            continue;
+        }
         bevy::log::info!(
             "npcs: the scripts set {}'s trigger {trigger}: barred {:?}, open {:?}",
             state.name,
@@ -1575,6 +2082,12 @@ pub(super) fn script_states(
         let Some(open) = state.open else {
             continue;
         };
+        // `SetTriggerState` (`0x4968A0`) resets `cur_state` via `0x416280` before calling
+        // `0x415F00(target, 1)`: when closed (`bit 0 == 0`), passing `0x4000` clears the latch
+        // without re-arming it.
+        if state.trigger && !npcs.opened.contains(&trigger) {
+            npcs.latched.remove(&trigger);
+        }
         let mut turned = false;
         for (entity, door) in &doors {
             if door.trigger.as_deref() == Some(trigger.as_str()) {
@@ -1610,7 +2123,13 @@ pub(super) fn script_states(
                     });
                 }
             }
-            open_trigger(&mut npcs, &mut heights, &trigger, open);
+            if !npcs.latched.contains_key(&trigger) {
+                let was_open = npcs.opened.contains(&trigger);
+                open_trigger(&mut npcs, &mut heights, &trigger, open);
+                if was_open != open && npcs.latching.contains(&trigger) {
+                    npcs.latched.insert(trigger, LATCH_SECONDS);
+                }
+            }
         }
     }
 }
@@ -1623,25 +2142,33 @@ pub struct PutAt {
     pub level: Level,
 }
 
-/// Puts each NPC that `ai` sends somewhere at once there ([`put_now`]).
+/// Puts each NPC that `ai` sends somewhere at once there ([`put_now`]), skipping still water
+/// creatures (`minds::Mind::still`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their components"
+)]
 pub(super) fn put(
     mut commands: Commands,
     heights: Res<Heights>,
     mut npcs: Query<(
-        Entity,
-        &PutAt,
-        &mut Transform,
-        &mut crowd::InTheWay,
-        &mut buildings::Layered,
+        (Entity, &PutAt, Option<&ai::Mind>),
+        (
+            &mut Transform,
+            &mut crowd::InTheWay,
+            &mut buildings::Layered,
+        ),
     )>,
 ) {
-    for (entity, put, mut transform, mut way, mut layered) in &mut npcs {
-        put_now(
-            &heights,
-            (&mut transform, &mut way, &mut layered),
-            put.at,
-            put.level,
-        );
+    for ((entity, put, mind), (mut transform, mut way, mut layered)) in &mut npcs {
+        if mind.is_none_or(|mind| !mind.still) {
+            put_now(
+                &heights,
+                (&mut transform, &mut way, &mut layered),
+                put.at,
+                put.level,
+            );
+        }
         commands.entity(entity).remove::<PutAt>();
     }
 }
@@ -1664,4 +2191,806 @@ pub fn put_now(
     transform.translation = at;
     way.level = level;
     layered.set_if_neq(buildings::Layered::at(heights, at.x, at.z, level));
+}
+
+#[cfg(test)]
+mod tests {
+    use opensacred_data::netscript::{Body, Operand, Record, Value};
+
+    use super::*;
+
+    #[test]
+    fn script_teleport_blocks_dungeon_cells_for_player_owned_or_ridden_horses() {
+        // docs/re/horses.md, "Saves, loads and teleports" (`0x4921BE`–`0x49225B`): script
+        // `Teleport` (both immediate and queued) refuses dungeon cells for `OwnHorse` or
+        // hero-`Ridden` mounts while allowing outdoor teleports and ordinary NPC dungeon teleports.
+        let dungeon_cell = (100_u32, 10_u32); // sector (1, 0)
+        let outdoor_cell = (10_u32, 10_u32); // sector (0, 0)
+        let dungeon_at = iso::ground(dungeon_cell.0 as f32 + 0.5, dungeon_cell.1 as f32 + 0.5);
+        let outdoor_at = iso::ground(outdoor_cell.0 as f32 + 0.5, outdoor_cell.1 as f32 + 0.5);
+        let start = iso::ground(5.5, 5.5);
+
+        let make_app = || {
+            let mut app = App::new();
+            app.add_plugins(bevy::prelude::MinimalPlugins)
+                .insert_resource(Npcs::bare(&[]))
+                .insert_resource(Heights::default())
+                .insert_resource(Streamer::empty(std::sync::Arc::new(
+                    crate::sectors::Shared {
+                        assets: std::path::PathBuf::new(),
+                        world: opensacred_data::world::World {
+                            sectors: Vec::new(),
+                            sheets: Vec::new(),
+                            atlases: Vec::new(),
+                            assembled_from: Vec::new(),
+                        },
+                        sprites: opensacred_data::world::Sprites {
+                            sprites: Vec::new(),
+                        },
+                        tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
+                        shadows: None,
+                    },
+                )))
+                .insert_resource(crate::daynight::Dungeons::with_sectors([
+                    crate::music::sector_of(dungeon_at.x, dungeon_at.z),
+                ]))
+                .init_resource::<AreaChanges>()
+                .init_resource::<Morphs>()
+                .init_resource::<ScriptAttacks>()
+                .init_resource::<crate::creature_casts::PendingCasts>()
+                .init_resource::<fight::Experience>()
+                .init_resource::<crate::scripts::WorldRecords>()
+                .init_resource::<WorldTick>()
+                .add_message::<crate::scripts::ScriptLine>()
+                .add_message::<crate::pickup::Taken>()
+                .add_message::<sfx::Play>()
+                .add_systems(Update, (script_records, take_steps).chain());
+            app
+        };
+
+        let tp_record = |name: &str, cell: (u32, u32)| Record {
+            kind: TELEPORT,
+            body: Body::Operands(vec![
+                Operand {
+                    tag: 0x01,
+                    value: Value::Str(name.to_owned()),
+                },
+                Operand {
+                    tag: 0x04,
+                    value: Value::I32x3([
+                        i32::try_from(cell.0).unwrap(),
+                        i32::try_from(cell.1).unwrap(),
+                        0,
+                    ]),
+                },
+            ]),
+        };
+
+        // 1. Immediate `script_records`: dungeon blocks `OwnHorse` and hero-`Ridden`, allows NPC;
+        //    outdoor allows both horses.
+        let mut app = make_app();
+        let hero = app
+            .world_mut()
+            .spawn((hero::Body::standing(), Transform::from_translation(start)))
+            .id();
+        let own = app
+            .world_mut()
+            .spawn((
+                ScriptName("own".into()),
+                Transform::from_translation(start),
+                crate::riding::OwnHorse,
+            ))
+            .id();
+        let ridden = app
+            .world_mut()
+            .spawn((
+                ScriptName("ridden".into()),
+                Transform::from_translation(start),
+                crate::riding::Ridden::by(hero, None),
+            ))
+            .id();
+        let npc = app
+            .world_mut()
+            .spawn((ScriptName("npc".into()), Transform::from_translation(start)))
+            .id();
+        app.world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![
+            tp_record("own", dungeon_cell),
+            tp_record("ridden", dungeon_cell),
+            tp_record("npc", dungeon_cell),
+        ];
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(own).unwrap().translation,
+            start
+        );
+        assert_eq!(
+            app.world().get::<Transform>(ridden).unwrap().translation,
+            start
+        );
+        assert_eq!(
+            app.world().get::<Transform>(npc).unwrap().translation,
+            dungeon_at
+        );
+        // Outdoor teleport succeeds for both `OwnHorse` and hero-`Ridden`.
+        app.world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![
+            tp_record("own", outdoor_cell),
+            tp_record("ridden", outdoor_cell),
+        ];
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(own).unwrap().translation,
+            outdoor_at
+        );
+        assert_eq!(
+            app.world().get::<Transform>(ridden).unwrap().translation,
+            outdoor_at
+        );
+
+        // 2. Queued `take_steps` (`Queued::Put`): dungeon blocks `OwnHorse` and hero-`Ridden`,
+        //    allows ordinary NPC.
+        let mut app = make_app();
+        app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.1);
+        let hero = app
+            .world_mut()
+            .spawn((hero::Body::standing(), Transform::from_translation(start)))
+            .id();
+        let own = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(start),
+                crate::riding::OwnHorse,
+                ScriptQueue(std::collections::VecDeque::from([Queued::Put {
+                    to: dungeon_at,
+                    level: None,
+                    heading: None,
+                }])),
+            ))
+            .id();
+        let ridden = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(start),
+                crate::riding::Ridden::by(hero, None),
+                ScriptQueue(std::collections::VecDeque::from([Queued::Put {
+                    to: dungeon_at,
+                    level: None,
+                    heading: None,
+                }])),
+            ))
+            .id();
+        let npc = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(start),
+                ScriptQueue(std::collections::VecDeque::from([Queued::Put {
+                    to: dungeon_at,
+                    level: None,
+                    heading: None,
+                }])),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(own).unwrap().translation,
+            start
+        );
+        assert_eq!(
+            app.world().get::<Transform>(ridden).unwrap().translation,
+            start
+        );
+        assert_eq!(
+            app.world().get::<Transform>(npc).unwrap().translation,
+            dungeon_at
+        );
+    }
+
+    #[test]
+    fn script_records_checks_backpack_room_before_consuming_key() {
+        let filler = || opensacred_rules::drops::Dropped {
+            kind: opensacred_rules::drops::Kind::Other,
+            item: 5171,
+            level: 1,
+            key: 16,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let run_case = |pack: crate::pickup::Pack| {
+            let mut npcs = Npcs::bare(&[]);
+            npcs.makers.items.insert(
+                9014,
+                opensacred_data::tables::Item {
+                    slot: 9014,
+                    kind: 34,
+                    class: 1,
+                    subclass: 8,
+                    name: "key.grn".into(),
+                    texture: 0,
+                    sprite: 0,
+                    byte_03: 0,
+                    words_08: [0; 2],
+                    words_14: [0, 0, 0, 0, 0, 0, u32::from(KEY) << 16, 0],
+                    bytes_34: [0; 3],
+                    byte_57: 0,
+                    words_58: [0; 10],
+                },
+            );
+            npcs.makers
+                .models
+                .insert("KEY.GRN".to_owned(), "models/key.glb".to_owned());
+
+            let mut app = App::new();
+            app.add_plugins(bevy::prelude::MinimalPlugins)
+                .insert_resource(npcs)
+                .insert_resource(Heights::default())
+                .insert_resource(Streamer::empty(std::sync::Arc::new(
+                    crate::sectors::Shared {
+                        assets: std::path::PathBuf::new(),
+                        world: opensacred_data::world::World {
+                            sectors: Vec::new(),
+                            sheets: Vec::new(),
+                            atlases: Vec::new(),
+                            assembled_from: Vec::new(),
+                        },
+                        sprites: opensacred_data::world::Sprites {
+                            sprites: Vec::new(),
+                        },
+                        tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
+                        shadows: None,
+                    },
+                )))
+                .insert_resource(crate::drops::Tables::of_items(&[(9014, KEY, 0)]))
+                .insert_resource(pack)
+                .init_resource::<AreaChanges>()
+                .init_resource::<Morphs>()
+                .init_resource::<ScriptAttacks>()
+                .init_resource::<crate::creature_casts::PendingCasts>()
+                .init_resource::<fight::Experience>()
+                .init_resource::<crate::scripts::WorldRecords>()
+                .init_resource::<WorldTick>()
+                .add_message::<crate::scripts::ScriptLine>()
+                .add_message::<crate::pickup::Taken>()
+                .add_message::<sfx::Play>()
+                .add_systems(Update, script_records);
+
+            app.world_mut()
+                .resource_mut::<crate::scripts::WorldRecords>()
+                .0 = vec![Record {
+                kind: CREATE_OBJ,
+                body: Body::Operands(vec![
+                    Operand {
+                        tag: 0x01,
+                        value: Value::Str("quest_key".into()),
+                    },
+                    Operand {
+                        tag: 0x02,
+                        value: Value::I32(9014),
+                    },
+                    Operand {
+                        tag: 0x04,
+                        value: Value::I32x3([10, 10, 0]),
+                    },
+                    Operand {
+                        tag: TO_PACK,
+                        value: Value::Marker,
+                    },
+                ]),
+            }];
+            app.update();
+            let taken = app.world().resource::<Npcs>().taken.contains(&0);
+            let grid_len = app
+                .world()
+                .resource::<crate::pickup::Pack>()
+                .grid
+                .items
+                .len();
+            (taken, grid_len)
+        };
+
+        // Full backpack: key is NOT consumed into `npcs.taken` (stays in world).
+        let mut full = crate::pickup::Pack::default();
+        while full.take(filler(), (1, 1)) {}
+        let full_count = full.grid.items.len();
+        assert_eq!(run_case(full), (false, full_count));
+
+        // Backpack with a free 1×1 cell: key IS consumed into `npcs.taken` without occupying a
+        // grid cell.
+        let mut spare = crate::pickup::Pack::default();
+        assert!(spare.take(filler(), (1, 1)));
+        assert_eq!(run_case(spare), (true, 1));
+    }
+
+    #[test]
+    fn group_goto_walks_teleports_spawns_fx_and_enforces_cap() {
+        // docs/re/netscript.md, "`GroupGoto`" (`74`, `0x49FC50`): immediate execution even inside
+        // `SetAnimMode`, walk-mode spread/run/close-turn/dead/deaf/combat-stop/floor-capture,
+        // `CPOS:HERO` explicit floor, mounted-rider delegation, teleport-mode (`0x7B`) 3-wide grid
+        // + 5×5 fallback + explored stamp + follower sync, `0x8A` ring burst, and `> 1000` cap.
+        let build = |heights: Heights| {
+            let mut app = App::new();
+            app.add_plugins((bevy::prelude::MinimalPlugins, crate::groups::GroupsPlugin))
+                .insert_resource(Npcs::bare(&[]))
+                .insert_resource(heights)
+                .insert_resource(Streamer::empty(std::sync::Arc::new(
+                    crate::sectors::Shared {
+                        assets: std::path::PathBuf::new(),
+                        world: opensacred_data::world::World {
+                            sectors: Vec::new(),
+                            sheets: Vec::new(),
+                            atlases: Vec::new(),
+                            assembled_from: Vec::new(),
+                        },
+                        sprites: opensacred_data::world::Sprites {
+                            sprites: Vec::new(),
+                        },
+                        tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
+                        shadows: None,
+                    },
+                )))
+                .init_resource::<AreaChanges>()
+                .init_resource::<Morphs>()
+                .init_resource::<ScriptAttacks>()
+                .init_resource::<PendingGroupGotos>()
+                .init_resource::<crate::creature_casts::PendingCasts>()
+                .init_resource::<crate::explored::Land>()
+                .init_resource::<fight::Experience>()
+                .init_resource::<crate::scripts::WorldRecords>()
+                .init_resource::<WorldTick>()
+                .add_message::<crate::scripts::ScriptLine>()
+                .add_message::<crate::pickup::Taken>()
+                .add_message::<sfx::Play>()
+                .add_systems(Update, (script_records, group_gotos).chain());
+            app
+        };
+
+        // 1. Walk mode inside `SetAnimMode` (must execute immediately, never queue):
+        //    member 0 exact target, member 1 spread offset, dead & deaf skipped, close member
+        //    turns in place, fighting member stopped, home & ScriptQueue preserved, `0x66` ignored.
+        let mut app = build(Heights::row(&[0x40; 30]));
+        let group = SCRIPT_GROUP | 1002;
+        let spawn_guard = |app: &mut App, pos: Vec3| {
+            let mut mind =
+                ai::Mind::new(pos, 0, (false, false), Some(group), [70.0, 180.0], (280, 7));
+            mind.home = minds::Spot::new(pos.x, pos.z);
+            let layered =
+                buildings::Layered::at(app.world().resource::<Heights>(), pos.x, pos.z, None);
+            app.world_mut()
+                .spawn((
+                    Transform::from_translation(pos),
+                    mind,
+                    crowd::InTheWay::object(None),
+                    layered,
+                    crate::groups::Listed::default(),
+                ))
+                .id()
+        };
+        let g0 = spawn_guard(&mut app, iso::ground(1.5, 0.5));
+        let g1 = spawn_guard(&mut app, iso::ground(2.5, 0.5));
+        let g_dead = spawn_guard(&mut app, iso::ground(3.5, 0.5));
+        app.world_mut().entity_mut(g_dead).insert(Dies::fallen());
+        let g_deaf = spawn_guard(&mut app, iso::ground(4.5, 0.5));
+        app.world_mut()
+            .get_mut::<ai::Mind>(g_deaf)
+            .unwrap()
+            .waits(true, false);
+        // Member 0 fighting + holding a ScriptQueue: combat stops, queue and home stay intact.
+        app.world_mut()
+            .get_mut::<ai::Mind>(g0)
+            .unwrap()
+            .send_at_hero();
+        app.world_mut()
+            .entity_mut(g0)
+            .insert(ScriptQueue::non_empty());
+
+        let target_cell = (20_i32, 0_i32);
+        let target_pt = iso::ground(target_cell.0 as f32 + 0.5, target_cell.1 as f32 + 0.5);
+        app.world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![
+            Record {
+                kind: SET_ANIM_MODE,
+                body: Body::Operands(Vec::new()),
+            },
+            Record {
+                kind: GROUP_GOTO,
+                body: Body::Operands(vec![
+                    Operand {
+                        tag: 0x11,
+                        value: Value::I32(1002),
+                    },
+                    Operand {
+                        tag: 0x04,
+                        value: Value::I32x3([target_cell.0, target_cell.1, 0]),
+                    },
+                    Operand {
+                        tag: STROLLS,
+                        value: Value::Marker,
+                    },
+                ]),
+            },
+            Record {
+                kind: SET_PLAY_MODE,
+                body: Body::Operands(Vec::new()),
+            },
+        ];
+        app.update();
+
+        // Member 0 runs to exact truncated target, combat stopped, queue & home kept.
+        let w0 = app.world().get::<Walk>(g0).expect("g0 walks");
+        assert!(w0.runs(), "GroupGoto always runs and ignores 0x66");
+        assert_eq!(w0.target().x, target_pt.x.trunc());
+        assert_eq!(w0.target().z, target_pt.z.trunc());
+        assert!(!app.world().get::<ai::Mind>(g0).unwrap().fighting());
+        assert!(!app.world().get::<ScriptQueue>(g0).unwrap().is_empty());
+        assert_eq!(
+            app.world().get::<ai::Mind>(g0).unwrap().home,
+            minds::Spot::new(iso::ground(1.5, 0.5).x, iso::ground(1.5, 0.5).z)
+        );
+        // Member 1 runs with ring-0 offset (radius 20 * sqrt(2) ≈ 28.28 u from target).
+        let w1 = app.world().get::<Walk>(g1).expect("g1 walks");
+        assert!(w1.runs());
+        let dist1 = (w1.target() - Vec3::new(target_pt.x.trunc(), 0.0, target_pt.z.trunc()))
+            .xz()
+            .length();
+        assert!((25.0..=32.0).contains(&dist1), "spread dist {dist1}");
+        // Dead and deaf members drop event 4.
+        assert!(app.world().get::<Walk>(g_dead).is_none());
+        assert!(app.world().get::<Walk>(g_deaf).is_none());
+
+        // Mounted rider forwards walk-mode `GroupGoto` to its mount (`0x52EF87`).
+        let mut ride_app = build(Heights::row(&[0x40; 20]));
+        let ride_group = SCRIPT_GROUP | 1004;
+        let mount = ride_app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(iso::ground(1.5, 0.5)),
+                ai::Mind::new(
+                    iso::ground(1.5, 0.5),
+                    0,
+                    (false, false),
+                    None,
+                    [90.0, 240.0],
+                    (7, 4),
+                ),
+                crate::riding::Horse { class: 0 },
+                crowd::InTheWay::object(None),
+            ))
+            .id();
+        let rider = ride_app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(iso::ground(1.5, 0.5)),
+                ai::Mind::new(
+                    iso::ground(1.5, 0.5),
+                    0,
+                    (false, false),
+                    Some(ride_group),
+                    [70.0, 180.0],
+                    (280, 7),
+                ),
+                crate::riding::Seat::Riding {
+                    horse: mount,
+                    speeds: [90.0, 240.0],
+                    offset: Vec3::ZERO,
+                },
+                crowd::InTheWay::object(None),
+                crate::groups::Listed::default(),
+            ))
+            .id();
+        ride_app
+            .world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![Record {
+            kind: GROUP_GOTO,
+            body: Body::Operands(vec![
+                Operand {
+                    tag: 0x11,
+                    value: Value::I32(1004),
+                },
+                Operand {
+                    tag: 0x04,
+                    value: Value::I32x3([15, 0, 0]),
+                },
+            ]),
+        }];
+        ride_app.update();
+        assert!(ride_app.world().get::<Walk>(rider).is_none());
+        assert!(ride_app.world().get::<Walk>(mount).is_some());
+
+        // `CPOS:HERO` keeps the hero's explicit floor while literal `0x04` captures member 0's
+        // floor (`0x49FFF6`).
+        let mut floor_app = build(Heights::built_house());
+        let floor1 = floor_app
+            .world()
+            .resource::<Heights>()
+            .on_floor((5, 5), 1)
+            .expect("built_house has floor 1 at (5, 5)");
+        let hero_at = iso::ground(5.5, 5.5);
+        floor_app.world_mut().spawn((
+            hero::Body::standing_on(Some(floor1)),
+            Transform::from_translation(hero_at),
+        ));
+        let fg = SCRIPT_GROUP | 15031;
+        let spider = floor_app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(iso::ground(1.5, 1.5)),
+                ai::Mind::new(
+                    iso::ground(1.5, 1.5),
+                    0,
+                    (false, false),
+                    Some(fg),
+                    [70.0, 180.0],
+                    (71, 2),
+                ),
+                crowd::InTheWay::object(None),
+                crate::groups::Listed::default(),
+            ))
+            .id();
+        floor_app
+            .world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![Record {
+            kind: GROUP_GOTO,
+            body: Body::Operands(vec![
+                Operand {
+                    tag: 0x11,
+                    value: Value::I32(15031),
+                },
+                Operand {
+                    tag: 0x04,
+                    value: Value::Str("CPOS:HERO".into()),
+                },
+            ]),
+        }];
+        floor_app.update();
+        assert_eq!(
+            floor_app
+                .world()
+                .get::<Walk>(spider)
+                .expect("spider walks to CPOS:HERO")
+                .onto_level(),
+            Some(Some(floor1))
+        );
+
+        // Explicit close-turn check on member 0 standing 10 u from target.
+        let mut close_app = build(Heights::row(&[0x40; 10]));
+        let close_group = SCRIPT_GROUP | 1003;
+        let close_start = iso::ground(5.5, 0.5) - Vec3::X * 10.0;
+        let close_layered = buildings::Layered::at(
+            close_app.world().resource::<Heights>(),
+            close_start.x,
+            close_start.z,
+            None,
+        );
+        let close_npc = close_app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(close_start),
+                ai::Mind::new(
+                    close_start,
+                    0,
+                    (false, false),
+                    Some(close_group),
+                    [70.0, 180.0],
+                    (280, 7),
+                ),
+                crowd::InTheWay::object(None),
+                close_layered,
+                crate::groups::Listed::default(),
+            ))
+            .id();
+        close_app
+            .world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![Record {
+            kind: GROUP_GOTO,
+            body: Body::Operands(vec![
+                Operand {
+                    tag: 0x11,
+                    value: Value::I32(1003),
+                },
+                Operand {
+                    tag: 0x04,
+                    value: Value::I32x3([5, 0, 0]),
+                },
+            ]),
+        }];
+        close_app.update();
+        assert!(close_app.world().get::<Walk>(close_npc).is_none());
+        let facing = close_app
+            .world()
+            .get::<Transform>(close_npc)
+            .unwrap()
+            .rotation
+            * Vec3::X;
+        assert!(facing.x > 0.9, "expected facing +X, got {facing}");
+
+        // 2. Teleport mode (`0x7B`) + FX (`0x8A`): 3-wide grid, 5×5 fallback around blocked cell,
+        //    explored stamp, follower sync, and `puffs::Unmade` burst in `0x000080FF`.
+        let mut tp_app = build(Heights::row(&[
+            0x40, 0x40, 0x40, 0x40, 0x41, 0x40, 0x40, 0x40,
+        ]));
+        let tp_group = SCRIPT_GROUP | 3101;
+        let tp_layered = |app: &App, pos: Vec3| {
+            buildings::Layered::at(app.world().resource::<Heights>(), pos.x, pos.z, None)
+        };
+        let m0_start = iso::ground(0.5, 0.5);
+        let m1_start = iso::ground(1.5, 0.5);
+        let m0_layer = tp_layered(&tp_app, m0_start);
+        let m1_layer = tp_layered(&tp_app, m1_start);
+        let fol_layer = tp_layered(&tp_app, m0_start);
+        let m0 = tp_app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(m0_start),
+                ai::Mind::new(
+                    m0_start,
+                    0,
+                    (false, false),
+                    Some(tp_group),
+                    [70.0, 180.0],
+                    (280, 7),
+                ),
+                crowd::InTheWay::object(None),
+                m0_layer,
+                crate::groups::Listed::default(),
+            ))
+            .id();
+        let m1 = tp_app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(m1_start),
+                ai::Mind::new(
+                    m1_start,
+                    0,
+                    (false, false),
+                    Some(tp_group),
+                    [70.0, 180.0],
+                    (280, 7),
+                ),
+                crowd::InTheWay::object(None),
+                m1_layer,
+                crate::groups::Listed::default(),
+            ))
+            .id();
+        let follower = tp_app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(m0_start),
+                crate::followers::Follower::of(m0),
+                crowd::InTheWay::object(None),
+                fol_layer,
+            ))
+            .id();
+        // Cell (4, 0) is blocked (0x41) and target center is (4, 1):
+        // m0 (i=0) -> base (3, 0) open; m1 (i=1) -> base (4, 0) blocked -> 5×5 fallback skips it.
+        tp_app
+            .world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![Record {
+            kind: GROUP_GOTO,
+            body: Body::Operands(vec![
+                Operand {
+                    tag: 0x11,
+                    value: Value::I32(3101),
+                },
+                Operand {
+                    tag: 0x04,
+                    value: Value::I32x3([4, 1, 0]),
+                },
+                Operand {
+                    tag: opensacred_rules::quests::npcs::GROUP_GOTO_TELEPORT,
+                    value: Value::Marker,
+                },
+                Operand {
+                    tag: opensacred_rules::quests::npcs::GROUP_GOTO_FX,
+                    value: Value::Marker,
+                },
+            ]),
+        }];
+        tp_app.update();
+        let m0_pos = tp_app.world().get::<Transform>(m0).unwrap().translation;
+        let m1_pos = tp_app.world().get::<Transform>(m1).unwrap().translation;
+        assert_eq!(paths::cell_of(m0_pos.x, m0_pos.z), (3, 0));
+        assert_ne!(
+            paths::cell_of(m1_pos.x, m1_pos.z),
+            (4, 0),
+            "blocked cell (4, 0) must be skipped by 5x5 fallback"
+        );
+        assert!(tp_app.world().get::<JustPlaced>(m0).is_some());
+        assert!(tp_app.world().get::<JustPlaced>(m1).is_some());
+        assert!(
+            tp_app
+                .world()
+                .resource::<crate::explored::Land>()
+                .explored((3, 0))
+        );
+        // Follower moved near m0.
+        let fol_pos = tp_app
+            .world()
+            .get::<Transform>(follower)
+            .unwrap()
+            .translation;
+        assert!((fol_pos - m0_pos).xz().length() < iso::CELL * 4.0);
+        // `0x8A` spawned one `puffs::Unmade` burst per member (2 total) with light 150 and alpha 0.
+        let bursts: Vec<_> = tp_app
+            .world_mut()
+            .query::<&crate::puffs::Unmade>()
+            .iter(tp_app.world())
+            .map(|u| (u.burst().light, u.burst().ramp.0[0]))
+            .collect();
+        assert_eq!(bursts.len(), 2);
+        for (light, rgba) in bursts {
+            assert_eq!(light, 150.0);
+            assert_eq!(rgba[3], 0.0);
+            assert!(rgba[2] > 0.9);
+        }
+
+        // 3. Over-1000 cap clears the group list and moves nobody (`0x49FDC8`).
+        let mut cap_app = build(Heights::row(&[0x40; 10]));
+        let cap_group = SCRIPT_GROUP | 9999;
+        let mut entities = Vec::with_capacity(GROUP_GOTO_CAP + 1);
+        for _ in 0..=GROUP_GOTO_CAP {
+            entities.push(
+                cap_app
+                    .world_mut()
+                    .spawn((
+                        Transform::from_translation(iso::ground(0.5, 0.5)),
+                        ai::Mind::new(
+                            iso::ground(0.5, 0.5),
+                            0,
+                            (false, false),
+                            Some(cap_group),
+                            [70.0, 180.0],
+                            (280, 7),
+                        ),
+                        crowd::InTheWay::object(None),
+                        crate::groups::Listed::default(),
+                    ))
+                    .id(),
+            );
+        }
+        assert_eq!(
+            cap_app
+                .world()
+                .resource::<crate::groups::Lists>()
+                .members(cap_group)
+                .len(),
+            GROUP_GOTO_CAP + 1
+        );
+        cap_app
+            .world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![Record {
+            kind: GROUP_GOTO,
+            body: Body::Operands(vec![
+                Operand {
+                    tag: 0x11,
+                    value: Value::I32(9999),
+                },
+                Operand {
+                    tag: 0x04,
+                    value: Value::I32x3([5, 0, 0]),
+                },
+            ]),
+        }];
+        cap_app.update();
+        assert!(
+            cap_app
+                .world()
+                .resource::<crate::groups::Lists>()
+                .members(cap_group)
+                .is_empty()
+        );
+        assert!(cap_app.world().get::<Walk>(entities[0]).is_none());
+    }
 }

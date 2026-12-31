@@ -12,8 +12,8 @@
 //! a creature thrown through the air or the demon's horn 6114.
 //!
 //! The rings lie on the ground in the world's pass, in their own layer before the models' shadows
-//! (`blended::Layer::Rings`, #2701): a shadow darkens a ring as the original's drawn after it
-//! does, where a shadow's depth tested against cut it away, and the models' bodies cover them.
+//! (`blended::Layer::Rings`): a shadow darkens a ring as the original's drawn after it does, and
+//! the models' bodies cover them.
 //! The night tints them as it tints the ground under them, where the original leaves them unlit
 //! (docs/decisions/drawing.md, "The health rings on the ground of the world's pass").
 //!
@@ -237,6 +237,7 @@ fn draw(
         &crate::fight::Health,
         Option<&crate::ai::Mind>,
         Option<&crate::arrows::Size>,
+        Option<&InheritedVisibility>,
         (
             Has<Body>,
             Has<Dies>,
@@ -265,12 +266,17 @@ fn draw(
             )
         })
         .unwrap_or((HERO_FILL, HERO_FRAME));
-    for (mut ring, at, health, mind, size, (hero, dying, horse, knocked)) in &mut rings {
+    for (mut ring, at, health, mind, size, visibility, (hero, dying, horse, knocked)) in &mut rings
+    {
+        // `cCreature_render` (`0x599910`) draws health rings only for creatures drawn by
+        // `0x62AE90`'s walk, skipping creatures on hidden building floors (docs/re/drawing.md,
+        // "Buildings: masks and layers").
         let shows = ring.timer > 0.0
             && health.current > 0
             && !dying
             && !horse
             && !knocked
+            && visibility.is_none_or(|visibility| visibility.get())
             && (hero || mind.is_some_and(|mind| mind.hostile() && mind.creature != DEMON_HORN));
         if !shows {
             if let Some(look) = ring.look.take() {
@@ -501,5 +507,95 @@ mod tests {
         app.update();
         assert!(app.world().get_entity(look).is_err());
         assert!(app.world().get::<Ring>(hero).is_some());
+    }
+
+    #[test]
+    fn hidden_hostile_spawns_no_health_ring_and_despawns_existing_look() {
+        // docs/re/drawing.md, "Buildings: masks and layers"; docs/re/fight.md, "The health rings"
+        // (`0x599910`, `0x62AE90`): hidden creatures on closed building floors get no ring look,
+        // and hiding a creature despawns its existing ring look.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Effect>()
+            .init_asset::<Mesh>()
+            .init_asset::<bevy::render::storage::ShaderBuffer>()
+            .init_resource::<crate::models::Anchors>()
+            .init_resource::<crate::fight::Rules>()
+            .init_resource::<crate::fight::Experience>()
+            .add_systems(Update, draw);
+        let mats = {
+            let mut effects = app.world_mut().resource_mut::<Assets<Effect>>();
+            let m = effects.add(Effect::default());
+            [m.clone(), m]
+        };
+        app.insert_resource(Materials(Some(Some(mats))));
+
+        let hostile = |side: u8| {
+            let mut mind =
+                crate::ai::Mind::new(Vec3::ZERO, 1, (false, false), None, [70.0, 180.0], (76, 2));
+            mind.side = side;
+            mind
+        };
+        let visible = app
+            .world_mut()
+            .spawn((
+                Ring {
+                    timer: 1.0,
+                    look: None,
+                },
+                GlobalTransform::IDENTITY,
+                crate::fight::Health {
+                    current: 50,
+                    most: 100,
+                    level: 1,
+                },
+                hostile(2),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let hidden = app
+            .world_mut()
+            .spawn((
+                Ring {
+                    timer: 1.0,
+                    look: None,
+                },
+                GlobalTransform::IDENTITY,
+                crate::fight::Health {
+                    current: 50,
+                    most: 100,
+                    level: 1,
+                },
+                hostile(2),
+                InheritedVisibility::HIDDEN,
+            ))
+            .id();
+
+        app.update();
+        let visible_look = app
+            .world()
+            .get::<Ring>(visible)
+            .and_then(|ring| ring.look)
+            .expect("visible hostile spawns a health ring look");
+        assert!(app.world().get_entity(visible_look).is_ok());
+        assert!(
+            app.world()
+                .get::<Ring>(hidden)
+                .and_then(|r| r.look)
+                .is_none()
+        );
+
+        // Hiding the visible hostile despawns its existing ring look.
+        app.world_mut()
+            .entity_mut(visible)
+            .insert(InheritedVisibility::HIDDEN);
+        app.update();
+        assert!(
+            app.world()
+                .get::<Ring>(visible)
+                .and_then(|r| r.look)
+                .is_none()
+        );
+        assert!(app.world().get_entity(visible_look).is_err());
     }
 }

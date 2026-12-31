@@ -1,9 +1,9 @@
 //! The taskbar's points "+" (#1522; docs/re/interface.md, docs/re/character.md): the image 81 at
 //! (898, 10) of the original's screen, beside the hero's portrait, shown and glowing as the hero
-//! rises a level (the taskbar's message 8, `0x57EFCE`), its glow stopped by a point spent in the
-//! statistics window (the message 7 with 2) and hidden once no points of any kind remain (7 with
-//! 1); a click on it opens the inventory's windows. Its glow is the portrait's ring's
-//! (`0x732220`) at a = (sin 6T + 1) · 0.3.
+//! rises a level (the taskbar's message 8, `0x57EFCE`), its glow stopped as soon as the "+" is
+//! clicked (`0x6E1FA1`–`0x6E1FB3`) or a point is spent in the statistics window (the message 7 with
+//! 2) and hidden once no points of any kind remain (7 with 1); a click on it opens the inventory's
+//! windows. Its glow is the portrait's ring's (`0x732220`) at a = (sin 6T + 1) · 0.3.
 
 use bevy::prelude::*;
 use bevy::ui_render::prelude::MaterialNode;
@@ -165,17 +165,26 @@ fn draw(
     }
 }
 
-/// A left click on the shown "+" plays `UI_CLICK01` (`7000`; `0x6E1ECE`, `0x72B560`) and opens
-/// the inventory's windows (`inventory`).
+/// A left click on the shown "+" plays `UI_CLICK01` (`7000`; `0x6E1ECE`, `0x72B560`), clears its
+/// glow (`0x6E1FA1`–`0x6E1FB3`), and opens the inventory's windows (`inventory`), ignored while a
+/// covering modal, pause, or the world map holds input (`0x75893C`–`0x758A9D`, `0x757840`,
+/// `0x6E1BC0`) or while inventory is already open (docs/decisions/interface.md, "Points `+` ignores
+/// clicks while inventory is open").
 fn click(
     buttons: Res<ButtonInput<MouseButton>>,
+    (modals, map): (crate::inventory::Modals, Option<Res<crate::world_map::Map>>),
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     images: Res<UiImages>,
-    plus: Res<Plus>,
+    mut plus: ResMut<Plus>,
     mut shown: ResMut<Shown>,
     mut sounds: MessageWriter<crate::sfx::Play>,
 ) {
-    if !plus.shown || !buttons.just_pressed(MouseButton::Left) || shown.0 {
+    if modals.blocks()
+        || map.is_some_and(|map| map.shown)
+        || !plus.shown
+        || !buttons.just_pressed(MouseButton::Left)
+        || shown.0
+    {
         return;
     }
     let Some(at) = bar::column_point(&pointer, &ui_scale, &windows) else {
@@ -189,6 +198,7 @@ fn click(
         at: None,
         rate: (0.5, crate::sfx::Roll::None),
     });
+    plus.glowing = false;
     shown.0 = true;
 }
 
@@ -201,7 +211,13 @@ impl Plugin for PointsPlugin {
             .add_systems(OnEnter(AppState::InGame), spawn.after(bar::spawn))
             .add_systems(
                 Update,
-                (follow, click, draw)
+                (
+                    follow,
+                    click
+                        .in_set(crate::frame::Unpaused)
+                        .run_if(crate::cinema::free),
+                    draw,
+                )
                     .chain()
                     .run_if(in_state(AppState::InGame)),
             );
@@ -306,7 +322,7 @@ mod tests {
         assert!(press_at(&mut world, inside).is_empty());
         assert!(!world.resource::<Shown>().0);
 
-        // Clicking inside when shown plays UI_CLICK01 (7000) and opens the inventory.
+        // Clicking inside when shown plays UI_CLICK01 (7000), clears the glow, and opens inventory.
         world.resource_mut::<Plus>().shown = true;
         assert_eq!(
             press_at(&mut world, inside),
@@ -317,8 +333,69 @@ mod tests {
             )]
         );
         assert!(world.resource::<Shown>().0);
+        assert!(world.resource::<Plus>().shown);
+        assert!(!world.resource::<Plus>().glowing);
 
         // Clicking again while inventory is already open plays nothing.
         assert!(press_at(&mut world, inside).is_empty());
+    }
+
+    #[test]
+    fn modals_pause_and_world_map_block_plus_click() {
+        let mut world = World::new();
+        world.insert_resource(UiScale(1.0));
+        world.insert_resource(UiImages::for_test_entry(
+            usize::try_from(PLUS.0).unwrap(),
+            [34, 34],
+        ));
+        world.insert_resource(Plus {
+            shown: true,
+            glowing: true,
+        });
+        world.insert_resource(Shown(false));
+        world.init_resource::<Messages<crate::sfx::Play>>();
+        world.spawn(Window {
+            resolution: (1024, 768).into(),
+            ..Window::default()
+        });
+        let inside = PLUS.1 + Vec2::splat(4.0);
+        let press = |world: &mut World| {
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Left);
+            world.insert_resource(buttons);
+            world.insert_resource(Pointer(Some(inside)));
+            world.run_system_cached(click).unwrap();
+            world
+                .resource_mut::<Messages<crate::sfx::Play>>()
+                .drain()
+                .count()
+        };
+
+        // Covering modal (`purchase::Asking`) blocks `+` click.
+        world.insert_resource(crate::purchase::Asking {
+            ask: crate::purchase::Ask::Sell,
+            price: 10,
+        });
+        assert_eq!(press(&mut world), 0);
+        assert!(!world.resource::<Shown>().0);
+        world.remove_resource::<crate::purchase::Asking>();
+
+        // Paused play state blocks `+` click.
+        world.insert_resource(State::new(crate::pause::Play::Paused));
+        assert_eq!(press(&mut world), 0);
+        assert!(!world.resource::<Shown>().0);
+        world.remove_resource::<State<crate::pause::Play>>();
+
+        // Open world map blocks `+` click.
+        let mut map = crate::world_map::Map::default();
+        map.shown = true;
+        world.insert_resource(map);
+        assert_eq!(press(&mut world), 0);
+        assert!(!world.resource::<Shown>().0);
+        world.resource_mut::<crate::world_map::Map>().shown = false;
+
+        // Once clear, clicking opens inventory and plays UI_CLICK01.
+        assert_eq!(press(&mut world), 1);
+        assert!(world.resource::<Shown>().0);
     }
 }

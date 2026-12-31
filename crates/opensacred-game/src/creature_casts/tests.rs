@@ -868,7 +868,6 @@ fn a_goblin_mages_ball_strikes_the_hero_and_her_follower_not_its_friends() {
             flown: 1.0,
             damages: [1.0; 4],
             level: None,
-            heal: None,
         },
         Transform::default(),
     ));
@@ -922,6 +921,13 @@ fn a_peaceful_goblin_mages_ball_heals_the_hero_by_it() {
         classes: 0,
         flags: 0,
     };
+    app.insert_resource(crate::arts::HeroArts {
+        tables: std::sync::Arc::new(opensacred_data::tables::Arts {
+            spells: vec![heal],
+            weapon_arts: Vec::new(),
+        }),
+        ..default()
+    });
 
     app.world_mut().spawn((
         Ball {
@@ -931,7 +937,6 @@ fn a_peaceful_goblin_mages_ball_heals_the_hero_by_it() {
             flown: 1.0,
             damages: [1.0; 4],
             level: None,
-            heal: Some(heal),
         },
         Transform::default(),
     ));
@@ -1198,7 +1203,6 @@ fn a_goblin_mages_ball_breaks_at_a_cell_that_may_not_be_passed() {
                 flown: 0.49,
                 damages: [10.0; 4],
                 level: None,
-                heal: None,
             },
             Transform::from_translation(from),
         ))
@@ -1573,4 +1577,88 @@ fn creature_cast_emits_cast_voice_and_holy_shield_attaches_loop() {
         .map(|(_, hum, fades)| (hum.0, fades.0))
         .collect();
     assert_eq!(hums, vec![(2040, 15.0)]);
+}
+
+#[test]
+fn stone_hold_refuses_big_creature_types() {
+    let run = |big_target: bool, self_target: bool| -> bool {
+        let stone_record = opensacred_data::tables::Spell {
+            id: spells::STONE,
+            name: 0,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            launch: 1,
+            regeneration: [0; 2],
+            effects: [[0; 2]; 13],
+            values: [[3, 0], [0, 0], [0, 0]],
+            caps: [0; 3],
+            element: 0,
+            classes: 0,
+            flags: 0,
+        };
+        let tables = std::sync::Arc::new(opensacred_data::tables::Arts {
+            spells: vec![stone_record],
+            weapon_arts: Vec::new(),
+        });
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Heights::row(&[0x40; 8]))
+            .init_resource::<Assets<AnimationClip>>()
+            .init_resource::<crate::fight::Rules>()
+            .insert_resource(crate::spells::Dice(crate::seed::dice(0)))
+            .insert_resource(crate::arts::HeroArts {
+                tables,
+                ..default()
+            })
+            .add_message::<crate::sfx::Play>()
+            .add_message::<crate::sfx::PlayAt>()
+            .add_message::<crate::bolts::Launch>()
+            .add_message::<crate::fight::Hit>()
+            .add_message::<crate::spits::Spat>()
+            .add_message::<crate::fx::SmallFire>()
+            .add_systems(Update, act);
+        let here = crate::iso::ground(1.5, 0.5);
+        let mut caster_mind = Mind::new(here, 0, (true, false), None, [70.0, 180.0], (250, 10));
+        if self_target {
+            caster_mind.big = big_target;
+        }
+        let target = if self_target {
+            Entity::PLACEHOLDER
+        } else {
+            let mut target_mind = Mind::new(here, 0, (true, false), None, [70.0, 180.0], (250, 10));
+            target_mind.big = big_target;
+            app.world_mut()
+                .spawn((
+                    Transform::from_translation(here),
+                    target_mind,
+                    crate::effects::Effects::default(),
+                ))
+                .id()
+        };
+        let caster = app
+            .world_mut()
+            .spawn((
+                ClipActs,
+                Transform::from_translation(here),
+                caster_mind,
+                InTheWay::of(2, 0, None),
+                crate::effects::Effects::default(),
+            ))
+            .id();
+        let aimed = if self_target { caster } else { target };
+        app.world_mut()
+            .entity_mut(caster)
+            .insert(Casting::new(spells::STONE, 0, aimed, here));
+        app.update();
+        app.world()
+            .get::<crate::effects::Effects>(aimed)
+            .is_some_and(|effects| effects.holds_any(&[spells::STONE]))
+    };
+
+    assert!(!run(true, false), "big target must not be stoned");
+    assert!(!run(true, true), "big self-target must not be stoned");
+    assert!(run(false, false), "non-big target must be stoned");
+    assert!(run(false, true), "non-big self-target must be stoned");
 }

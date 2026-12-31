@@ -34,6 +34,9 @@ use crate::settings::{Mode, Settings, SettingsFile};
 use crate::terrain::{About, Heights, LANDING_REACH, Landing, NATURES};
 use crate::{ai, atmosphere, crowd, debug, fight, iso, music, npcs, paths};
 
+mod inspect;
+mod sweep;
+
 /// A line: one command.
 #[derive(Parser, Debug)]
 #[command(multicall = true)]
@@ -49,6 +52,8 @@ pub fn registry() -> clap::Command {
     Line::command()
 }
 
+// Replaces the original console's internal developer tools and code-gated cheats with open tool
+// commands (docs/decisions/interface.md, "Console commands replace the original's cheats").
 #[derive(Subcommand, Debug)]
 enum Command {
     /// End the game, if any, and start a new one, with the command line's options of a game
@@ -292,6 +297,9 @@ enum Command {
     /// The named creatures within RADIUS cells of the hero (20 by default), the nearest first,
     /// each with the components of the game that neither a save keeps nor a load makes again
     /// (#3756)
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `radius` and `creatures`,
+    /// each of `id`, `name` and `components`.
     Unsaved { radius: Option<u32> },
     /// The hidden stashes and the scripts' mouse events within RADIUS cells of the hero (20 by
     /// default), the nearest first: each its cell, its function, its text's name, its uses and its
@@ -400,6 +408,66 @@ enum Command {
         /// The slot, 0 to 18, whose item goes into the backpack
         #[arg(long, value_name = "SLOT", conflicts_with = "item")]
         off: Option<u8>,
+        /// Discard any replaced or removed item instead of placing it into the backpack
+        #[arg(long)]
+        discard: bool,
+    },
+    /// The hero's backpack items, gold, books and quest items; `pack clear` empties the backpack
+    /// grid and cursor, and `pack give ITEM` adds an item directly to the backpack
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `did`, `gold`, `held`,
+    /// `items` (each of `key`, `type`, `level`, `amount`, `sockets`, `at` and `size`), `books`
+    /// and `quest`.
+    Pack {
+        #[command(subcommand)]
+        action: Option<PackAction>,
+    },
+    /// Insert a socketable item into a worn slot (0..18) or backpack item (`--pack KEY`), or empty
+    /// all sockets with `--clear`, recomputing hero combat stats when worn
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `did`, `slot`,
+    /// `pack_key`, `item`, `sockets_filled`, `sockets_total` and `stats`.
+    Socket {
+        /// Worn slot (0 to 18, hands 12 and 13)
+        #[arg(value_name = "SLOT")]
+        slot: Option<u8>,
+        /// Socketable item type to insert (ring, amulet, rune, smith upgrade)
+        #[arg(value_name = "ITEM")]
+        item: Option<u32>,
+        /// Target an item in the backpack by its key instead of a worn slot
+        #[arg(long, value_name = "KEY", conflicts_with = "slot")]
+        pack: Option<u32>,
+        /// Level passed to the item maker (hero level by default)
+        #[arg(long)]
+        level: Option<u32>,
+        /// Quality key for the item maker, 0 to 17 (16 plain roll by default)
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(0..=17))]
+        key: u8,
+        /// Use the plain table record for the socketable item
+        #[arg(long)]
+        plain: bool,
+        /// Blacksmith tier, 0 to 5
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=5))]
+        tier: u8,
+        /// Empty all sockets on the target item instead of inserting
+        #[arg(long, conflicts_with = "item")]
+        clear: bool,
+    },
+    /// Use a potion, rune, book or scripted `Use:` item by type or backpack key (`--key KEY`),
+    /// optionally giving a potion to the weakest hurt follower (`--follower`)
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `item`, `kind`, `consumed`
+    /// and `detail`.
+    #[command(name = "use")]
+    UseItem {
+        /// Item type in `items.ron`
+        item: Option<u32>,
+        /// Backpack item key to use instead of spawning a plain item by type
+        #[arg(long, value_name = "KEY", conflicts_with = "item")]
+        key: Option<u32>,
+        /// Give a potion to the weakest hurt follower instead of the hero
+        #[arg(long)]
+        follower: bool,
     },
     /// The hero's level, its experience at the level's start: its health, values and points follow
     /// as at a level-up
@@ -451,6 +519,9 @@ enum Command {
     Talk { id: Option<String> },
     /// The dialogue's window shown: its button N (from 1) chosen, as a click on it does, which
     /// closes it and runs the button's function; without N, its name, texts and buttons
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `text`, `buttons` (each of
+    /// `index`, `label` and `function`) and `chosen` (null, or `index` and `function`).
     Answer {
         #[arg(value_name = "N")]
         button: Option<usize>,
@@ -466,12 +537,16 @@ enum Command {
         to: Option<u32>,
     },
     /// Give a creature, the hero by default, the effect EFFECT of the value VALUE for SECONDS
-    /// (60), as the combat arts and the spells give them (`0x582D50`): its fight values follow
-    /// from the next frame (`stats`); ID as `creatures` prints it
+    /// (60), as the combat arts and the spells give them (`0x582D50`), or clear all active effects
+    /// with `--clear`: its fight values follow from the next frame (`stats`); ID as `creatures`
+    /// prints it
     Effect {
-        effect: u32,
+        effect: Option<u32>,
         #[arg(allow_hyphen_values = true)]
-        value: f32,
+        value: Option<f32>,
+        /// Clear every active timed effect on the creature
+        #[arg(long, conflicts_with_all = ["effect", "value"])]
+        clear: bool,
         /// Its whole value
         #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         whole: i32,
@@ -506,6 +581,9 @@ enum Command {
     /// The hero goes straight where it is sent, through walls and over water, on the ground's
     /// level, through no door and up no stair, or walks again; without a switch, toggles
     Fly { on: Option<Switch> },
+    /// Reveal the fog of war and every world-map layer across all sectors of the world, bringing
+    /// the statistics' explored share to 100 % without unlocking portals or changing scripts
+    RevealMap,
     /// Make the hostile creature nearest the hero drop, as if the hero killed it, TIMES times, and
     /// list what fell
     Drop { times: Option<u32> },
@@ -514,13 +592,42 @@ enum Command {
     /// timers
     ///
     /// Each timer prints its id, its function and its minutes still to run; a function that waits
-    /// for its quest says so.
+    /// for its quest says so. In the remote protocol's format `json` (docs/10 §8) an object of
+    /// `function`, `ran`, `waiting_quest`, `result`, `world` and `timers`.
     Script { function: String },
     /// Set the quest QUEST up, trigger it, entering it where its trigger runs through, or exit or
     /// lose a quest entered and not finished, as the scripts' `SetUpQuest`, `TriggerQuest`,
     /// `ExitQuest` and `LoseQuest` do, its sections run in turn and the hero put where they
     /// teleport it; then list the quest's flags and the scripts' timers
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `quest`, `flags`,
+    /// `in_log`, `result`, `world` and `timers`.
     Quest { action: QuestAction, quest: u32 },
+    /// List every quest of the active script tree with its flags, log state and active timers
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `tree`, `minutes`,
+    /// `quests` (each of `quest`, `flags`, `set_up`, `active`, `done`, `lost`, `in_log` and
+    /// `losable`) and `timers`.
+    Quests,
+    /// List all script variables set in the active game, or query one variable by NAME
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) either `{"variables": {…}}` or
+    /// `{"name": …, "set": …, "value": …}`.
+    Vars { name: Option<String> },
+    /// Inspect the formatted tooltip lines for an item, worn slot, combat art, skill or worn item
+    /// sets without hovering the cursor
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `kind`, `lines` (each of
+    /// `text` and coloured `pieces`) and `plain`.
+    Tooltip {
+        #[command(subcommand)]
+        target: TooltipAction,
+    },
+    /// Inspect the hero's formatted `+` bonuses list directly
+    ///
+    /// In the remote protocol's format `json` (docs/10 §8) an object of `raw`, `entries` (each of
+    /// `text` and `colour`) and `plain`.
+    BonusList,
     /// The hero's combat arts, as the original's driver lists them: each one's table, id, level and
     /// bonus, whether it is new to the spells page, its time, its factor and what is still to run,
     /// which runs down as they regenerate
@@ -579,15 +686,95 @@ enum ArtsAction {
     },
     /// Every art of the hero ready at once
     Ready,
+    /// Clear all learned arts and spells on the hero
+    Clear,
     /// A use of ART, as the hero's making it starts the regeneration: every art of its kind
     /// takes its time to run
     Use { art: u16 },
     /// The art that the right button makes
     Select { art: u16 },
-    /// The hero makes ART, the selected by default, on the hostile creature nearest it, as a right
-    /// click on it does: it comes on, plays the art's clip and strikes; an art not ready is
-    /// refused, where a right click walks the hero to the creature
-    Make { art: Option<u16> },
+    /// The hero makes ART, the selected by default, on the hostile creature nearest it (or the
+    /// target given by `--on` / `--at`), as a right click on it does: it comes on, plays the art's
+    /// clip and strikes; an art not ready is refused, where a right click walks the hero to the
+    /// creature
+    Make {
+        art: Option<u16>,
+        /// Target mode override: `self`, `corpse` or `hostile`
+        #[arg(long, value_enum, conflicts_with = "at")]
+        on: Option<ArtTarget>,
+        /// Target ground cell X,Y or +DX,+DY from the hero
+        #[arg(long, value_parser = parse_at, value_name = "X,Y", allow_hyphen_values = true, conflicts_with = "on")]
+        at: Option<At>,
+    },
+}
+
+/// What `tooltip` inspects.
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+enum TooltipAction {
+    /// Generate or read an item of type ITEM and print its tooltip lines
+    Item {
+        item: u32,
+        #[arg(long)]
+        level: Option<u32>,
+        #[arg(long, default_value_t = 16)]
+        key: u8,
+        #[arg(long)]
+        plain: bool,
+        /// Format price as bought from a merchant rather than sold
+        #[arg(long)]
+        buying: bool,
+    },
+    /// Print the tooltip lines of the item worn in equipment SLOT (0..=18)
+    Worn { slot: u8 },
+    /// Print the tooltip lines of combat art or combo ART
+    Art {
+        art: u16,
+        /// Include the spells-page next-level block when held
+        #[arg(long)]
+        next: bool,
+    },
+    /// Print the statistics window's description and level effects of SKILL
+    Skill {
+        skill: u8,
+        /// Evaluate the skill at LEVEL instead of the hero's current total level
+        #[arg(long)]
+        level: Option<u32>,
+    },
+    /// Print the worn item-sets tooltip list
+    Sets,
+}
+
+/// Explicit target override for `arts make --on`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ArtTarget {
+    /// Target the hero itself.
+    #[value(name = "self")]
+    SelfHero,
+    /// Target the nearest corpse.
+    Corpse,
+    /// Target the nearest living hostile creature.
+    Hostile,
+}
+
+/// What `pack` does before listing the backpack.
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+enum PackAction {
+    /// Empty the backpack grid and cursor item while keeping worn equipment, gold and quest items
+    Clear,
+    /// Place a generated or plain item directly into the backpack grid
+    Give {
+        /// Item type in `items.ron`
+        item: u32,
+        /// Level passed to the item maker (hero level by default)
+        #[arg(long)]
+        level: Option<u32>,
+        /// Quality key for the item maker, 0 to 17 (16 plain roll by default)
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(0..=17))]
+        key: u8,
+        /// Use the plain table record without item maker rolls
+        #[arg(long)]
+        plain: bool,
+    },
 }
 
 /// What `skills` does before it lists the hero's skills.
@@ -602,6 +789,8 @@ enum SkillsAction {
         #[arg(value_parser = clap::value_parser!(u8).range(1..))]
         base: Option<u8>,
     },
+    /// Clear all learned skill slots on the hero and recompute values
+    Clear,
 }
 
 /// What `exports` does before it lists the heroes of the heroes' folder.
@@ -987,8 +1176,9 @@ fn in_game(world: &World) -> Result<(), String> {
     }
 }
 
-/// The console's `setrain`, `setfog`, `setsnow` (`0x614230`, #1072) and `setquake` (#1073): the
-/// weather takes the event of their kind and value, at most 100.
+/// The console's `setrain`, `setfog`, `setsnow` (`0x614230`) and `setquake`: the weather takes
+/// the event of their kind and value, at most 100 (`setdungeon` is omitted:
+/// docs/decisions/weather.md, "No setdungeon console command").
 fn set_weather(world: &mut World, event: Event) -> Result<Outcome, String> {
     in_game(world)?;
     let mut weather = world
@@ -1054,6 +1244,9 @@ pub(crate) fn teleport(
         .next()
         .ok_or("the hero is not in the world yet")?;
     body.put(&mut transform, position, arrival);
+    if body.take_finale_shaddar() {
+        crate::npcs::ensure_finale_shaddar(world);
+    }
     Ok(())
 }
 
@@ -1105,7 +1298,12 @@ fn experience(world: &mut World, points: u64, add: bool) -> Result<String, Strin
 
 /// The hero makes `art` on the hostile creature nearest it (`making::Making`), or a boon on
 /// itself, its attack ending; which creature, as a line.
-fn make_art(world: &mut World, art: u16) -> Result<String, String> {
+fn make_art(
+    world: &mut World,
+    art: u16,
+    on: Option<ArtTarget>,
+    at_cell: Option<At>,
+) -> Result<String, String> {
     let mut heroes =
         world.query_filtered::<(Entity, &Transform), (With<Body>, Without<npcs::Dies>)>();
     let (hero, at) = heroes
@@ -1116,6 +1314,24 @@ fn make_art(world: &mut World, art: u16) -> Result<String, String> {
     // An art under way keeps its order, as the right button leaves it (`making::aim`).
     if world.get::<crate::making::Playing>(hero).is_some() {
         return Err("the hero is still making an art".into());
+    }
+    if let Some(cell) = at_cell {
+        let (x, y) = cell_at(world, Some(cell))?;
+        let mut point = iso::ground(x as f32 + 0.5, y as f32 + 0.5);
+        let hero_level = world.get::<Body>(hero).and_then(Body::level);
+        if let Some(height) = heights(world)?.standing(point.x, point.z, hero_level) {
+            point.y = height;
+        }
+        world
+            .entity_mut(hero)
+            .remove::<(crate::attack::Attack, crate::attack::Striking)>()
+            .insert(crate::making::Making {
+                art,
+                target: hero,
+                point: Some(point),
+                level: None,
+            });
+        return Ok(format!("the hero makes {art} at cell {x},{y}"));
     }
     // A boon is made on the hero, as is an art on a friend without one (the launch type 2), a
     // spell on itself (5) and the changeling where no hostile creature is about.
@@ -1131,17 +1347,23 @@ fn make_art(world: &mut World, art: u16) -> Result<String, String> {
         .filter(|(_, _, mind, health)| mind.hostile() && health.current > 0)
         .map(|(entity, place, ..)| (entity, (place.translation() - at).xz().length()))
         .min_by(|a, b| a.1.total_cmp(&b.1));
-    if matches!(
-        opensacred_rules::arts::style(art),
-        Some(
-            opensacred_rules::arts::Style::Boon
-                | opensacred_rules::arts::Style::Frenzy
-                | opensacred_rules::arts::Style::Bolts
-                | opensacred_rules::arts::Style::Glance
-        )
-    ) || matches!(launch, Some(2 | 5))
-        || (changeling && nearest.is_none())
-    {
+    let on_self = match on {
+        Some(ArtTarget::SelfHero) => true,
+        Some(ArtTarget::Corpse | ArtTarget::Hostile) => false,
+        None => {
+            matches!(
+                opensacred_rules::arts::style(art),
+                Some(
+                    opensacred_rules::arts::Style::Boon
+                        | opensacred_rules::arts::Style::Frenzy
+                        | opensacred_rules::arts::Style::Bolts
+                        | opensacred_rules::arts::Style::Glance
+                )
+            ) || matches!(launch, Some(2 | 5))
+                || (changeling && nearest.is_none())
+        }
+    };
+    if on_self {
         world
             .entity_mut(hero)
             .remove::<(crate::attack::Attack, crate::attack::Striking)>()
@@ -1153,8 +1375,8 @@ fn make_art(world: &mut World, art: u16) -> Result<String, String> {
             });
         return Ok(format!("the hero makes {art} on itself"));
     }
-    // An art of the launch type 4 is made on the nearest dead creature (`0x51D840`, case 4).
-    if launch == Some(4) {
+    // An art of the launch type 4 (or `--on corpse`) is made on the nearest dead creature.
+    if on == Some(ArtTarget::Corpse) || (on.is_none() && launch == Some(4)) {
         let mut corpses = world.query_filtered::<(Entity, &GlobalTransform), With<npcs::Corpse>>();
         let (corpse, distance) = corpses
             .iter(world)
@@ -1800,9 +2022,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
             // tells it once the sectors are in.
             if let (Some(floor @ 1..), Ok(heights)) = (floor, heights(world))
                 && heights.about((x, y)).is_some()
-                && heights
-                    .building_on_floor((x, y), usize::from(floor))
-                    .is_none()
+                && heights.on_floor((x, y), usize::from(floor)).is_none()
             {
                 return Err(format!("no building's floor {floor} holds {x},{y}"));
             }
@@ -2243,10 +2463,20 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
         }
         Command::Unsaved { radius } => {
             in_game(world)?;
-            Ok(Outcome::of(crate::doings::unsaved(
-                world,
-                radius.unwrap_or(20),
-            )))
+            let radius = radius.unwrap_or(20);
+            let listed = crate::doings::unsaved_list(world, radius);
+            let lines = listed
+                .iter()
+                .map(crate::doings::UnsavedListed::line)
+                .collect();
+            let creatures: Vec<serde_json::Value> = listed
+                .iter()
+                .map(crate::doings::UnsavedListed::json)
+                .collect::<Result<_, _>>()?;
+            Ok(Outcome::made(
+                lines,
+                serde_json::json!({ "radius": radius, "creatures": creatures }),
+            ))
         }
         Command::Stashes { radius } => {
             in_game(world)?;
@@ -2370,11 +2600,20 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 .map_err(|e| e.to_string())??;
             Ok(Outcome::say(line))
         }
-        Command::Wear { item, slot, off } => {
+        Command::Wear {
+            item,
+            slot,
+            off,
+            discard,
+        } => {
             in_game(world)?;
             let dress = match (item, off) {
-                (Some(item), _) => crate::equipment::Dress::On { item, slot },
-                (None, Some(slot)) => crate::equipment::Dress::Off(slot),
+                (Some(item), _) => crate::equipment::Dress::On {
+                    item,
+                    slot,
+                    discard,
+                },
+                (None, Some(slot)) => crate::equipment::Dress::Off { slot, discard },
                 (None, None) => crate::equipment::Dress::List,
             };
             let wear = world
@@ -2392,6 +2631,61 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
             json["stats"] = stats
                 .as_ref()
                 .map_or(serde_json::Value::Null, debug::Stats::json);
+            Ok(Outcome::made(lines, json))
+        }
+        Command::Pack { action } => {
+            in_game(world)?;
+            let op = match action {
+                None => sweep::PackOp::List,
+                Some(PackAction::Clear) => sweep::PackOp::Clear,
+                Some(PackAction::Give {
+                    item,
+                    level,
+                    key,
+                    plain,
+                }) => sweep::PackOp::Give {
+                    item,
+                    level,
+                    key,
+                    plain,
+                },
+            };
+            let (lines, json) = sweep::pack_command(world, op)?;
+            Ok(Outcome::made(lines, json))
+        }
+        Command::Socket {
+            slot,
+            item,
+            pack,
+            level,
+            key,
+            plain,
+            tier,
+            clear,
+        } => {
+            in_game(world)?;
+            let (lines, json) = sweep::socket_command(
+                world,
+                sweep::SocketRequest {
+                    slot,
+                    pack_key: pack,
+                    item,
+                    level,
+                    key,
+                    plain,
+                    tier,
+                    clear,
+                },
+            )?;
+            Ok(Outcome::made(lines, json))
+        }
+        Command::UseItem {
+            item,
+            key,
+            follower,
+        } => {
+            in_game(world)?;
+            let (lines, json) = sweep::use_command(world, item, key, follower)?;
             Ok(Outcome::made(lines, json))
         }
         Command::Export { slot } => {
@@ -2430,6 +2724,8 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
             Ok(Outcome::of(lines))
         }
         Command::Win => {
+            // Marks only the current difficulty won (docs/decisions/interface.md, "Console
+            // commands replace the original's cheats").
             in_game(world)?;
             let difficulty = world
                 .get_resource::<crate::game::Difficulty>()
@@ -2438,7 +2734,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
             wins.win(difficulty);
             Ok(Outcome::say(format!(
                 "the hero wins on {difficulty:?}; wins by the difficulty {:?}",
-                wins.0
+                wins.0.0
             )))
         }
         Command::Level { level } => {
@@ -2485,7 +2781,8 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
         }
         Command::Answer { button } => {
             in_game(world)?;
-            Ok(Outcome::say(crate::talk::answer(world, button)?))
+            let out = crate::talk::answer_json(world, button)?;
+            Ok(Outcome::made(out.lines, out.json))
         }
         Command::Hire { id } => {
             in_game(world)?;
@@ -2500,6 +2797,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
         Command::Effect {
             effect,
             value,
+            clear,
             whole,
             seconds,
             art,
@@ -2508,6 +2806,12 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
         } => {
             in_game(world)?;
             let id = id.map(|id| debug::creature(world, &id)).transpose()?;
+            if clear {
+                return Ok(Outcome::say(debug::clear_effects(world, id)?));
+            }
+            let (Some(effect), Some(value)) = (effect, value) else {
+                return Err("give EFFECT and VALUE, or --clear".into());
+            };
             let effect = opensacred_rules::fight::Effect {
                 id: effect,
                 whole,
@@ -2545,6 +2849,17 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 "the hero walks"
             }))
         }
+        Command::RevealMap => {
+            in_game(world)?;
+            let shared = world.get_resource::<Data>().ok_or("no world")?.0.clone();
+            world.init_resource::<crate::explored::Land>();
+            world.init_resource::<crate::explored::MapSectors>();
+            let count = world.resource_scope(|world, mut land: Mut<crate::explored::Land>| {
+                let mut sectors = world.resource_mut::<crate::explored::MapSectors>();
+                crate::explored::reveal_all(&shared.world, &mut land, &mut sectors)
+            });
+            Ok(Outcome::say(format!("revealed {count} sectors")))
+        }
         Command::Drop { times } => {
             in_game(world)?;
             let line = crate::drops::drop_nearest(world, times.unwrap_or(1))?;
@@ -2552,7 +2867,8 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
         }
         Command::Script { function } => {
             in_game(world)?;
-            Ok(Outcome::of(crate::scripts::run_function(world, &function)?))
+            let out = crate::scripts::run_function_json(world, &function)?;
+            Ok(Outcome::made(out.lines, out.json))
         }
         Command::Quest { action, quest } => {
             in_game(world)?;
@@ -2562,9 +2878,49 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                 QuestAction::Exit => opensacred_rules::quests::Transition::Exit,
                 QuestAction::Lose => opensacred_rules::quests::Transition::Lose,
             };
-            Ok(Outcome::of(crate::scripts::run_transition(
-                world, transition, quest,
-            )?))
+            let out = crate::scripts::run_transition_json(world, transition, quest)?;
+            Ok(Outcome::made(out.lines, out.json))
+        }
+        Command::Quests => {
+            in_game(world)?;
+            let out = crate::scripts::quests_command(world)?;
+            Ok(Outcome::made(out.lines, out.json))
+        }
+        Command::Vars { name } => {
+            in_game(world)?;
+            let out = crate::scripts::vars_command(world, name.as_deref())?;
+            Ok(Outcome::made(out.lines, out.json))
+        }
+        Command::Tooltip { target } => {
+            in_game(world)?;
+            let query = match target {
+                TooltipAction::Item {
+                    item,
+                    level,
+                    key,
+                    plain,
+                    buying,
+                } => inspect::TooltipQuery::Item {
+                    item,
+                    level,
+                    key,
+                    plain,
+                    buying,
+                },
+                TooltipAction::Worn { slot } => inspect::TooltipQuery::Worn { slot },
+                TooltipAction::Art { art, next } => inspect::TooltipQuery::Art { art, next },
+                TooltipAction::Skill { skill, level } => {
+                    inspect::TooltipQuery::Skill { skill, level }
+                }
+                TooltipAction::Sets => inspect::TooltipQuery::Sets,
+            };
+            let (lines, json) = inspect::tooltip_command(world, query)?;
+            Ok(Outcome::made(lines, json))
+        }
+        Command::BonusList => {
+            in_game(world)?;
+            let (lines, json) = inspect::bonus_list_command(world)?;
+            Ok(Outcome::made(lines, json))
         }
         Command::Arts { action } => {
             in_game(world)?;
@@ -2578,8 +2934,15 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                         arts.learn(art, levels.unwrap_or(1))?;
                     }
                     Some(ArtsAction::Ready) => arts.ready(),
+                    Some(ArtsAction::Clear) => arts.clear(),
                     Some(ArtsAction::Use { art }) => arts.start(art),
                     Some(ArtsAction::Select { .. } | ArtsAction::Make { .. }) | None => {}
+                }
+            }
+            if matches!(action, Some(ArtsAction::Clear)) {
+                let mut selected = world.resource_mut::<crate::making::Selected>();
+                if selected.0.is_some_and(|id| !crate::combos::is_combo(id)) {
+                    selected.0 = None;
                 }
             }
             match action {
@@ -2591,7 +2954,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                     }
                     world.resource_mut::<crate::making::Selected>().0 = Some(art);
                 }
-                Some(ArtsAction::Make { art }) => {
+                Some(ArtsAction::Make { art, on, at }) => {
                     let art = art
                         .or(world.resource::<crate::making::Selected>().0)
                         .ok_or("no art is selected")?;
@@ -2652,7 +3015,7 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
                             ),
                             standing,
                         )?;
-                        made = Some(make_art(world, art)?);
+                        made = Some(make_art(world, art, on, at)?);
                     }
                 }
                 _ => {}
@@ -2670,8 +3033,13 @@ fn execute(world: &mut World, command: Command) -> Result<Outcome, String> {
         }
         Command::Skills { action } => {
             in_game(world)?;
-            let give = action.map(|SkillsAction::Learn { skill, base }| (skill, base.unwrap_or(1)));
-            let skills = crate::statistics::skills_command(world, give)?;
+            let change = action.map(|action| match action {
+                SkillsAction::Learn { skill, base } => {
+                    crate::statistics::SkillsChange::Learn(skill, base.unwrap_or(1))
+                }
+                SkillsAction::Clear => crate::statistics::SkillsChange::Clear,
+            });
+            let skills = crate::statistics::skills_command(world, change)?;
             Ok(Outcome::made(skills.lines(), skills.json()))
         }
         Command::Combos { action } => {
@@ -3219,6 +3587,7 @@ mod tests {
                 "setrain",
                 "setsnow",
                 "skills",
+                "socket",
                 "spawn",
                 "stage",
                 "stashes",
@@ -3599,7 +3968,7 @@ mod tests {
         world.insert_resource(rules);
         world.insert_resource(fight::Experience::default());
         world.insert_resource(crate::arts::HeroArts::new_game(
-            std::path::Path::new("no assets"),
+            &crate::tables::Tables::new(std::path::Path::new("no assets")),
             8,
             &[],
             Vec::new(),
@@ -3700,12 +4069,12 @@ mod tests {
             )
         };
         let high = world.spawn(creature(15)).id();
-        let refused = make_art(world, 1031).unwrap_err();
+        let refused = make_art(world, 1031, None, None).unwrap_err();
         assert!(refused.contains("of a level too high"), "{refused}");
         assert!(world.get::<crate::making::Making>(hero).is_none());
         world.entity_mut(high).despawn();
         let low = world.spawn(creature(14)).id();
-        make_art(world, 1031).unwrap();
+        make_art(world, 1031, None, None).unwrap();
         assert_eq!(
             world
                 .get::<crate::making::Making>(hero)
@@ -3790,6 +4159,83 @@ mod tests {
                 .get::<crate::attack::Attack>(hero)
                 .and_then(|ordered| ordered.target()),
             Some(goblin)
+        );
+    }
+
+    #[test]
+    fn reveal_map_marks_every_world_sector_explored_and_entered() {
+        let mut menu_world = World::new();
+        assert!(
+            run(&mut menu_world, "reveal-map")
+                .unwrap_err()
+                .contains("no game is played")
+        );
+
+        let mut app = app("reveal-map");
+        assert!(
+            run(app.world_mut(), "reveal-map")
+                .unwrap_err()
+                .contains("no world")
+        );
+
+        let entry = |x: u32, y: u32, dungeon: bool| opensacred_data::world::SectorEntry {
+            x,
+            y,
+            id: y * 100 + x,
+            file: String::new(),
+            music: 0,
+            area: 1,
+            dungeon,
+            weather: Vec::new(),
+            nature: 0,
+            reach: None,
+        };
+        let world = opensacred_data::world::World {
+            sectors: vec![
+                entry(33, 39, false),
+                entry(50, 39, false),
+                entry(51, 39, false),
+                entry(92, 16, true),
+            ],
+            sheets: Vec::new(),
+            atlases: Vec::new(),
+            assembled_from: Vec::new(),
+        };
+        app.insert_resource(Data(std::sync::Arc::new(crate::sectors::Shared {
+            assets: std::path::PathBuf::new(),
+            world,
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(std::path::Path::new("")),
+            shadows: None,
+        })));
+
+        let out = run(app.world_mut(), "reveal-map").unwrap();
+        assert_eq!(out, Outcome::say("revealed 4 sectors"));
+
+        let land = app.world().resource::<crate::explored::Land>();
+        let sectors = app.world().resource::<crate::explored::MapSectors>();
+        for sector @ (x, y) in [(33, 39), (50, 39), (51, 39), (92, 16)] {
+            assert!(land.0.holds(sector));
+            assert!(land.0.explored((i32::from(x) * 64, i32::from(y) * 64)));
+            assert!(
+                land.0
+                    .explored((i32::from(x) * 64 + 63, i32::from(y) * 64 + 63))
+            );
+            assert!(sectors.0.entered(sector));
+            assert!(sectors.0.visited(sector));
+            assert!(sectors.0.seen(sector));
+        }
+        assert_eq!(sectors.0.entered_count(), 4);
+        assert!(
+            sectors
+                .0
+                .frontier_filtered(
+                    |s| s == (92, 16),
+                    |s| [(33, 39), (50, 39), (51, 39), (92, 16)].contains(&s),
+                )
+                .is_empty()
         );
     }
 }

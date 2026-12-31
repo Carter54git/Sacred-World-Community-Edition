@@ -340,6 +340,58 @@ fn an_exit_runs_its_section_before_it_finishes_the_quest() {
 }
 
 #[test]
+fn exit_and_lose_clear_tracked_side_quest_but_leave_main_quest_slot() {
+    let mut quests = Quests::default();
+    let mut ran = Vec::new();
+    let enter = |quests: &mut Quests, quest: u32, ran: &mut Vec<String>| {
+        quests.set_up(quest, &mut runtime(ran, true));
+        quests.trigger(quest, &mut runtime(ran, true));
+    };
+    let cell = |x, y| Compass {
+        target: Target::Cell(x, y),
+        radius: COMPASS_RADIUS,
+    };
+
+    // Main quest 1 and tracked side quest 150 entered.
+    enter(&mut quests, 1, &mut ran);
+    enter(&mut quests, 150, &mut ran);
+    assert_eq!(quests.tracked(), Some(150));
+    let _ = quests.take_fresh();
+
+    // Exiting tracked side quest 150 clears newest[1] and prevents spurious sonar on set_compass.
+    assert!(quests.exit(150, &mut runtime(&mut ran, true)));
+    assert_eq!(quests.tracked(), None);
+    assert_eq!(quests.newest[1], None);
+    quests.set_compass(Some(150), cell(10, 10));
+    assert!(!quests.take_fresh());
+
+    // Exiting an untracked older side quest 151 keeps tracked 152 intact.
+    enter(&mut quests, 151, &mut ran);
+    enter(&mut quests, 152, &mut ran);
+    assert_eq!(quests.tracked(), Some(152));
+    assert!(quests.exit(151, &mut runtime(&mut ran, true)));
+    assert_eq!(quests.tracked(), Some(152));
+
+    // Losing tracked side quest 152 clears newest[1] and suppresses sonar on set_compass.
+    let _ = quests.take_fresh();
+    assert!(quests.lose(152, &mut runtime(&mut ran, true)));
+    assert_eq!(quests.tracked(), None);
+    assert_eq!(quests.newest[1], None);
+    quests.set_compass(Some(152), cell(12, 12));
+    assert!(!quests.take_fresh());
+
+    // Exiting unpinned side quest 9000 also clears newest[1].
+    enter(&mut quests, 9000, &mut ran);
+    assert_eq!(quests.newest[1], Some(9000));
+    assert!(quests.exit(9000, &mut runtime(&mut ran, true)));
+    assert_eq!(quests.newest[1], None);
+
+    // Exiting main quest 1 leaves newest[0] intact (`0x46CBE0` never clears `+0x3A4`).
+    assert!(quests.exit(1, &mut runtime(&mut ran, true)));
+    assert_eq!(quests.newest[0], Some(1));
+}
+
+#[test]
 fn variables_are_set_by_name_kept_to_31_bytes() {
     let mut variables = Variables::default();
     assert_eq!((variables.get("gold"), variables.value("gold")), (None, 0));
@@ -1080,6 +1132,9 @@ fn the_scripts_state_round_trips() {
         .set("Wolfattack", (3205, 2902, 0), Some((3205, 2916)));
     scripts.timers.set(1202, "zeit1202", 4_320);
     scripts.drops.set(38, 6005, 75);
+    scripts
+        .done
+        .insert(("quests/1.luau".to_owned(), "QIS_OnEnter1".to_owned()));
     let bytes = postcard::to_allocvec(&scripts).expect("the state serializes");
     let back: Scripts = postcard::from_bytes(&bytes).expect("the state reads back");
     // A loaded game's entries are not new: no save keeps `+0xC`.
@@ -1115,10 +1170,10 @@ fn a_stash_takes_a_place_from_its_pool_and_a_search_takes_it_away() {
     stashes.lay(&mut pools, ("t", "Versteck_1", "f"), 5, &mut Last);
     assert_eq!(stashes.0.len(), 3);
     assert_eq!(
-        stashes.search((2, 2)).map(|stash| stash.function),
+        stashes.search((2, 2), 0).map(|stash| stash.function),
         Some("VERSTECK".into())
     );
-    assert_eq!(stashes.search((2, 2)), None);
+    assert_eq!(stashes.search((2, 2), 0), None);
 }
 
 #[test]
@@ -1158,13 +1213,58 @@ fn a_mouse_events_uses_run_out_unless_endless_and_its_flags_choose_its_look() {
     assert_eq!(events.0[1].text, "GRABSTEIN");
     // The well gives once; the gravestone each time.
     assert_eq!(
-        events.search((5, 6)).map(|event| event.function),
+        events.search((5, 6), 0).map(|event| event.function),
         Some("BRUNNEN".into())
     );
-    assert_eq!(events.search((5, 6)), None);
+    assert_eq!(events.search((5, 6), 0), None);
     for _ in 0..3 {
-        assert_eq!(events.search((7, 8)).map(|event| event.uses), Some(ENDLESS));
+        assert_eq!(
+            events.search((7, 8), 0).map(|event| event.uses),
+            Some(ENDLESS)
+        );
     }
+}
+
+#[test]
+fn stashes_search_matches_both_cell_and_floor() {
+    let mut events = Stashes::default();
+    events.mouse_event(
+        (10, 20, 0),
+        ("fn_ground", "GROUND"),
+        (Some(1), true, [0; 4]),
+    );
+    events.mouse_event((10, 20, 1), ("fn_upper", "UPPER"), (Some(1), true, [0; 4]));
+    assert_eq!(events.0.len(), 2);
+    // Floor 2 holds nothing on (10, 20).
+    assert_eq!(events.search((10, 20), 2), None);
+    // Searching floor 1 removes only floor 1 and leaves floor 0 intact.
+    assert_eq!(
+        events.search((10, 20), 1).map(|event| event.function),
+        Some("fn_upper".into())
+    );
+    assert_eq!(events.search((10, 20), 1), None);
+    assert_eq!(events.0.len(), 1);
+    assert_eq!(
+        events.search((10, 20), 0).map(|event| event.function),
+        Some("fn_ground".into())
+    );
+    assert!(events.0.is_empty());
+}
+
+#[test]
+fn mouse_event_keeps_box_when_any_of_the_four_corners_is_nonzero() {
+    // `0x4A6560` (#6809): all four corners `(x0, y0, x1, y1)` decide boxedness.
+    let mut events = Stashes::default();
+    events.mouse_event((1, 1, 0), ("a", ""), (Some(1), true, [0, 0, 0, 0]));
+    events.mouse_event((2, 1, 0), ("b", ""), (Some(1), true, [0, 0, 0, 20]));
+    events.mouse_event((3, 1, 0), ("c", ""), (Some(1), true, [0, -10, 0, 0]));
+    events.mouse_event((4, 1, 0), ("d", ""), (Some(1), true, [-5, 0, 0, 0]));
+    events.mouse_event((5, 1, 0), ("e", ""), (Some(1), true, [0, 0, 5, 0]));
+    assert_eq!(events.0[0].boxed, None);
+    assert_eq!(events.0[1].boxed, Some([0, 0, 0, 20]));
+    assert_eq!(events.0[2].boxed, Some([0, -10, 0, 0]));
+    assert_eq!(events.0[3].boxed, Some([-5, 0, 0, 0]));
+    assert_eq!(events.0[4].boxed, Some([0, 0, 5, 0]));
 }
 
 #[test]
@@ -1322,4 +1422,26 @@ fn quest_zero_is_neither_a_main_nor_a_trackable_side_quest() {
         },
     );
     assert!(!quests.take_fresh());
+}
+
+#[test]
+fn spawn_item_defaults_updates_and_round_trips() {
+    let mut scripts = Scripts::default();
+    assert_eq!(scripts.spawn_item.0, crate::containers::DEFAULT_SPAWN_ITEM);
+    assert_eq!(scripts.spawn_item.0, [25, 45, 30, 10, 50, 50, 50, 50]);
+
+    // Prefix update leaves trailing entries intact; full 8-value update replaces all 8.
+    scripts.spawn_item.set(&[15, 82, 20]);
+    assert_eq!(scripts.spawn_item.0, [15, 82, 20, 10, 50, 50, 50, 50]);
+    scripts.spawn_item.set(&[15, 82, 20, 1, 40, 40, 1, 1, 999]);
+    assert_eq!(scripts.spawn_item.0, [15, 82, 20, 1, 40, 40, 1, 1]);
+
+    // Serde round-trip preserves updated weights and defaults older saves lacking `spawn_item`.
+    let text = serde_json::to_string(&scripts).unwrap();
+    let decoded: Scripts = serde_json::from_str(&text).unwrap();
+    assert_eq!(decoded.spawn_item.0, [15, 82, 20, 1, 40, 40, 1, 1]);
+    let mut map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).unwrap();
+    map.remove("spawn_item");
+    let legacy: Scripts = serde_json::from_value(serde_json::Value::Object(map)).unwrap();
+    assert_eq!(legacy.spawn_item.0, crate::containers::DEFAULT_SPAWN_ITEM);
 }

@@ -35,8 +35,14 @@ const CHANGE_SOUND: u32 = 2085;
 #[derive(Clone, Debug, Default)]
 pub struct Clips {
     pub moving: [String; 3],
+    /// Whether `0x5467A0` fell back from walk to run (`[0]`) or run to walk (`[1]`) for this
+    /// weapon class (`docs/re/motions.md`, "Where the model lacks the slot").
+    pub gait_fallbacks: [bool; 2],
     pub stance: Option<String>,
     pub attacks: Vec<(String, [f32; 2])>,
+    /// Whether `attacks` are an `0x4118B0` stand-in timed by `INVALID_MOTION` record 0 (factor
+    /// `1.0`, never the stand-in clip's own factor; `0x413610`).
+    pub attacks_stand_in: bool,
     /// The shots' clips of the bolts, the railgun's (slot 164) and the BFG's (145), with their
     /// hits' fractions (`0x4DCB80`, #1371).
     pub bolts: [Option<(String, [f32; 2])>; 2],
@@ -436,7 +442,7 @@ fn wear_off(
 
 /// The arts whose waits the Vampiress's change of form sets whole (`0x557040`): her changeling,
 /// her domination, her wolf, her dash and her four class arts.
-const DAY_ARTS: [u16; 8] = [1022, 1024, 1026, 1028, 1073, 1074, 1075, 1076];
+pub(crate) const DAY_ARTS: [u16; 8] = [1022, 1024, 1026, 1028, 1073, 1074, 1075, 1076];
 
 /// The sun's burn of her night form (`0x560A16`–`0x560DAD`; docs/re/arts.md, "The Vampiress's",
 /// "Her night form under the sun"): at each tick of the world each effect 22's gatherer gathers

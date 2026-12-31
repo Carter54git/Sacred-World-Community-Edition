@@ -7,8 +7,9 @@ Example
 
 Dependencies: the standard library.
 """
-import copy, sys, time, unittest
+import copy, os, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arts  # noqa: E402
@@ -259,6 +260,27 @@ class Hits(unittest.TestCase):
         events = [strike('9v1', 7), strike('9v1', 0, missed=True), strike('8v1', 5), strike('9v1', 3, attacker=None),
                   {'name': 'hit', 'attacker': '1v1', 'target': '9v1'}, strike('9v1', 11)]
         self.assertEqual(arts.tally(events, '9v1'), ([7, 11], 1))
+
+
+class LogAndCoverage(unittest.TestCase):
+    def test_finish_game_run_audits_errors_and_flushes_coverage(self):
+        class FakeEp:
+            original = False
+            port = 15702
+
+            def __init__(self, logs):
+                self._logs = logs
+
+            def records(self, after):
+                return self._logs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cov = os.path.join(tmp, 'cov.ron')
+            with mock.patch.object(arts.remote, 'call',
+                                   return_value={'output': {'categories': [{'category': 'arts', 'run': ['18']}]}}):
+                self.assertTrue(arts.finish_game_run(FakeEp([{'level': 'INFO', 'target': 't', 'message': 'ok'}]), 0, cov))
+                self.assertEqual(arts.remote.read_coverage_ron(cov), {'arts': {'18'}})
+                self.assertFalse(arts.finish_game_run(FakeEp([{'level': 'ERROR', 'target': 't', 'message': 'boom'}]), 0, None))
 
 
 if __name__ == '__main__':

@@ -73,15 +73,39 @@ pub fn directory_of(settings: Option<&crate::settings::SettingsFile>) -> Option<
     saves::directory(settings).and_then(|saves| saves.parent().map(|dir| dir.join(DIRECTORY)))
 }
 
+/// Removes the file `path` of the browser's store, which knows no read-only files.
+#[cfg(target_arch = "wasm32")]
+fn remove_writable(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)
+}
+
+/// Clears any read-only attribute on `path` (`0x7F0CB0` makes attributes normal before delete)
+/// and removes the file.
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::permissions_set_readonly_false,
+    reason = "clearing the read-only bit solely to immediately unlink the file (`0x7F0CB0`)"
+)]
+fn remove_writable(path: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+    }
+    fs::remove_file(path)
+}
+
 /// Erases the hero of the slot `slot` (`0x7F0CB0` with the slot + 1: its file's attributes made
 /// normal and the file deleted, #2552), and its file of the format before, which the folder's
 /// read would write again.
 pub fn erase(dir: &Path, slot: u8) -> Result<()> {
     let path = file(dir, slot);
-    fs::remove_file(&path).with_context(|| format!("erasing {}", path.display()))?;
+    remove_writable(&path).with_context(|| format!("erasing {}", path.display()))?;
     let older = older_file(dir, slot);
     if present(&older) {
-        fs::remove_file(&older).with_context(|| format!("erasing {}", older.display()))?;
+        remove_writable(&older).with_context(|| format!("erasing {}", older.display()))?;
     }
     Ok(())
 }
@@ -97,17 +121,32 @@ fn older_file(dir: &Path, slot: u8) -> PathBuf {
 }
 
 /// Writes the character of the game's hero in `world` to the slot `slot`, over what it held (the
-/// original's action 6, `0x70E502`, after `UI_MSG_OVERWRITE_CHAR` on a taken slot).
+/// original's action 6, `0x70E502`, after `UI_MSG_OVERWRITE_CHAR` on a taken slot). Keeps full
+/// seconds played on `Character::tally` (docs/decisions/interface.md, "The installation's heroes'
+/// seconds played") and succeeds while alive during mount and art animations
+/// (docs/decisions/saves.md, "Hero export succeeds during mount and art animations").
 pub fn export(world: &mut bevy::prelude::World, slot: u8) -> Result<PathBuf> {
     ensure!(slot < SLOTS, "a hero's slot is 0 to {}", SLOTS - 1);
     let dir = directory(world).context("no directory for the heroes")?;
-    let (_, mut character, _) = saves::gather(world, "export", &mut crate::names::Refs::default())?;
-    // A Vampiress exported in night form starts imported games in day form with day base
-    // attributes (`0x6058A0` at `0x605B04`; docs/re/underworld.md, "What the hero's file
-    // carries").
-    if let Some(forms) = world.get_resource::<crate::forms::Forms>() {
-        forms.normalize_day(&mut character.base);
-    }
+    let (_, mut character, hero) =
+        saves::gather(world, "export", &mut crate::names::Refs::default())?;
+    // Carry the hero's living own horse and bridle into the exported hero file (`0x604C85`–
+    // `0x604D06`; docs/re/horses.md, "Saves, loads and teleports").
+    character.horse = crate::npcs::exported_horse(world);
+    // Carry active timed effects (`+0x11A` in `0xC7`, `0x54B3D0`, `0x604690`;
+    // docs/re/underworld.md, "What the hero's file carries"), clearing live world entity sources
+    // because an exported character holds no entity map.
+    let mut effects = hero.effects;
+    effects.clear_sources();
+    character.effects = effects;
+    // Carry the world's explored fog-of-war bitmaps (`0xCD`, `0x605418`, `0x622B80`;
+    // docs/re/underworld.md, "What the hero's file carries").
+    character.explored = world
+        .get_resource::<crate::explored::Land>()
+        .map(|land| land.0.clone())
+        .unwrap_or_default();
+    // Hero export keeps a night-form Vampiress verbatim (`0x604690`); `saves::put_character`
+    // reverts her to day form and resets `DAY_ARTS` cooldowns on import (`0x605B04`, `0x557040`).
     // Hero export omits any item held on the cursor, leaving the running game's cursor untouched
     // (`0x604690`; docs/re/underworld.md, "When the original writes one").
     character.pack.clear_held();
@@ -116,21 +155,13 @@ pub fn export(world: &mut bevy::prelude::World, slot: u8) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Writes `character` at `path` as a save's `character.ron` is: into a file beside it first,
-/// renamed over it once whole, so that a write that fails leaves what `path` held as it was.
+/// Writes `character` at `path` as a save's `character.ron` is: into a unique sibling file
+/// synced to disk and renamed over `path` ([`crate::files::write_atomic`]), so that a write that
+/// fails or crashes leaves what `path` held as it was.
 fn write(path: &Path, character: &Character) -> Result<()> {
     let text = saves::text_of(character).context("writing the character")?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
-    }
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-    let written = fs::write(&partial, text).and_then(|()| fs::rename(&partial, path));
-    if written.is_err() {
-        fs::remove_file(&partial).ok();
-    }
-    written.with_context(|| format!("writing {}", path.display()))
+    crate::files::write_atomic(path, text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// The hero at `path`, refused where it does not read, the error naming the file and RON's place
@@ -304,6 +335,25 @@ mod tests {
     }
 
     #[test]
+    fn erase_clears_readonly_attributes_before_deleting() {
+        let dir = scratch("erase-readonly");
+        fs::create_dir_all(&dir).unwrap();
+        let ron_path = file(&dir, 3);
+        let older_path = older_file(&dir, 3);
+        fs::write(&ron_path, "ron").unwrap();
+        fs::write(&older_path, "older").unwrap();
+        for path in [&ron_path, &older_path] {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
+        erase(&dir, 3).unwrap();
+        assert!(!ron_path.exists());
+        assert!(!older_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_installations_heroes_are_written_into_a_new_folder_and_not_into_one_that_is_there() {
         let dir = scratch("seed");
         let character = saves::tests::character();
@@ -358,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn export_in_night_form_normalizes_vampiress_base_to_day_form() {
+    fn export_in_night_form_preserves_vampiress_night_base() {
         let dir = scratch("night-vampiress");
         let (settings_file, _) =
             crate::settings::SettingsFile::read(Some(dir.join("settings.toml")));
@@ -366,6 +416,10 @@ mod tests {
         let night_attrs = [34, 28, 20, 24, 16, 12];
         let mut world = bevy::prelude::World::new();
         world.insert_resource(settings_file);
+        world.insert_resource(crate::game::Request(crate::game::NewGame {
+            class: Some(Class::Vampiress),
+            ..Default::default()
+        }));
         world.insert_resource(crate::fight::Experience::default());
         world.insert_resource(crate::daynight::Clock::default());
         world.insert_resource(crate::arts::HeroArts::default());
@@ -395,8 +449,11 @@ mod tests {
 
         let path = export(&mut world, 0).unwrap();
         let exported = read(&path).unwrap();
-        assert_eq!(exported.base.attributes, day_attrs);
-        assert!(!exported.base.night);
+        // `0x604690` writes a night-form Vampiress verbatim; `saves::put_character` reverts her
+        // and resets `DAY_ARTS` cooldowns on import (`0x605B04`, `0x557040`).
+        assert_eq!(exported.base.attributes, night_attrs);
+        assert!(exported.base.night);
+        assert_eq!(exported.class, Class::Vampiress);
 
         // Live night-form hero stays untouched in the running game.
         let live = world.get::<crate::fight::Base>(hero_entity).unwrap().0;
@@ -432,6 +489,10 @@ mod tests {
         pack.held = Some(held.clone());
         let mut world = bevy::prelude::World::new();
         world.insert_resource(settings_file);
+        world.insert_resource(crate::game::Request(crate::game::NewGame {
+            class: Some(Class::Vampiress),
+            ..Default::default()
+        }));
         world.insert_resource(crate::fight::Experience::default());
         world.insert_resource(crate::daynight::Clock::default());
         world.insert_resource(crate::arts::HeroArts::default());
@@ -453,6 +514,230 @@ mod tests {
 
         // Live pack still holds the cursor item in the running game.
         assert_eq!(world.resource::<crate::pickup::Pack>().held, Some(held));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_carries_explored_land_and_timed_effects_without_entity_sources() {
+        let dir = scratch("effects-explored");
+        let (settings_file, _) =
+            crate::settings::SettingsFile::read(Some(dir.join("settings.toml")));
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(settings_file);
+        world.insert_resource(crate::game::Request(crate::game::NewGame {
+            class: Some(Class::Vampiress),
+            ..Default::default()
+        }));
+        world.insert_resource(crate::fight::Experience::default());
+        world.insert_resource(crate::daynight::Clock::default());
+        world.insert_resource(crate::arts::HeroArts::default());
+        world.insert_resource(crate::pickup::Pack::default());
+
+        let mut land = crate::explored::Land::default();
+        let mut bits = [0u8; opensacred_rules::explored::BYTES];
+        bits[3] = 0x3C;
+        assert!(land.0.insert_sector((53, 39), &bits));
+        world.insert_resource(land);
+
+        let caster = world.spawn_empty().id();
+        let mut effects = crate::effects::Effects::default();
+        effects.add_from(opensacred_rules::fight::Effect::new(11, 2.5), 45.0, caster);
+        let hero_entity = world
+            .spawn((
+                crate::hero::Body::standing(),
+                bevy::prelude::Transform::default(),
+                crate::fight::Base(opensacred_rules::fight::Base::default()),
+                crate::fight::Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+                effects,
+            ))
+            .id();
+
+        let path = export(&mut world, 1).unwrap();
+        let exported = read(&path).unwrap();
+        assert_eq!(exported.explored.bits((53, 39)), Some(bits.as_slice()));
+        assert_eq!(exported.effects.timed().len(), 1);
+        assert_eq!(exported.effects.timed()[0].effect.id, 11);
+        assert_eq!(exported.effects.timed()[0].source, None);
+
+        // Live hero keeps its original entity source intact.
+        let live_effects = world.get::<crate::effects::Effects>(hero_entity).unwrap();
+        assert_eq!(live_effects.timed()[0].source, Some(caster));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_and_import_round_trip_owned_horse_and_bridle_and_keep_older_exports_readable() {
+        // docs/re/horses.md, "Saves, loads and teleports" (`0x604C85`–`0x604D06`, `0x6058A0`):
+        // hero export carries the hero's living own horse and bridle, and import restores it
+        // unmounted and linked to the hero; older exports without `horse` still read cleanly.
+        use bevy::asset::AssetApp;
+
+        let dir = scratch("horse-export");
+        let (settings_file, _) =
+            crate::settings::SettingsFile::read(Some(dir.join("settings.toml")));
+        let bridle = opensacred_rules::drops::Dropped {
+            kind: opensacred_rules::drops::Kind::Armour,
+            item: 3197,
+            level: 4,
+            key: 16,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(settings_file);
+        world.insert_resource(crate::game::Request(crate::game::NewGame {
+            class: Some(Class::Vampiress),
+            ..Default::default()
+        }));
+        world.insert_resource(crate::fight::Experience::default());
+        world.insert_resource(crate::daynight::Clock::default());
+        world.insert_resource(crate::arts::HeroArts::default());
+        world.insert_resource(crate::pickup::Pack::default());
+        world.spawn((
+            crate::hero::Body::standing(),
+            bevy::prelude::Transform::default(),
+            crate::fight::Base(opensacred_rules::fight::Base::default()),
+            crate::fight::Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+        ));
+        let mut horse_mind = crate::ai::Mind::new(
+            bevy::prelude::Vec3::ZERO,
+            0,
+            (false, false),
+            None,
+            [100.0, 200.0],
+            (550, 4),
+        );
+        horse_mind.level = 7;
+        world.spawn((
+            crate::riding::OwnHorse,
+            crate::riding::Horse { class: 3 },
+            horse_mind,
+            crate::fight::Health {
+                current: 85,
+                most: 120,
+                level: 7,
+            },
+            crate::npcs::Called(0x1234_5678),
+            crate::riding::Bridle(bridle.clone()),
+        ));
+
+        let path = export(&mut world, 2).unwrap();
+        let exported = read(&path).unwrap();
+        let saved_horse = exported.horse.clone().expect("exported horse");
+        assert_eq!(saved_horse.creature, 550);
+        assert_eq!(saved_horse.class, 3);
+        assert_eq!(saved_horse.level, 7);
+        assert_eq!(saved_horse.health, 85);
+        assert_eq!(saved_horse.name, Some(0x1234_5678));
+        assert_eq!(saved_horse.bridle, Some(bridle.clone()));
+
+        // Restore via `spawn_exported_horse` (as `saves::import` calls it): horse spawns unmounted
+        // and linked with class, level, health, name, and bridle preserved.
+        let mut app = bevy::prelude::App::new();
+        app.add_plugins((
+            bevy::prelude::MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            crate::names::NamesPlugin,
+        ))
+        .init_asset::<bevy::gltf::Gltf>()
+        .init_asset::<bevy::gltf::GltfNode>()
+        .init_asset::<bevy::prelude::WorldAsset>()
+        .init_asset::<bevy::prelude::Image>();
+        let import_world = app.world_mut();
+        import_world.insert_resource(crate::npcs::Npcs::with_horse_template(550));
+        import_world.insert_resource(crate::terrain::Heights::default());
+        import_world.insert_resource(crate::buildings::Buildings::default());
+        import_world.insert_resource(crate::riding::Owned::default());
+        let restored = crate::npcs::spawn_exported_horse(
+            import_world,
+            &saved_horse,
+            (bevy::prelude::Vec3::new(50.0, 0.0, 50.0), 0.0, None),
+        )
+        .expect("restored horse entity");
+        assert_eq!(
+            import_world.resource::<crate::riding::Owned>().0,
+            Some(restored)
+        );
+        let named = import_world
+            .get::<crate::names::Named>(restored)
+            .expect("exported horse must receive Named(Id::Born(..))");
+        assert!(matches!(named.0, crate::names::Id::Born(_)));
+        assert_eq!(
+            import_world.resource::<crate::names::Names>().get(named.0),
+            Some(restored)
+        );
+        assert!(
+            import_world
+                .get::<bevy::prelude::DespawnOnExit<crate::game::AppState>>(restored)
+                .is_some()
+        );
+        assert!(
+            import_world
+                .get::<crate::riding::OwnHorse>(restored)
+                .is_some()
+        );
+        assert!(
+            import_world
+                .get::<crate::riding::Ridden>(restored)
+                .is_none()
+        );
+        assert_eq!(
+            import_world
+                .get::<crate::riding::Horse>(restored)
+                .map(|h| h.class),
+            Some(3)
+        );
+        assert_eq!(
+            import_world
+                .get::<crate::ai::Mind>(restored)
+                .map(|m| (m.creature, m.level)),
+            Some((550, 7))
+        );
+        assert_eq!(
+            import_world
+                .get::<crate::fight::Health>(restored)
+                .map(|h| h.current),
+            Some(85)
+        );
+        assert_eq!(
+            import_world
+                .get::<crate::npcs::Called>(restored)
+                .map(|c| c.0),
+            Some(0x1234_5678)
+        );
+        assert_eq!(
+            import_world.get::<crate::riding::Bridle>(restored),
+            Some(&crate::riding::Bridle(bridle))
+        );
+
+        // Older character export lacking the `horse` field still deserializes cleanly as `None`.
+        let legacy_path = dir.join("legacy.ron");
+        let mut plain = saves::tests::character();
+        plain.horse = None;
+        let plain_ron = saves::text_of(&plain).unwrap();
+        let stripped: String = plain_ron
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("horse:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&legacy_path, stripped).unwrap();
+        let parsed = read(&legacy_path).unwrap();
+        assert_eq!(parsed.horse, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

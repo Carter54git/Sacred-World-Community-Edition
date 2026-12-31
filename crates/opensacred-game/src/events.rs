@@ -68,11 +68,13 @@ pub enum Kind {
     Script,
     /// A sound played.
     Sound,
+    /// A hero skill held or raised.
+    Skill,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Fight,
         Kind::Quest,
         Kind::Clip,
@@ -84,6 +86,7 @@ impl Kind {
         Kind::Window,
         Kind::Script,
         Kind::Sound,
+        Kind::Skill,
     ];
 
     /// Those that remote control turns on as it starts: the clips' many records and the commands
@@ -104,6 +107,7 @@ impl Kind {
             Kind::Window => "window",
             Kind::Script => "script",
             Kind::Sound => "sound",
+            Kind::Skill => "skill",
         }
     }
 }
@@ -419,7 +423,7 @@ fn quest_steps(
     time: Res<Time<Virtual>>,
     (state, live): (
         Option<Res<State<AppState>>>,
-        Option<NonSend<crate::scripts::Live>>,
+        Option<Res<crate::scripts::ScriptState>>,
     ),
     (mut seen, mut begun): (Local<Seen<QuestsSeen>>, Local<bool>),
 ) {
@@ -729,16 +733,25 @@ fn effects_given(
     }
 }
 
-/// The hero's items picked up into its pack (`picked`), used (`used`) and worn (`worn`: an item
-/// in a slot of the equipment's that held another or none at the frame before): each its type,
-/// its kind (`category`: its category, `items.pak +0x2E`, none before the drops' tables are
-/// read) and, worn, its slot; the worn from a game's start or load on.
+/// The hero's items picked up into its pack (`picked`), used (`used`), worn (`worn`: an item in
+/// a slot of the equipment's that held another or none at the frame before), and activated item
+/// sets (`set`: a set whose worn piece count reached at least 2): each item its type, its kind
+/// (`category`: its category, `items.pak +0x2E`, none before the drops' tables are read) and,
+/// worn, its slot; the worn and active sets from a game's start or load on.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources, queries and locals as arguments"
+)]
 fn items(
     mut events: ResMut<Events>,
     (time, state): (Res<Time<Virtual>>, Option<Res<State<AppState>>>),
     (mut taken, mut spent): (MessageReader<Taken>, MessageReader<Spent>),
-    (pack, tables): (Option<Res<Pack>>, Option<Res<crate::drops::Tables>>),
-    mut seen: Local<Seen<Vec<Option<u32>>>>,
+    (pack, tables, holding): (
+        Option<Res<Pack>>,
+        Option<Res<crate::drops::Tables>>,
+        Query<&crate::fight::Holding, With<Body>>,
+    ),
+    (mut seen, mut seen_sets): (Local<Seen<Vec<Option<u32>>>>, Local<Seen<BTreeMap<u8, u8>>>),
 ) {
     let time = now(&time);
     let category = |item: u32| tables.as_deref().map(|tables| tables.category(item));
@@ -760,6 +773,7 @@ fn items(
     }
     let Some(pack) = pack.filter(|_| in_game(state.as_deref())) else {
         *seen = None;
+        *seen_sets = None;
         return;
     };
     let turn = events.turned_on(Kind::Item);
@@ -785,6 +799,82 @@ fn items(
         }
     }
     *seen = Some((turn, worn));
+    let active_sets: BTreeMap<u8, u8> = holding
+        .iter()
+        .next()
+        .map(|holding| {
+            holding
+                .0
+                .sets
+                .worn
+                .sets()
+                .filter(|&(_, pieces)| pieces >= 2)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some((was, before)) = seen_sets.as_ref()
+        && *was == turn
+    {
+        for (&set, &pieces) in &active_sets {
+            if before.get(&set).copied().unwrap_or(0) < pieces {
+                events.push(
+                    Kind::Item,
+                    "set",
+                    time,
+                    json!({ "set": set, "pieces": pieces }),
+                );
+            }
+        }
+    }
+    *seen_sets = Some((turn, active_sets));
+}
+
+/// The hero's skills held or raised (`held`): each non-zero skill in [`HeroArts::skills`] when it
+/// first appears or grows in level (and from empty on a fresh non-resumed game start when the kind
+/// was already on, matching [`quest_steps`]; #7215).
+fn skills_held(
+    mut events: ResMut<Events>,
+    time: Res<Time<Virtual>>,
+    state: Option<Res<State<AppState>>>,
+    arts: Option<Res<HeroArts>>,
+    live: Option<Res<crate::scripts::ScriptState>>,
+    (mut seen, mut begun): (Local<Seen<BTreeMap<u8, u32>>>, Local<bool>),
+) {
+    let Some(arts) = arts.filter(|_| in_game(state.as_deref())) else {
+        *seen = None;
+        *begun = true;
+        return;
+    };
+    let turn = events.turned_on(Kind::Skill);
+    let now_skills: BTreeMap<u8, u32> = arts
+        .skills
+        .iter()
+        .filter(|&&(skill, level)| skill != 0 && level > 0)
+        .copied()
+        .collect();
+    let resumed = live
+        .as_deref()
+        .is_some_and(crate::scripts::ScriptState::resumed);
+    let before = match seen.take() {
+        Some((was, before)) if was == turn => Some(before),
+        None if *begun && !resumed => Some(BTreeMap::new()),
+        _ => None,
+    };
+    *begun = false;
+    if let Some(before) = before {
+        let time = now(&time);
+        for (&skill, &level) in &now_skills {
+            if before.get(&skill).copied().unwrap_or(0) < level {
+                events.push(
+                    Kind::Skill,
+                    "held",
+                    time,
+                    json!({ "skill": skill, "level": level }),
+                );
+            }
+        }
+    }
+    *seen = Some((turn, now_skills));
 }
 
 /// The windows shown (`shown`) and hidden (`hidden`), each by its name ([`UiName`]): a named
@@ -831,14 +921,14 @@ fn windows(
 }
 
 /// The scripts' functions run: those of the load in one record as the play starts (`loaded`,
-/// `functions` their names, [`crate::scripts::Live::take_loaded`]), as its sectors' thousands
+/// `functions` their names, [`crate::scripts::ScriptState::take_loaded`]), as its sectors' thousands
 /// would push all else out of the ring, then each of the play's by its name as it begins (`ran`,
-/// `function`, [`crate::scripts::Live::take_ran`]); taken from the scripts at every frame, so that
+/// `function`, [`crate::scripts::ScriptState::take_ran`]); taken from the scripts at every frame, so that
 /// none waits, and told while the kind is on.
 fn scripts_ran(
     mut events: ResMut<Events>,
     time: Res<Time<Virtual>>,
-    live: Option<NonSendMut<crate::scripts::Live>>,
+    live: Option<ResMut<crate::scripts::ScriptState>>,
 ) {
     let Some(mut live) = live else {
         return;
@@ -949,6 +1039,7 @@ impl Plugin for EventsPlugin {
                     arts_made.run_if(takes(Kind::Art)),
                     effects_given.run_if(takes(Kind::Effect)),
                     items.run_if(takes(Kind::Item)),
+                    skills_held.run_if(takes(Kind::Skill)),
                     scripts_ran,
                     sounds_played,
                 )

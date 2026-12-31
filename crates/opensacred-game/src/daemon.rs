@@ -78,7 +78,7 @@ fn set_form(
             Entity,
             &crate::fight::Holding,
             Option<&mut Effects>,
-            Has<crate::making::Playing>,
+            Option<&crate::making::Playing>,
         ),
         With<Body>,
     >,
@@ -86,7 +86,7 @@ fn set_form(
     let Some(arts) = arts else {
         return;
     };
-    for (hero, holding, mut effects, making) in &mut heroes {
+    for (hero, holding, mut effects, playing) in &mut heroes {
         if !holding.0.sets.keeps_form() {
             if let Some(effects) = effects.as_deref_mut()
                 && effects
@@ -108,7 +108,7 @@ fn set_form(
         let Some(record) = arts.tables.weapon_arts.iter().find(|a| a.id == KEPT_FORM) else {
             continue;
         };
-        if making || formed {
+        if playing.is_some_and(|playing| !playing.is_cast()) || formed {
             continue;
         }
         let level = arts
@@ -720,5 +720,33 @@ mod tests {
                 (52, DAEMON_FORM, 30.0),
             ]
         );
+    }
+
+    #[test]
+    fn set_55_gives_form_during_spell_cast_but_not_during_weapon_art() {
+        // `0x563C29`–`0x563E95` (docs/re/sets.md, "Set 55's form"): set 55's form 1097 is blocked
+        // only during AI state 11 (weapon art), not during AI state 6 (spell cast).
+        use bevy::ecs::system::RunSystemOnce;
+        // Spell cast: grants form 1097.
+        let (mut world, hero) = wearer(set_bonuses::KEEPS_FORM, Effects::default());
+        let mut cast = crate::making::Playing::stand_in(hero);
+        cast.set_style(opensacred_rules::arts::Style::Cast(155));
+        world.entity_mut(hero).insert(cast);
+        world.run_system_once(set_form).unwrap();
+        assert_eq!(
+            held(&world, hero),
+            [
+                (3, DAEMON_FORM, KEPT_FORM_HELD),
+                (1, DAEMON_FORM, KEPT_FORM_HELD),
+                (7, 1097, KEPT_FORM_HELD),
+            ]
+        );
+        // Weapon art: does not grant form 1097.
+        let (mut world, hero) = wearer(set_bonuses::KEEPS_FORM, Effects::default());
+        world
+            .entity_mut(hero)
+            .insert(crate::making::Playing::stand_in(hero));
+        world.run_system_once(set_form).unwrap();
+        assert_eq!(held(&world, hero), []);
     }
 }

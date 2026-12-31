@@ -145,7 +145,7 @@ class Run:
     def frame(self, name):
         return os.path.join(self.dir, f'{name}.ppm')
 
-    def go(self, game, assets, shifts, mark):
+    def go(self, game, assets, shifts, mark, coverage=None):
         """Starts the game, waits for its two frames, reads its dump, takes the shifts' frames and quits; the
         assets' mark `mark` kept with them."""
         # The run's own directory, its last run's frames, settings and heroes gone.
@@ -167,7 +167,7 @@ class Run:
         command = [game, '--hidden', '--mute', '--windowed', '--width', str(self.size[0]), '--height',
                    str(self.size[1]), '--fixed-step', str(STEP), '--seed', str(SEED), '--remote', str(port),
                    '--assets', assets, '--settings', os.path.join(self.dir, 'settings.toml'), '--log-file',
-                   os.path.join(self.dir, 'game.log'), '--script', script, *options]
+                   os.path.join(self.dir, 'game.log'), '--script', script, *remote.coverage_args(coverage), *options]
         process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             self.wait_for(self.frame('b'), process)
@@ -569,6 +569,7 @@ def main():
                              "default")
     parser.add_argument('--original', help="a directory of the original's frames of the scenes, <scene>.png, which "
                                            "the report shows beside the game's")
+    parser.add_argument('--coverage', help='merge content coverage into this RON file (--coverage FILE)')
     args = parser.parse_args()
     scenes = [name for name in args.scenes.split(',') if name]
     unknown = [name for name in scenes if name not in SCENES]
@@ -591,12 +592,20 @@ def main():
             try:
                 runs[tag] = run.read() if args.no_run else run.go(
                     args.game, os.path.abspath(args.assets), shifts if tag == 'base' and 5 in relations else [],
-                    mark)
+                    mark, coverage=args.coverage)
             except (RuntimeError, TimeoutError, ConnectionError) as error:
                 failures.append(f'FAIL {scene} {size[0]}x{size[1]}: {error}\n  again: {again(scene, args.relations)}')
                 print(failures[-1], flush=True)
                 # The scene's other runs would stop where this one did.
                 break
+        for tag, run in runs.items():
+            errors, warnings = remote.audit_logs(remote.read_log_file(os.path.join(run.dir, 'game.log')))
+            for line in remote.format_log_audit([], warnings):
+                print(f'[{scene} {run.size[0]}x{run.size[1]} {tag}] {line}', flush=True)
+            for err in errors:
+                failures.append(
+                    f'FAIL log {scene} {run.size[0]}x{run.size[1]} {tag}: {remote.format_log_record(err)}')
+                print(failures[-1], flush=True)
         if len(runs) == len(runs_needed(relations, shows)):
             check(scene, runs, relations, failures, args.store, rows)
             marks.add(runs['base'].mark)

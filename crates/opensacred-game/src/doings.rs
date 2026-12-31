@@ -118,7 +118,8 @@ pub struct Doing {
     attack: Option<crate::attack::SavedAttack>,
     striking: Option<crate::attack::SavedStriking>,
     /// The hero's orders (#3763): to take an item, to collect, to talk, to open a container or a
-    /// door, to search a stash, to mount; held by a script; knocked down or pushed.
+    /// door, to search a stash, to read a signpost, to mount; held by a script; knocked down or
+    /// pushed.
     #[entities]
     picks: Option<crate::pickup::SavedPicks>,
     #[entities]
@@ -131,6 +132,9 @@ pub struct Doing {
     door: Option<crate::doors::SavedOpens>,
     #[entities]
     searches: Option<crate::stashes::SavedSearches>,
+    #[serde(default)]
+    #[entities]
+    reads: Option<crate::signposts::SavedReads>,
     #[entities]
     seat: Option<crate::riding::SavedSeat>,
     held: Option<crate::hero_held::HeroHeld>,
@@ -159,8 +163,9 @@ pub struct Doing {
     /// A creature that another carries in its hand (#3959).
     #[entities]
     carried: Option<crate::carried::Carried>,
-    #[entities]
     trampling: Option<crate::trample::Trampling>,
+    #[serde(default)]
+    trample_cooldown: Option<crate::trample::Cooldown>,
     phase: Option<crate::script_attacks::Phase>,
     glances: Option<crate::glance::Counts>,
     /// The creatures' casts and arts (#3766): a cast under way, a shot held, the summoner of a
@@ -239,6 +244,7 @@ impl Doing {
             opens: saved::<crate::containers::Opens>(world, entity, &at),
             door: saved::<crate::doors::Opens>(world, entity, &at),
             searches: saved::<crate::stashes::Searches>(world, entity, &at),
+            reads: saved::<crate::signposts::Reads>(world, entity, &at),
             seat: saved::<crate::riding::Seat>(world, entity, &at),
             held: saved::<crate::hero_held::HeroHeld>(world, entity, &at),
             downed: saved::<crate::fight::Downed>(world, entity, &at),
@@ -252,6 +258,7 @@ impl Doing {
             flung: saved::<crate::backbreaker::Flung>(world, entity, &at),
             carried: saved::<crate::carried::Carried>(world, entity, &at),
             trampling: saved::<crate::trample::Trampling>(world, entity, &at),
+            trample_cooldown: saved::<crate::trample::Cooldown>(world, entity, &at),
             phase: saved::<crate::script_attacks::Phase>(world, entity, &at),
             glances: saved::<crate::glance::Counts>(world, entity, &at),
             casting: saved::<crate::creature_casts::Casting>(world, entity, &at),
@@ -343,6 +350,7 @@ impl Doing {
         put::<crate::containers::Opens>(&mut creature, self.opens, &at);
         put::<crate::doors::Opens>(&mut creature, self.door, &at);
         put::<crate::stashes::Searches>(&mut creature, self.searches, &at);
+        put::<crate::signposts::Reads>(&mut creature, self.reads, &at);
         put::<crate::hero_held::HeroHeld>(&mut creature, self.held, &at);
         put::<crate::fight::Downed>(&mut creature, self.downed, &at);
         put::<crate::fight::Pushed>(&mut creature, self.pushed, &at);
@@ -355,6 +363,7 @@ impl Doing {
         put::<crate::backbreaker::Flung>(&mut creature, self.flung, &at);
         put::<crate::carried::Carried>(&mut creature, self.carried, &at);
         put::<crate::trample::Trampling>(&mut creature, self.trampling, &at);
+        put::<crate::trample::Cooldown>(&mut creature, self.trample_cooldown, &at);
         put::<crate::script_attacks::Phase>(&mut creature, self.phase, &at);
         put::<crate::glance::Counts>(&mut creature, self.glances, &at);
         put::<crate::creature_casts::Casting>(&mut creature, self.casting, &at);
@@ -517,13 +526,15 @@ pub fn brought_back(
     })
 }
 
-/// A name's place in a save's order: the placements, then the creatures made in play.
-fn order(id: Id) -> (u8, u32) {
+/// A name's place in a save's order: the hero, placements, creatures made in play, drops, and
+/// stashes.
+fn order(id: Id) -> (u8, u32, i32, i32, i32) {
     match id {
-        Id::Hero => (0, 0),
-        Id::Placed(index) => (1, index),
-        Id::Born(serial) => (2, serial),
-        Id::Drop(index) => (3, index),
+        Id::Hero => (0, 0, 0, 0, 0),
+        Id::Placed(index) => (1, index, 0, 0, 0),
+        Id::Born(serial) => (2, serial, 0, 0, 0),
+        Id::Drop(index) => (3, index, 0, 0, 0),
+        Id::Stash((x, y), floor) => (4, 0, x, y, floor),
     }
 }
 
@@ -551,109 +562,119 @@ pub fn give(world: &mut World, doings: Doings) -> (usize, usize) {
 /// placements, the types' tables, the scripts' state, the ranks), that last a frame or a few, or
 /// that the development's commands give (`fight::Immortal`), by their types' paths: the command
 /// `unsaved` leaves them out.
-pub const DERIVED: &[&str] = &[
-    "opensacred_game::names::Named",
-    "opensacred_game::npcs::Placed",
-    "opensacred_game::npcs::PlacementIndex",
-    "opensacred_game::npcs::Npc",
-    "opensacred_game::npcs::Arms",
-    "opensacred_game::fight::Health",
-    "opensacred_game::fight::Combat",
-    "opensacred_game::fight::Regenerates",
-    "opensacred_game::crowd::InTheWay",
-    "opensacred_game::models::Ordered",
-    "opensacred_game::models::Source",
-    "opensacred_game::shadows::Casts",
-    "opensacred_game::arrows::Size",
-    "opensacred_game::buildings::Layered",
-    "opensacred_game::sectors::InSector",
-    "opensacred_game::sectors::OffTimer",
-    "opensacred_game::fight::Ranked",
-    "opensacred_game::fight::Worth",
-    "opensacred_game::icons::Icon",
-    "opensacred_game::npcs::ScriptName",
-    "opensacred_game::npcs::Talk",
-    "opensacred_game::npcs::Talks",
-    "opensacred_game::pickup::Kneels",
-    "opensacred_game::npcs::RisesAgain",
-    "opensacred_game::steps::Stepped",
-    "opensacred_game::voices::Speaking",
-    "opensacred_game::voices::IdleSpeaking",
-    "opensacred_game::creature_arts::Bolted",
-    "opensacred_game::creature_casts::DruidThorns",
-    "opensacred_game::spells::Banished",
-    "opensacred_game::dryad_ghosts::Dummy",
-    "opensacred_game::shaddar_slaves::Wears",
-    "opensacred_game::npcs::Remakes",
-    "opensacred_game::npcs::Retexture",
-    "opensacred_game::npcs::OnDeath",
-    "opensacred_game::rank_symbols::Symbol",
-    "opensacred_game::voices::Motions",
-    "opensacred_game::fight::Immortal",
-    "opensacred_game::blood_stains::PendingStains",
-];
+pub static DERIVED: std::sync::LazyLock<[&'static str; 43]> = std::sync::LazyLock::new(|| {
+    [
+        std::any::type_name::<crate::names::Named>(),
+        std::any::type_name::<crate::npcs::Placed>(),
+        std::any::type_name::<crate::npcs::PlacementIndex>(),
+        std::any::type_name::<crate::npcs::Npc>(),
+        std::any::type_name::<crate::npcs::Arms>(),
+        std::any::type_name::<crate::fight::Health>(),
+        std::any::type_name::<crate::fight::Combat>(),
+        std::any::type_name::<crate::fight::Regenerates>(),
+        std::any::type_name::<crate::crowd::InTheWay>(),
+        std::any::type_name::<crate::models::Ordered>(),
+        std::any::type_name::<crate::models::Source>(),
+        std::any::type_name::<crate::models::Spawned>(),
+        std::any::type_name::<crate::model_effects::ItemType>(),
+        std::any::type_name::<crate::groups::Listed>(),
+        std::any::type_name::<crate::shadows::Casts>(),
+        std::any::type_name::<crate::arrows::Size>(),
+        std::any::type_name::<crate::buildings::Layered>(),
+        std::any::type_name::<crate::sectors::InSector>(),
+        std::any::type_name::<crate::sectors::OffTimer>(),
+        std::any::type_name::<crate::fight::Ranked>(),
+        std::any::type_name::<crate::fight::Worth>(),
+        std::any::type_name::<crate::icons::Icon>(),
+        std::any::type_name::<crate::npcs::ScriptName>(),
+        std::any::type_name::<crate::npcs::Talk>(),
+        std::any::type_name::<crate::npcs::Talks>(),
+        std::any::type_name::<crate::pickup::Kneels>(),
+        std::any::type_name::<crate::npcs::RisesAgain>(),
+        std::any::type_name::<crate::npcs::JustPlaced>(),
+        std::any::type_name::<crate::steps::Stepped>(),
+        std::any::type_name::<crate::voices::Speaking>(),
+        std::any::type_name::<crate::voices::IdleSpeaking>(),
+        std::any::type_name::<crate::creature_arts::Bolted>(),
+        std::any::type_name::<crate::creature_casts::DruidThorns>(),
+        std::any::type_name::<crate::spells::Banished>(),
+        std::any::type_name::<crate::dryad_ghosts::Dummy>(),
+        std::any::type_name::<crate::shaddar_slaves::Wears>(),
+        std::any::type_name::<crate::npcs::Remakes>(),
+        std::any::type_name::<crate::npcs::Retexture>(),
+        std::any::type_name::<crate::npcs::OnDeath>(),
+        std::any::type_name::<crate::rank_symbols::Symbol>(),
+        std::any::type_name::<crate::voices::Motions>(),
+        std::any::type_name::<crate::fight::Immortal>(),
+        std::any::type_name::<crate::blood_stains::PendingStains>(),
+    ]
+});
 
 /// The components that a creature's [`Doing`] keeps, by their types' paths.
-pub const SAVED: &[&str] = &[
-    "opensacred_game::ai::Mind",
-    "opensacred_game::ai::Woken",
-    "opensacred_game::ai::partners::Ran",
-    "opensacred_game::ai::Shoos",
-    "opensacred_game::npcs::Walk",
-    "opensacred_game::flight::Aloft",
-    "opensacred_game::npcs::Strikes",
-    "opensacred_game::npcs::ScriptClip",
-    "opensacred_game::npcs::ClipActs",
-    "opensacred_game::npcs::Plays",
-    "opensacred_game::npcs::Rearms",
-    "opensacred_game::attack::Attack",
-    "opensacred_game::attack::Striking",
-    "opensacred_game::pickup::Picks",
-    "opensacred_game::pickup::Picking",
-    "opensacred_game::pickup::Collects",
-    "opensacred_game::talk::Talking",
-    "opensacred_game::containers::Opens",
-    "opensacred_game::doors::Opens",
-    "opensacred_game::stashes::Searches",
-    "opensacred_game::riding::Seat",
-    "opensacred_game::hero_held::HeroHeld",
-    "opensacred_game::fight::Downed",
-    "opensacred_game::fight::Pushed",
-    "opensacred_game::making::Making",
-    "opensacred_game::making::Playing",
-    "opensacred_game::making::Leap",
-    "opensacred_game::making::Knocked",
-    "opensacred_game::hurled::Hurls",
-    "opensacred_game::backbreaker::TakenUp",
-    "opensacred_game::backbreaker::Flung",
-    "opensacred_game::carried::Carried",
-    "opensacred_game::trample::Trampling",
-    "opensacred_game::script_attacks::Phase",
-    "opensacred_game::glance::Counts",
-    "opensacred_game::creature_casts::Casting",
-    "opensacred_game::creature_casts::ShotHeld",
-    "opensacred_game::creature_casts::Summoned",
-    "opensacred_game::creature_casts::Hired",
-    "opensacred_game::creature_arts::Ordered",
-    "opensacred_game::creature_arts::Makes",
-    "opensacred_game::creature_arts::Leaps",
-    "opensacred_game::spider_leaps::Hops",
-    "opensacred_game::creature_arts::Volley",
-    "opensacred_game::spells::Changed",
-    "opensacred_game::spells::Changeling",
-    "opensacred_game::spells::Unseen",
-    "opensacred_game::spells::Teleporting",
-    "opensacred_game::spells::Shielding",
-    "opensacred_game::fight::Frenzy",
-    "opensacred_game::fight::Bloodlust",
-    "opensacred_game::fight::Unfought",
-    "opensacred_game::followers::Follower",
-    "opensacred_game::dryad_ghosts::Ghost",
-    "opensacred_game::effects::Effects",
-    "opensacred_game::fight::KnockMarks",
-    "opensacred_game::health_rings::Ring",
-    "opensacred_game::blood_stains::BloodStains",
-];
+pub static SAVED: std::sync::LazyLock<[&'static str; 60]> = std::sync::LazyLock::new(|| {
+    [
+        std::any::type_name::<crate::ai::Mind>(),
+        std::any::type_name::<crate::ai::Woken>(),
+        std::any::type_name::<crate::ai::Ran>(),
+        std::any::type_name::<crate::ai::Shoos>(),
+        std::any::type_name::<crate::npcs::Walk>(),
+        std::any::type_name::<crate::flight::Aloft>(),
+        std::any::type_name::<crate::npcs::Strikes>(),
+        std::any::type_name::<crate::npcs::ScriptClip>(),
+        std::any::type_name::<crate::npcs::ClipActs>(),
+        std::any::type_name::<crate::npcs::Plays>(),
+        std::any::type_name::<crate::npcs::Rearms>(),
+        std::any::type_name::<crate::attack::Attack>(),
+        std::any::type_name::<crate::attack::Striking>(),
+        std::any::type_name::<crate::pickup::Picks>(),
+        std::any::type_name::<crate::pickup::Picking>(),
+        std::any::type_name::<crate::pickup::Collects>(),
+        std::any::type_name::<crate::talk::Talking>(),
+        std::any::type_name::<crate::containers::Opens>(),
+        std::any::type_name::<crate::doors::Opens>(),
+        std::any::type_name::<crate::stashes::Searches>(),
+        std::any::type_name::<crate::signposts::Reads>(),
+        std::any::type_name::<crate::riding::Seat>(),
+        std::any::type_name::<crate::hero_held::HeroHeld>(),
+        std::any::type_name::<crate::fight::Downed>(),
+        std::any::type_name::<crate::fight::Pushed>(),
+        std::any::type_name::<crate::making::Making>(),
+        std::any::type_name::<crate::making::Playing>(),
+        std::any::type_name::<crate::making::Leap>(),
+        std::any::type_name::<crate::making::Knocked>(),
+        std::any::type_name::<crate::hurled::Hurls>(),
+        std::any::type_name::<crate::backbreaker::TakenUp>(),
+        std::any::type_name::<crate::backbreaker::Flung>(),
+        std::any::type_name::<crate::carried::Carried>(),
+        std::any::type_name::<crate::trample::Trampling>(),
+        std::any::type_name::<crate::trample::Cooldown>(),
+        std::any::type_name::<crate::script_attacks::Phase>(),
+        std::any::type_name::<crate::glance::Counts>(),
+        std::any::type_name::<crate::creature_casts::Casting>(),
+        std::any::type_name::<crate::creature_casts::ShotHeld>(),
+        std::any::type_name::<crate::creature_casts::Summoned>(),
+        std::any::type_name::<crate::creature_casts::Hired>(),
+        std::any::type_name::<crate::creature_arts::Ordered>(),
+        std::any::type_name::<crate::creature_arts::Makes>(),
+        std::any::type_name::<crate::creature_arts::Leaps>(),
+        std::any::type_name::<crate::spider_leaps::Hops>(),
+        std::any::type_name::<crate::creature_arts::Volley>(),
+        std::any::type_name::<crate::spells::Changed>(),
+        std::any::type_name::<crate::spells::Changeling>(),
+        std::any::type_name::<crate::spells::Unseen>(),
+        std::any::type_name::<crate::spells::Teleporting>(),
+        std::any::type_name::<crate::spells::Shielding>(),
+        std::any::type_name::<crate::fight::Frenzy>(),
+        std::any::type_name::<crate::fight::Bloodlust>(),
+        std::any::type_name::<crate::fight::Unfought>(),
+        std::any::type_name::<crate::followers::Follower>(),
+        std::any::type_name::<crate::dryad_ghosts::Ghost>(),
+        std::any::type_name::<crate::effects::Effects>(),
+        std::any::type_name::<crate::fight::KnockMarks>(),
+        std::any::type_name::<crate::health_rings::Ring>(),
+        std::any::type_name::<crate::blood_stains::BloodStains>(),
+    ]
+});
 
 /// A named creature near the hero and what it is doing, as the command `doings` lists it.
 #[derive(Clone, Debug, PartialEq)]
@@ -707,14 +728,48 @@ pub fn dump(world: &mut World, radius: u32) -> Vec<Listed> {
         .collect()
 }
 
+/// A creature's unsaved non-derived `opensacred_game::` components (the command `unsaved`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnsavedListed {
+    /// Creature entity.
+    pub entity: Entity,
+    /// Save-stable creature identity.
+    pub id: Id,
+    /// Sorted list of component type names neither saved nor derived.
+    pub components: Vec<String>,
+}
+
+impl UnsavedListed {
+    /// Its line: `ENTITY ID: comp1, comp2`.
+    pub fn line(&self) -> String {
+        format!(
+            "{} {:?}: {}",
+            self.entity,
+            self.id,
+            self.components.join(", ")
+        )
+    }
+
+    /// Its JSON representation (`id`, `name`, `components`).
+    pub fn json(&self) -> Result<serde_json::Value, String> {
+        let name = serde_json::to_value(self.id)
+            .map_err(|error| format!("the name of {}: {error}", self.entity))?;
+        Ok(serde_json::json!({
+            "id": self.entity.to_string(),
+            "name": name,
+            "components": self.components,
+        }))
+    }
+}
+
 /// The named creatures within `radius` cells of the hero, the nearest first, each with the
 /// components of the game that it bears and that neither its doing keeps nor [`DERIVED`] names
 /// (the command `unsaved`).
-pub fn unsaved(world: &mut World, radius: u32) -> Vec<String> {
+pub fn unsaved_list(world: &mut World, radius: u32) -> Vec<UnsavedListed> {
     near(world, radius)
         .into_iter()
         .map(|(id, entity, _)| {
-            let mut names: Vec<String> = world
+            let mut components: Vec<String> = world
                 .inspect_entity(entity)
                 .map(|infos| {
                     infos
@@ -725,8 +780,12 @@ pub fn unsaved(world: &mut World, radius: u32) -> Vec<String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            names.sort();
-            format!("{entity} {id:?}: {}", names.join(", "))
+            components.sort();
+            UnsavedListed {
+                entity,
+                id,
+                components,
+            }
         })
         .collect()
 }
@@ -893,5 +952,34 @@ mod tests {
         Doing::default().give(&mut world, wolf);
         assert!(world.get::<KnockMarks>(wolf).is_none());
         assert!(world.get::<Effects>(wolf).is_none());
+    }
+
+    #[test]
+    fn unsaved_list_recognizes_submodule_reexports_and_derived_components() {
+        let mut world = World::new();
+        world.spawn((
+            Named(Id::Hero),
+            crate::hero::Body::standing(),
+            Transform::default(),
+        ));
+        let npc = world
+            .spawn((
+                Named(Id::Placed(1)),
+                mind(),
+                Transform::from_xyz(100.0, 0.0, 0.0),
+                crate::groups::Listed::default(),
+                crate::model_effects::ItemType(76),
+                crate::models::Spawned,
+                crate::npcs::Arms::for_test(Default::default(), &[], &[]),
+                crate::npcs::JustPlaced,
+            ))
+            .id();
+        let listed = unsaved_list(&mut world, 20);
+        let found = listed.iter().find(|entry| entry.entity == npc).unwrap();
+        assert!(
+            found.components.is_empty(),
+            "expected no unsaved components, got {:?}",
+            found.components
+        );
     }
 }

@@ -5,12 +5,14 @@
 //! dimmer layer of dot discs; each with its green light and its loop 2010, untinted by the night
 //! (`opensacred_rules::particles::SpeedSight`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{SPEED_TEXTURES, SpeedSight};
 
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_texture, whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::spawning::Rng;
 use crate::{fx_lights, iso};
@@ -42,6 +44,7 @@ struct Shown {
 pub struct SavedLook {
     #[serde(with = "crate::names::required")]
     bearer: Entity,
+    #[serde(with = "crate::saves::fixed::index")]
     variant: usize,
     look: SpeedSight,
 }
@@ -142,10 +145,9 @@ fn make(
             .clone();
         let mesh = meshes.add(empty());
         // Its green light at the bearer's root, which it moves at each draw.
-        commands.spawn(fx_lights::child(
-            fx_lights::SOUL_GREEN,
-            fx_lights::LOW,
-            entity,
+        commands.spawn((
+            fx_lights::child(fx_lights::SOUL_GREEN, fx_lights::LOW, entity),
+            BoneMesh,
         ));
         let mut made = commands.entity(entity);
         made.remove::<(Unmade, crate::fx::Resumes<SpeedSight>)>()
@@ -172,6 +174,7 @@ fn make(
                 Transform::IDENTITY,
                 NoFrustumCulling,
                 RenderLayers::layer(iso::UNTINTED),
+                BoneMesh,
             ));
         }
     }
@@ -183,19 +186,35 @@ fn make(
 /// in the order, each quad at its own depth from the root, as the original draws the system after
 /// the creature it follows (`fx::Orders::borne_by`, #3458); it goes at once with its seconds, or
 /// with its bearer.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut systems: Query<(Entity, &mut Shown, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    (mut meshes, mut dice): (ResMut<Assets<Mesh>>, ResMut<Dice>),
-    orders: Orders,
+    mut systems: Query<
+        (
+            Entity,
+            &mut Shown,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
+    (mut meshes, mut dice, orders, mut laid): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Dice>,
+        Orders,
+        BoneMeshes,
+    ),
 ) {
     let dt = time.delta_secs();
     let s = iso::MODEL_SCALE;
     let (across, depth) = iso::fx_axes();
     let frame = |[x, y, z]: [f32; 3]| (across * x + depth * y + Vec3::Y * z) * s;
-    for (entity, mut shown, mut transform) in &mut systems {
+    for (entity, mut shown, (mut transform, mut global), parts) in &mut systems {
         let shown = &mut *shown;
         let Ok(place) = places.get(shown.bearer).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
@@ -206,7 +225,7 @@ fn run(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation = place;
+        crate::fx::lay(place, (&mut transform, &mut global), parts, &mut laid);
         let mut quads = Quads::default();
         for particle in &shown.look.system.particles {
             let [px, py, pz] = particle.place;
@@ -242,8 +261,14 @@ impl Plugin for SpeedSightsPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

@@ -179,6 +179,7 @@ struct Parts {
     anew: bool,
     root_synced: bool,
     held_back: bool,
+    blank: bool,
 }
 
 /// What a band's pieces show: each image and its part, by which a band of this frame that takes
@@ -328,8 +329,14 @@ type HostData = (
 #[derive(SystemParam)]
 struct Tree<'w, 's> {
     children: Query<'w, 's, &'static Children>,
-    nodes: Query<'w, 's, (&'static ZIndex, &'static Visibility), Own>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    nodes: Query<'w, 's, (&'static ZIndex, &'static Visibility, &'static UiTransform), Own>,
     raised: Query<'w, 's, (), With<GlobalZIndex>>,
+}
+
+/// Linear part (`rotation * scale`) of a [`UiTransform`].
+fn linear_of(transform: &UiTransform) -> Mat2 {
+    Mat2::from(transform.rotation) * Mat2::from_diagonal(transform.scale)
 }
 
 /// Whether a node of `visibility` shows, its parent shown or not: told from the tree as it stands,
@@ -344,35 +351,37 @@ fn shown(visibility: Visibility, parent: bool) -> bool {
 }
 
 impl Tree<'_, '_> {
-    /// The nodes of the stacking context of `context`, its parent shown or not, in the order the
-    /// interface stacks them, each with whether it shows: each node before its children, the
-    /// children by their `ZIndex`, in their order where it is the same (`bevy_ui`'s
-    /// `ui_stack_system`); the subtrees raised by a `GlobalZIndex` of their own go into `raised`
-    /// with their parents' showing, contexts of their own.
+    /// The nodes of the stacking context of `context`, its parent shown or not and its inherited
+    /// linear transform, in the order the interface stacks them, each with whether it shows and
+    /// its composed linear transform: each node before its children, the children by their
+    /// `ZIndex`, in their order where it is the same (`bevy_ui`'s `ui_stack_system`); the subtrees
+    /// raised by a `GlobalZIndex` of their own go into `raised` with their parents' showing and
+    /// linear transform, contexts of their own.
     fn stacked(
         &self,
-        (context, parent): (Entity, bool),
-        nodes: &mut Vec<(Entity, bool)>,
-        raised: &mut Vec<(Entity, bool)>,
+        (context, parent, parent_linear): (Entity, bool, Mat2),
+        nodes: &mut Vec<(Entity, bool, Mat2)>,
+        raised: &mut Vec<(Entity, bool, Mat2)>,
     ) {
-        let Ok((_, &visibility)) = self.nodes.get(context) else {
+        let Ok((_, &visibility, transform)) = self.nodes.get(context) else {
             return;
         };
         let showing = shown(visibility, parent);
-        nodes.push((context, showing));
+        let linear = parent_linear * linear_of(transform);
+        nodes.push((context, showing, linear));
         let Ok(children) = self.children.get(context) else {
             return;
         };
         let mut children: Vec<(i32, Entity)> = children
             .iter()
-            .filter_map(|child| self.nodes.get(child).ok().map(|(z, _)| (z.0, child)))
+            .filter_map(|child| self.nodes.get(child).ok().map(|(z, ..)| (z.0, child)))
             .collect();
         children.sort_by_key(|&(z, _)| z);
         for (_, child) in children {
             if self.raised.contains(child) {
-                raised.push((child, showing));
+                raised.push((child, showing, linear));
             } else {
-                self.stacked((child, showing), nodes, raised);
+                self.stacked((child, showing, linear), nodes, raised);
             }
         }
     }
@@ -438,10 +447,12 @@ enum Look {
 /// magnifies it as the window would, and keeps its joins.
 fn sharper_apart(
     image: &ImageNode,
-    (node, computed, transform): (&Node, &ComputedNode, &UiGlobalTransform),
+    (node, computed, transform, linear): (&Node, &ComputedNode, &UiGlobalTransform, Mat2),
     textures: &Assets<Image>,
 ) -> bool {
-    if !transform.matrix2.abs_diff_eq(Mat2::IDENTITY, 1e-4) {
+    if !transform.matrix2.abs_diff_eq(Mat2::IDENTITY, 1e-4)
+        || !linear.abs_diff_eq(Mat2::IDENTITY, 1e-4)
+    {
         return true;
     }
     let texels = match image.rect {
@@ -478,7 +489,7 @@ fn sharper_apart(
 /// neither, a text's glyphs alone, a node hidden (not `showing`) or of nothing shown.
 fn look(
     (node, computed, transform, image, background, border, native, others): Looked<'_>,
-    showing: bool,
+    (showing, linear): (bool, Mat2),
     (pictures, textures): (&HashSet<AssetId<Image>>, &Assets<Image>),
 ) -> Look {
     if !showing {
@@ -492,7 +503,7 @@ fn look(
     let image = image.filter(|image| image.color.alpha() > 0.0);
     let apart = image.is_some_and(|image| {
         pictures.contains(&image.image.id())
-            || sharper_apart(image, (node, computed, transform), textures)
+            || sharper_apart(image, (node, computed, transform, linear), textures)
     });
     if native || shadow || gradient || border_gradient || outline || bordered || apart {
         return Look::Native;
@@ -750,6 +761,7 @@ fn make(
         anew: false,
         root_synced: false,
         held_back: false,
+        blank: false,
     }
 }
 
@@ -772,6 +784,7 @@ fn retree(commands: &mut Commands, parts: &mut Parts, tree: Entity) {
     parts.left = FRAMES;
     parts.anew = true;
     parts.root_synced = false;
+    parts.blank = false;
 }
 
 /// How many nodes a band's mirror holds, its root's, its tree's and its pool's.
@@ -823,16 +836,16 @@ fn bands(
         if !tree.nodes.contains(root) {
             continue;
         }
-        let mut contexts = vec![(root, true)];
+        let mut contexts = vec![(root, true, Mat2::IDENTITY)];
         while let Some(context) = contexts.pop() {
             let mut stacked = Vec::new();
             tree.stacked(context, &mut stacked, &mut contexts);
             let nodes: Vec<Stacked> = stacked
                 .into_iter()
-                .map(|(entity, showing)| {
+                .map(|(entity, showing, linear)| {
                     let looked = looks.get(entity).ok();
                     let look = looked.map_or(Look::Neither, |data| {
-                        look(data, showing, (&native, &pictures))
+                        look(data, (showing, linear), (&native, &pictures))
                     });
                     let clip = clips.get(entity).ok();
                     let clip_ref = clip.as_deref();
@@ -1028,6 +1041,11 @@ fn bands(
         }
         if let (true, Some(band), Some(stack)) = (kept, layers.0.get(&own), stacks.get(&own.0)) {
             withholding.extend(natives_before(stack, band.anchor));
+        }
+    }
+    for band in layers.0.values_mut() {
+        if band.pieces.is_empty() {
+            band.parts.blank = true;
         }
     }
     // The natives withheld the last frame and no longer, extracted again for the window to draw.
@@ -1242,6 +1260,12 @@ fn mirror(
             // health's line, and the bar showed a frame late (#2706).
             let matched = matched.remove(&original);
             let unimaged = |node: &Entity| mirror_looks(&mirrors, *node).is_none();
+            let affects = bearing.contains(&original)
+                || (style.position_type == PositionType::Relative
+                    && tree
+                        .parents
+                        .get(original)
+                        .is_ok_and(|parent| bearing.contains(&parent.parent())));
             let mirror = *kept.entry(original).or_insert_with(|| {
                 let taken = matched.or_else(|| {
                     if image.is_some() {
@@ -1259,7 +1283,9 @@ fn mirror(
                         })
                 });
                 taken.unwrap_or_else(|| {
-                    grown = true;
+                    if affects {
+                        grown = true;
+                    }
                     commands
                         .spawn((Node::default(), Mirror, Pickable::IGNORE))
                         .id()
@@ -1391,14 +1417,14 @@ fn mirror(
 /// 0.2 ms a frame a band's camera at 3,840 × 2,160.
 fn drawing(
     ready: bool,
-    (grown, anew): (bool, bool),
+    (grown, anew, blank): (bool, bool, bool),
     (left, held_back): (&mut u8, &mut bool),
 ) -> bool {
     if !ready {
         *held_back = false;
         return true;
     }
-    if grown && !anew && !*held_back {
+    if grown && !anew && !blank && !*held_back {
         *held_back = true;
         return false;
     }
@@ -1442,10 +1468,13 @@ fn composites(
             let parts = &mut band.parts;
             let draws = drawing(
                 parts.ready,
-                (parts.grown, parts.anew),
+                (parts.grown, parts.anew, parts.blank),
                 (&mut parts.left, &mut parts.held_back),
             );
             band.parts.anew = false;
+            if draws && !band.pieces.is_empty() {
+                band.parts.blank = false;
+            }
             if camera.is_active != draws {
                 camera.is_active = draws;
             }
@@ -1863,7 +1892,11 @@ mod tests {
         let still = UiGlobalTransform::default();
         let style = Node::default();
         let apart = |computed: &ComputedNode, transform: &UiGlobalTransform| {
-            sharper_apart(&part, (&style, computed, transform), &textures)
+            sharper_apart(
+                &part,
+                (&style, computed, transform, Mat2::IDENTITY),
+                &textures,
+            )
         };
         // One to one, at the window's scale 2 too, and stretched over a larger node: assembled.
         assert!(!apart(&node(Vec2::new(32.0, 16.0), 1.0), &still));
@@ -1876,7 +1909,7 @@ mod tests {
         let scaled = UiGlobalTransform::from_scale(Vec2::new(2.0, 1.0));
         assert!(apart(&node(Vec2::new(32.0, 16.0), 1.0), &scaled));
         // Not laid out yet: of its style's size where it gives one in pixels, else one to one
-        // (#2668).
+        // (#2668); a non-identity inherited `UiTransform` marks it apart immediately (#7138).
         let unlaid = node(Vec2::ZERO, 1.0);
         let sized = |width: Val, height: Val| Node {
             width,
@@ -1886,21 +1919,54 @@ mod tests {
         let narrower = sized(Val::Px(16.0), Val::Px(16.0));
         assert!(sharper_apart(
             &part,
-            (&narrower, &unlaid, &still),
+            (&narrower, &unlaid, &still, Mat2::IDENTITY),
             &textures
         ));
         let whole = sized(Val::Px(32.0), Val::Px(16.0));
-        assert!(!sharper_apart(&part, (&whole, &unlaid, &still), &textures));
+        assert!(!sharper_apart(
+            &part,
+            (&whole, &unlaid, &still, Mat2::IDENTITY),
+            &textures
+        ));
+        let diamond_linear = linear_of(&UiTransform::from_scale(Vec2::new(1.0, 0.5)))
+            * linear_of(&UiTransform::from_rotation(Rot2::radians(
+                std::f32::consts::FRAC_PI_4,
+            )));
+        assert!(sharper_apart(
+            &part,
+            (&whole, &unlaid, &still, diamond_linear),
+            &textures
+        ));
         let auto = sized(Val::Auto, Val::Px(8.0));
-        assert!(!sharper_apart(&part, (&auto, &unlaid, &still), &textures));
-        assert!(!sharper_apart(&part, (&style, &unlaid, &still), &textures));
+        assert!(!sharper_apart(
+            &part,
+            (&auto, &unlaid, &still, Mat2::IDENTITY),
+            &textures
+        ));
+        assert!(!sharper_apart(
+            &part,
+            (&style, &unlaid, &still, Mat2::IDENTITY),
+            &textures
+        ));
         // Its part and its style's size grown together, the layout of the last frame smaller: of
         // its style's size, assembled (#2720: the health's ring's red part as it fills); its
         // style smaller too, apart.
         let last = node(Vec2::new(32.0, 10.0), 1.0);
-        assert!(!sharper_apart(&part, (&whole, &last, &still), &textures));
-        assert!(sharper_apart(&part, (&narrower, &last, &still), &textures));
-        assert!(sharper_apart(&part, (&style, &last, &still), &textures));
+        assert!(!sharper_apart(
+            &part,
+            (&whole, &last, &still, Mat2::IDENTITY),
+            &textures
+        ));
+        assert!(sharper_apart(
+            &part,
+            (&narrower, &last, &still, Mat2::IDENTITY),
+            &textures
+        ));
+        assert!(sharper_apart(
+            &part,
+            (&style, &last, &still, Mat2::IDENTITY),
+            &textures
+        ));
     }
 
     /// A band made anew of the same images is alike, one of others not.
@@ -1932,7 +1998,7 @@ mod tests {
             let mut held_back = false;
             grown
                 .iter()
-                .map(|&grown| drawing(ready, (grown, false), (left, &mut held_back)))
+                .map(|&grown| drawing(ready, (grown, false, false), (left, &mut held_back)))
                 .collect()
         };
         // Before its picture is trusted, every frame.
@@ -1952,7 +2018,11 @@ mod tests {
         );
         // A tree made anew draws in its first frame though its mirror grew (#2705).
         let mut left = FRAMES;
-        assert!(drawing(true, (true, true), (&mut left, &mut false)));
+        assert!(drawing(true, (true, true, false), (&mut left, &mut false)));
+        // A band whose previous picture was rendered blank (pieces emptied by `keeper`) draws
+        // immediately rather than holding back and showing a blank frame (#7138).
+        let mut left = FRAMES;
+        assert!(drawing(true, (true, false, true), (&mut left, &mut false)));
         // A mirror that grows at every frame holds its camera back one frame in two (#2718).
         let mut left = FRAMES;
         assert_eq!(
@@ -2022,6 +2092,7 @@ mod tests {
             anew: false,
             root_synced: false,
             held_back: false,
+            blank: false,
         }
     }
 
@@ -2034,12 +2105,13 @@ mod tests {
         let mut world = World::new();
         let tree = |world: &mut World, children: usize| {
             let root = world.spawn(Node::default()).id();
+            let mut kids = Vec::with_capacity(children);
             for _ in 0..children {
-                world.spawn((Node::default(), ChildOf(root)));
+                kids.push(world.spawn((Node::default(), ChildOf(root))).id());
             }
-            root
+            (root, kids)
         };
-        let first = tree(&mut world, 3);
+        let (first, first_kids) = tree(&mut world, 3);
         let root = world.spawn((Node::default(), Mirror)).id();
         let pool = world.spawn((Node::default(), Mirror)).id();
         let mut parts = parts_of(root, pool);
@@ -2049,7 +2121,7 @@ mod tests {
             Band {
                 tree: first,
                 anchor: first,
-                pieces: HashSet::new(),
+                pieces: first_kids.into_iter().collect(),
                 parts,
             },
         )])));
@@ -2067,11 +2139,12 @@ mod tests {
                 band.parts.grown,
             )
         };
-        let anew = |world: &mut World, tree: Entity| {
+        let anew = |world: &mut World, tree: Entity, pieces: Vec<Entity>| {
             world
                 .run_system_once(move |mut commands: Commands, mut layers: ResMut<Layers>| {
                     if let Some(band) = layers.0.values_mut().next() {
                         band.tree = tree;
+                        band.pieces = pieces.iter().copied().collect();
                         retree(&mut commands, &mut band.parts, tree);
                     }
                 })
@@ -2081,8 +2154,8 @@ mod tests {
         let (made, pooled, grown) = band(&mut world);
         assert_eq!((made.len(), pooled.len(), grown), (3, 0, true));
         // The tree made anew with two nodes: the first two nodes, in order, the third pooled.
-        let second = tree(&mut world, 2);
-        anew(&mut world, second);
+        let (second, second_kids) = tree(&mut world, 2);
+        anew(&mut world, second, second_kids);
         pass(&mut world);
         let (taken, pooled, grown) = band(&mut world);
         assert_eq!((taken.as_slice(), grown), (&made[..2], false));
@@ -2091,8 +2164,8 @@ mod tests {
         assert_eq!(parent(&world, made[0]), Some(root));
         assert_eq!(parent(&world, made[2]), Some(pool));
         // A tree of four: the three, the pooled one last, and a new one.
-        let third = tree(&mut world, 4);
-        anew(&mut world, third);
+        let (third, third_kids) = tree(&mut world, 4);
+        anew(&mut world, third, third_kids);
         pass(&mut world);
         let (taken, pooled, grown) = band(&mut world);
         assert_eq!(&taken[..3], &made[..]);
@@ -2253,8 +2326,11 @@ mod tests {
         let stacked = world
             .run_system_once(move |tree: Tree| {
                 let (mut nodes, mut raised) = (Vec::new(), Vec::new());
-                tree.stacked((root, true), &mut nodes, &mut raised);
+                tree.stacked((root, true, Mat2::IDENTITY), &mut nodes, &mut raised);
                 nodes
+                    .into_iter()
+                    .map(|(e, showing, _)| (e, showing))
+                    .collect::<Vec<_>>()
             })
             .unwrap();
         assert_eq!(
@@ -2267,6 +2343,114 @@ mod tests {
                 (plain, true)
             ]
         );
+    }
+
+    /// A newly spawned node under a scaled or rotated [`UiTransform`] ancestor carries its
+    /// composed non-identity linear transform before layout runs, so [`sharper_apart`] classifies
+    /// its image as [`Look::Native`] on frame 0 (#7138).
+    #[test]
+    fn unlaid_transformed_descendants_compose_ui_transform_in_stacked() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let root = world.spawn(Node::default()).id();
+        let squeezed = world
+            .spawn((
+                Node::default(),
+                UiTransform::from_scale(Vec2::new(1.0, 0.5)),
+                ChildOf(root),
+            ))
+            .id();
+        let turned = world
+            .spawn((
+                Node::default(),
+                UiTransform::from_rotation(Rot2::radians(std::f32::consts::FRAC_PI_4)),
+                ChildOf(squeezed),
+            ))
+            .id();
+        let stacked = world
+            .run_system_once(move |tree: Tree| {
+                let (mut nodes, mut raised) = (Vec::new(), Vec::new());
+                tree.stacked((root, true, Mat2::IDENTITY), &mut nodes, &mut raised);
+                nodes
+            })
+            .unwrap();
+        let (_, _, root_linear) = stacked.iter().find(|&&(e, ..)| e == root).copied().unwrap();
+        let (_, _, turned_linear) = stacked
+            .iter()
+            .find(|&&(e, ..)| e == turned)
+            .copied()
+            .unwrap();
+        assert!(root_linear.abs_diff_eq(Mat2::IDENTITY, 1e-4));
+        assert!(!turned_linear.abs_diff_eq(Mat2::IDENTITY, 1e-4));
+    }
+
+    /// Spawning an unrelated `PositionType::Absolute` node (such as a `Look::Native` creature
+    /// mark or fog diamond) under the same UI root does not mark an unrelated band `grown` (#7138).
+    #[test]
+    fn absolute_non_bearing_spawn_does_not_mark_band_grown() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let root = world.spawn(Node::default()).id();
+        let piece = world
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    ..default()
+                },
+                ChildOf(root),
+            ))
+            .id();
+        let mirror_root = world.spawn((Node::default(), Mirror)).id();
+        let pool = world.spawn((Node::default(), Mirror)).id();
+        let mut parts = parts_of(mirror_root, pool);
+        parts.mirrors.insert(root, mirror_root);
+        world.insert_resource(Layers(HashMap::from([(
+            (root, 0),
+            Band {
+                tree: root,
+                anchor: piece,
+                pieces: HashSet::from([piece]),
+                parts,
+            },
+        )])));
+        world.run_system_once(mirror).unwrap();
+        assert!(world.resource::<Layers>().0[&(root, 0)].parts.grown);
+
+        // Steady frame: nothing new -> not grown.
+        world.run_system_once(mirror).unwrap();
+        assert!(!world.resource::<Layers>().0[&(root, 0)].parts.grown);
+
+        // Spawn an unrelated `PositionType::Absolute` sibling not in `band.pieces`: must not
+        // set `grown`, so this band's camera is not held back.
+        world.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                ..default()
+            },
+            ChildOf(root),
+        ));
+        world.run_system_once(mirror).unwrap();
+        assert!(!world.resource::<Layers>().0[&(root, 0)].parts.grown);
+
+        // Spawning a new piece that IS in `band.pieces` still marks `grown`.
+        let new_piece = world
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    ..default()
+                },
+                ChildOf(root),
+            ))
+            .id();
+        world
+            .resource_mut::<Layers>()
+            .0
+            .get_mut(&(root, 0))
+            .unwrap()
+            .pieces
+            .insert(new_piece);
+        world.run_system_once(mirror).unwrap();
+        assert!(world.resource::<Layers>().0[&(root, 0)].parts.grown);
     }
 
     /// The world's camera stays the one camera of `iso::Eye` with a band's beside it (#2639).

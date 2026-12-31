@@ -10,6 +10,8 @@
 pub mod archive;
 pub mod converted;
 pub mod heroes;
+#[cfg(test)]
+mod layouts;
 pub mod luau;
 pub mod netscript;
 mod packed;

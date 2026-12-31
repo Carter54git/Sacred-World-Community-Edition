@@ -24,8 +24,8 @@ impl Print {
     }
 
     /// How long it lies, in seconds: a print 500 of the original's frames, taken at 60 a second
-    /// (docs/decisions/drawing.md, "Footprints stand 8.3 s of the game's time"); the ripples their five frames at
-    /// [`RIPPLE_RATE`] (**hypothesis** that they end with their last frame).
+    /// (docs/decisions/drawing.md, "Footprints stand 8.3 s of the game's time"); the ripples their
+    /// five frames at [`RIPPLE_RATE`] (`0x41EF29`, then the slot is freed).
     pub fn seconds(self) -> f32 {
         match self {
             Self::Desert | Self::Snow => 500.0 / 60.0,

@@ -92,14 +92,13 @@ const MODELS: usize = 19;
 
 /// The colour of `dropped`'s name, as its tooltip's first line and the name beside the cursor
 /// take it (`0x5C13C0`, the item's query 2; #1777): its set's, its rune's class's or its
-/// quality's, its record's quality where it holds none of its own.
+/// quality's (`values.quality` for a made item, `record.word` bits 16–19 otherwise).
 pub(crate) fn name_colour(tables: &Tables, dropped: &Dropped) -> u32 {
     let record = tables.record_of(dropped);
-    let quality = if dropped.quality != 0 {
-        dropped.quality
-    } else {
-        u8::try_from((record.word >> 16) & 0xF).unwrap_or(0)
-    };
+    let quality = dropped.values.map_or_else(
+        || u8::try_from((record.word >> 16) & 0xF).unwrap_or(0),
+        |values| values.quality,
+    );
     lines::name_colour_of(
         tables.set_name(dropped.item).is_some(),
         tables.category(dropped.item),
@@ -232,20 +231,48 @@ impl Weighing<'_, '_> {
             text: &text,
             art: &art,
         };
+        // Sets 33–38 (`Special::Festive`) apply pre-815/817 attributes (`base + spent + lower sets`,
+        // `0x57AE80` before `0x57B09B`); tell the applied values here (#1737).
+        let attributes = match self.bases.iter().next() {
+            Some(base) => {
+                let mut a =
+                    opensacred_rules::fight::grown_attributes(base, self.experience.0.level);
+                a[0] = (a[0] + holding.0.sets.festive_attributes[0]).max(0.0);
+                a[1] = (a[1] + holding.0.sets.festive_attributes[1]).max(0.0);
+                a
+            }
+            None => combat.attributes,
+        };
+        let creature = self.arts.as_deref().map_or(1, |arts| arts.kind);
+        let skills = self.arts.as_deref().map_or(&[][..], |arts| &arts.skills);
+        let (uses_spell_regen, uses_spell_damage) =
+            self.arts.as_deref().map_or((true, true), |arts| {
+                (
+                    opensacred_rules::arts::uses_spell_regeneration(arts.kind, &arts.tables),
+                    opensacred_rules::arts::uses_spell_damage(arts.kind, &arts.tables),
+                )
+            });
         let wearer = set::Wearer {
+            creature,
             level: self.experience.0.level,
-            attributes: combat.attributes,
+            attributes,
+            skills,
             rules: &self.rules.0,
-            night: self
-                .arts
-                .as_deref()
-                .is_some_and(|arts| arts.kind == opensacred_rules::arts::VAMPIRESS_BY_NIGHT),
+            night: creature == opensacred_rules::arts::VAMPIRESS_BY_NIGHT,
+            uses_spell_regen,
+            uses_spell_damage,
         };
         let difficulty = self.difficulty.as_deref().map(|d| d.0).unwrap_or_default();
         set::lines(
             (&holding.0.sets.worn, holding.0.sets.dominance),
             difficulty,
             &|set| tables.set_pieces(set),
+            &|set| {
+                tables
+                    .set_name_of(set)
+                    .and_then(|id| texts.and_then(|texts| texts.id(id)))
+                    .map(str::to_owned)
+            },
             &wearer,
             &words,
         )
@@ -262,8 +289,14 @@ impl Weighing<'_, '_> {
         ) else {
             return Vec::new();
         };
+        let effects = self.effects.iter().next();
+        let ranged = self
+            .holding
+            .iter()
+            .next()
+            .is_some_and(|holding| holding.0.ranged && !holding.0.gun);
         let label = |name: &str| texts.named(name).unwrap_or_default();
-        crate::combos::step_lines(combo, arts, texts)
+        crate::combos::step_lines(combo, arts, effects, ranged, texts)
             .into_iter()
             .chain([format!(
                 "{}: {:.1}{}",
@@ -314,7 +347,12 @@ impl Weighing<'_, '_> {
                 .holding
                 .iter()
                 .next()
-                .is_some_and(|holding| holding.0.ranged),
+                .is_some_and(|holding| holding.0.ranged && !holding.0.gun),
+            gun: self
+                .holding
+                .iter()
+                .next()
+                .is_some_and(|holding| holding.0.gun),
             day,
             rules: &self.rules,
             halved: self
@@ -404,11 +442,14 @@ impl Weighing<'_, '_> {
         // sockets filled, of its level (`0x5C0810`, #1661).
         let level = tables.item_level(dropped, &self.rules);
         let asked = tables.asked_level(dropped, &self.rules);
-        let quality = if dropped.quality != 0 {
-            dropped.quality
-        } else {
-            u8::try_from((record.word >> 16) & 0xF).unwrap_or(0)
-        };
+        let quality = dropped.values.map_or_else(
+            || u8::try_from((record.word >> 16) & 0xF).unwrap_or(0),
+            |values| values.quality,
+        );
+        let creature = self.arts.as_deref().map_or(1, |arts| arts.kind);
+        let socket_marks_undead = left
+            .iter()
+            .any(|bonuses| opensacred_rules::fight::bonuses_mark_undead(bonuses, creature));
         let item = lines::Item {
             item: dropped.item,
             name,
@@ -429,29 +470,47 @@ impl Weighing<'_, '_> {
                 .set_name(dropped.item)
                 .and_then(|id| texts.and_then(|texts| texts.id(id)))
                 .map(str::to_owned),
+            set_number: tables.set_of(dropped.item),
             takers: tables.asks(dropped, &self.rules).takers,
+            socket_marks_undead,
         };
         let skills = self.arts.as_deref().map_or(&[][..], |arts| &arts.skills);
-        // Whether what the hero holds and wears marks it for the getter of the special effects
-        // (`fight::marks`), and the life leech's factor of the game's difficulty (#1759).
-        let marked = self.holding.iter().next().is_some_and(|holding| {
-            holding
-                .0
-                .items
-                .iter()
-                .flat_map(|item| item.bonuses)
-                .any(|bonus| opensacred_rules::fight::marks(bonus.effect & 0xFFFF))
-        });
+        // Whether what the hero holds and wears, or any bonus across the hovered host item and its
+        // unmerged sockets, marks the hero for the special effects' getter (`fight::is_marked`,
+        // `0x57A5AC`), and the life leech's factor of the game's difficulty (#1759).
+        let bonuses_mark = |bonuses: &[opensacred_rules::fight::Bonus]| {
+            bonuses.iter().any(|bonus| {
+                bonus.holds(creature) && opensacred_rules::fight::marks(bonus.effect & 0xFFFF)
+            })
+        };
+        let marked =
+            self.holding.iter().next().is_some_and(|holding| {
+                opensacred_rules::fight::is_marked(&holding.0.items, creature)
+            }) || bonuses_mark(&item.values.bonuses)
+                || left.iter().any(|bonuses| bonuses_mark(bonuses));
         let leech = self.difficulty.as_deref().map_or(1.0, |d| d.0.leech());
-        let hero = self.heroes.iter().next().map(|combat| lines::Hero {
-            creature: self.arts.as_deref().map_or(1, |arts| arts.kind),
-            level: self.experience.0.level,
-            attributes: combat.attributes,
-            skills,
-            multipliers: combat.multipliers,
-            resistance_factors: combat.resistance_factors,
-            marked,
-            leech,
+        let base = self.bases.iter().next();
+        let learnable_skills = base.map(|base| &base.learnable[..]);
+        let art_tables = self.arts.as_deref().map(|arts| arts.tables.as_ref());
+        let hero = self.heroes.iter().next().map(|combat| {
+            let grown_attributes = base.map_or(combat.attributes, |base| {
+                opensacred_rules::fight::grown_attributes(base, self.experience.0.level)
+            });
+            lines::Hero {
+                creature,
+                level: self.experience.0.level,
+                attributes: combat.attributes,
+                grown_attributes,
+                skills,
+                learnable_skills,
+                arts: art_tables,
+                rules: Some(&self.rules.0),
+                multipliers: combat.multipliers,
+                resistance_factors: combat.resistance_factors,
+                marked,
+                leech,
+                trade_caps: tables.rules().trade_caps(),
+            }
         });
         let text = |name: &str| texts.and_then(|texts| texts.named(name)).map(str::to_owned);
         let art = |id: u32| self.art_name(texts, id);
@@ -470,12 +529,14 @@ impl Weighing<'_, '_> {
         };
         for (socket, bonuses) in dropped.socketed.iter().zip(left) {
             let kind = socket.item.item;
+            let socket_record = tables.record_of(&socket.item);
             let item = lines::Item {
                 item: kind,
                 name: "",
                 category: tables.category(kind),
                 record: crate::drops::Record {
-                    word: tables.record(kind).word,
+                    word: socket_record.word,
+                    kind: socket_record.kind,
                     ..crate::drops::Record::default()
                 },
                 price: 0,
@@ -489,13 +550,59 @@ impl Weighing<'_, '_> {
                 asked: 0,
                 drink: None,
                 sockets: (0, 0),
-                takers: None,
+                takers: tables.asks(&socket.item, &self.rules).takers,
                 set: None,
+                set_number: None,
+                socket_marks_undead: false,
             };
             shown.extend(lines::socket_lines(&item, &hero, &words));
         }
         shown
     }
+}
+
+/// Builds the tooltip lines for `dropped` using the active runtime [`Weighing`] (the `tooltip`
+/// command, #7215).
+pub(crate) fn item_lines_for_world(
+    world: &mut World,
+    dropped: &Dropped,
+    buying: bool,
+) -> Result<Vec<Line>, String> {
+    let mut state = bevy::ecs::system::SystemState::<(Option<Res<Texts>>, Weighing)>::new(world);
+    let (texts, weighing) = state.get(world).map_err(|e| e.to_string())?;
+    let name = texts
+        .as_deref()
+        .and_then(|texts| item_name(texts, weighing.tables.as_deref(), dropped, None))
+        .unwrap_or_default();
+    let ask = Ask {
+        flags: lines::GRID_ASK,
+        view: false,
+    };
+    Ok(weighing.lines(dropped, name, texts.as_deref(), (buying, ask)))
+}
+
+/// Builds the tooltip lines for combat art or combo `art` using the active runtime [`Weighing`]
+/// (the `tooltip art` command, #7215).
+pub(crate) fn art_lines_for_world(
+    world: &mut World,
+    art: u16,
+    next: bool,
+) -> Result<Vec<Line>, String> {
+    let mut state = bevy::ecs::system::SystemState::<(Option<Res<Texts>>, Weighing)>::new(world);
+    let (texts, weighing) = state.get(world).map_err(|e| e.to_string())?;
+    if crate::combos::is_combo(art) {
+        Ok(weighing.combo_lines(art, texts.as_deref()))
+    } else {
+        Ok(weighing.art_lines(art, texts.as_deref(), next))
+    }
+}
+
+/// Builds the worn item-sets tooltip lines using the active runtime [`Weighing`] (the `tooltip
+/// sets` command, #7215).
+pub(crate) fn set_lines_for_world(world: &mut World) -> Result<Vec<Line>, String> {
+    let mut state = bevy::ecs::system::SystemState::<(Option<Res<Texts>>, Weighing)>::new(world);
+    let (texts, weighing) = state.get(world).map_err(|e| e.to_string())?;
+    Ok(weighing.set_lines(texts.as_deref()))
 }
 
 /// White, the lines' default (`0xFFFFFFFF`).
@@ -610,6 +717,22 @@ type Merchant<'w> = (
 /// window's grid's item, buttons' upgrades and sockets' items (`0x6A33A0`, #1821); and of the
 /// combat master's EXCHANGE page's runes (`0x6D49A0`, #1895); and of the town stash's window's
 /// grid's item as the backpack's (`0x75B390`, #3085).
+/// Base-type name for a smith-view tooltip (`0x5C95C0` -> `0x44A250` -> `0x428830`, `0x672C90`;
+/// docs/re/blacksmith.md, "The window (`cUI_Blacksmith`)"): reads `items.pak +0x20`
+/// (`Tables::name_key`): `0` is blank (all 36 upgrades), bit 31 set looks up raw hash
+/// `key & 0x7FFF_FFFF`, and bit 31 clear hashes the decimal string.
+fn smith_view_name<'a>(texts: &'a Texts, tables: Option<&Tables>, item: u32) -> Option<&'a str> {
+    let key = tables.map_or(item, |tables| tables.name_key(item));
+    if key == 0 {
+        return None;
+    }
+    if key & 0x8000_0000 != 0 {
+        texts.id(key & 0x7FFF_FFFF)
+    } else {
+        texts.named(&key.to_string())
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -918,45 +1041,48 @@ fn grid(
             return;
         }
     };
-    // The smith's view's name is the text of its type's number, its key unset (`0x44A250`; seen
-    // empty for the upgrades, **hypothesis** for the other items in a socket).
+    // The smith's view's name comes from `items.pak +0x20` (`0x44A250` -> `0x428830`, `0x672C90`):
+    // blank for upgrades (`key == 0`), base-type name for filled sockets.
     let name = texts
         .as_deref()
         .and_then(|texts| {
             if view {
-                texts.id(dropped.item)
+                smith_view_name(texts, weighing.tables.as_deref(), dropped.item)
             } else {
                 item_name(texts, weighing.tables.as_deref(), &dropped, None)
             }
         })
         .unwrap_or_default();
     let buying = matches!(source, Source::Merchant(_));
-    // The smith's grid's item that the Dwarf's check refuses shows its level red (`0x15F`).
+    // Any grid host item or waiting socket item (`!view`) that exceeds the Dwarf's smithing level
+    // cap shows its level red (`0x15F`), matching `Blacksmith::waits` (docs/decisions/interface.md,
+    // "Blacksmith waiting item level marked red").
     let refused = source == Source::Smith
-        && key < 0x100
+        && !view
         && smith
             .as_deref()
             .zip(weighing.tables.as_deref())
             .is_some_and(|(smith, tables)| {
-                !smith.allows_item(|dropped| tables.item_level(dropped, weighing.rules()))
+                !smith.allows_level(tables.item_level(&dropped, weighing.rules()))
             });
     let ask = Ask {
         flags: lines::GRID_ASK | if refused { lines::LEVEL_RED } else { 0 },
         view,
     };
     let lines = weighing.lines(&dropped, name, texts.as_deref(), (buying, ask));
-    // The sockets' kinds from the first, of a kind other than 0 (`0x5BE9C0`); none of the smith's
-    // view, whose tooltip names no item (`0x6A33A0`).
-    let kinds: Vec<u8> =
-        weighing
-            .tables
-            .as_deref()
-            .filter(|_| !view)
-            .map_or_else(Vec::new, |tables| {
-                let kinds = tables.own_values(&dropped).sockets;
-                let count = tables.sockets(&dropped);
-                kinds.into_iter().take(count).collect()
-            });
+    // The sockets' kinds from the first, of a kind other than 0 (`0x5BE9C0`); none for any
+    // blacksmith upgrade button or socket slot (filled or waiting, `0x6A33A0`, `0x6A3C26`),
+    // whose tooltip passes item id 0 to `0x75B390`.
+    let suppress_sockets = view || (source == Source::Smith && key >= 0x100);
+    let kinds: Vec<u8> = weighing
+        .tables
+        .as_deref()
+        .filter(|_| !suppress_sockets)
+        .map_or_else(Vec::new, |tables| {
+            let kinds = tables.own_values(&dropped).sockets;
+            let count = tables.sockets(&dropped);
+            kinds.into_iter().take(count).collect()
+        });
     let socketed: Vec<u32> = dropped
         .socketed
         .iter()
@@ -1080,6 +1206,7 @@ fn grid(
             let mut entity = commands.spawn((
                 Scene,
                 backpack::Matte,
+                crate::model_effects::ItemType(kind),
                 crate::models::scene(&assets, model),
                 backpack::posed(Vec3::new(centre.x, -centre.y, 0.0), pose),
                 RenderLayers::layer(MODELS),
@@ -1134,7 +1261,8 @@ fn tooltip_metrics(chars: usize, shrink: bool) -> (f32, f32) {
 }
 
 /// Rendered character count of `lines`, including one line break between consecutive lines, for
-/// style bit `0x8000`'s [`SHRINK_OVER`] threshold (`0x6B7F0F`).
+/// style bit `0x8000`'s [`SHRINK_OVER`] threshold (`0x6B7F0F`; docs/decisions/interface.md,
+/// "Tooltip shrink threshold counts rendered characters").
 fn lines_chars(lines: &[Line]) -> usize {
     let text: usize = lines
         .iter()
@@ -1148,7 +1276,8 @@ fn lines_chars(lines: &[Line]) -> usize {
 }
 
 /// Rendered character count of `runs` (from [`coloured`]), for style bit `0x8000`'s
-/// [`SHRINK_OVER`] threshold (`0x6D7B80`).
+/// [`SHRINK_OVER`] threshold (`0x6D7B80`; docs/decisions/interface.md, "Tooltip shrink threshold
+/// counts rendered characters").
 fn runs_chars(runs: &[(String, u32)]) -> usize {
     runs.iter().map(|(words, _)| words.chars().count()).sum()
 }
@@ -1503,13 +1632,20 @@ fn kept(at: Vec2, size: Vec2) -> Vec2 {
 #[derive(Component)]
 pub(crate) struct Tip(Vec2);
 
-/// A control's tooltip of the style `0x20B` (the horse's button's own text, `0x6D7AB4`): the
-/// top right corner of its window on the original's screen, kept 16 pixels within it (#2301).
+#[cfg(test)]
+impl Tip {
+    /// Its anchor centre on the original's screen, for unit tests.
+    pub(crate) fn centre(&self) -> Vec2 {
+        self.0
+    }
+}
+
+/// A control's tooltip anchored by its top right corner on the original's screen (the horse's
+/// button's own text, `0x6D7AB4`), kept 16 pixels within it (#2301).
 #[derive(Component)]
 struct TipRight(Vec2);
 
-/// [`spawn_live_tip_in`] of the style `0x20B`: the text's panel with its top right corner at
-/// `corner`.
+/// [`spawn_live_tip_in`] with its top right corner at `corner`.
 pub(crate) fn spawn_live_tip_right_in(
     commands: &mut Commands,
     assets: &AssetServer,
@@ -1524,32 +1660,29 @@ pub(crate) fn spawn_live_tip_right_in(
     tip
 }
 
-/// A control's tooltip of the style `0xB` (the inventory's sort button's, `0x6C63C0`): the top
-/// left corner of its window on the original's screen, kept 16 pixels within it (#2772).
+/// A control's tooltip of the styles `0xB` (the inventory's sort button's, `0x6C63C0`) and `0x20B`
+/// (the quest book's main tabs, `0x6AED40`; the horse description, `0x611E70`, `0x75B390`): the
+/// top left corner of its window on the original's screen, kept 16 pixels within it (#2772).
 #[derive(Component)]
 struct TipLeft(Vec2);
 
-/// A tooltip beside the cursor (a horse's description, `0x611E70`, #2936): the middle of its
-/// window's left side, kept 16 pixels within the screen.
-#[derive(Component)]
-struct TipBeside(Vec2);
-
-/// [`spawn_lines_tip_in`] beside the cursor: the panel's left side's middle at `point`.
-pub(crate) fn spawn_lines_tip_beside(
+/// [`spawn_lines_tip_in`] of the style `0x20B`: the panel with its top left corner at `corner`,
+/// kept 16 pixels within the original's screen (`0x75B390`).
+pub(crate) fn spawn_lines_tip_left(
     commands: &mut Commands,
     (images, assets): (&UiImages, &AssetServer),
-    (lines, point): (&[Line], Vec2),
+    (lines, corner): (&[Line], Vec2),
 ) -> Entity {
-    let panel = spawn_lines_tip_in(commands, (images, assets), (lines, point), Frame::Screen);
+    let panel = spawn_lines_tip_in(commands, (images, assets), (lines, corner), Frame::Screen);
     commands
         .entity(panel)
         .remove::<Tip>()
-        .insert(TipBeside(point));
+        .insert(TipLeft(corner));
     panel
 }
 
-/// [`spawn_tip_in`] of the style `0xB`: the text's panel with its top left corner at `corner`;
-/// the style's border is the caller's to add ([`add_border`]).
+/// [`spawn_tip_in`] of the styles `0xB` and `0x20B`: the text's panel with its top left corner at
+/// `corner`; a style without bit `0x200` adds the border ([`add_border`]).
 pub(crate) fn spawn_tip_left_in(
     commands: &mut Commands,
     assets: &AssetServer,
@@ -1967,13 +2100,12 @@ fn centre_tips(
         Option<&Tip>,
         Option<&TipRight>,
         Option<&TipLeft>,
-        Option<&TipBeside>,
         &ComputedNode,
         &mut Node,
         &mut Visibility,
     )>,
 ) {
-    for (tip, right, left, beside, computed, mut node, mut visibility) in &mut tips {
+    for (tip, right, left, computed, mut node, mut visibility) in &mut tips {
         // The layout's size before its rounding to the window's pixels, which does not change
         // with the panel's place: the rounded one did, by a pixel, and the panel placed by it
         // moved back and forth a pixel every frame (#3993).
@@ -1983,14 +2115,11 @@ fn centre_tips(
             // moved the frame after (#3993).
             continue;
         }
-        let corner = match (tip, right, left, beside) {
+        let corner = match (tip, right, left) {
             (Some(tip), ..) => tip_corner(tip.0, size),
             (None, Some(right), ..) => kept_corner(right.0 - Vec2::new(size.x, 0.0), size),
-            (None, None, Some(left), _) => kept_corner(left.0, size),
-            (None, None, None, Some(beside)) => {
-                kept_corner(beside.0 - Vec2::new(0.0, size.y / 2.0), size)
-            }
-            (None, None, None, None) => continue,
+            (None, None, Some(left)) => kept_corner(left.0, size),
+            (None, None, None) => continue,
         };
         if node.left != Val::Px(corner.x) {
             node.left = Val::Px(corner.x);
@@ -2012,6 +2141,13 @@ fn kept_corner(corner: Vec2, size: Vec2) -> Vec2 {
     corner
         .min(bar::SCREEN - Vec2::splat(MARGIN) - size)
         .max(Vec2::splat(MARGIN))
+}
+
+#[cfg(test)]
+pub(crate) fn run_centre_tips(world: &mut World) {
+    world
+        .run_system_cached(centre_tips)
+        .expect("centre_tips runs");
 }
 
 /// The items' and the arts' tooltip, and the controls' tooltips' places.
@@ -2364,8 +2500,11 @@ mod tests {
                     spells: [1.0; 4],
                     cast: 100.0,
                     attributes: [0.0; 6],
+                    attribute_blue: 0,
                     attack_factor: 1.0,
                     defence_factor: 1.0,
+                    attack_base: 0.0,
+                    defence_base: 0.0,
                 }),
                 crate::effects::Effects::default(),
             ))
@@ -2498,8 +2637,11 @@ mod tests {
                 spells: [1.0; 4],
                 cast: 100.0,
                 attributes: [0.0; 6],
+                attribute_blue: 0,
                 attack_factor: 1.0,
                 defence_factor: 1.0,
+                attack_base: 0.0,
+                defence_base: 0.0,
             }),
             crate::effects::Effects::default(),
         ));
@@ -2723,5 +2865,704 @@ mod tests {
         assert_eq!(type_colour(&tables, 100), lines::PLAIN);
         assert_eq!(type_colour(&tables, 101), 0xFFC1_9A33);
         assert_eq!(type_colour(&tables, 102), lines::SET_PIECE);
+    }
+
+    #[test]
+    fn name_colour_reads_values_quality_and_lines_gate_alchemy_by_bonus_holds() {
+        let tables = Tables::of_items(&[(1712, 5, 0)]).with_record_words(&[(1712, 15 << 16)]);
+        let mut made_six = tables.held_item(
+            1712,
+            10,
+            Some(opensacred_rules::fight::ItemValues {
+                quality: 6,
+                ..Default::default()
+            }),
+        );
+        made_six.quality = 0;
+        assert_eq!(
+            name_colour(&tables, &made_six),
+            lines::name_colour_of(false, 5, 0, 6)
+        );
+        let mut made_two = tables.held_item(
+            1712,
+            10,
+            Some(opensacred_rules::fight::ItemValues {
+                quality: 2,
+                ..Default::default()
+            }),
+        );
+        made_two.quality = 14;
+        assert_eq!(
+            name_colour(&tables, &made_two),
+            lines::name_colour_of(false, 5, 0, 2)
+        );
+
+        // `tooltip::lines` must NOT mark alchemy (868) via opponent-classed or wrong-class 840.
+        let mut values = opensacred_rules::fight::ItemValues::default();
+        values.bonuses[0] = opensacred_rules::fight::Bonus {
+            condition: 0,
+            effect: opensacred_rules::fight::ALCHEMY,
+            value: 15,
+        };
+        values.bonuses[1] = opensacred_rules::fight::Bonus {
+            condition: 5,
+            effect: opensacred_rules::fight::LUCK,
+            value: 10,
+        };
+        values.bonuses[2] = opensacred_rules::fight::Bonus {
+            condition: 0x0200,
+            effect: opensacred_rules::fight::LUCK,
+            value: 10,
+        };
+        let item = lines::Item {
+            item: 1712,
+            name: "Blade",
+            category: 5,
+            record: crate::drops::Record::default(),
+            price: 100,
+            buying: false,
+            quality: 2,
+            values,
+            level: 1,
+            asked: 1,
+            drink: None,
+            sockets: (0, 0),
+            set: None,
+            set_number: None,
+            takers: None,
+            socket_marks_undead: false,
+        };
+        let seraphim = lines::Hero {
+            creature: 1,
+            level: 1,
+            attributes: [0.0; 6],
+            grown_attributes: [0.0; 6],
+            skills: &[],
+            learnable_skills: None,
+            arts: None,
+            rules: None,
+            multipliers: [1.0; 4],
+            resistance_factors: [1.0; 4],
+            marked: false,
+            leech: 1.0,
+            trade_caps: opensacred_rules::trade::Caps::default(),
+        };
+        let text = |name: &str| Some(format!("[{name}]"));
+        let art = |id: u32| Some(format!("[art {id}]"));
+        let words = lines::Words {
+            text: &text,
+            art: &art,
+        };
+        let shown_seraphim = lines::lines(&item, Some(&seraphim), &words, 0x5F);
+        assert!(
+            !shown_seraphim
+                .iter()
+                .any(|line| format!("{line:?}").contains("UI_RARE_ALCHEMIE")),
+            "alchemy must stay hidden for Seraphim when only opponent/wrong-class 840 present: {shown_seraphim:?}"
+        );
+        // For Gladiator (creature 2), `condition = 0x0200` passes `Bonus::holds(2)`, marking 868.
+        let gladiator = lines::Hero {
+            creature: 2,
+            ..seraphim
+        };
+        let shown_gladiator = lines::lines(&item, Some(&gladiator), &words, 0x5F);
+        assert!(
+            shown_gladiator
+                .iter()
+                .any(|line| format!("{line:?}").contains("UI_RARE_ALCHEMIE")),
+            "alchemy must show for Gladiator when 0x0200 840 marks it: {shown_gladiator:?}"
+        );
+    }
+
+    #[test]
+    fn set_header_and_item_tooltip_both_resolve_from_item_set_hash() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let default_hash = opensacred_data::text::sacred_hash(b"SetName3");
+        let patched_id = 7777;
+        assert_ne!(patched_id, default_hash);
+        let item_set = opensacred_data::tables::ItemSet {
+            slot: 3,
+            items: vec![4066],
+            hash: 0x8000_0000 | patched_id,
+            bytes: [1, 3, 0, 0],
+        };
+        let tables = Tables::of_items(&[(4066, 5, 0)]).with_item_sets(&[item_set]);
+        let dropped = tables.held_item(4066, 1, None);
+        let texts = Texts::of(&format!(
+            "id-{default_hash} = Default SetName3\nid-{patched_id} = Patched Set\nid-4066 = Piece\n"
+        ));
+        let worn = opensacred_rules::set_bonuses::Worn::of([(4066, 3)]);
+        let holding = opensacred_rules::fight::Holds {
+            sets: opensacred_rules::set_bonuses::stats(
+                &worn,
+                opensacred_rules::drops::Difficulty::Bronze,
+                false,
+            ),
+            ..Default::default()
+        };
+
+        let mut world = World::new();
+        world.insert_resource(tables);
+        world.insert_resource(Rules::default());
+        world.insert_resource(Experience::default());
+        world.spawn((
+            Body::standing(),
+            Combat(opensacred_rules::fight::Combat {
+                attack: 100.0,
+                defence: 10.0,
+                damage: [[0.0; 2]; 4],
+                resistance: [0.0; 4],
+                damping: [0; 4],
+                speed: 140.0,
+                pace: 130.0,
+                multipliers: [1.0; 4],
+                resistance_factors: [1.0; 4],
+                spells: [1.0; 4],
+                cast: opensacred_rules::fight::CAST_SPEED,
+                attributes: [0.0; 6],
+                attribute_blue: 0,
+                attack_factor: 1.0,
+                defence_factor: 1.0,
+                attack_base: 100.0,
+                defence_base: 10.0,
+            }),
+            crate::fight::Holding(holding),
+        ));
+
+        let (set_lines, item_lines) = world
+            .run_system_once(move |weighing: Weighing| {
+                let set_lines = weighing.set_lines(Some(&texts));
+                let item_lines = weighing.lines(
+                    &dropped,
+                    "Piece",
+                    Some(&texts),
+                    (
+                        false,
+                        Ask {
+                            flags: 0x5F,
+                            view: false,
+                        },
+                    ),
+                );
+                (set_lines, item_lines)
+            })
+            .expect("Weighing runs");
+
+        assert_eq!(set_lines[0], Line::of("Patched Set", lines::SET_NAME));
+        assert!(
+            item_lines.contains(&Line::of("Patched Set", lines::SET_NAME)),
+            "item tooltip should resolve set name from ItemSet::hash: {item_lines:?}"
+        );
+    }
+
+    #[test]
+    fn festive_set_tooltip_shows_pre_item_and_prior_set_attributes() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        // Set 8@3 grants +10 Str (a0) and +8 Con (a1) before Festive set 33@3; set 55@6 grants
+        // +10 Str after set 33; worn items also add +50 Str/Con into `combat.attributes`.
+        let worn = opensacred_rules::set_bonuses::Worn::of([
+            (1, 8),
+            (2, 8),
+            (3, 8),
+            (10, 33),
+            (11, 33),
+            (12, 33),
+            (20, 55),
+            (21, 55),
+            (22, 55),
+            (23, 55),
+            (24, 55),
+            (25, 55),
+        ]);
+        let sets = opensacred_rules::set_bonuses::stats(
+            &worn,
+            opensacred_rules::drops::Difficulty::Bronze,
+            false,
+        );
+        let holding = opensacred_rules::fight::Holds {
+            sets,
+            ..Default::default()
+        };
+        let base = crate::fight::Base(opensacred_rules::fight::Base {
+            attributes: [40, 30, 0, 0, 0, 0],
+            ..Default::default()
+        });
+        // Post-item attributes include +50 item 815/817 and set 55's +10 Str -> [110, 88, ...].
+        let combat = Combat(opensacred_rules::fight::Combat {
+            attack: 100.0,
+            defence: 10.0,
+            damage: [[0.0; 2]; 4],
+            resistance: [0.0; 4],
+            damping: [0; 4],
+            speed: 140.0,
+            pace: 130.0,
+            multipliers: [1.0; 4],
+            resistance_factors: [1.0; 4],
+            spells: [1.0; 4],
+            cast: opensacred_rules::fight::CAST_SPEED,
+            attributes: [110.0, 88.0, 0.0, 0.0, 0.0, 0.0],
+            attribute_blue: 0,
+            attack_factor: 1.0,
+            defence_factor: 1.0,
+            attack_base: 100.0,
+            defence_base: 10.0,
+        });
+        let texts = Texts::of(&format!(
+            "{} = Physical\n{} = ResPhys\n",
+            lines::KIND_TEXTS[0],
+            lines::RESISTANCE_KEYS[0],
+        ));
+        let mut world = World::new();
+        world.insert_resource(Tables::of_items(&[]));
+        world.insert_resource(Rules::default());
+        world.insert_resource(Experience::default());
+        world.spawn((
+            Body::standing(),
+            base,
+            combat,
+            crate::fight::Holding(holding),
+        ));
+
+        let shown = world
+            .run_system_once(move |weighing: Weighing| weighing.set_lines(Some(&texts)))
+            .expect("Weighing runs");
+        let strings: Vec<String> = shown
+            .iter()
+            .map(|line| {
+                line.0
+                    .iter()
+                    .map(|piece| match piece {
+                        Piece::Text(text, _) => text.as_str(),
+                        Piece::Image(..) => "",
+                    })
+                    .collect()
+            })
+            .collect();
+        // Applied pre-815/817 attributes for set 33: a0 = 40 + 10 = 50 -> 25-50 (4 damage kinds),
+        // a1 = 30 + 8 = 38 (4 resistance kinds), excluding item +50/+50 and set 55's +10 Str.
+        assert_eq!(
+            strings.iter().filter(|s| s.ends_with(": 25-50")).count(),
+            4,
+            "expected four pre-815/817 damage 25-50 lines, got {strings:?}"
+        );
+        assert_eq!(
+            strings.iter().filter(|s| s.ends_with(": 38")).count(),
+            4,
+            "expected four pre-815/817 resistance 38 lines, got {strings:?}"
+        );
+        assert!(!strings.iter().any(|s| s.ends_with(": 55-110")));
+        assert!(!strings.iter().any(|s| s.ends_with(": 88")));
+    }
+
+    #[test]
+    fn socketed_tooltip_checks_made_classes_takers_and_combined_alchemy_marking() {
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_rules::fight::{ALCHEMY, Bonus, ItemValues};
+
+        let make_bonus = |effect: u32, value: i16| Bonus {
+            condition: 0,
+            effect,
+            value,
+        };
+        let fill = |effects: &[(u32, i16)]| {
+            let mut bonuses = [Bonus::default(); 8];
+            for (slot, &(effect, value)) in bonuses.iter_mut().zip(effects) {
+                *slot = make_bonus(effect, value);
+            }
+            ItemValues {
+                bonuses,
+                ..ItemValues::default()
+            }
+        };
+        // Fill all 8 distinct non-merging bonus slots on the host so socket bonuses overflow into
+        // `left`.
+        let host_fillers = [
+            (809, 1),
+            (810, 1),
+            (811, 1),
+            (812, 1),
+            (813, 1),
+            (814, 1),
+            (815, 1),
+            (816, 1),
+        ];
+        let mark_effect = 843; // marks the hero for the special effects getter
+
+        let run_case = |host_values: ItemValues,
+                        sockets: Vec<opensacred_rules::smith::Socketed>,
+                        tables: Tables| {
+            let mut dropped = tables.held_item(1712, 10, Some(host_values));
+            dropped.socketed = sockets;
+            let texts = Texts::of(&format!(
+                "{} = Cannot use\n{} = Alchemy\n",
+                opensacred_data::text::message("UI_ITEM_CANTUSE"),
+                opensacred_data::text::message("UI_RARE_ALCHEMIE"),
+            ));
+            let mut world = World::new();
+            world.insert_resource(tables);
+            world.insert_resource(Rules::default());
+            world.insert_resource(Experience::default());
+            world.spawn((
+                Body::standing(),
+                Combat(opensacred_rules::fight::Combat {
+                    attack: 100.0,
+                    defence: 10.0,
+                    damage: [[0.0; 2]; 4],
+                    resistance: [0.0; 4],
+                    damping: [0; 4],
+                    speed: 140.0,
+                    pace: 130.0,
+                    multipliers: [1.0; 4],
+                    resistance_factors: [1.0; 4],
+                    spells: [1.0; 4],
+                    cast: opensacred_rules::fight::CAST_SPEED,
+                    attributes: [0.0; 6],
+                    attribute_blue: 0,
+                    attack_factor: 1.0,
+                    defence_factor: 1.0,
+                    attack_base: 100.0,
+                    defence_base: 10.0,
+                }),
+                crate::fight::Holding(opensacred_rules::fight::Holds::default()),
+            ));
+            let lines = world
+                .run_system_once(move |weighing: Weighing| {
+                    weighing.lines(
+                        &dropped,
+                        "Sword",
+                        Some(&texts),
+                        (
+                            false,
+                            Ask {
+                                flags: 0x5F,
+                                view: false,
+                            },
+                        ),
+                    )
+                })
+                .expect("Weighing runs");
+            lines
+                .iter()
+                .map(|line| {
+                    line.0
+                        .iter()
+                        .map(|piece| match piece {
+                            Piece::Text(text, _) => text.as_str(),
+                            Piece::Image(..) => "",
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let make_tables = || Tables::of_items(&[(1712, 5, 0), (3500, 8, 0), (3501, 8, 0)]);
+        let make_ring = |item: u32, classes: u32, sock_values: ItemValues| {
+            let mut ring = make_tables().held_item(
+                item,
+                5,
+                Some(ItemValues {
+                    classes,
+                    ..ItemValues::default()
+                }),
+            );
+            ring.values.as_mut().unwrap().classes = classes;
+            opensacred_rules::smith::Socketed {
+                item: ring,
+                values: sock_values,
+                tier: 1,
+            }
+        };
+
+        // 1. Socketed made ring with Gladiator-only `values.classes = 1 << 1` (static word == 0)
+        // viewed by Seraphim (1), with marking bonus (843) on host and alchemy (868) overflowing
+        // into `left[0]`: emits UI_RARE_ALCHEMIE and does NOT emit false UI_ITEM_CANTUSE
+        // (`0x5C5652`–`0x5C5708`; docs/decisions/interface.md, "Class refusal as the slots refuse").
+        let host_marked = fill(&[
+            (mark_effect, 5),
+            (810, 1),
+            (811, 1),
+            (812, 1),
+            (813, 1),
+            (814, 1),
+            (815, 1),
+            (816, 1),
+        ]);
+        let sock_alch = make_ring(3500, 1 << 1, fill(&[(ALCHEMY, 10)]));
+        let out = run_case(host_marked, vec![sock_alch], make_tables());
+        assert!(
+            !out.iter().any(|s| s == "Cannot use"),
+            "cross-class socketed item in usable host must not emit UI_ITEM_CANTUSE: {out:?}"
+        );
+        assert!(
+            out.iter().any(|s| s.contains("Alchemy")),
+            "alchemy line should show when host marks and socket holds alchemy: {out:?}"
+        );
+
+        // 2. Reverse: alchemy (868) on host and marking bonus (843) in `left[0]`.
+        let host_alch = fill(&[
+            (ALCHEMY, 10),
+            (810, 1),
+            (811, 1),
+            (812, 1),
+            (813, 1),
+            (814, 1),
+            (815, 1),
+            (816, 1),
+        ]);
+        let sock_mark = make_ring(3500, 0, fill(&[(mark_effect, 5)]));
+        let out_rev = run_case(host_alch, vec![sock_mark], make_tables());
+        assert!(
+            out_rev.iter().any(|s| s.contains("Alchemy")),
+            "alchemy line should show when socket marks and host holds alchemy: {out_rev:?}"
+        );
+
+        // 3. Across two sockets: marking bonus in `left[0]` and alchemy in `left[1]`.
+        let host_full = fill(&host_fillers);
+        let s0 = make_ring(3500, 0, fill(&[(mark_effect, 5)]));
+        let s1 = make_ring(3501, 0, fill(&[(ALCHEMY, 10)]));
+        let out_two = run_case(host_full, vec![s0, s1], make_tables());
+        assert!(
+            out_two.iter().any(|s| s.contains("Alchemy")),
+            "alchemy line should show when one socket marks and another holds alchemy: {out_two:?}"
+        );
+    }
+
+    #[test]
+    fn smith_view_name_reads_items_pak_name_key_with_blank_upgrades_and_bit_31_raw_hash() {
+        use opensacred_data::text::{message, sacred_key};
+        let raw_hash = sacred_key(b"CUSTOM_RING");
+        let texts = Texts::of(&format!(
+            "{} = Ring A\n{} = Ring B\n{} = Upgrade Text\n{} = Custom Ring\n",
+            message("4864"),
+            message("4871"),
+            message("8000"),
+            message("CUSTOM_RING"),
+        ));
+        let tables = Tables::of_items(&[
+            (4864, 21, 0),
+            (4872, 21, 0),
+            (8000, opensacred_rules::smith::UPGRADES, 0),
+            (9000, 21, 0),
+        ])
+        .with_name_keys(&[
+            (4864, 4864),
+            (4872, 4871),
+            (8000, 0),
+            (9000, 0x8000_0000 | raw_hash),
+        ]);
+        assert_eq!(smith_view_name(&texts, Some(&tables), 4864), Some("Ring A"));
+        assert_eq!(smith_view_name(&texts, Some(&tables), 4872), Some("Ring B"));
+        assert_eq!(smith_view_name(&texts, Some(&tables), 8000), None);
+        assert_eq!(
+            smith_view_name(&texts, Some(&tables), 9000),
+            Some("Custom Ring")
+        );
+    }
+
+    #[test]
+    fn smith_waiting_socket_tooltip_suppresses_sockets_while_grid_item_keeps_them() {
+        let socketed_item = |item| {
+            let mut values = opensacred_rules::fight::ItemValues::default();
+            values.sockets[0] = 1;
+            Dropped {
+                kind: opensacred_rules::drops::Kind::Other,
+                item,
+                level: 1,
+                key: 16,
+                quality: 0,
+                amount: 1,
+                values: Some(values),
+                named: None,
+                socketed: Vec::new(),
+                name_key: 0,
+                script: None,
+            }
+        };
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .init_asset::<Image>()
+            .init_asset::<crate::choice::Layer>()
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .insert_resource(crate::bar::UiImages::for_test_entries(&[(
+                249,
+                [0, 0, 64, 64],
+                [false, false],
+            )]))
+            .insert_resource(Shown(true))
+            .init_resource::<crate::inventory::Page>()
+            .init_resource::<Pack>()
+            .init_resource::<crate::merchant::Showing>()
+            .init_resource::<crate::merchant::Wares>()
+            .init_resource::<crate::master::RuneChoice>()
+            .init_resource::<crate::town_stash::Chest>()
+            .init_resource::<crate::town_stash::Opened>()
+            .init_resource::<crate::fight::Rules>()
+            .init_resource::<crate::fight::Experience>()
+            .insert_resource(crate::hero::Hero::new(
+                String::new(),
+                Default::default(),
+                Vec3::ZERO,
+            ))
+            .insert_resource(Tables::of_items(&[(1001, 5, 0), (1002, 21, 0)]))
+            .insert_resource(crate::blacksmith::Blacksmith::for_test_waiting(
+                socketed_item(1001),
+                socketed_item(1002),
+            ))
+            .insert_resource(Pointer(Some(
+                crate::blacksmith::socket_at(0) + Vec2::splat(10.0),
+            )))
+            .insert_resource(UiScale(1.0))
+            .add_systems(Update, grid);
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+
+        // Waiting socket (Source::Smith, key >= 0x100, view = false): socket row suppressed.
+        app.update();
+        let waiting_kinds = {
+            let world = app.world_mut();
+            world
+                .query::<&Panel>()
+                .single(world)
+                .expect("waiting panel")
+                .kinds
+                .clone()
+        };
+        assert!(waiting_kinds.is_empty());
+
+        // Grid item (Source::Smith, key < 0x100, view = false): socket row still populated.
+        app.world_mut().resource_mut::<Pointer>().0 =
+            Some(crate::blacksmith::GRID + Vec2::splat(10.0));
+        app.update();
+        let grid_kinds = {
+            let world = app.world_mut();
+            world
+                .query::<&Panel>()
+                .single(world)
+                .expect("grid panel")
+                .kinds
+                .clone()
+        };
+        assert_eq!(grid_kinds, [1]);
+    }
+
+    #[test]
+    fn dwarf_blacksmith_marks_over_level_waiting_socket_item_red() {
+        let item_of = |item: u32, level: u32| opensacred_rules::drops::Dropped {
+            kind: opensacred_rules::drops::Kind::Other,
+            item,
+            level,
+            key: 16,
+            quality: 0,
+            amount: 1,
+            values: Some(opensacred_rules::fight::ItemValues {
+                sockets: [1, 0, 0, 0, 0, 0, 0, 0],
+                damage: [
+                    [f32::from(u16::try_from(level).unwrap()) * 10.0; 2],
+                    [0.0; 2],
+                    [0.0; 2],
+                    [0.0; 2],
+                ],
+                ..opensacred_rules::fight::ItemValues::default()
+            }),
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .init_asset::<Image>()
+            .init_asset::<crate::choice::Layer>()
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .insert_resource(crate::bar::UiImages::for_test_entries(&[(
+                249,
+                [0, 0, 64, 64],
+                [false, false],
+            )]))
+            .insert_resource(Shown(true))
+            .init_resource::<crate::inventory::Page>()
+            .init_resource::<Pack>()
+            .init_resource::<crate::merchant::Showing>()
+            .init_resource::<crate::merchant::Wares>()
+            .init_resource::<crate::master::RuneChoice>()
+            .init_resource::<crate::town_stash::Chest>()
+            .init_resource::<crate::town_stash::Opened>()
+            .init_resource::<crate::fight::Rules>()
+            .init_resource::<crate::fight::Experience>()
+            .insert_resource(crate::hero::Hero::new(
+                String::new(),
+                Default::default(),
+                Vec3::ZERO,
+            ))
+            .insert_resource(crate::lines::Texts::of(&format!(
+                "{} = Level\n",
+                opensacred_data::text::message("1070"),
+            )))
+            .insert_resource(Tables::of_items(&[(1001, 5, 0), (1002, 8, 0)]))
+            // Dwarf at level 5, skill 0: max_item_level = 5. Grid item level 1 (allowed), waiting
+            // ring level 20 (refused -> red level line).
+            .insert_resource(crate::blacksmith::Blacksmith::for_test_dwarf_waiting(
+                0,
+                5,
+                item_of(1001, 1),
+                item_of(1002, 20),
+            ))
+            .insert_resource(Pointer(Some(
+                crate::blacksmith::socket_at(0) + Vec2::splat(10.0),
+            )))
+            .insert_resource(UiScale(1.0))
+            .add_systems(Update, grid);
+        app.world_mut().spawn((
+            Body::standing(),
+            Combat(opensacred_rules::fight::Combat {
+                attack: 100.0,
+                defence: 10.0,
+                damage: [[0.0; 2]; 4],
+                resistance: [0.0; 4],
+                damping: [0; 4],
+                speed: 140.0,
+                pace: 130.0,
+                multipliers: [1.0; 4],
+                resistance_factors: [1.0; 4],
+                spells: [1.0; 4],
+                cast: opensacred_rules::fight::CAST_SPEED,
+                attributes: [0.0; 6],
+                attribute_blue: 0,
+                attack_factor: 1.0,
+                defence_factor: 1.0,
+                attack_base: 100.0,
+                defence_base: 10.0,
+            }),
+            crate::fight::Holding(opensacred_rules::fight::Holds::default()),
+        ));
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        app.update();
+        let level_colour = |world: &mut World| {
+            let panel = world.query::<&Panel>().single(world).expect("panel");
+            panel.lines.iter().find_map(|line| {
+                line.0.iter().find_map(|piece| match piece {
+                    Piece::Text(text, colour) if text.starts_with("Level:") => Some(*colour),
+                    _ => None,
+                })
+            })
+        };
+        // Waiting socket item (level > max 5): red level line.
+        assert_eq!(level_colour(app.world_mut()), Some(lines::RED));
+        // Grid host item (level 1 <= max 5): white level line.
+        app.world_mut().resource_mut::<Pointer>().0 =
+            Some(crate::blacksmith::GRID + Vec2::splat(10.0));
+        app.update();
+        assert_eq!(level_colour(app.world_mut()), Some(WHITE));
     }
 }

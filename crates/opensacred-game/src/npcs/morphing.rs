@@ -227,11 +227,41 @@ pub(super) fn dismount_ridden(world: &mut bevy::prelude::World, horse: Entity) {
         }
     } else {
         let horse_at = world.get::<Transform>(horse).copied();
+        let rider_creature = world.get::<ai::Mind>(rider).map_or(0, |mind| mind.creature);
+        let rider_model = world
+            .get::<Npc>(rider)
+            .map(|npc| npc.model.clone())
+            .or_else(|| world.get::<Arms>(rider).map(|arms| arms.model.clone()))
+            .unwrap_or_default();
+        let level = world
+            .get::<crowd::InTheWay>(rider)
+            .and_then(|way| way.level)
+            .or_else(|| way.and_then(|way| way.level));
+        let landed = horse_at.map(|at| {
+            let spot = dismount_spot(&at, rider_creature, &rider_model);
+            world.get_resource::<Heights>().map_or(spot, |heights| {
+                walkable_dismount_spot(heights, level, spot, at.translation)
+            })
+        });
         let own_speeds = world
             .get::<ai::Mind>(rider)
             .map(|mind| mind.creature)
             .zip(world.get_resource::<Npcs>())
-            .map(|(creature, npcs)| npcs.speeds_of(creature).map(f32::from));
+            .map(|(creature, npcs)| {
+                let speeds = npcs.speeds_of(creature).map(f32::from);
+                let names = world.get::<Arms>(rider).and_then(|arms| {
+                    let slots = npcs.slots.get(&arms.model)?;
+                    let in_hands: Vec<InHand> =
+                        arms.holding.iter().map(|&(held, _)| held).collect();
+                    Some(ClipNames::of(slots, class_of(&in_hands)).of_creature(creature))
+                });
+                match names {
+                    Some(names) => names.speeds(speeds),
+                    None => world
+                        .get::<Npc>(rider)
+                        .map_or(speeds, |npc| npc.names.speeds(speeds)),
+                }
+            });
         let scale = world
             .get::<Npc>(rider)
             .map_or(1.0, |npc| npc.pace * npc.time);
@@ -256,9 +286,9 @@ pub(super) fn dismount_ridden(world: &mut bevy::prelude::World, horse: Entity) {
             {
                 *stilled = [speeds[0] * before, speeds[1] * before, stilled[2]];
             }
-            if let (Some(at), Some(mut transform)) = (horse_at, rider_entity.get_mut::<Transform>())
+            if let (Some(spot), Some(mut transform)) = (landed, rider_entity.get_mut::<Transform>())
             {
-                transform.translation = at.translation + at.rotation * Vec3::Z * THROWN_BESIDE;
+                *transform = spot;
             }
         }
     }
@@ -348,7 +378,9 @@ pub(super) fn morph(
                 .flatten();
             let placement = match (placed.map(|placed| &placed.source), remakes) {
                 (Some(Source::Kept(index)), _) => npcs.placements.get(*index).cloned(),
-                (Some(Source::Filled(placement)), _) => Some((**placement).clone()),
+                (Some(Source::Filled(placement) | Source::RegionFilled(placement)), _) => {
+                    Some((**placement).clone())
+                }
                 (None, Some(remakes)) => Some((*remakes.0).clone()),
                 (None, None) => None,
             };
@@ -417,7 +449,12 @@ pub(super) fn morph(
                 &heights,
                 &states,
                 &assets,
-                (level, &npcs.fight, &npcs.items, &npcs.horses),
+                (
+                    level,
+                    &npcs.fight,
+                    (&npcs.items, &npcs.sockets),
+                    &npcs.horses,
+                ),
             );
             if morphed.level == Morphed::Kept {
                 commands
@@ -476,6 +513,7 @@ pub(super) fn morph(
                     let source = match &placed.source {
                         Source::Kept(index) => Source::Kept(*index),
                         Source::Filled(_) => Source::Filled(Box::new(placement)),
+                        Source::RegionFilled(_) => Source::RegionFilled(Box::new(placement)),
                     };
                     commands.entity(made).insert(Placed {
                         at: placed.at,
@@ -535,5 +573,109 @@ mod tests {
         let (kept, made, stated) =
             morphed_placements(&morph(Morphed::Kept, Vec::new()), placement, &[]);
         assert_eq!((kept.tag, made.tag, stated), (30, 30, None));
+    }
+
+    #[test]
+    fn dismount_ridden_on_morph_uses_dismount_spot_with_walkability_fallback() {
+        use opensacred_data::world::{Cell, SIDE, Sector};
+
+        let open_heights = || {
+            let cell = Cell {
+                tile: 0,
+                overlays: Vec::new(),
+                heights: [0; 4],
+                light: [255; 4],
+                heights2: [0; 4],
+                offsets: [0; 2],
+                flags: 0,
+                ground: 0x40,
+            };
+            let mut heights = Heights::default();
+            heights.add(&Sector {
+                x: 0,
+                y: 0,
+                id: 0,
+                liquids: [0; 2],
+                cells: vec![cell; SIDE * SIDE],
+                statics: Vec::new(),
+                layers: Vec::new(),
+                buildings: Vec::new(),
+            });
+            heights
+        };
+
+        let horse_at = Transform::from_translation(crate::iso::ground(10.5, 10.5));
+        let model = "models/6651-blackrider.glb";
+        let run = |heights: Heights| -> (Transform, bool, bool, bool) {
+            let mut world = bevy::prelude::World::new();
+            world.insert_resource(heights);
+            let mut mind = ai::Mind::new(
+                horse_at.translation,
+                0x1,
+                (false, false),
+                None,
+                [100.0, 200.0],
+                (256, 2),
+            );
+            mind.thinks.rides = true;
+            let rider = world
+                .spawn((
+                    horse_at,
+                    mind,
+                    Arms {
+                        base: fight::Base(opensacred_rules::fight::Base::default()),
+                        plain: false,
+                        model: model.to_owned(),
+                        holding: Vec::new(),
+                        worn: Vec::new(),
+                        mounted: true,
+                    },
+                    crowd::InTheWay::of(0, 0, None),
+                ))
+                .id();
+            let horse = world
+                .spawn((
+                    horse_at,
+                    crate::riding::Ridden::by(rider, None),
+                    Steered(None),
+                ))
+                .id();
+            world.entity_mut(rider).insert(crate::riding::Seat::Riding {
+                horse,
+                speeds: [100.0, 200.0],
+                offset: Vec3::ZERO,
+            });
+            dismount_ridden(&mut world, horse);
+            let at = *world.get::<Transform>(rider).expect("rider transform");
+            let rides = world
+                .get::<ai::Mind>(rider)
+                .expect("rider mind")
+                .thinks
+                .rides;
+            let has_seat = world.get::<crate::riding::Seat>(rider).is_some();
+            let has_ridden = world.get::<crate::riding::Ridden>(horse).is_some();
+            (at, rides, has_seat, has_ridden)
+        };
+
+        let expected = dismount_spot(&horse_at, 256, model);
+        let (on_open, rides, has_seat, has_ridden) = run(open_heights());
+        assert!(!rides && !has_seat && !has_ridden);
+        assert!(
+            (on_open.translation - expected.translation).xz().length() < 1e-2,
+            "open: actual={:?} expected={:?}",
+            on_open.translation,
+            expected.translation
+        );
+        let (on_blocked, rides, has_seat, has_ridden) = run(Heights::default());
+        assert!(!rides && !has_seat && !has_ridden);
+        assert!(
+            (on_blocked.translation - horse_at.translation)
+                .xz()
+                .length()
+                < 1e-2,
+            "blocked: actual={:?} horse={:?}",
+            on_blocked.translation,
+            horse_at.translation
+        );
     }
 }

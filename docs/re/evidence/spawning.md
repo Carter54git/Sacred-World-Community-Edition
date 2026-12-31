@@ -76,3 +76,95 @@ The claims it bears: docs/re/spawning.md, "The sectors' functions"; docs/re/effe
 - In the same game, before that cast, arrows (3070) shot about her went from 54,39 into 53,39 in their flights by the same move.
 
 The claims it bears: docs/re/effects.md, "The set-up: one system per type"; docs/re/movement.md, "The active sectors"; docs/re/fight.md, "The archers".
+
+## Sector 37,32 entered three times from 52,39
+
+Seen in the original with the driver (#1103): at 37,32, the same 15 creatures within 40 cells at each of three comings from 52,39, all of them `CreateNPC`s' of the `Enter`s, made anew each time, while the exits of the 3 × 3 about it kept three rabbits (516) of the fills alone; what the driver had listed as two of each was the destroyed objects of the coming before, which stay in the object manager's table until new objects take their slots (`cObjectManager::destroy`, `0x5FBDB0`, sets `+0x14` bit `0x10`; #1105).
+
+The claims it bears: docs/re/spawning.md, "The sectors' functions".
+
+## The respawn's gate probed
+
+Read 2026-11-25 for #3786 (**confirmed** by code, and **seen** where marked in the running original: the driver of #448, a Seraphim's new game, probes at `0x47CC1E`, `0x47CC8C`, `0x47CCC3` and `0x47CD02` through the new game's first fills, a teleport four sectors away and back, and a save and its load in the same run).
+
+The claims it bears: docs/re/spawning.md, "The respawn's gate".
+
+## The respawn's gate clock against machine uptime
+
+**Seen**: the gate read 86,551 s at the new game's first fills and 86,712 s some three minutes later, the machine having been up 86,763 s just after.
+
+The claims it bears: docs/re/spawning.md, "The respawn's gate".
+
+## The respawn's gate cleared by a load
+
+**Seen**: after a save and its load in the same run, each sector's first fill read `+0x9A` 0.
+
+The claims it bears: docs/re/spawning.md, "The respawn's gate".
+
+## The respawn's gate bounds across fills and return
+
+**Seen**: each sector's first record read `+0x9A` 0 and the bound 300; its second and third records of the same `Enter` read the first's time and the bound 1,000; at the coming back 31 s after the first fills, each record read the bound 1,000 against 86,582 s, passed, wrote the new time and went on to the test of the time kept, which found the time of the sector's exit.
+
+The claims it bears: docs/re/spawning.md, "The respawn's gate".
+
+## Sector 83,54 creatures at level 0
+
+**Seen** 2026-11-21 in the running original (#2870): the six of 83,54 at level 0, their attributes `b + (L − 1)·b/10` truncated toward 0, a tenth of each less (21 is 19, 8 stays 8), their most health of them (55 for the type 307), and their strikes at a player held at the player's cap, the levels' factor infinite at level 0 (docs/re/fight.md, "A strike's resolution").
+
+The claims it bears: docs/re/spawning.md, "`CreateNPC`'s level".
+
+## Sector 52,39 tagged and untagged creature levels
+
+**Confirmed** in the original (2026-10-23, a fresh start of the Seraphim on bronze): the start script's garrison of 52,39 (1 to 4) with the tag 5, the four 288 and the 295 of 3383 to 3388, 2524 to 2529, the captain 297 of 3349,2534 and the 295 of 3347,2535, is at level 4; by the code the 692 of 60,75 (6 to 10) with the tag 6 is at 6.
+**Confirmed** too, the hold of the rule's level: the `Enter`'s untagged 297 of 3378,2517 in that sector is at level 2 with the hero at level 1, and made again at 4 with the hero at level 4 and at 4, held, with the hero at level 6.
+
+The claims it bears: docs/re/spawning.md, "`CreateNPC`'s level".
+
+## Start script and Enter creature levels at Seraphim start
+
+**Confirmed** in the original's fresh start of the Seraphim, the hero at level 1 (#530): the blacksmith 688 and the 692 of the start script in 50,44 (4 to 7), a sector without a `FillSector`, are at level 4, and the trader 656 of the start script in 64,41 (29 to 45) at 29; in the start's sector 50,39 (1 to 4), where a teleport away and back left two of each of an `Enter`'s novices 677 and chicken 560 on the same cells, one of each pair is at level 1 and the other at 2.
+
+The claims it bears: docs/re/spawning.md, "`CreateNPC`'s level".
+
+## Stable horses of 64,41 at Seraphim start
+
+**Confirmed** in the original (2026-10-23, a fresh start of the Seraphim on bronze): the horses of the stable of 64,41, 551, 550, 558, 552, 555 and 554, are at 13, 16, 19, 25, 10 and 22, their `SetNPCState`s' levels, by the trader 656 at the rule's 29.
+
+The claims it bears: docs/re/spawning.md, "`SetNPCState`'s level".
+
+## FillSector level setter calls probed
+
+**Confirmed** in the original (2026-10-23, the setter's calls from `FillSector` probed, #582): one level a run, 14 bandits 279 at 24, the thieves 307 of two runs at 24 and 25, each run of rabbits at one of 24 to 27 in sectors of 25 to 38, the ranks' creatures at the marker level 1.
+
+The claims it bears: docs/re/spawning.md, "`FillSector`".
+
+## Five fish at the Seraphim's start
+
+Seen in the original on 2026-10-23, at the Seraphim's start with its world paused, five fish:
+
+- the 165s at 3182,2526 and 3170,2550 (49,39), at 3298,2465 (51,38) and at 3321,2526 (51,39);
+- the 164 at 3325,2469 (51,38).
+
+The claims it bears: docs/re/spawning.md, "The waters' crabs and fish".
+
+## Fish cells in 53,39 and 50,44
+
+The rule above fits their cells on the sector files, and also the 165 at 3398,2515 in 53,39 and the 164 and 165 at 3214,2827 and 3234,2843 in 50,44 seen earlier (#575).
+
+The claims it bears: docs/re/spawning.md, "The waters' crabs and fish".
+
+## Fish 1334 standing on its cell over two minutes
+
+The fish 1334 (type 164) at 3182,2526 stood on its cell over two minutes with the Seraphim on the next cell, its AI between the states 0 and 2.
+
+The claims it bears: docs/re/spawning.md, "The waters' crabs and fish".
+
+## Crabs in 50,9 and 44,67 at Seraphim start
+
+Seen in the original on 2026-10-23 under the driver of #448, the Seraphim at level 1 on bronze:
+
+- in 50,9 (area 55, a dungeon by its keyx, docs/02 §5.1), 21 crabs and no fish, all crabs as in a coast's dungeon; in 44,67 (area 13, no dungeon) 5 crabs and 5 fish;
+- each crab of the type 163, peaceful, at level 1 with 100/100 health, its attributes its base 25, 15, 20, 20, 10 and 5, `A` 22.5 and `D` 21, each times 1 (no skill), its attack speed 140, then 120 and 130, its least and most physical damage 8.375 and 11, its resistances 1.59, 1.18, 0.59 and 0.8 before their multipliers;
+- with the world running, none of the five crabs within 40 cells of the hero in 44,67 left its cell over 40 s of play, the cells about them water that no creature may walk on.
+
+The claims it bears: docs/re/spawning.md, "A type without a record".

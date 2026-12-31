@@ -32,8 +32,8 @@ pub struct Sockets {
     /// word 38): the item maker's table of the sockets and the effects (`0x440470`), which the
     /// families' own lists of `scripts\waffenmod.txt` would come first in, a file not shipped.
     most: Vec<(u8, u32)>,
-    /// Each family's whole list of the table: its records after the first, the effects' ranges
-    /// that the quality pass may give (`0x440470`, #2267).
+    /// Each family's whole list of the table (`0x440470`), including its leading `(−1, −1, n)`
+    /// socket-count record followed by the effect ranges that the quality pass may give.
     lists: Vec<(u8, Vec<[u32; 3]>)>,
     /// The quality pass's values ([`super::quality::Quality`]).
     pub quality: super::quality::Quality,
@@ -71,10 +71,10 @@ impl Sockets {
                 u("SlotFeasibility2", default.chances[1]),
             ],
             merchant: u("SlotProbBonusMerchant", default.merchant),
-            most: if b.tail_1.is_empty() {
+            most: if b.item_families.is_empty() {
                 default.most
             } else {
-                b.tail_1
+                b.item_families
                     .iter()
                     .filter_map(|list| {
                         let first = list.records.first()?;
@@ -83,7 +83,7 @@ impl Sockets {
                     .collect()
             },
             lists: b
-                .tail_1
+                .item_families
                 .iter()
                 .filter_map(|list| Some((u8::try_from(list.key).ok()?, list.records.clone())))
                 .collect(),
@@ -272,7 +272,7 @@ mod tests {
                 variable("SlotFeasibility2", 900),
                 variable("SlotProbBonusMerchant", 7),
             ],
-            tail_1: vec![
+            item_families: vec![
                 BalanceList {
                     key: 0,
                     records: vec![[u32::MAX, u32::MAX, 2], [801, 810, 0]],

@@ -938,6 +938,7 @@ pub(crate) fn destroy(
         Without<Rises>,
     >,
     mut streamer: ResMut<crate::sectors::Streamer>,
+    mut owned: Option<ResMut<crate::riding::Owned>>,
     time: Res<Time>,
 ) {
     for (entity, mut destroyed, lying, on_death, talks, stashed) in &mut hidden {
@@ -948,6 +949,11 @@ pub(crate) fn destroy(
             continue;
         }
         debug!("undead: {entity}'s hidden body is destroyed");
+        if let Some(owned) = owned.as_deref_mut()
+            && owned.0 == Some(entity)
+        {
+            owned.0 = None;
+        }
         streamer.disown(entity);
         commands.entity(entity).despawn();
     }
@@ -962,7 +968,9 @@ impl Plugin for UndeadPlugin {
             Update,
             (last, rise, burn, burn_after_clip, destroy)
                 .chain()
+                .after(crate::bodies::Updated)
                 .after(Step::Npcs)
+                .before(Step::Models)
                 .in_set(Playing),
         );
     }
@@ -1353,5 +1361,33 @@ mod tests {
         assert_eq!(played, [(Of::Id(DIES_IN_FLAMES), Some(burns))]);
         assert!(world.get::<Corpse>(kept).is_some());
         assert!(world.get::<Corpse>(burns).is_none());
+    }
+
+    #[test]
+    fn destroying_a_dead_owned_horse_clears_riding_owned() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let streamer =
+            crate::sectors::Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
+                assets: std::path::PathBuf::new(),
+                world: opensacred_data::world::World {
+                    sectors: Vec::new(),
+                    sheets: Vec::new(),
+                    atlases: Vec::new(),
+                    assembled_from: Vec::new(),
+                },
+                sprites: opensacred_data::world::Sprites {
+                    sprites: Vec::new(),
+                },
+                tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
+                shadows: None,
+            }));
+        world.insert_resource(streamer);
+        world.insert_resource(Time::<()>::default());
+        let horse = world.spawn(Destroyed(0.0)).id();
+        world.insert_resource(crate::riding::Owned(Some(horse)));
+        world.run_system_once(destroy).expect("destroy runs");
+        assert_eq!(world.resource::<crate::riding::Owned>().0, None);
+        assert!(world.get_entity(horse).is_err());
     }
 }

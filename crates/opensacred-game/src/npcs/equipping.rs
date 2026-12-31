@@ -1,8 +1,8 @@
 //! The items' models on their holders (docs/re/equipment.md, "The bones"): an NPC's
 //! equipment loaded and attached by its bones once its scene is ready ([`equipment()`],
-//! [`equipment_ready`], [`equip`], [`right_bone`]), the worn items bound to their wearers'
-//! skeletons ([`bind_worn`], [`WornBy`], [`Wielded`], [`Shouldered`]), and the textures that the
-//! placed models take in place of their own ([`retexture`], [`Retexture`]).
+//! [`equipment_ready`], [`equip`], [`right_bone`], [`Showcase`]), the worn items bound to their
+//! wearers' skeletons ([`bind_worn`], [`WornBy`], [`Wielded`], [`Shouldered`]), and the textures
+//! that the placed models take in place of their own ([`retexture`], [`Retexture`]).
 //!
 //! Each item's model is attached by its socket bone, `Bone_weapon_02` in the left hand and
 //! `Bone_weapon_01` in the right, to the NPC's hand, or its forearm for a shield. A model takes the
@@ -222,16 +222,31 @@ pub(super) const SETTLES: u8 = 4;
 /// an empty right hand (`0x5555D7`; [`moves_right`]).
 pub(super) const LEFT_SOCKET: &str = "Bone_weapon_02";
 
+/// Marks a hero-choice or export figure whose [`Equipment`] attaches by `cUI_NetGranny`
+/// (`0x6F3E90`; docs/re/equipment.md, "The choice of the hero's figures") instead of the world
+/// rules (`0x555300`): left-hand weapons on `Bip01 L Hand`, shields on `Bip01 L Forearm` or
+/// `Bip01 L ForeArm`, right-hand weapons without `_OGRE` or [`GUARDS_WEAPONS`] overrides, no
+/// move-right, and missing bones skipped rather than falling back to [`ROOT_BONE`].
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Showcase;
+
+/// The Dwarf's creature type (`0x555300`), whose left-hand shields attach to `Shildbone`.
+const DWARF: u32 = 8;
+
+/// The second spelling of the left forearm's bone (`0x44C670`, `0x6F3E90`).
+const LEFT_FOREARM_ALT: &str = "Bip01 L ForeArm";
+
 /// The models' bone 0, the skeleton's root (docs/02 §4.2), which the join takes for a bone that
 /// a model lacks (`0x44C670`; docs/re/equipment.md, "The bones").
 pub(super) const ROOT_BONE: &str = "__Root";
 
 /// Whether a type of the weapon kind `kind` goes into an empty right hand from the left where its
 /// model lacks [`LEFT_SOCKET`] (`0x555300` at `0x5555D7`–`0x55560B`): one of a `Weapon.pak`
-/// record, of no ranged kind ([`RANGED`], `0x427ED0`), its kind left as its record gives it
-/// (docs/decisions/items.md, "Left hand's weapon moved without the kind's write").
-pub(super) fn moves_right(kind: Option<u8>) -> bool {
-    kind.is_some_and(|kind| !RANGED.contains(&kind))
+/// record, neither ranged ([`RANGED`], `0x427ED0`) nor a worn fist weapon (`0x43EE30`, `fist`),
+/// its kind left as its record gives it (docs/decisions/items.md, "Left hand's weapon moved
+/// without the kind's write").
+pub(super) fn moves_right(kind: Option<u8>, fist: bool) -> bool {
+    !fist && kind.is_some_and(|kind| !RANGED.contains(&kind))
 }
 
 /// Whether the model `gltf` has the left hand's socket ([`LEFT_SOCKET`]).
@@ -241,24 +256,49 @@ pub(crate) fn has_left_socket(gltf: &Gltf, nodes: &Assets<GltfNode>) -> bool {
 
 /// The bones that join an item to its holder (`0x555300`, `0x401AE0`): the item's socket for its
 /// hand, the holder's own socket of that name if its skeleton has one, else its hand, and for a
-/// shield always its forearm; in the right hand as [`right_bone`] has it, none for an item it
-/// does not hold; for the back, the item's `Bone_spine` on the holder's `Bip01 Spine2`
-/// (`0x6F3E90`).
+/// shield its forearm (the Dwarf's `Shildbone` first where `creature` is [`DWARF`]); in the right
+/// hand as [`right_bone`] has it, none for an item it does not hold; for the back, the item's
+/// `Bone_spine` on the holder's `Bip01 Spine2` (`0x6F3E90`).
 pub(super) fn bones(
     hand: Hand,
     mount: Mount,
     right: Option<RightBone>,
+    creature: Option<u32>,
 ) -> Option<(&'static str, Option<&'static str>, &'static str)> {
     let own = Some("Bone_weapon_01");
     Some(match (hand, mount) {
         (_, Mount::Back) => ("Bone_spine", None, "Bip01 Spine2"),
-        (Hand::Left, Mount::Forearm) => ("Bone_weapon_02", None, "Bip01 L Forearm"),
+        (Hand::Left, Mount::Forearm) => (
+            "Bone_weapon_02",
+            (creature == Some(DWARF)).then_some("Shildbone"),
+            "Bip01 L Forearm",
+        ),
         (Hand::Right, Mount::Forearm) => ("Bone_weapon_01", None, "Bip01 R Forearm"),
         (Hand::Left, _) => ("Bone_weapon_02", Some("Bone_weapon_02"), "Bip01 L Hand"),
         (Hand::Right, _) => match right? {
             RightBone::Hand => ("Bone_weapon_01", None, "Bip01 R Hand"),
             RightBone::Own => ("Bone_weapon_01", own, "Bip01 R Hand"),
             RightBone::Forced => ("Bone_weapon_01", own, ROOT_BONE),
+        },
+    })
+}
+
+/// The bones that join an item to a hero-choice or export figure (`cUI_NetGranny`, `0x6F3E90`;
+/// docs/re/equipment.md, "The choice of the hero's figures"): never the figure's own
+/// `Bone_weapon_02`, Dwarf's `Shildbone`, `_OGRE` or [`GUARDS_WEAPONS`].
+pub(super) fn figure_bones(
+    hand: Hand,
+    mount: Mount,
+    right: Option<RightBone>,
+) -> Option<(&'static str, Option<&'static str>, &'static str)> {
+    Some(match (hand, mount) {
+        (_, Mount::Back) => ("Bone_spine", None, "Bip01 Spine2"),
+        (Hand::Left, Mount::Forearm) => ("Bone_weapon_02", None, "Bip01 L Forearm"),
+        (Hand::Right, Mount::Forearm) => ("Bone_weapon_01", None, "Bip01 R Forearm"),
+        (Hand::Left, _) => ("Bone_weapon_02", None, "Bip01 L Hand"),
+        (Hand::Right, _) => match right? {
+            RightBone::Own => ("Bone_weapon_01", Some("Bone_weapon_01"), "Bip01 R Hand"),
+            RightBone::Hand | RightBone::Forced => ("Bone_weapon_01", None, "Bip01 R Hand"),
         },
     })
 }
@@ -274,7 +314,7 @@ pub(super) enum RightBone {
     Forced,
 }
 
-/// How a holder of the creature type `creature` (none for a hero) holds in its right hand the
+/// How a holder of the creature type `creature` (none when unknown) holds in its right hand the
 /// item of the type `item`, of the category `category` (none for an instrument, of the
 /// category [`HELD`]), its type's name holding `_OGRE` or not (`ogre`): a weapon by its own
 /// socket but an ogres' weapon by the hand, an instrument by the hand, the princes' guards'
@@ -396,8 +436,9 @@ pub(super) fn own_bone(
 /// Attaches each NPC's equipment, once its scene is ready and the item's glTF and its scene are
 /// loaded: the item's socket bone (see [`bones`]) goes onto the NPC's own bone that holds it
 /// ([`own_bone`]), a weapon in the left hand whose model lacks [`LEFT_SOCKET`] in the right where
-/// the holder holds nothing there ([`moves_right`]), still on the left hand's bone where its
-/// skeleton has no `Bone_weapon_01` (`0x5555F3`–`0x55571A`). The item's scene is spawned
+/// the holder holds nothing there ([`moves_right`]), attached to `Bip01 R Hand` when the holder's
+/// skeleton lacks `Bone_weapon_01` (`0x5555F3`–`0x55571A`; docs/decisions/items.md, "Moved
+/// left-hand weapon attaches to Bip01 R Hand"). The item's scene is spawned
 /// only once it is loaded, so that it spawns at once: a spawn put off to a later frame panics in
 /// Bevy's spawner when its holder is despawned meanwhile, as a hero's is by a new game started at
 /// once (#488).
@@ -407,7 +448,7 @@ pub(super) fn own_bone(
 )]
 pub fn equip(
     mut commands: Commands,
-    mut npcs: Query<(Entity, &mut Equipment)>,
+    mut npcs: Query<(Entity, &mut Equipment, Option<&mut Arms>, Has<Showcase>)>,
     (gltfs, worlds, nodes, data): (
         Res<Assets<Gltf>>,
         Res<Assets<WorldAsset>>,
@@ -416,11 +457,14 @@ pub fn equip(
     ),
     (children, names, pieces): (Query<&Children>, Query<&Name>, Query<(), With<Piece>>),
     held: Query<(&Piece, &models::OrderedWith)>,
-    minds: Query<&ai::Mind>,
+    (minds, heroes): (
+        Query<&ai::Mind>,
+        Query<&crate::model_effects::ItemType, With<crate::hero::Body>>,
+    ),
 ) {
-    let in_right = |piece: &Piece| piece.hand == Hand::Right && piece.mount == Mount::Hand;
-    for (npc, mut equipment) in &mut npcs {
-        let right_held = equipment.0.iter().any(|item| in_right(&item.piece))
+    let in_right = |piece: &Piece| piece.hand == Hand::Right && piece.mount.handed();
+    for (npc, mut equipment, mut arms, figure) in &mut npcs {
+        let mut right_held = equipment.0.iter().any(|item| in_right(&item.piece))
             || held
                 .iter()
                 .any(|(piece, with)| with.0 == npc && in_right(piece));
@@ -435,9 +479,9 @@ pub fn equip(
             let Some(gltf) = gltfs.get(&item.gltf) else {
                 return true;
             };
-            // A worn item's model goes under its wearer, its skinned meshes then bound to the
-            // wearer's bones ([`bind_worn`]).
-            if item.piece.mount == Mount::Worn {
+            // A worn item's model (armour, or a fist weapon in a hand, `0x43EE30`) goes under its
+            // wearer, its skinned meshes then bound to the wearer's bones ([`bind_worn`]).
+            if matches!(item.piece.mount, Mount::Worn | Mount::HandWorn) {
                 let Some(scene) = gltf.scenes.first().cloned() else {
                     return false;
                 };
@@ -453,6 +497,9 @@ pub fn equip(
                     WornBy(npc),
                     item.piece.clone(),
                 ));
+                if item.piece.mount == Mount::HandWorn {
+                    piece.insert(Wielded(item.piece.hand));
+                }
                 if let Some(texture) = &item.texture {
                     piece.insert(Retexture(texture.clone()));
                 }
@@ -461,56 +508,68 @@ pub fn equip(
             }
             // A weapon in the left hand whose model lacks its socket goes into an empty right hand
             // (`0x5555F3`–`0x55560B`): it hangs by its `Bone_weapon_01` on the holder's own, else
-            // on the left hand's bone, as the original's attach goes on with the bone the left
-            // hand gave (docs/decisions/items.md, "Left hand's weapon moved without the kind's write").
-            let moved = item.piece.hand == Hand::Left
+            // on `Bip01 R Hand` (docs/decisions/items.md, "Left hand's weapon moved without the
+            // kind's write"; docs/decisions/items.md, "Moved left-hand weapon attaches to Bip01 R
+            // Hand"). Choice and export figures (`0x6F3E90`) never move left-hand items right.
+            let moved = !figure
+                && item.piece.hand == Hand::Left
                 && item.piece.mount == Mount::Hand
                 && !right_held
                 && data
                     .as_deref()
                     .is_some_and(|data| data.moves_right(item.piece.item))
                 && !has_left_socket(gltf, &nodes);
-            if moved {
-                bevy::log::debug!(
-                    "npcs: {npc}'s {} lacks {LEFT_SOCKET} and goes into its empty right hand",
-                    item.piece.item
+            let hand = if moved { Hand::Right } else { item.piece.hand };
+            let creature = minds
+                .get(npc)
+                .ok()
+                .map(|mind| mind.creature)
+                .or_else(|| heroes.get(npc).ok().map(|kind| kind.0));
+            let Some((socket, own, holder)) = (if figure {
+                // `0x6F4044`–`0x6F4086`: slot 13 attaches category-5 weapons via `Bone_weapon_01`
+                // else `Bip01 R Hand`, with neither `_OGRE` nor `GUARDS_WEAPONS` overrides.
+                let is_weapon = data
+                    .as_deref()
+                    .and_then(|data| data.gear.get(&item.piece.item))
+                    .is_none_or(|gear| gear.category == WEAPON);
+                figure_bones(hand, item.piece.mount, is_weapon.then_some(RightBone::Own))
+            } else {
+                let right = data.as_deref().map_or_else(
+                    || right_bone(item.piece.item, Some(WEAPON), false, creature),
+                    |data| data.right_bone(item.piece.item, creature),
                 );
-                item.piece.hand = Hand::Right;
-            }
-            let creature = minds.get(npc).ok().map(|mind| mind.creature);
-            // Without the game's tables, a figure of the hero's choice holds its template's
-            // weapon, of the category [`WEAPON`].
-            let right = data.as_deref().map_or_else(
-                || right_bone(item.piece.item, Some(WEAPON), false, creature),
-                |data| data.right_bone(item.piece.item, creature),
-            );
-            let Some((socket, own, holder)) = bones(item.piece.hand, item.piece.mount, right)
-            else {
+                bones(hand, item.piece.mount, right, creature)
+            }) else {
                 // Its model is made, and joined to nothing (`0x44C670` refusing no bone).
                 bevy::log::debug!("npcs: {npc}'s right hand holds no {}", item.piece.item);
                 return false;
             };
-            // A weapon moved keeps the left hand's bone where its own socket fails it.
-            let holder = match bones(Hand::Left, Mount::Hand, None) {
-                Some((_, _, left)) if moved && right != Some(RightBone::Forced) => left,
-                _ => holder,
+            // In world mode (`0x44C670`, #3964), a missing socket or holder bone falls back to
+            // bone 0 (`ROOT_BONE`). Choice and export figures (`0x6F4158`–`0x6F4162`) skip
+            // attachment when either lookup fails.
+            let item_pose = if figure {
+                pose(gltf, &nodes, socket)
+            } else {
+                pose(gltf, &nodes, socket).or_else(|| pose(gltf, &nodes, ROOT_BONE))
             };
-            // A bone that a model lacks is its bone 0, its root, which the join takes as it takes
-            // a socket (`0x44C670`, Granny's search of a name; #3964): a great axe or a hammer
-            // whose model has no `Bone_weapon_01` hangs by its root from a right hand.
-            let Some(pose) = pose(gltf, &nodes, socket).or_else(|| pose(gltf, &nodes, ROOT_BONE))
-            else {
+            let Some(pose) = item_pose else {
                 bevy::log::warn!(
                     "npcs: {npc}'s item has neither {socket} nor {ROOT_BONE}; not held"
                 );
                 return false;
             };
             let named = |wanted: &str| own_bone(npc, wanted, (&children, &names, &pieces));
-            let Some(holder) = own
-                .and_then(named)
-                .or_else(|| named(holder))
-                .or_else(|| named(ROOT_BONE))
-            else {
+            let target = own.and_then(named).or_else(|| named(holder)).or_else(|| {
+                (holder == "Bip01 L Forearm")
+                    .then(|| named(LEFT_FOREARM_ALT))
+                    .flatten()
+            });
+            let target = if figure {
+                target
+            } else {
+                target.or_else(|| named(ROOT_BONE))
+            };
+            let Some(holder) = target else {
                 bevy::log::warn!(
                     "npcs: {npc} has neither {holder} nor {ROOT_BONE}; its item not held"
                 );
@@ -521,6 +580,22 @@ pub fn equip(
             };
             if !worlds.contains(&scene) {
                 return true;
+            }
+            if moved {
+                bevy::log::debug!(
+                    "npcs: {npc}'s {} lacks {LEFT_SOCKET} and goes into its empty right hand",
+                    item.piece.item
+                );
+                item.piece.hand = Hand::Right;
+                right_held = true;
+                if let Some(arms) = arms.as_mut()
+                    && let Some((held, _)) = arms
+                        .holding
+                        .iter_mut()
+                        .find(|(held, _)| held.hand == Hand::Left && held.item == item.piece.item)
+                {
+                    held.hand = Hand::Right;
+                }
             }
             let mut weapon = commands.spawn((
                 WorldAssetRoot(scene),
@@ -616,18 +691,14 @@ pub(super) fn pose(gltf: &Gltf, nodes: &Assets<GltfNode>, name: &str) -> Option<
 }
 
 /// Gives the meshes of a placed model that has just spawned its item's texture, each glTF
-/// material copied once per texture with that texture as its base colour; a worn or held item's
-/// model of an effect of the kind 9 its first primitive's material's copy that its effect draws
-/// it by, which the type's texture never reaches (`0x406510`, `models::Bands`; #1309); the meshes
-/// of a model of an effect of the kinds 1 to 4 or 8, a creature's, an object's or an item's, its
-/// effect under them, with the kind 1's glow (`models::Effect`, #1834, #1848, #1850); and those
-/// of a model of an effect of the kind 5 its pulse over them (`models::Pulse`, #1850). A model
-/// finds its effect by its model's file, a worn or held item's, a creature's, else its glTF's: an
-/// item on the ground, the interface's, a figure of the choice of the hero (#1875); the
-/// interface's, which the original draws orthographic (`0x40F270`), has the kinds 1 to 4 alone.
-/// A model takes its effect whatever the options' detail, which chooses as it draws whether the
-/// effect is shown (`model_effects::shown`, #2943): `models` and `backpack::layer` keep a
-/// mesh's plain material beside its effect's.
+/// material copied once per texture with that texture as its base colour, and attaches its item
+/// type's model effect (`0x406510`, `0x426450`, `0x4262D0`, `0x426520`; docs/re/drawing.md, "The
+/// models' effects") by its item slot ([`Piece`], [`crate::model_effects::ItemType`], or
+/// [`crate::drops::Lying`]): kind 9 (`models::Bands`), kinds 1 to 4 or 8 (`models::Effect`, with
+/// kind 1's glow), and kind 5 (`models::Pulse`); the interface (`backpack::Matte`, `0x40F270`)
+/// takes kinds 1 to 4 alone. A model takes its effect whatever the options' detail, which chooses
+/// as it draws whether the effect is shown (`model_effects::shown`, #2943): `models` and
+/// `backpack::layer` keep a mesh's plain material beside its effect's.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's query names the components it reads"
@@ -638,8 +709,8 @@ pub fn retexture(
     models: Query<(
         Option<&Retexture>,
         Option<&Piece>,
-        Option<&Npc>,
-        Option<&models::Source>,
+        Option<&crate::model_effects::ItemType>,
+        Option<&crate::drops::Lying>,
         Has<crate::backpack::Matte>,
     )>,
     children: Query<&Children>,
@@ -654,17 +725,16 @@ pub fn retexture(
         ResMut<crate::model_effects::Materials>,
     ),
 ) {
-    let Ok((retexture, piece, npc, source, flat)) = models.get(ready.entity) else {
+    let Ok((retexture, piece, item_type, lying, flat)) = models.get(ready.entity) else {
         return;
     };
-    let path = source.and_then(|source| assets.get_path(source.0.id()));
-    let model = piece
-        .map(|piece| piece.model.as_str())
-        .or(npc.map(|npc| npc.model.as_str()))
-        .or_else(|| path.as_ref().and_then(|path| path.path().to_str()));
-    let effects_of = model
+    let item = piece
+        .map(Piece::item)
+        .or_else(|| item_type.map(|item| item.0))
+        .or_else(|| lying.map(|lying| lying.dropped.item));
+    let effects_of = item
         .zip(table.as_deref())
-        .and_then(|(model, table)| table.of(model).map(|effect| (effect, table)));
+        .and_then(|(item, table)| table.of(item).map(|effect| (effect, table)));
     let effect = effects_of
         .map(|(effect, _)| effect)
         .filter(|&(kind, _)| !flat && kind == crate::model_effects::RUNNING_BANDS);

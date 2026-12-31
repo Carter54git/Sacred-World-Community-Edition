@@ -247,6 +247,8 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let Around {
         commands,
         speed,
+        factors,
+        graphs,
         creatures,
         hits,
         blows,
@@ -261,6 +263,7 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         making,
         holding,
         here,
+        clips,
         ref mut transform,
         ref mut player,
         ref mut transitions,
@@ -397,10 +400,11 @@ pub(super) fn attacke(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         // stance, marks its act and ends at the second tick, the Dwarf's at the next
         // (docs/re/arts.md, "The art's later clips", "Which arts end at their act", #4264).
         let blend = arts::clip_blend(arts::attacke_end_blend(arts.kind), 1.0);
+        let factor = factors.of_node(Some(&**graphs), clips.graph(), standing);
         transitions
             .play(player, standing, Duration::from_secs_f32(blend))
             .repeat()
-            .set_speed(speed.0);
+            .set_speed(speed.0 * factor);
         playing.struck = playing.points.len();
         playing.stance = Some(arts::attacke_end_counted(arts.kind));
         playing.act();
@@ -507,6 +511,8 @@ pub(super) fn hardhit(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let Around {
         commands,
         speed,
+        factors,
+        graphs,
         creatures,
         hits,
         blows,
@@ -517,6 +523,7 @@ pub(super) fn hardhit(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let Parts {
         hero,
         making,
+        clips,
         ref mut player,
         ref mut transitions,
         ref mut arts,
@@ -555,6 +562,7 @@ pub(super) fn hardhit(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         // 1079 plays its clip on and still sets sub-state 2 (`0x515500`, `0x515507`) to end at the
         // next tick (`stance_at_act`).
         if let Some(blend) = arts::act_cut(making.art) {
+            let factor = factors.of_node(Some(&**graphs), clips.graph(), standing);
             transitions
                 .play(
                     player,
@@ -562,7 +570,7 @@ pub(super) fn hardhit(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                     Duration::from_secs_f32(arts::clip_blend(blend, 1.0)),
                 )
                 .repeat()
-                .set_speed(speed.0);
+                .set_speed(speed.0 * factor);
         }
         playing.stance = arts::stance_at_act(making.art);
     } else if finished {

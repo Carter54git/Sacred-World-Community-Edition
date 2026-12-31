@@ -139,6 +139,66 @@ pub fn save(world: &mut World, path: PathBuf) {
         });
 }
 
+/// Optional override directory for interactive screenshot hotkeys (`PrintScreen` in menus,
+/// `Control+B` in game); defaults to `screenshots/` inside [`crate::settings::state_dir`].
+#[derive(Resource, Clone, Debug)]
+pub struct CaptureDir(pub PathBuf);
+
+/// The first unused `shotNNNN.png` path in `dir` (`captureScreenshot`, `0x6487D0`;
+/// docs/re/window.md, "The frame and the screenshot").
+fn next_capture_file(dir: &Path) -> PathBuf {
+    for index in 0..10_000u32 {
+        let candidate = dir.join(format!("shot{index:04}.png"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join("shot9999.png")
+}
+
+/// Interactive screenshot hotkeys (`PrintScreen` in menus, `0x812BF0` / `0x648660`; `Control+B`
+/// in game, `0x618090` / `0x6487D0`; docs/re/window.md, "The input" and "The frame and the
+/// screenshot").
+fn hotkey(
+    mut commands: Commands,
+    keys: crate::controls::Keys,
+    state: Option<Res<State<game::AppState>>>,
+    console: Option<Res<crate::console::Console>>,
+    dir: Option<Res<CaptureDir>>,
+    saving: Res<Saving>,
+) {
+    if console.is_some_and(|console| console.is_open()) {
+        return;
+    }
+    let triggered = match state.map(|state| *state.get()) {
+        Some(game::AppState::Menu) => keys.just_pressed(crate::controls::Action::MenuScreenshot),
+        Some(game::AppState::InGame) => keys.just_pressed(crate::controls::Action::Screenshot),
+        _ => false,
+    };
+    if !triggered {
+        return;
+    }
+    let dir = dir
+        .map(|dir| dir.0.clone())
+        .or_else(|| crate::settings::state_dir().map(|base| base.join("screenshots")))
+        .unwrap_or_else(|| PathBuf::from("screenshots"));
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        error!("screenshot: creating {}: {error}", dir.display());
+        return;
+    }
+    let path = next_capture_file(&dir);
+    info!("screenshot: capturing {}", path.display());
+    let counter = Arc::clone(&saving.0);
+    counter.fetch_add(1, Ordering::AcqRel);
+    let mut write = write_to(path);
+    commands.spawn(Screenshot::primary_window()).observe(
+        move |captured: On<ScreenshotCaptured>| {
+            write(captured);
+            counter.fetch_sub(1, Ordering::AcqRel);
+        },
+    );
+}
+
 /// `--record`: from the same moment as a screenshot, save every frame to a numbered PNG for a
 /// number of frames, then exit, to look at flicker or a stutter frame by frame; the command
 /// `record` goes on after its frames, and in a menu records from the next frame (#2491). Into a
@@ -410,7 +470,8 @@ pub fn record(
     );
 }
 
-/// The screenshot of `--screenshot` and the recordings, in a game, when asked for.
+/// The screenshot of `--screenshot`, interactive hotkeys (`PrintScreen` in menus, `Control+B` in
+/// game) and the recordings, when asked for (docs/re/window.md).
 pub struct ScreenshotPlugin;
 
 impl Plugin for ScreenshotPlugin {
@@ -418,6 +479,7 @@ impl Plugin for ScreenshotPlugin {
         app.init_resource::<Saving>().add_systems(
             Update,
             (
+                hotkey,
                 take.run_if(resource_exists::<Request>).in_set(Playing),
                 // In a menu too, a recording of the command's (#2491).
                 record.run_if(resource_exists::<Recording>),
@@ -475,5 +537,90 @@ mod tests {
         assert_eq!(numbers(30), [None, None, Some(0), Some(1)]);
         assert_eq!(numbers(0), [Some(0), Some(28), Some(29), Some(30)]);
         assert_eq!(numbers(1), numbers(0));
+    }
+
+    #[test]
+    fn interactive_hotkeys_capture_printscreen_in_menus_and_ctrl_b_in_game() {
+        let dir = std::env::temp_dir().join(format!(
+            "opensacred-game-screenshot-hotkey-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(next_capture_file(&dir), dir.join("shot0000.png"));
+        std::fs::write(dir.join("shot0000.png"), []).unwrap();
+        std::fs::write(dir.join("shot0001.png"), []).unwrap();
+        assert_eq!(next_capture_file(&dir), dir.join("shot0002.png"));
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(game::AppState::Menu)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::controls::Controls>()
+            .insert_resource(CaptureDir(dir.clone()))
+            .add_plugins(ScreenshotPlugin);
+
+        // In menus: Control+B does nothing, PrintScreen spawns a screenshot.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::ControlLeft);
+            keys.press(KeyCode::KeyB);
+        }
+        app.update();
+        assert!(!app.world().resource::<Saving>().pending());
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::PrintScreen);
+        app.update();
+        assert!(app.world().resource::<Saving>().pending());
+        let menu_shots = app
+            .world_mut()
+            .query::<&Screenshot>()
+            .iter(app.world())
+            .count();
+        assert_eq!(menu_shots, 1);
+
+        // In game: PrintScreen does nothing, Control+B spawns a screenshot.
+        app.world_mut()
+            .resource_mut::<NextState<game::AppState>>()
+            .set(game::AppState::InGame);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::PrintScreen);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&Screenshot>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::ControlLeft);
+            keys.press(KeyCode::KeyB);
+        }
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&Screenshot>()
+                .iter(app.world())
+                .count(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -97,11 +97,17 @@ pub enum Action {
     QuickLoad,
     Saves,
     Options,
+    Screenshot,
     Back,
     Confirm,
     Next,
     Previous,
+    PageUp,
+    PageDown,
+    ScrollStart,
+    ScrollEnd,
     SendItem,
+    MenuScreenshot,
     Help,
     Overlay,
     Log,
@@ -150,7 +156,7 @@ const QUOTED: [(&str, Action); 8] = [
 ];
 
 /// Each action: its section, its name in the file, its default keys and what it does.
-const ACTIONS: [(Action, Section, &str, &[&str], &str); 51] = [
+const ACTIONS: [(Action, Section, &str, &[&str], &str); 57] = [
     (
         Action::Walk,
         Section::World,
@@ -432,6 +438,13 @@ const ACTIONS: [(Action, Section, &str, &[&str], &str); 51] = [
         "the options window, and again close it",
     ),
     (
+        Action::Screenshot,
+        Section::World,
+        "screenshot",
+        &["Control+B"],
+        "take a screenshot in the game",
+    ),
+    (
         Action::Back,
         Section::Interface,
         "back",
@@ -460,11 +473,46 @@ const ACTIONS: [(Action, Section, &str, &[&str], &str); 51] = [
         "the menu's item before",
     ),
     (
+        Action::PageUp,
+        Section::Interface,
+        "page_up",
+        &["PageUp"],
+        "a list or slider back by five",
+    ),
+    (
+        Action::PageDown,
+        Section::Interface,
+        "page_down",
+        &["PageDown"],
+        "a list or slider on by five",
+    ),
+    (
+        Action::ScrollStart,
+        Section::Interface,
+        "scroll_start",
+        &["Home"],
+        "a list or slider to its start",
+    ),
+    (
+        Action::ScrollEnd,
+        Section::Interface,
+        "scroll_end",
+        &["End"],
+        "a list or slider to its end",
+    ),
+    (
         Action::SendItem,
         Section::Interface,
         "send_item",
         &["Shift"],
-        "held with a click on an item: the stash's to the backpack, a potion to a follower",
+        "held with a click on an item: move between backpack and stash, quick-sell, quick-drop (or turn to gold), or give a potion to a follower",
+    ),
+    (
+        Action::MenuScreenshot,
+        Section::Interface,
+        "screenshot",
+        &["PrintScreen"],
+        "take a screenshot in the menus",
     ),
     (
         Action::Help,
@@ -1150,12 +1198,11 @@ impl Controls {
     }
 }
 
-/// Writes `text` to `path`, its directory made.
+/// Writes `text` to `path` durably and atomically ([`crate::files::write_atomic`]), creating its
+/// parent directory if needed.
 fn write(path: &Path, text: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| anyhow!("creating {}: {e}", dir.display()))?;
-    }
-    fs::write(path, text).map_err(|e| anyhow!("writing {}: {e}", path.display()))
+    crate::files::write_atomic(path, text.as_bytes())
+        .map_err(|e| anyhow!("writing {}: {e}", path.display()))
 }
 
 /// What was wrong with the file, logged once the log is up.
@@ -1471,6 +1518,14 @@ mod tests {
         };
         assert!(defaults.is(Action::PurplePotion, &input, walking));
         assert!(defaults.pressed(Action::Walk, &keys(&[KeyCode::ShiftRight], KeyCode::KeyQ)));
+        // `Control+B` triggers `Action::Screenshot` and suppresses plain `B` (`FollowerPotion`).
+        let plain_b = keys(&[], KeyCode::KeyB);
+        let ctrl_b = keys(&[KeyCode::ControlLeft], KeyCode::KeyB);
+        assert!(defaults.just_pressed(Action::FollowerPotion, &plain_b));
+        assert!(!defaults.just_pressed(Action::Screenshot, &plain_b));
+        assert!(!defaults.just_pressed(Action::FollowerPotion, &ctrl_b));
+        assert!(defaults.just_pressed(Action::Screenshot, &ctrl_b));
+        assert!(defaults.just_pressed(Action::MenuScreenshot, &keys(&[], KeyCode::PrintScreen),));
     }
 
     #[test]

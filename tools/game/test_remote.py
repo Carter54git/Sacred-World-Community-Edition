@@ -152,5 +152,85 @@ class Lines(unittest.TestCase):
         self.assertEqual(remote.lines(snapshot)[2], '08:13 day  difficulty silver  zoom 1.00')
 
 
+class LogAudit(unittest.TestCase):
+    def test_read_log_file_parses_levels_and_multiline_continuations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'game.log')
+            Path(path).write_text(
+                '    0.125 INFO  opensacred_game::main: started\n'
+                '    1.500 WARN  opensacred_game::npcs: first line\n'
+                '          second line\n'
+                '    2.750 ERROR opensacred_game::scripts: lua boom\n',
+                encoding='utf-8',
+                newline='\n',
+            )
+            records = remote.read_log_file(path)
+        self.assertEqual(len(records), 3)
+        self.assertEqual(records[1]['level'], 'WARN')
+        self.assertEqual(records[1]['target'], 'opensacred_game::npcs')
+        self.assertEqual(records[1]['message'], 'first line\nsecond line')
+        self.assertEqual(records[2]['level'], 'ERROR')
+        self.assertEqual(records[2]['message'], 'lua boom')
+        self.assertEqual(remote.read_log_file(os.path.join(tempfile.gettempdir(), 'no-such-log-file.log')), [])
+
+    def test_audit_logs_separates_errors_warnings_and_honors_allowlists(self):
+        records = [
+            {'level': 'INFO', 'target': 'a', 'message': 'ok'},
+            {'level': 'WARN', 'target': 'wgpu', 'message': 'benign'},
+            {'level': 'WARN', 'target': 'opensacred_game::npcs', 'message': 'real warn'},
+            {'level': 'ERROR', 'target': 'opensacred_game::command', 'message': 'bad cmd: refused'},
+            {'level': 'ERROR', 'target': 'opensacred_game::scripts', 'message': 'script failed'},
+        ]
+        errors, warnings = remote.audit_logs(
+            records,
+            allow_errors=(('opensacred_game::command', r'^bad cmd: '),),
+            allow_warnings=(('wgpu', r'benign'),),
+        )
+        self.assertEqual([r['message'] for r in errors], ['script failed'])
+        self.assertEqual([r['message'] for r in warnings], ['real warn'])
+        formatted = remote.format_log_audit(errors, warnings)
+        self.assertIn('ERROR logs (1):', formatted)
+        self.assertIn('WARN logs (1):', formatted)
+
+
+class CoverageFile(unittest.TestCase):
+    def test_coverage_args_and_ron_round_trip_merge(self):
+        self.assertEqual(remote.coverage_args(None), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'sub', 'cov.ron')
+            args = remote.coverage_args(path)
+            self.assertEqual(args, ['--coverage', os.path.abspath(path)])
+            self.assertTrue(os.path.isdir(os.path.dirname(path)))
+            remote.merge_coverage_report(path, {'categories': [
+                {'category': 'arts', 'run': ['1071', '18']},
+                {'category': 'empty', 'run': []},
+            ]})
+            remote.merge_coverage_report(path, {'categories': [
+                {'category': 'arts', 'run': ['18', '25']},
+                {'category': 'creatures', 'run': ['76']},
+            ]})
+            merged = remote.read_coverage_ron(path)
+            self.assertEqual(merged, {'arts': {'1071', '18', '25'}, 'creatures': {'76'}})
+            raw = Path(path).read_bytes()
+            self.assertNotIn(b'\r', raw)
+
+    def test_live_coverage_starts_and_flushes_via_remote(self):
+        calls = []
+
+        def fake_call(port, method, params=None):
+            calls.append((port, method, params))
+            if params and params.get('format') == 'json':
+                return {'output': {'categories': [{'category': 'arts', 'run': ['1071']}]}}
+            return {'output': ['coverage on']}
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(remote, 'call', fake_call):
+            path = os.path.join(tmp, 'cov.ron')
+            remote.start_live_coverage(15702, path)
+            remote.flush_live_coverage(15702, path)
+            self.assertEqual(remote.read_coverage_ron(path), {'arts': {'1071'}})
+        self.assertEqual(calls[0], (15702, 'opensacred/exec', {'line': 'coverage on'}))
+        self.assertEqual(calls[1], (15702, 'opensacred/exec', {'line': 'coverage', 'format': 'json'}))
+
+
 if __name__ == '__main__':
     unittest.main()

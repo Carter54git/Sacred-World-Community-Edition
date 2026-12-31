@@ -8,7 +8,7 @@
 //! reward counts the hero's quests, and by a second count now and then has the hero drop a piece
 //! of an item set before it gives the rest ([`QuestCounts`], #2886).
 
-use crate::drops::{self, Catalogue, Difficulty, Hero, Kind, Wanted};
+use crate::drops::{self, Catalogue, Difficulty, Hero, Wanted};
 use crate::fight;
 use crate::spawning::Dice;
 
@@ -196,27 +196,27 @@ pub struct RewardItem {
     pub class_rune: bool,
 }
 
-/// The runes of each hero type's class that `0x45F410` draws from, the types 1 to 9, the
-/// Vampiress's twice.
+/// The usable runes of each hero type's class from `0x45F410`, the types 1 to 9, the Vampiress's
+/// twice, without the five non-working entries (`5622`, `5383`, `5564`, `5776`, `5635`;
+/// docs/decisions/items.md, "Non-working runes removed").
 const CLASS_RUNES: [&[u32]; 9] = [
     &[
         5387, 5391, 5393, 5394, 5395, 5398, 5409, 5569, 5570, 5571, 5572, 5573, 5611, 5612, 5613,
         5614,
     ],
     &[
-        5553, 5554, 5555, 5556, 5615, 5616, 5617, 5618, 5619, 5621, 5622, 5628,
+        5553, 5554, 5555, 5556, 5615, 5616, 5617, 5618, 5619, 5621, 5628,
     ],
     &[
-        5375, 5376, 5377, 5378, 5379, 5381, 5383, 5385, 5392, 5397, 5399, 5400, 5401, 5402, 5404,
-        5405, 5406, 5407, 5408, 5410, 5411,
+        5375, 5376, 5377, 5378, 5379, 5381, 5385, 5392, 5397, 5399, 5400, 5401, 5402, 5404, 5405,
+        5406, 5407, 5408, 5410, 5411,
     ],
     &[
         5417, 5565, 5566, 5567, 5568, 5576, 5577, 5578, 5579, 5580, 5581, 5582, 5583, 5584, 5585,
         5586, 5587,
     ],
     &[
-        5403, 5412, 5413, 5414, 5415, 5416, 5418, 5561, 5562, 5563, 5564, 5623, 5624, 5625, 5626,
-        5627,
+        5403, 5412, 5413, 5414, 5415, 5416, 5418, 5561, 5562, 5563, 5623, 5624, 5625, 5626, 5627,
     ],
     &[
         5592, 5593, 5594, 5595, 5596, 5597, 5598, 5600, 5602, 5604, 5606, 5609, 5557, 5558, 5559,
@@ -227,30 +227,29 @@ const CLASS_RUNES: [&[u32]; 9] = [
         5560,
     ],
     &[
-        5767, 5768, 5769, 5770, 5771, 5772, 5773, 5774, 5775, 5776, 5777, 5778, 5779, 5780, 5781,
-        5782,
+        5767, 5768, 5769, 5770, 5771, 5772, 5773, 5774, 5775, 5777, 5778, 5779, 5780, 5781, 5782,
     ],
     &[
-        5634, 5635, 5636, 5637, 5638, 5639, 5640, 5641, 5642, 5643, 5644, 5645, 5646,
+        5634, 5636, 5637, 5638, 5639, 5640, 5641, 5642, 5643, 5644, 5645, 5646,
     ],
 ];
-/// The draws `0x45F410` makes at most before it takes the last.
-const CLASS_RUNE_DRAWS: u32 = 5;
 
-/// A rune of the class of the hero type `class` (`0x45F410`): one of its class's at random,
-/// drawn again while it is no rune of the catalogue, five draws at most; none for another type.
+/// A rune of the class of the hero type `class` (`0x45F410`; docs/decisions/items.md,
+/// "Non-working runes removed"): drawn uniformly among its class's runes that pass
+/// [`Catalogue::is_usable_rune`]; none for another type or when the catalogue holds no usable rune
+/// for the class.
 pub fn class_rune(class: u32, catalogue: &Catalogue, dice: &mut impl Dice) -> Option<u32> {
     let runes = CLASS_RUNES.get(usize::try_from(class.checked_sub(1)?).ok()?)?;
-    let len = u32::try_from(runes.len()).ok()?;
-    let mut rune = None;
-    for _ in 0..CLASS_RUNE_DRAWS {
-        let drawn = runes[usize::try_from(dice.below(len)).ok()?];
-        rune = Some(drawn);
-        if catalogue.kind(drawn) == Some(Kind::Rune) {
-            break;
-        }
+    let usable: Vec<u32> = runes
+        .iter()
+        .copied()
+        .filter(|&rune| catalogue.is_usable_rune(rune))
+        .collect();
+    let len = u32::try_from(usable.len()).ok()?;
+    if len == 0 {
+        return None;
     }
-    rune
+    Some(usable[usize::try_from(dice.below(len)).ok()?])
 }
 
 /// A whole number of points as a double, held within an `i32` as the original's are.
@@ -322,9 +321,55 @@ mod tests {
         assert_eq!(counts.quests, 4);
     }
 
+    /// Builds a catalogue containing the given `(slot, art, weapon_flags)` category-28 runes.
+    fn rune_catalogue(entries: &[(u32, u16, u32)]) -> Catalogue {
+        let items: Vec<opensacred_data::tables::Item> = entries
+            .iter()
+            .map(|&(slot, art, _)| opensacred_data::tables::Item {
+                slot,
+                kind: 34,
+                class: 1,
+                subclass: 8,
+                name: String::new(),
+                texture: 0,
+                sprite: 0,
+                byte_03: 0,
+                words_08: [0; 2],
+                words_14: [0, 0, 0, 0, 0, 0, 28 << 16, 0],
+                bytes_34: [0; 3],
+                byte_57: 0,
+                words_58: [0, 0, 0, 0, u32::from(art) << 16, 0, 0, 0, 0, 0],
+            })
+            .collect();
+        let weapons: Vec<opensacred_data::tables::Weapon> = entries
+            .iter()
+            .map(|&(id, _, flags)| opensacred_data::tables::Weapon {
+                id,
+                parent: 0,
+                name: String::new(),
+                floats_00: [0.0; 5],
+                bytes_14: [0; 4],
+                float_18: 0.0,
+                bytes_1c: [0; 8],
+                words_84: vec![
+                    u16::try_from(flags & 0xFFFF).unwrap(),
+                    u16::try_from(flags >> 16).unwrap(),
+                ],
+            })
+            .collect();
+        let templates = crate::fight::Templates::new(&[], &[]);
+        Catalogue::new(&items, &weapons, &[], &templates)
+    }
+
     #[test]
     fn a_reward_without_its_items_flags_makes_none_and_its_class_item_is_a_class_rune() {
-        let catalogue = Catalogue::default();
+        // 5387 is excluded (0x40), 5391 has art 0, while 5393 and 5394 are usable Seraphim runes.
+        let catalogue = rune_catalogue(&[
+            (5387, 18, 0x800F_1D40),
+            (5391, 0, 0x800F_1D01),
+            (5393, 19, 0x800F_1D01),
+            (5394, 21, 0x800F_1D01),
+        ]);
         let hero = Hero {
             creature: 1,
             level: 1,
@@ -334,10 +379,8 @@ mod tests {
             Prize::of(&[3, 5, 1]).item(&catalogue, &hero, 0, &mut Rolls(vec![])),
             None
         );
-        // The flag 0x40 alone: the Seraphim's runes, the fourth drawn (none is a rune of an empty
-        // catalogue, so the fifth draw stands).
-        let rune =
-            Prize::of(&[0x40, 5, 1]).item(&catalogue, &hero, 0, &mut Rolls(vec![0, 0, 0, 0, 3]));
+        // The flag 0x40 alone: draws only from the usable runes [5393, 5394], roll 1 -> 5394.
+        let rune = Prize::of(&[0x40, 5, 1]).item(&catalogue, &hero, 0, &mut Rolls(vec![1]));
         assert_eq!(
             rune,
             Some(RewardItem {
@@ -345,14 +388,19 @@ mod tests {
                 class_rune: true
             })
         );
-        // An item flag whose category has no type falls back on the class's rune.
+        // An item flag whose category has no type falls back on the class's usable rune (5393).
         let fallback = Prize::of(&[0x20, 5, 1]).item(&catalogue, &hero, 0, &mut Rolls(vec![]));
         assert_eq!(
             fallback,
             Some(RewardItem {
-                item: 5387,
+                item: 5393,
                 class_rune: true
             })
+        );
+        // An empty catalogue holds no usable runes.
+        assert_eq!(
+            class_rune(1, &Catalogue::default(), &mut Rolls(vec![])),
+            None
         );
         // A type that is no hero's has no class runes.
         assert_eq!(class_rune(10, &catalogue, &mut Rolls(vec![])), None);
@@ -361,11 +409,19 @@ mod tests {
 
     #[test]
     fn every_class_draws_from_runes_of_its_own() {
+        const DEAD_RUNES: [u32; 17] = [
+            5380, 5382, 5383, 5384, 5386, 5390, 5419, 5420, 5564, 5610, 5620, 5622, 5629, 5630,
+            5631, 5635, 5776,
+        ];
         for (class, runes) in CLASS_RUNES.iter().enumerate() {
             assert!(!runes.is_empty());
             assert!(
                 runes.iter().all(|&rune| (5375..=5782).contains(&rune)),
                 "{class}"
+            );
+            assert!(
+                runes.iter().all(|rune| !DEAD_RUNES.contains(rune)),
+                "class {class} holds a non-working rune"
             );
         }
         // The Vampiress draws the same by day and by night.

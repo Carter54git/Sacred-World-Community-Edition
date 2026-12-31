@@ -20,11 +20,10 @@
 //! The sound index, `sound/sound.ron`, is parsed once at the start ([`Index`], #827): the weapons'
 //! sounds (`sfx`), the footsteps, the music and the ambient loops take their samples from it.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bevy::log::debug;
 use bevy::prelude::{
     AnimationClip, AnimationNodeIndex, AnimationPlayer, App, AssetServer, Assets, Children, Entity,
@@ -37,7 +36,6 @@ use opensacred_rules::spawning::Rng;
 
 use crate::effects::Effects;
 use crate::events::{PlayNoted, Played};
-use crate::files;
 use crate::fixed_step::LoadTracked as _;
 use crate::frame::Step;
 use crate::game::AppState;
@@ -84,12 +82,9 @@ pub(crate) fn group_of(nature: u8) -> u8 {
 pub struct Index(pub Arc<Sound>);
 
 impl Index {
-    pub fn read(assets: &Path) -> Result<Self> {
-        let path = assets.join("sound").join(opensacred_data::sound::INDEX);
-        let text =
-            files::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let sound = ron::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        Ok(Self(Arc::new(sound)))
+    /// Reads `sound/sound.ron` through `tables`.
+    pub fn read(tables: &crate::tables::Tables) -> Result<Self> {
+        Ok(Self(Arc::clone(tables.sound()?)))
     }
 }
 

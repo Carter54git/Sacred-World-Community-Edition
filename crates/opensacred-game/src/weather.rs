@@ -11,11 +11,10 @@
 //! them. The item set 39 worn whole snows too ([`set_snow`], #2911).
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use bevy::prelude::{
-    App, IntoScheduleConfigs, Local, MessageWriter, OnEnter, OnExit, Plugin, Query, Real, Res,
-    ResMut, Resource, Time, Transform, Update, With, World,
+    App, IntoScheduleConfigs, MessageWriter, OnEnter, OnExit, Plugin, Query, Real, Res, ResMut,
+    Resource, Time, Transform, Update, With, World,
 };
 use opensacred_data::tables::WEATHER_ROLLS;
 use opensacred_data::world::{SIDE, SectorWeather, WeatherKind};
@@ -24,29 +23,37 @@ use opensacred_rules::weather::{self, Event};
 
 use crate::frame::Playing;
 use crate::game::{AppState, Data};
-use crate::{files, hero, paths};
+use crate::{hero, paths};
 
 /// The seed of the storm's lightning's `rand()` (**estimate**: any).
 const SEED: usize = 0x5C;
 
-/// The rolls of `tables/weather_rolls.ron`, none for assets converted before it (#1072): every
-/// time is then infinite, so that no weather comes.
+/// The rolls of `tables/weather_rolls.ron`, empty when the file is absent: `Weather::roll` then
+/// returns `0`, so weather runs at its shortest durations and least intensity
+/// (docs/decisions/weather.md, "Weather times span their range").
 #[derive(Resource, Default)]
 pub struct Rolls(Vec<u8>);
 
 impl Rolls {
-    /// Reads `tables/weather_rolls.ron` of `assets`.
-    pub fn read(assets: &Path) -> anyhow::Result<Self> {
-        let path = assets.join("tables").join(WEATHER_ROLLS);
-        if !files::exists(&path) {
-            bevy::log::warn!("weather: no {}; no weather comes", path.display());
-            return Ok(Self::default());
+    /// Reads `tables/weather_rolls.ron` through `tables`, falling back to an empty list when the
+    /// file is absent.
+    pub fn read(tables: &crate::tables::Tables) -> anyhow::Result<Self> {
+        match tables.weather_rolls()? {
+            Some(rolls) => Ok(Self(rolls.to_vec())),
+            None => {
+                bevy::log::warn!(
+                    "weather: no {}; weather runs at shortest durations and least intensity",
+                    tables.path(WEATHER_ROLLS).display()
+                );
+                Ok(Self::default())
+            }
         }
-        let text = files::read_to_string(&path)
-            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
-        let rolls: Vec<u8> =
-            ron::from_str(&text).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
-        Ok(Self(rolls))
+    }
+
+    /// The loaded roll bytes.
+    #[cfg(test)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -65,6 +72,9 @@ pub struct Weather {
     /// Whether the screen quakes and jolts, the settings' `[graphics] screen_quake`
     /// ([`follow_settings`]).
     pub screen_quake: bool,
+    /// Last seen `(set_39_snows, hero_sector)` for [`set_snow`], kept on the per-game resource so
+    /// new games and save loads start fresh.
+    set_snow: (bool, Option<(i32, i32)>),
 }
 
 impl Weather {
@@ -86,6 +96,7 @@ impl Weather {
             lightnings: 0,
             quakes: 0,
             screen_quake: true,
+            set_snow: (false, None),
         }
     }
 
@@ -119,7 +130,11 @@ impl Weather {
     /// none while no kind is on.
     pub fn levels(&self) -> Option<(u32, u32, u32)> {
         let state = &self.state;
-        (state.flags != 0).then_some((state.rain.now, state.fog.now, state.snow.now))
+        (state.flags & (weather::RAIN | weather::FOG | weather::SNOW) != 0).then_some((
+            state.rain.now,
+            state.fog.now,
+            state.snow.now,
+        ))
     }
 }
 
@@ -167,7 +182,6 @@ fn choose(
 fn set_snow(
     weather: Option<ResMut<Weather>>,
     heroes: Query<(&Transform, Option<&crate::fight::Holding>), With<hero::Body>>,
-    mut was: Local<(bool, Option<(i32, i32)>)>,
 ) {
     let (Some(mut weather), Some((at, holding))) = (weather, heroes.iter().next()) else {
         return;
@@ -176,7 +190,7 @@ fn set_snow(
     let (x, y) = paths::cell_of(at.translation.x, at.translation.z);
     let side = i32::try_from(SIDE).unwrap_or(64);
     let sector = Some((x.div_euclid(side), y.div_euclid(side)));
-    let (snowed, last) = *was;
+    let (snowed, last) = weather.set_snow;
     if snows != snowed {
         bevy::log::info!(
             "weather: the set's snow {}",
@@ -186,7 +200,7 @@ fn set_snow(
     } else if snows && sector != last {
         weather.set(Event::Snow(100));
     }
-    *was = (snows, sector);
+    weather.set_snow = (snows, sector);
 }
 
 /// A new game's weather, of none yet.
@@ -305,5 +319,71 @@ mod tests {
         app.world_mut().entity_mut(hero).insert(holding(0));
         app.update();
         assert_eq!(wanted(&app), 0);
+    }
+
+    #[test]
+    fn set_snow_state_resets_with_each_new_weather_resource() {
+        let world = opensacred_data::world::World {
+            sectors: Vec::new(),
+            sheets: Vec::new(),
+            atlases: Vec::new(),
+            assembled_from: Vec::new(),
+        };
+        let holding = |flags| {
+            crate::fight::Holding(opensacred_rules::fight::Holds {
+                sets: opensacred_rules::set_bonuses::Stats {
+                    flags,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        let mut app = App::new();
+        app.insert_resource(Weather::new(&world))
+            .add_systems(Update, set_snow);
+        let hero = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                hero::Body::standing(),
+                holding(opensacred_rules::set_bonuses::SNOWS),
+            ))
+            .id();
+        app.update();
+        assert_eq!(app.world().resource::<Weather>().state.snow.wanted, 3_000);
+
+        // Fresh Weather with the same set-39 hero in the same sector still starts set snow.
+        app.insert_resource(Weather::new(&world));
+        app.update();
+        assert_eq!(app.world().resource::<Weather>().state.snow.wanted, 3_000);
+
+        // Fresh Weather carrying saved snow with a non-set-39 hero preserves saved snow.
+        let mut saved = Weather::new(&world);
+        saved.set(Event::Snow(50));
+        assert_eq!(saved.state.snow.wanted, 1_500);
+        app.insert_resource(saved);
+        app.world_mut().entity_mut(hero).insert(holding(0));
+        app.update();
+        assert_eq!(app.world().resource::<Weather>().state.snow.wanted, 1_500);
+    }
+
+    #[test]
+    fn levels_ignores_quake_and_storm_flags_without_rain_fog_or_snow() {
+        let world = opensacred_data::world::World {
+            sectors: Vec::new(),
+            sheets: Vec::new(),
+            atlases: Vec::new(),
+            assembled_from: Vec::new(),
+        };
+        let mut weather = Weather::new(&world);
+        weather.set(Event::Quake(30));
+        assert_eq!(weather.levels(), None);
+        weather.set(Event::Fog(20));
+        assert_eq!(weather.levels(), Some((0, 0, 0)));
+        weather.set(Event::Fog(0));
+        weather.state.update(0.5, &mut weather.dice);
+        assert_eq!(weather.levels(), None);
+        weather.state.flags = weather::STORM;
+        assert_eq!(weather.levels(), None);
     }
 }

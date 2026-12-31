@@ -261,14 +261,54 @@ struct Panel;
 #[derive(Component)]
 struct Line(usize);
 
-/// Logs where the log goes.
-fn report(journal: Res<Journal>) {
+/// Formats the startup diagnostic banner logged at the top of `opensacred.log`: engine version,
+/// OS/architecture, packaged/dev mode, and (when `converted.ron` is present) the installation
+/// release (`gog` or `steam`).
+pub(crate) fn startup_banner(version: &str, packaged: bool, release: Option<&str>) -> String {
+    let mode = if packaged { "packaged" } else { "dev" };
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    match release {
+        Some(release) => format!("OpenSacred {version} ({os}/{arch}, {mode}, release {release})"),
+        None => format!("OpenSacred {version} ({os}/{arch}, {mode})"),
+    }
+}
+
+/// Reads the installation release (`gog`/`steam`) from `converted.ron` in `assets`, if present.
+pub(crate) fn converted_release(assets: &Path) -> Option<String> {
+    let text = fs::read_to_string(assets.join(opensacred_data::converted::MARK)).ok()?;
+    ron::from_str::<opensacred_data::converted::Converted>(&text)
+        .ok()
+        .map(|mark| mark.release)
+}
+
+/// Logs startup environment metadata (version, OS/arch, build mode, converted release) and where
+/// the log file goes.
+pub(crate) fn log_startup(journal: &Journal, prefix: &str, release: Option<&str>) {
+    let banner = startup_banner(
+        env!("OPENSACRED_VERSION"),
+        cfg!(feature = "packaged"),
+        release,
+    );
+    if prefix.is_empty() {
+        info!("{banner}");
+    } else {
+        info!("{prefix}: {banner}");
+    }
     if let Some(path) = &journal.0.path {
         info!("log: {}", path.display());
     }
     if let Some(problem) = &journal.0.problem {
         warn!("log: {problem}; the log stays in the game");
     }
+}
+
+/// Logs startup environment metadata and where the log goes.
+fn report(journal: Res<Journal>, data: Option<Res<crate::game::Data>>) {
+    let release = data
+        .as_deref()
+        .and_then(|data| converted_release(&data.0.assets));
+    log_startup(&journal, "", release.as_deref());
 }
 
 fn spawn_panel(mut commands: Commands, settings: Res<Settings>) {
@@ -524,6 +564,33 @@ mod tests {
         );
         assert_eq!(lines[1].2, ERROR);
         assert!(lines[2].1.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn startup_banner_and_converted_release_report_version_os_mode_and_release() {
+        let dev = startup_banner("1.2.3", false, None);
+        assert!(dev.starts_with("OpenSacred 1.2.3 ("), "{dev}");
+        assert!(dev.contains(std::env::consts::OS), "{dev}");
+        assert!(dev.contains(std::env::consts::ARCH), "{dev}");
+        assert!(dev.contains("dev") && !dev.contains("release "), "{dev}");
+
+        let pkg = startup_banner("1.2.3", true, Some("steam"));
+        assert!(
+            pkg.contains("packaged") && pkg.contains("release steam"),
+            "{pkg}"
+        );
+
+        let dir = scratch("release");
+        assert_eq!(converted_release(&dir), None);
+        fs::write(
+            dir.join(opensacred_data::converted::MARK),
+            "(version: \"1.2.3\", release: \"gog\")",
+        )
+        .unwrap();
+        assert_eq!(converted_release(&dir).as_deref(), Some("gog"));
+        fs::write(dir.join(opensacred_data::converted::MARK), "not ron").unwrap();
+        assert_eq!(converted_release(&dir), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

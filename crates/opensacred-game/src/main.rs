@@ -243,6 +243,7 @@ mod rewards;
 mod riding;
 mod ripples;
 mod runes;
+mod save_notice;
 mod save_picture;
 mod saves;
 mod saves_window;
@@ -267,6 +268,7 @@ mod shadows;
 mod sheet_pool;
 mod shields;
 mod shipped_heroes;
+mod signposts;
 mod skies;
 mod skins;
 mod soul_sparks;
@@ -325,12 +327,17 @@ mod waterfalls;
 mod weapon_effects;
 mod weapon_streaks;
 mod weather;
+#[cfg(not(feature = "packaged"))]
+mod worktree;
 mod world_map;
 mod zhadums;
 
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use bevy::log::{DEFAULT_FILTER, LogPlugin};
@@ -353,6 +360,9 @@ struct Cli {
     /// the user's data directory (%LOCALAPPDATA%\OpenSacred on Windows)
     #[arg(long)]
     assets: Option<PathBuf>,
+    /// Force reconverting the player's assets from the Sacred Gold installation (packaged builds)
+    #[arg(long)]
+    reconvert: bool,
     /// The settings file, instead of settings.toml in the user's configuration directory
     /// (%APPDATA%\OpenSacred on Windows)
     #[arg(long, value_name = "FILE")]
@@ -442,11 +452,23 @@ struct Cli {
 /// Whether the frames come as fast as the machine makes them: for a benchmark, which measures
 /// their rate, and under --fixed-step, whose frames step the game's time whatever the wall clock,
 /// so that a scripted run takes as long as the machine needs. Such a run presents without vsync
-/// and updates continuously without the focus too, which remote control opens the window
-/// without; another presents with vsync and, without the focus, updates at 60 Hz
-/// (`WinitSettings::game`).
+/// and updates continuously without the focus too; other automated runs (`--remote`, `--screenshot`,
+/// `--record`, `--exec`, `--script`, `--hidden`) keep `WinitSettings::game`, while an interactive
+/// run pauses simulation and audio on focus loss and drops unfocused updates to 100 ms low-power
+/// wait (`0x60E350`).
 fn unpaced(cli: &Cli) -> bool {
     cli.benchmark.is_some() || cli.fixed_step.is_some()
+}
+
+/// Whether the command line drives the game automatically (screenshot, recording, benchmark,
+/// remote control, `--exec`, or `--script`), suppressing interactive prompts and dialogs.
+fn is_driven(cli: &Cli) -> bool {
+    cli.screenshot.is_some()
+        || cli.record.is_some()
+        || cli.benchmark.is_some()
+        || cli.remote.is_some()
+        || cli.exec.is_some()
+        || cli.script.is_some()
 }
 
 /// Threads of Bevy's compute pool, which runs the systems in parallel. Bevy gives it every
@@ -478,14 +500,21 @@ fn default_assets() -> PathBuf {
     if local.is_dir() {
         return local;
     }
-    std::env::current_dir()
+    #[cfg(not(feature = "packaged"))]
+    if let Some(found) = std::env::current_dir()
         .ok()
-        .and_then(|dir| opensacred_locate::main_assets(&dir))
-        .unwrap_or(local)
+        .and_then(|dir| worktree::main_assets(&dir))
+    {
+        return found;
+    }
+    local
 }
 
 fn run(cli: Cli) -> Result<AppExit> {
+    // No single-instance mutex (docs/re/window.md; docs/decisions/interface.md, "Multiple
+    // instances allowed").
     let unpaced = unpaced(&cli);
+    let driven = is_driven(&cli);
     let given = cli.assets.clone().unwrap_or_else(default_assets);
     #[cfg(target_arch = "wasm32")]
     let assets = given;
@@ -514,7 +543,7 @@ fn run(cli: Cli) -> Result<AppExit> {
         assets: assets.clone(),
         shadows: shadows.clone(),
     });
-    let sound_index = sound::Index::read(&assets)?;
+    let sound_index = sound::Index::read(&shared.tables)?;
     // The game's texts from the start, which the menus' windows take as a game's do: the saves'
     // window and its questions (#2345); a game's loading reads them again.
     let texts = lines::Texts::read(&assets);
@@ -525,7 +554,6 @@ fn run(cli: Cli) -> Result<AppExit> {
     // frames do not depend on the monitor.
     let fixed = cli.screenshot.is_some() || cli.record.is_some() || cli.benchmark.is_some();
     // A run driven by a script, from afar or for a frame plays no movie by itself (#1946).
-    let driven = fixed || cli.remote.is_some() || cli.exec.is_some() || cli.script.is_some();
     let movies = movies::Automatic(settings.movies.show && !driven);
     if cli.windowed || cli.hidden || fixed {
         settings.display.mode = settings::Mode::Windowed;
@@ -571,6 +599,10 @@ fn run(cli: Cli) -> Result<AppExit> {
                 ..default()
             })
             .set(WindowPlugin {
+                // Borderless fullscreen or physical-pixel window (docs/re/window.md;
+                // docs/decisions/interface.md, "Borderless fullscreen and resizable physical-pixel
+                // window"). Interactive windows pause simulation/audio on focus loss (`pause`) and
+                // confine the cursor in borderless fullscreen (`settings`).
                 primary_window: Some(Window {
                     title: "OpenSacred".into(),
                     // The size in physical pixels, whatever the desktop's scaling.
@@ -590,7 +622,9 @@ fn run(cli: Cli) -> Result<AppExit> {
                     } else {
                         PresentMode::AutoVsync
                     },
-                    // Driven from afar, it leaves the focus to whoever works on the desktop.
+                    // Driven from afar, it leaves the focus to whoever works on the desktop; lets
+                    // the OS manage focus without spinning (docs/decisions/interface.md, "No
+                    // foreground-stealing spin loop at start").
                     focused: cli.remote.is_none(),
                     // Hidden, it renders all the same, on a locked desktop too; the game hangs when a
                     // hidden window is shown again (Bevy 0.20, #556), so it stays hidden.
@@ -706,8 +740,9 @@ fn run(cli: Cli) -> Result<AppExit> {
         demon_illusions::DemonIllusionsPlugin,
         doom_signs::DoomSignsPlugin,
         doors::DoorsPlugin,
+        dragon_fires::DragonFiresPlugin,
+        drawn::DrawnPlugin,
     ))
-    .add_plugins((dragon_fires::DragonFiresPlugin, drawn::DrawnPlugin))
     .add_plugins((
         drops::DropsPlugin,
         dryad_ghosts::DryadGhostsPlugin,
@@ -765,30 +800,28 @@ fn run(cli: Cli) -> Result<AppExit> {
         gun_fires::GunFiresPlugin,
         guns::GunsPlugin,
         hard_rays::HardRaysPlugin,
-        health_rings::HealthRingsPlugin,
-        hell_gates::HellGatesPlugin,
-    ))
-    .add_plugins(holding_sights::HoldingSightsPlugin)
-    .add_plugins((
         healings::HealingsPlugin,
+        health_rings::HealthRingsPlugin,
+        held::HeldPlugin,
         hell_disks::HellDisksPlugin,
         hell_forces::HellForcesPlugin,
+        hell_gates::HellGatesPlugin,
         hell_screams::HellScreamsPlugin,
-        held::HeldPlugin,
         help::HelpPlugin,
         help_boxes::HelpBoxesPlugin,
         hero::HeroPlugin,
-        hero_defence::HeroDefencePlugin,
-        hero_held::HeroHeldPlugin,
     ))
     .add_plugins((
+        hero_defence::HeroDefencePlugin,
+        hero_held::HeroHeldPlugin,
         hit_clips::HitClipsPlugin,
         hit_sparks::HitSparksPlugin,
+        holding_sights::HoldingSightsPlugin,
         holy_lights::HolyLightsPlugin,
         homing_fires::HomingFiresPlugin,
         hover::HoverPlugin,
-        hums::HumsPlugin,
         hud::HudPlugin,
+        hums::HumsPlugin,
         hurled::HurledPlugin,
     ))
     .add_plugins((
@@ -797,6 +830,7 @@ fn run(cli: Cli) -> Result<AppExit> {
         icons::IconsPlugin,
         info_lines::InfoLinesPlugin,
         inventory::InventoryPlugin,
+        iso::IsoPlugin,
         item_glows::ItemGlowsPlugin,
         item_pictures::ItemPicturesPlugin,
         journal::JournalPlugin,
@@ -867,11 +901,11 @@ fn run(cli: Cli) -> Result<AppExit> {
         purchase::PurchasePlugin,
         purgatories::PurgatoriesPlugin,
         quest_book::QuestBookPlugin,
-        reanimations::ReanimationsPlugin,
-        regions::RegionsPlugin,
     ))
     .add_plugins((
         rank_symbols::RankSymbolsPlugin,
+        reanimations::ReanimationsPlugin,
+        regions::RegionsPlugin,
         remarks::RemarksPlugin,
         rewards::RewardsPlugin,
         riding::RidingPlugin,
@@ -879,11 +913,14 @@ fn run(cli: Cli) -> Result<AppExit> {
     .add_plugins((
         ripples::RipplesPlugin,
         runes::RunesPlugin,
+        save_notice::SaveNoticePlugin,
         save_picture::SavePicturePlugin,
         saves::SavesPlugin,
         saves_window::SavesWindowPlugin,
         screenshot::ScreenshotPlugin,
         script_attacks::ScriptAttacksPlugin,
+    ))
+    .add_plugins((
         script_particles::ScriptParticlesPlugin,
         scripts::ScriptsPlugin,
         sectors::SectorsPlugin,
@@ -901,8 +938,11 @@ fn run(cli: Cli) -> Result<AppExit> {
         shadow_dots::ShadowDotsPlugin,
         shadows::ShadowsPlugin,
         shields::ShieldsPlugin,
+        signposts::SignpostsPlugin,
         skies::SkiesPlugin,
         skins::SkinsPlugin,
+    ))
+    .add_plugins((
         soul_sparks::SoulSparksPlugin,
         soulcatchers::SoulcatchersPlugin,
         souls::SoulsPlugin,
@@ -911,11 +951,12 @@ fn run(cli: Cli) -> Result<AppExit> {
         sparkles::SparklesPlugin,
         speed_sights::SpeedSightsPlugin,
     ))
-    .add_plugins((spikes::SpikesPlugin, spits::SpitsPlugin))
     .add_plugins((
         spells::SpellsPlugin,
         spells_page::SpellsPagePlugin,
         spider_leaps::SpiderLeapsPlugin,
+        spikes::SpikesPlugin,
+        spits::SpitsPlugin,
         srgb::SrgbPlugin,
         stables::StablesPlugin,
         stage::StagePlugin,
@@ -979,12 +1020,12 @@ fn run(cli: Cli) -> Result<AppExit> {
     .insert_resource(talk::Portraits::read(&shared.tables, &assets)?)
     .insert_resource(voices::Voices::read(&shared.tables)?)
     .insert_resource(bar::UiImages::read(&shared.tables, &assets)?)
+    .insert_resource(weather::Rolls::read(&shared.tables)?)
     .insert_resource(game::Data(shared))
     .insert_resource(daynight::GlowTexture(glow))
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(liquids::Liquids::read(&assets)?)
     .insert_resource(minimaps)
-    .insert_resource(weather::Rolls::read(&assets)?)
     .insert_resource(icons::Files::find(&assets))
     .insert_resource(sfx::Sfx::new(&sound_index.0))
     .insert_resource(sound_index)
@@ -997,14 +1038,7 @@ fn run(cli: Cli) -> Result<AppExit> {
     .insert_resource(choice::Images::find(&assets))
     .insert_resource(saves_window::Images::find(&assets))
     .insert_resource(options::Images::find(&assets))
-    .insert_resource(game::LoadingScreen::find(&assets))
-    .add_systems(
-        Update,
-        (iso::zoom, iso::zoom_keys)
-            .in_set(frame::Step::Zoom)
-            .in_set(frame::Unpaused)
-            .in_set(frame::Control),
-    );
+    .insert_resource(game::LoadingScreen::find(&assets));
     if let Some(shadows) = shadows {
         app.insert_resource(statics::ShadowAtlas(shadows));
     }
@@ -1058,8 +1092,19 @@ fn run(cli: Cli) -> Result<AppExit> {
         script.push(command::script_lines(&text));
     }
     app.insert_resource(script);
+    let automated = unpaced || driven || cli.hidden;
     if unpaced {
         app.insert_resource(bevy::winit::WinitSettings::continuous());
+    } else if !automated {
+        // Interactive windows pause world time, audio, and rendering when unfocused (`0x812BF0`,
+        // `0x60E350`, `0x757060`; docs/re/window.md, "The window procedure and the focus").
+        app.insert_resource(pause::FocusPause::interactive());
+        app.insert_resource(bevy::winit::WinitSettings {
+            focused_mode: bevy::winit::UpdateMode::Continuous,
+            unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(
+                std::time::Duration::from_millis(100),
+            ),
+        });
     }
     if let Some(ms) = cli.fixed_step {
         app.insert_resource(fixed_step::Fixed(std::time::Duration::from_millis(
@@ -1073,7 +1118,14 @@ fn run(cli: Cli) -> Result<AppExit> {
     Ok(app.run())
 }
 
+/// Whether fatal errors and panics should display a native dialog (set for packaged interactive
+/// runs without `--hidden` or automation flags).
+static SHOW_DIALOG: AtomicBool = AtomicBool::new(false);
+/// Ensures at most one fatal dialog is shown per process even if multiple threads panic.
+static DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
+
 fn main() -> ExitCode {
+    install_panic_hook();
     #[cfg(target_arch = "wasm32")]
     let parsed = Cli::try_parse_from(["opensacred-game", "--assets", "assets"]);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1087,17 +1139,31 @@ fn main() -> ExitCode {
             e.exit()
         }
     };
-    // The packaged game's assets made first, or made again after an update (#1498).
+    let interactive_packaged = cfg!(feature = "packaged") && !cli.hidden && !is_driven(&cli);
+    SHOW_DIALOG.store(interactive_packaged, Ordering::Release);
+    // The packaged game's assets made first, made again after an asset-format bump, or forced via
+    // `--reconvert` (#1498, #7071).
     if cfg!(feature = "packaged")
         && cli.assets.is_none()
         && let Some(assets) = opensacred_data::converted::assets_dir()
     {
-        let need = first_start::need(&assets, env!("OPENSACRED_VERSION"));
+        let need = if cli.reconvert {
+            first_start::Need::Reconvert
+        } else {
+            first_start::need(&assets, opensacred_data::converted::ASSET_FORMAT_VERSION)
+        };
         if need != first_start::Need::Nothing {
             let log_file = cli.log_file.clone().or_else(|| {
                 settings::state_dir().map(|dir| dir.join("logs").join("opensacred.log"))
             });
-            return first_start::run((need, assets), cli.hidden, log_file, cli.screenshot.clone());
+            let (_, settings) = settings::SettingsFile::read(cli.settings.clone());
+            return first_start::run(
+                (need, assets),
+                cli.hidden,
+                log_file,
+                cli.screenshot.clone(),
+                (cli.gpu.as_deref(), &settings.graphics.gpu),
+            );
         }
     }
     let ended = run(cli);
@@ -1107,27 +1173,108 @@ fn main() -> ExitCode {
         Ok(AppExit::Success) => ExitCode::SUCCESS,
         Ok(AppExit::Error(code)) => ExitCode::from(code.get()),
         Err(e) => {
-            eprintln!("error: {e:#}");
-            write_failure(&format!("error: {e:#}\n"));
+            let message = format!("{e:#}");
+            eprintln!("error: {message}");
+            let log = write_failure(&format_error(env!("OPENSACRED_VERSION"), &message));
+            if SHOW_DIALOG.load(Ordering::Acquire) {
+                show_error_dialog(&message, log.as_deref());
+            }
             ExitCode::FAILURE
         }
     }
 }
 
+/// Installs a panic hook that logs panics via `tracing` (into `opensacred.log` when initialized),
+/// appends the version, payload and source location to `opensacred-error.log` in packaged builds,
+/// and shows a native error dialog on packaged interactive runs (#7049).
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        let location = info
+            .location()
+            .map(|loc| (loc.file(), loc.line(), loc.column()));
+        let entry = format_panic(env!("OPENSACRED_VERSION"), payload, location);
+        bevy::log::error!("{}", entry.trim_end());
+        let log = write_failure(&entry);
+        if SHOW_DIALOG.load(Ordering::Acquire) {
+            let summary = match location {
+                Some((file, line, col)) => format!("panic at {file}:{line}:{col}: {payload}"),
+                None => format!("panic: {payload}"),
+            };
+            show_error_dialog(&summary, log.as_deref());
+        }
+    }));
+}
+
+/// Formats one panic record for `opensacred-error.log` and `opensacred.log`.
+fn format_panic(version: &str, payload: &str, location: Option<(&str, u32, u32)>) -> String {
+    match location {
+        Some((file, line, col)) => {
+            format!("OpenSacred {version}: panic at {file}:{line}:{col}: {payload}\n")
+        }
+        None => format!("OpenSacred {version}: panic: {payload}\n"),
+    }
+}
+
+/// Formats one fatal startup error record for `opensacred-error.log`.
+fn format_error(version: &str, message: &str) -> String {
+    format!("OpenSacred {version}: error: {message}\n")
+}
+
+/// Builds the native error dialog body naming the failure and, when available, the error log path.
+fn dialog_description(message: &str, log: Option<&Path>) -> String {
+    match log {
+        Some(path) => format!(
+            "OpenSacred encountered a fatal error and had to close:\n\n{message}\n\nDetails were written to:\n{}",
+            path.display()
+        ),
+        None => format!("OpenSacred encountered a fatal error and had to close:\n\n{message}"),
+    }
+}
+
+/// Appends `text` to `path`, creating its parent directory if needed.
+fn append_error_log(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(text.as_bytes())
+}
+
 /// The packaged build, which may have no console (Windows' never has one, and a Linux one
-/// started from a desktop's launcher shows none), writes the error it ends with into
-/// `logs/opensacred-error.log` in the user's state directory, beside the log (#1495, #3876).
-fn write_failure(text: &str) {
+/// started from a desktop's launcher shows none), appends the error or panic it ends with into
+/// `logs/opensacred-error.log` in the user's state directory, beside the log (#1495, #3876, #7049).
+fn write_failure(text: &str) -> Option<PathBuf> {
     if !cfg!(feature = "packaged") {
+        return None;
+    }
+    let path = settings::state_dir().map(|dir| dir.join("logs").join("opensacred-error.log"))?;
+    // Nothing more can be told of a failure to write it.
+    append_error_log(&path, text).ok().map(|()| path)
+}
+
+/// Shows a native error dialog once per process on platforms with `rfd`.
+#[cfg(any(windows, target_os = "linux"))]
+fn show_error_dialog(message: &str, log: Option<&Path>) {
+    if DIALOG_SHOWN.swap(true, Ordering::AcqRel) {
         return;
     }
-    let Some(dir) = settings::state_dir().map(|dir| dir.join("logs")) else {
-        return;
-    };
-    // Nothing more can be told of a failure to write it.
-    let _ = std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(dir.join("opensacred-error.log"), text));
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("OpenSacred")
+        .set_description(dialog_description(message, log))
+        .show();
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn show_error_dialog(_message: &str, _log: Option<&Path>) {}
 
 #[cfg(test)]
 mod tests {
@@ -1142,5 +1289,95 @@ mod tests {
         assert!(!unpaced(&["--remote"]));
         assert!(unpaced(&["--fixed-step", "16"]));
         assert!(unpaced(&["--benchmark", "5"]));
+    }
+
+    #[test]
+    fn driven_detects_all_automated_cli_modes() {
+        let driven = |args: &[&str]| {
+            is_driven(&Cli::try_parse_from(["opensacred-game"].iter().chain(args)).unwrap())
+        };
+        assert!(!driven(&[]));
+        assert!(!driven(&["--hidden"]));
+        assert!(driven(&["--remote"]));
+        assert!(driven(&["--exec", "quit"]));
+        assert!(driven(&["--screenshot", "out.png"]));
+        assert!(driven(&["--record", "out.mkv"]));
+        assert!(driven(&["--benchmark", "2"]));
+        assert!(driven(&["--script", "run.txt"]));
+    }
+
+    #[test]
+    fn panic_and_error_logs_format_append_and_describe_dialog() {
+        assert_eq!(
+            format_panic("0.1.0", "gpu lost", Some(("src/main.rs", 42, 9))),
+            "OpenSacred 0.1.0: panic at src/main.rs:42:9: gpu lost\n"
+        );
+        assert_eq!(
+            format_panic("0.1.0", "boom", None),
+            "OpenSacred 0.1.0: panic: boom\n"
+        );
+        assert_eq!(
+            format_error("0.1.0", "missing assets"),
+            "OpenSacred 0.1.0: error: missing assets\n"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("opensacred-game-error-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("logs").join("opensacred-error.log");
+        append_error_log(&log, &format_error("0.1.0", "first")).unwrap();
+        append_error_log(&log, &format_panic("0.1.0", "second", Some(("a.rs", 1, 2)))).unwrap();
+        let content = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            content,
+            "OpenSacred 0.1.0: error: first\nOpenSacred 0.1.0: panic at a.rs:1:2: second\n"
+        );
+        let with_log = dialog_description("gpu lost", Some(&log));
+        assert!(with_log.contains("gpu lost"));
+        assert!(with_log.contains(&log.display().to_string()));
+        let without_log = dialog_description("gpu lost", None);
+        assert!(without_log.contains("gpu lost"));
+        assert!(!without_log.contains("Details were written to:"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugins_are_registered_in_alphabetical_order() {
+        let src = include_str!("main.rs");
+        let start = src
+            .find("// Bevy takes 15 plugins at a time.")
+            .expect("plugin registration section");
+        let end = src[start..]
+            .find("zhadums::ZhadumsPlugin")
+            .expect("last registered plugin");
+        let section = &src[start..start + end + "zhadums::ZhadumsPlugin".len()];
+        let plugins: Vec<&str> = section
+            .lines()
+            .flat_map(|line| {
+                let trimmed = line.trim();
+                let stripped = trimmed.strip_prefix(".add_plugins(").unwrap_or(trimmed);
+                stripped.split(',')
+            })
+            .filter_map(|piece| {
+                let candidate = piece.trim().trim_matches(|c| c == '(' || c == ')').trim();
+                (candidate.contains("::")
+                    && !candidate.starts_with("//")
+                    && !candidate.starts_with(".add_plugins"))
+                .then_some(candidate)
+            })
+            .collect();
+        assert!(
+            plugins.len() > 200,
+            "expected full plugin list, got {}",
+            plugins.len()
+        );
+        for pair in plugins.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "main.rs plugins out of alphabetical order: {} must come after {}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }

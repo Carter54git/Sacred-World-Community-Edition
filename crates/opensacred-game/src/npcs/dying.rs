@@ -20,6 +20,14 @@ pub struct Dies {
     /// list `+0x39C` (`0x4FC900`): it drops, as no player's kill (`drops`; seen in the original,
     /// #2804).
     pub by_follower: bool,
+    /// Whether a non-player killer counts as the local hero for drop credit (`0x533BA8`;
+    /// docs/re/items.md, "Who drops"): a creature carrying `+0x1F4` bit `0x40000` (effect 14,
+    /// `Mind::turned`) or type 71 on side 7.
+    pub drop_as_hero: bool,
+    /// The non-player killer's `Creature.pak` type and level when a follower killed it without
+    /// counting as the local hero (`0x533E2E`; docs/re/items.md, "How many drops, and the
+    /// bonus").
+    pub killed_by: Option<(u32, u32)>,
     /// Whether anyone killed it: a `SetHP` of 0, a summoned follower replaced or a lifetime's
     /// end kills nobody's, which the scripts' kills do not count (`0x534F60`, #1021).
     pub killed: bool,
@@ -55,6 +63,8 @@ impl Default for Dies {
             played: false,
             by_creature: false,
             by_follower: false,
+            drop_as_hero: false,
+            killed_by: None,
             killed: true,
             sudden: false,
             vanishes: false,
@@ -132,7 +142,7 @@ pub struct Corpse {
     pub spell: u8,
 }
 
-/// A creature whose `+0x2B7` bit 8 a script's `0x6B` above 0 set ([`RISES`]): a follower of the
+/// A creature whose `+0x2B7` bit 8 a script's `0x6B` above 0 set ([`opensacred_rules::quests::npcs::RISES`]): a follower of the
 /// hero rises 20 s after its death (`0x53FB40`, `followers::rise_again`, #2459), and at once as
 /// it is let go, dead or alive (`followers::let_go`); the strikes leave one that follows no hero,
 /// but where a hero's strike clears the mark (`fight::marked_after`, #3294).
@@ -237,10 +247,12 @@ pub(crate) fn die(
     )>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationTransitions)>,
     catchers: Query<(&Transform, &hero::Body, &crate::effects::Effects), Without<Npc>>,
-    (speed, settings, mut dice): (
+    (speed, settings, mut dice, graphs, factors): (
         Res<hero::GameSpeed>,
         Option<Res<crate::settings::Settings>>,
         ResMut<DyingDice>,
+        Option<Res<Assets<AnimationGraph>>>,
+        Option<Res<crate::motions::Factors>>,
     ),
 ) {
     let detail = crate::settings::detail(settings.as_deref());
@@ -252,7 +264,25 @@ pub(crate) fn die(
         if dies.vanishes {
             commands
                 .entity(entity)
-                .remove::<(Walk, Strikes, Talks, Plays, crowd::InTheWay, ai::Mind)>();
+                .remove::<(
+                    Walk,
+                    Strikes,
+                    Talks,
+                    Plays,
+                    ScriptClip,
+                    ClipActs,
+                    crowd::InTheWay,
+                    ai::Mind,
+                )>()
+                .remove::<(
+                    crate::creature_casts::Casting,
+                    crate::creature_casts::ScriptCast,
+                    crate::creature_casts::ShotHeld,
+                    crate::creature_arts::Ordered,
+                    crate::creature_arts::Makes,
+                    crate::creature_arts::Volley,
+                    crate::creature_arts::Leaps,
+                )>();
             dies.played = true;
             continue;
         }
@@ -298,7 +328,29 @@ pub(crate) fn die(
         }
         commands
             .entity(entity)
-            .remove::<(Walk, Strikes, Talks, Plays, crowd::InTheWay, ai::Mind)>();
+            .remove::<(
+                Walk,
+                Strikes,
+                Talks,
+                Plays,
+                ClipActs,
+                crowd::InTheWay,
+                ai::Mind,
+            )>()
+            .remove::<(
+                crate::creature_casts::Casting,
+                crate::creature_casts::ScriptCast,
+                crate::creature_casts::ShotHeld,
+                crate::creature_arts::Ordered,
+                crate::creature_arts::Makes,
+                crate::creature_arts::Volley,
+                crate::creature_arts::Leaps,
+            )>();
+        // Any clip other than a dying clip already in play is dropped so `script_clips` cannot
+        // start a pending cast, parry, fidget, art or hit clip over the dying clip.
+        if !clip.is_some_and(ScriptClip::dying) {
+            commands.entity(entity).remove::<ScriptClip>();
+        }
         // A creature of the class 5 at its last death plays no dying clip: it burns away,
         // bursts or vanishes (`0x53F31D`, #1199, #1260).
         if mind.is_some_and(|mind| mind.class == opensacred_rules::undead::CLASS) && !dies.rises {
@@ -343,7 +395,10 @@ pub(crate) fn die(
             let (blend, speed) = if dies.fallen {
                 (Duration::ZERO, FALLEN_SPEED)
             } else {
-                (BLEND, speed.0)
+                let factor = factors.as_deref().map_or(1.0, |factors| {
+                    factors.of_node(graphs.as_deref(), &graph.graph, node)
+                });
+                (BLEND, speed.0 * factor)
             };
             transitions.play(&mut player, node, blend).set_speed(speed);
         }

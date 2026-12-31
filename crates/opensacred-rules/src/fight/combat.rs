@@ -44,19 +44,34 @@ pub struct Combat {
     /// Its attributes `a0` to `a5` with its items' bonuses (the stats' words `+0x10`…), by which
     /// some arts' values grow ([`Rules::glance_factor`]).
     pub attributes: [f32; 6],
+    /// Attribute blue highlight bitmask (the stats' byte `+0x22`, `0x5796A0`): bit `1 << k` is set
+    /// whenever the clamped sum of worn or held item effects `815`–`820` for attribute `k` is
+    /// non-zero (`0x571710` set bonuses do not set it).
+    pub attribute_blue: u8,
     /// `A`'s multiplier and `D`'s (the stats' floats `+0xE6`, `+0xEA`), by which [`Self::attack`]
     /// and [`Self::defence`] were multiplied, which a strike's slots against a class raise
     /// ([`AgainstClass`], #3417).
     pub attack_factor: f32,
     pub defence_factor: f32,
+    /// Pre-multiplier `A` and `D` before [`Self::attack_factor`] / [`Self::defence_factor`]
+    /// (`0x568D70`), so [`Self::striking_with`] and [`Self::struck_with`] apply the combined
+    /// multiplier to the exact un-truncated base and still apply when the base factor is `0.0`.
+    pub attack_base: f32,
+    pub defence_base: f32,
 }
 
 impl Combat {
+    /// Whether attribute `index` (`0..6`) carries its `+0x22` blue highlight bit (`0x5796A0`).
+    pub fn attribute_is_blue(&self, index: usize) -> bool {
+        index < 6 && (self.attribute_blue & (1_u8 << index)) != 0
+    }
+
     /// These values as the attacker's record against its struck one takes the slots `add` of its
     /// items against that one's class ([`against_class`], `0x56B965`, #3417) and the purple
     /// potions' part ([`AgainstClass::with_potions`], #3483): each kind's ends raised before its
-    /// damage multipliers and by its raised multipliers, `A` by its raised multiplier, truncated
-    /// as the record truncates it; none raised below 0.
+    /// damage multipliers and by its raised multipliers, `A` by its raised multiplier from
+    /// [`Self::attack_base`], truncated only when the combined multiplier is not 1 (`0x568D70`);
+    /// none raised below 0.
     pub fn striking_with(mut self, add: &AgainstClass) -> Self {
         if *add == AgainstClass::default() {
             return self;
@@ -70,19 +85,21 @@ impl Combat {
                 *end = ((own + add.ends[kind]).max(0.0)) * raised;
             }
         }
-        if self.attack_factor > 0.0 {
-            let own = f64::from(self.attack) / f64::from(self.attack_factor);
-            let times = f64::from((self.attack_factor + add.attack_factor).max(0.0));
-            self.attack = to_f32(whole_f64(own * times));
-        }
+        let times = (self.attack_factor + add.attack_factor).max(0.0);
+        self.attack = if times == 1.0 {
+            self.attack_base
+        } else {
+            to_f32(whole_f64(f64::from(self.attack_base) * f64::from(times)))
+        };
         self
     }
 
     /// These values as the struck one's record against its attacker takes the slots `add` of its
     /// items against that one's class ([`against_class`], `0x56B6CC`, #3417) and the purple
     /// potions' part ([`AgainstClass::with_potions`], #3483): each kind's resistance raised
-    /// before its factor and by its raised factor, `D` by its raised multiplier, truncated; none
-    /// raised below 0.
+    /// before its factor and by its raised factor, `D` by its raised multiplier from
+    /// [`Self::defence_base`], truncated only when the combined multiplier is not 1 (`0x568D70`);
+    /// none raised below 0.
     pub fn struck_with(mut self, add: &AgainstClass) -> Self {
         if *add == AgainstClass::default() {
             return self;
@@ -99,11 +116,12 @@ impl Combat {
                 * (factor + add.resistance_factors[kind]).max(0.0)
                 * lowered;
         }
-        if self.defence_factor > 0.0 {
-            let own = f64::from(self.defence) / f64::from(self.defence_factor);
-            let times = f64::from((self.defence_factor + add.defence_factor).max(0.0));
-            self.defence = to_f32(whole_f64(own * times));
-        }
+        let times = (self.defence_factor + add.defence_factor).max(0.0);
+        self.defence = if times == 1.0 {
+            self.defence_base
+        } else {
+            to_f32(whole_f64(f64::from(self.defence_base) * f64::from(times)))
+        };
         self
     }
 
@@ -236,9 +254,10 @@ pub fn slows(category: u8) -> bool {
 
 /// The pace of a creature of type `id` before its items and skills, the word `+0x40` that the
 /// recomputation of its stats starts from (`0x5796A0`, at `0x579A61`): 130 for every type but the
-/// 5th's (the Wood Elf's), 120. A horse's comes from a table by its saddle (`0x4462B0`), not
-/// from here: [`crate::horses::Row::pace`] is the pace of its class's row of the horse data; and
-/// the hostile creatures' on the difficulties 3 and 4 are 160 and 190 ([`Hardened`]).
+/// 5th's (the Wood Elf's), 120. A horse's comes from `Balance.bin` tail table 4 (`0xAD57D4`) by
+/// its class (`+0x400`, `0x579A31`–`0x579AD1`; docs/re/horses.md, "The price and the horse data"),
+/// carried into [`combat_with`] via [`Base::horse_pace`] ([`crate::horses::Row::pace`]); and the
+/// hostile creatures' on the difficulties 3 and 4 are 160 and 190 ([`Hardened`]).
 pub fn pace(id: u32) -> f32 {
     if id == 5 { 120.0 } else { 130.0 }
 }
@@ -504,11 +523,12 @@ pub fn combat_with(
     let mut w = [0.0_f32; KINDS];
     let mut s = [0.0_f32; KINDS];
     let mut r = [0.0_f32; KINDS];
-    let mut speed_bonus = 0.0;
-    let (start_speed, mut pace) = base
-        .hardened
-        .speeds()
-        .unwrap_or((attack_speed(base.id), pace(base.id)));
+    let (mut speed, mut pace) = base.hardened.speeds().unwrap_or_else(|| {
+        (
+            attack_speed(base.id),
+            base.horse_pace.map_or_else(|| pace(base.id), to_f32),
+        )
+    });
     let mut attribute_bonuses = [0.0_f32; 6];
     for item in &holds.items {
         for (ends, item) in damage.iter_mut().zip(item.damage) {
@@ -565,7 +585,8 @@ pub fn combat_with(
                     attack_times = raised(attack_times, value);
                     defence_times = raised(defence_times, value);
                 }
-                811 => speed_bonus += value,
+                // The attack speed, added and truncated per bonus slot (`0x57A8A8`), as 812.
+                811 => speed = (speed + value).trunc(),
                 // The pace, added and truncated (`0x57A8C6`).
                 812 => pace = (pace + value).trunc(),
                 effect if let Some(attribute) = attribute_of(effect) => {
@@ -595,11 +616,20 @@ pub fn combat_with(
         r[k] += sets.resistance_factors[k];
         resistance[k] += sets.resistances[k];
     }
-    speed_bonus += sets.attack_speed;
+    speed = (speed + sets.attack_speed).trunc();
     attack_times += sets.attack_times;
     defence_times += sets.defence_times;
-    if let Some(times) = sets.pace_times {
-        pace = (pace * times).trunc();
+    // Attributes before items' 815–820 (`0x57B09B`): `0x5711F0` runs at `0x57AE80` in ascending
+    // set order, so set 24's `StrengthPart` (`0x574B61`) and sets 33–38's `Festive` (`0x575CA3`,
+    // `0x575F32`) see `pre_item` plus lower-numbered sets' attributes only.
+    let pre_item = a;
+    // The `+0x22` blue bits (`0x5796A0`): set for any creature whose clamped `815`–`820` item sum
+    // for attribute `i` is non-zero; `0x571710` set bonuses do not set `+0x22`.
+    let mut attribute_blue = 0_u8;
+    for i in 0..6 {
+        if g[i].max(-(pre_item[i] + sets.attributes[i])) != 0.0 {
+            attribute_blue |= 1_u8 << i;
+        }
     }
     // The items' attributes, held at 0 and above, and the attributes' resistances by them.
     let a: [f32; 6] = std::array::from_fn(|i| (a[i] + attribute_bonuses[i]).max(0.0));
@@ -610,13 +640,16 @@ pub fn combat_with(
     for special in &sets.specials {
         match *special {
             Special::Festive => {
+                let a0 = (pre_item[0] + sets.festive_attributes[0]).max(0.0);
+                let a1 = (pre_item[1] + sets.festive_attributes[1]).max(0.0);
                 for kind in 0..KINDS {
-                    damage[kind] = [(a[0] / 2.0).trunc(), a[0]];
-                    resistance[kind] = a[1];
+                    damage[kind] = [(a0 / 2.0).trunc(), a0];
+                    resistance[kind] = a1;
                 }
             }
             Special::StrengthPart(per_cent) => {
-                let part = (a[0] * per_cent / 100.0).trunc();
+                let a0 = (pre_item[0] + sets.strength_part_attribute).max(0.0);
+                let part = (a0 * per_cent / 100.0).trunc();
                 damage[0][0] += part;
                 damage[0][1] += part;
             }
@@ -628,12 +661,17 @@ pub fn combat_with(
                 pace = (pace + raised).trunc();
             }
             Special::RangedCurves if holds.ranged => {
-                let (share, speed) = ranged_curves(rules, level);
+                let (share, raised) = ranged_curves(rules, level);
                 attack_times += share;
-                speed_bonus += speed;
+                speed = (speed + raised).trunc();
             }
             Special::RangedCurves => {}
         }
+    }
+    // Set 51's pace multiplier (`0x571710`) runs after set 46's `ResistanceCurves` (`0x5711F0`
+    // ascending set order `46 < 51`).
+    if let Some(times) = sets.pace_times {
+        pace = (pace * times).trunc();
     }
     for (value, of) in resistance.iter_mut().zip([
         (a[3] + a[1]) / rules.resistances[0],
@@ -690,9 +728,7 @@ pub fn combat_with(
     }
     // The effects (`0x5796A0`, #651), after the items, before the skills. The attack speed is a
     // whole number of the stats by then (`+0x3C`).
-    let mut speed = start_speed + speed_bonus;
     let mut cast = cast_speed(base.id);
-    let mut speeds_changed = false;
     for effect in effects {
         let kind = |first: u32| usize::try_from(effect.id.checked_sub(first)?).ok();
         match effect.id {
@@ -722,26 +758,24 @@ pub fn combat_with(
                 }
             }
             effects::SPEEDS | effects::QUICKENS => {
-                speed = quickened(speed.trunc(), f64::from(effect.value));
+                speed = quickened(speed, f64::from(effect.value));
                 pace = quickened(pace, f64::from(effect.value));
                 if effect.id == effects::SPEEDS {
                     cast = quickened(cast, f64::from(effect.value));
                 }
-                speeds_changed = true;
             }
             effects::SLOWS => {
                 let whole = effect.whole as f32;
-                speed = speed.trunc() - whole;
+                speed -= whole;
                 pace -= whole;
                 cast -= whole;
-                speeds_changed = true;
             }
             effects::SHIELDS if effect.value > f32::EPSILON => {
                 defence_times = stored(100.0 / f64::from(effect.value) * f64::from(defence_times));
             }
             effects::KEPT if effect.art == crate::set_bonuses::KEPT_ART => {
                 attack_times += effect.value;
-                defence_times += effect.value;
+                defence_times = (defence_times + effect.value).max(LEAST_DEFENCE_TIMES);
             }
             effects::FIRE => {
                 let whole = effect.whole as f32;
@@ -750,9 +784,6 @@ pub fn combat_with(
             }
             _ => {}
         }
-    }
-    if !speeds_changed {
-        speed = start_speed + speed_bonus;
     }
     // On a mount, `A`'s multiplier times the riding skill's curve at its level and one, plus a
     // half, in hundredths (`0x57C549` to `0x57C634`): 0.675 without the skill, 1.005 at 30.
@@ -873,7 +904,7 @@ pub fn combat_with(
         .items
         .iter()
         .enumerate()
-        .filter(|(_, item)| matches!(item.class, 5 | 27))
+        .filter(|(_, item)| slows_hands(item.class))
         .map(|(index, item)| level_of(index, item))
         .max()
         .unwrap_or(0);
@@ -885,12 +916,8 @@ pub fn combat_with(
         .iter()
         .enumerate()
         .filter(|(_, item)| slows(item.class))
-        .filter(|(_, item)| (1..1000).contains(&item.scale))
         .filter_map(|(index, item)| {
-            let q = shortfall(level_of(index, item), v, skill_level(11))?;
-            Some(stored(
-                1.0 - (1.0 - q) * f64::from(item.scale) * PACE_PER_CENT,
-            ))
+            armour_slowing(level_of(index, item), item.scale, v, skill_level(11))
         })
         .fold(1.0_f32, f32::min);
     if armour < 1.0 {
@@ -906,6 +933,8 @@ pub fn combat_with(
         .any(|effect| effect.id == crate::spells::BURROWED)
     {
         0.0
+    } else if base.horse_pace.is_some() {
+        bounded_horse_pace(pace - slows, faster)
     } else {
         bounded(pace - slows, base.id, (faster, true))
     };
@@ -926,8 +955,11 @@ pub fn combat_with(
         spells,
         cast: bounded(cast - slows, base.id, (faster, false)),
         attributes: a,
+        attribute_blue,
         attack_factor: attack_times,
         defence_factor: defence_times,
+        attack_base: attack,
+        defence_base: defence,
     }
 }
 
@@ -935,17 +967,34 @@ pub fn combat_with(
 /// the most with the set's flag [`crate::set_bonuses::FASTER`] (`0x57D14E`–`0x57D1AD`).
 pub const SPEED_MOST: f32 = 220.0;
 pub const SPEED_MOST_FASTER: f32 = 260.0;
+/// The most of a horse's stored pace (`+0x40`), and with the set's flag
+/// [`crate::set_bonuses::FASTER`] (`0x57D176`).
+pub const HORSE_PACE_MOST: f32 = 380.0;
+pub const HORSE_PACE_MOST_FASTER: f32 = 420.0;
 /// The least of a creature's three speeds, and the Wood Elf's, the type 5's (`0x57D1B1`–`0x57D1DF`,
 /// `0x57D299`–`0x57D2B6`).
 pub const SPEED_LEAST: f32 = 100.0;
 pub const SPEED_LEAST_WOOD_ELF: f32 = 80.0;
+
+/// A horse's stored pace (`+0x40`) held within its bounds at the end of the recomputation
+/// (`0x57D176`, `0x57D1B1`–`0x57D1DF`; docs/re/fight.md, "The speeds' bounds"): held at
+/// [`HORSE_PACE_MOST`] (`380`), or [`HORSE_PACE_MOST_FASTER`] (`420`) with the set's flag
+/// (`faster`), and at least [`SPEED_LEAST`] (`100`).
+pub fn bounded_horse_pace(value: f32, faster: bool) -> f32 {
+    let cap = if faster {
+        HORSE_PACE_MOST_FASTER
+    } else {
+        HORSE_PACE_MOST
+    };
+    value.min(cap).max(SPEED_LEAST)
+}
 
 /// A creature of type `id`'s stored speed `value` held within its bounds at the end of the
 /// recomputation (`0x57D148`–`0x57D2B6`; docs/re/fight.md, "The speeds' bounds"): above
 /// [`SPEED_MOST`] it becomes that, or with the set's flag (`faster`) above [`SPEED_MOST_FASTER`]
 /// that, a `pace` above [`SPEED_MOST`] becoming [`SPEED_MOST_FASTER`] with the flag; then at
 /// least [`SPEED_LEAST_WOOD_ELF`] for the type 5 and [`SPEED_LEAST`] for any other. A horse's
-/// pace, held at 380 or 420 by the original, comes from its row (`crate::horses::Row::pace`).
+/// pace is held by [`bounded_horse_pace`] instead.
 pub fn bounded(value: f32, id: u32, (faster, pace): (bool, bool)) -> f32 {
     let capped = if !faster {
         value.min(SPEED_MOST)
@@ -965,15 +1014,33 @@ pub fn bounded(value: f32, id: u32, (faster, pace): (bool, bool)) -> f32 {
 /// The double 0.01 by which the pace's factor takes an armour's template's scale (`0x890F58`).
 pub(super) const PACE_PER_CENT: f64 = 0.01;
 
+/// Whether an item of category `category` slows a creature's attack speed when its level exceeds
+/// the holder's level and weapon skill (`0x57C6BB`): weapons (5) and category 27.
+pub fn slows_hands(category: u8) -> bool {
+    matches!(category, 5 | 27)
+}
+
 /// The factor of an item's level `required` short of its holder's level `level` and its skill's
 /// level `skill` (`0x57C6BB`, `0x579FBF`): `((s + v + 9)/(R + 9))²` on the x87 unit, none where
 /// `R` is 0 or within `v + s`.
-pub(super) fn shortfall(required: u32, level: u32, skill: u32) -> Option<f64> {
+pub fn shortfall(required: u32, level: u32, skill: u32) -> Option<f64> {
     let has = level + skill;
     (required != 0 && required > has).then(|| {
         let ratio = (f64::from(has) + 9.0) / (f64::from(required) + 9.0);
         ratio.powf(2.0)
     })
+}
+
+/// The pace factor of an armour item of level `required` and template scale `scale` worn by a
+/// creature of level `level` with armour lore `armour_lore` (`0x579FBF`, `0x57CA0A`):
+/// `1 − (1 − q) · scale · 0.01` stored as `f32` where `scale` lies in `1..1000` and `required`
+/// exceeds `level + armour_lore`; none otherwise.
+pub fn armour_slowing(required: u32, scale: u32, level: u32, armour_lore: u32) -> Option<f32> {
+    if !(1..1000).contains(&scale) {
+        return None;
+    }
+    let q = shortfall(required, level, armour_lore)?;
+    Some(stored(1.0 - (1.0 - q) * f64::from(scale) * PACE_PER_CENT))
 }
 
 /// The own level of an item of the values `values`, the byte `+0x19` that the client works out
@@ -1075,29 +1142,43 @@ pub(super) fn attribute_of(effect: u32) -> Option<usize> {
 }
 
 /// The speeds that the arts of a creature of `base` at level `level` regenerate at, holding
-/// `holds` (`0x5796A0`, [`arts::Speeds::of`]): its items' bonuses 813 and 814 (`0x32D`,
-/// `0x32E`) and its attributes `MagicRegen` (4) and `PhysicalRegen` (3), grown by its level and
-/// raised by its items' (as [`combat()`]'s, held at 0 and above); without the effect `0xB`
+/// `holds` with `skills` and `rules` (`0x5796A0`, `0x566070` case `0xC`, [`arts::Speeds::of`];
+/// docs/re/arts.md, "The regeneration"): its items' bonuses 813 and 814 (`0x32D`, `0x32E`), its
+/// sets' spell regeneration, its [`MEDITATION`] (skill 12) slots, and its attributes
+/// `MagicRegen` (4) and `PhysicalRegen` (3), grown by its level and raised by its items' and
+/// sets' (as [`combat()`]'s, held at 0 and above); without the effect `0xB`
 /// ([`arts_speeds_with`]).
-pub fn arts_speeds(base: &Base, level: u32, holds: &Holds) -> arts::Speeds {
-    arts_speeds_with(base, level, holds, &[])
+pub fn arts_speeds(
+    base: &Base,
+    level: u32,
+    holds: &Holds,
+    skills: &[(u8, u32)],
+    rules: &Rules,
+) -> arts::Speeds {
+    arts_speeds_with(base, level, holds, skills, &[], rules)
 }
 
-/// [`arts_speeds`] with the creature's effects `effects` (#651): each effect 11 adds its value to
-/// both speeds before the attributes' factors.
+/// [`arts_speeds`] with the creature's effects `effects` (`0x5796A0` at `0x57C338`–`0x57C6AF`,
+/// `0x566070` case `0xC`; docs/re/arts.md, "The regeneration"): each effect 11 adds its value to
+/// both speeds, then each slot of [`MEDITATION`] (skill 12) adds its curve's hundredth to the
+/// spells' speed before the attributes' factors.
 pub fn arts_speeds_with(
     base: &Base,
     level: u32,
     holds: &Holds,
+    skills: &[(u8, u32)],
     effects: &[Effect],
+    rules: &Rules,
 ) -> arts::Speeds {
-    let (bonuses, a) = regeneration_values(base, level, holds);
-    let effect = effects
-        .iter()
-        .filter(|e| e.id == effects::ARTS_SPEED)
-        .map(|e| e.value)
-        .sum();
-    arts::Speeds::of(bonuses, effect, a[4], a[3], base.id)
+    let (mut speeds, a) = regeneration_values(base, level, holds);
+    for effect in effects.iter().filter(|e| e.id == effects::ARTS_SPEED) {
+        speeds[0] += effect.value;
+        speeds[1] += effect.value;
+    }
+    for &(_, at) in skills.iter().filter(|&&(skill, _)| skill == MEDITATION) {
+        speeds[0] = raised(speeds[0], curve(rules.curves.meditation, at));
+    }
+    arts::Speeds::of(speeds, a[4], a[3], base.id)
 }
 
 /// The attributes `MagicRegen` (4) and `PhysicalRegen` (3) of a creature of `base` at level
@@ -1108,20 +1189,20 @@ pub fn regenerations(base: &Base, level: u32, holds: &Holds) -> (f32, f32) {
     (a[4], a[3])
 }
 
-/// The items' bonuses 813 and 814, each a hundredth of its value, and the six attributes grown
-/// by the level and raised by the items', held at 0 and above.
+/// The pre-attribute regeneration speeds (`+0xEE`, `+0xF2`: 1.0 plus items' bonuses 813 and 814
+/// through [`raised`] and sets' `arts_speed`) and the six attributes grown by the level and
+/// raised by the items' and sets', held at 0 and above (`0x5796A0` at `0x579A18`–`0x57AE80`).
 pub(super) fn regeneration_values(base: &Base, level: u32, holds: &Holds) -> ([f32; 2], [f32; 6]) {
     let grown: [u32; 6] =
         std::array::from_fn(|i| grown_by(base.attribute(i), level) + u32::from(base.extras[i]));
-    // The sets' spells' regeneration speed, added with the items' 813 (`0x571710`).
-    let mut bonuses = [holds.sets.arts_speed, 0.0_f32];
+    let mut speeds = [1.0_f32, 1.0_f32];
     let mut attribute_bonuses = holds.sets.attributes;
     for item in &holds.items {
         for bonus in item.bonuses.iter().filter(|bonus| bonus.holds(base.id)) {
             let value = bonus.value(grown);
             match bonus.effect & 0xFFFF {
-                813 => bonuses[0] += value * 0.01,
-                814 => bonuses[1] += value * 0.01,
+                813 => speeds[0] = raised(speeds[0], value),
+                814 => speeds[1] = raised(speeds[1], value),
                 effect if let Some(attribute) = attribute_of(effect) => {
                     attribute_bonuses[attribute] += value.trunc();
                 }
@@ -1129,6 +1210,301 @@ pub(super) fn regeneration_values(base: &Base, level: u32, holds: &Holds) -> ([f
             }
         }
     }
+    // The sets' spells' regeneration speed (`0x57AE80` → `0x571710`: sets 24, 25 and 65).
+    speeds[0] += holds.sets.arts_speed;
     let a = std::array::from_fn(|i| (to_f32(grown[i]) + attribute_bonuses[i]).max(0.0));
-    (bonuses, a)
+    (speeds, a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horse_pace_seeds_from_w0_applies_effects_and_caps_at_380_or_420() {
+        // docs/re/horses.md, "The price and the horse data" (`0x579A31`–`0x579AD1`);
+        // docs/re/fight.md, "The speeds' bounds" (`0x57D176`).
+        assert_eq!(bounded_horse_pace(50.0, false), SPEED_LEAST);
+        assert_eq!(bounded_horse_pace(200.0, false), 200.0);
+        assert_eq!(bounded_horse_pace(380.0, false), HORSE_PACE_MOST);
+        assert_eq!(bounded_horse_pace(400.0, false), HORSE_PACE_MOST);
+        assert_eq!(bounded_horse_pace(400.0, true), 400.0);
+        assert_eq!(bounded_horse_pace(450.0, true), HORSE_PACE_MOST_FASTER);
+
+        let rules = Rules::default();
+        let horse = Base {
+            id: 550,
+            attributes: [15, 15, 15, 15, 15, 15],
+            horse_pace: Some(220),
+            ..Base::default()
+        };
+        assert_eq!(combat(&horse, 1, Holds::default(), &[], &rules).pace, 220.0);
+        // Slow effect subtracts from `w0` pace rather than being overwritten.
+        let slow = [Effect {
+            id: effects::SLOWS,
+            whole: 30,
+            value: 0.0,
+            art: 0,
+            level: 0,
+        }];
+        assert_eq!(
+            combat_with(&horse, 1, Holds::default(), &[], &slow, &rules).pace,
+            190.0
+        );
+        // Night-form subtraction still applies before `bounded_horse_pace`.
+        let night_horse = Base {
+            night: true,
+            ..horse
+        };
+        assert_eq!(
+            combat(&night_horse, 1, Holds::default(), &[], &rules).pace,
+            220.0 - NIGHT_SLOWS
+        );
+        // Haste effect scales `w0` and caps at 380, or 420 with set 51 (`FASTER`).
+        let quick = [Effect {
+            id: effects::SPEEDS,
+            whole: 0,
+            value: 2.0,
+            art: 0,
+            level: 0,
+        }];
+        let worn = |flags| Holds {
+            sets: crate::set_bonuses::Stats {
+                flags,
+                ..crate::set_bonuses::Stats::default()
+            },
+            ..Holds::default()
+        };
+        assert_eq!(
+            combat_with(&horse, 1, worn(0), &[], &quick, &rules).pace,
+            HORSE_PACE_MOST
+        );
+        assert_eq!(
+            combat_with(
+                &horse,
+                1,
+                worn(crate::set_bonuses::FASTER),
+                &[],
+                &quick,
+                &rules
+            )
+            .pace,
+            HORSE_PACE_MOST_FASTER
+        );
+        // Burrowed still forces pace to 0.
+        let burrowed = [Effect::new(crate::spells::BURROWED, 0.0)];
+        assert_eq!(
+            combat_with(&horse, 1, Holds::default(), &[], &burrowed, &rules).pace,
+            0.0
+        );
+    }
+
+    #[test]
+    fn set_24_and_festive_sets_read_pre_item_and_prior_set_attributes() {
+        use crate::drops::Difficulty;
+        use crate::set_bonuses::{Worn, stats};
+
+        let rules = Rules::default();
+        let base = Base {
+            id: 2,
+            attributes: [40, 30, 0, 0, 0, 0],
+            ..Base::default()
+        };
+        let item_bonus = |effect, value| Bonus {
+            effect,
+            value,
+            ..Bonus::default()
+        };
+        // Item granting +50 Str (815) and +50 Con (817), which 0x57B09B adds AFTER 0x57AE80 sets.
+        let attr_item = ItemValues {
+            bonuses: [
+                item_bonus(815, 50),
+                item_bonus(817, 50),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+            ],
+            ..ItemValues::default()
+        };
+
+        // 1. Set 24@5 (`StrengthPart(40%)` on Bronze) with lower set 8@3 (+10 Str) and higher set
+        // 55@6 (+10 Str): reads a0 = 40 + 10 = 50 -> adds floor(50 * 40 / 100) = 20 to base
+        // physical damage (excluding item +50 and set 55's +10), while final `attributes[0]` is
+        // 40 + 50 + 10 + 10 = 110.
+        let worn_24 = Worn::of([
+            (1, 8),
+            (2, 8),
+            (3, 8),
+            (10, 24),
+            (11, 24),
+            (12, 24),
+            (13, 24),
+            (14, 24),
+            (20, 55),
+            (21, 55),
+            (22, 55),
+            (23, 55),
+            (24, 55),
+            (25, 55),
+        ]);
+        let holds_24 = Holds {
+            weapon: true,
+            items: vec![attr_item],
+            sets: stats(&worn_24, Difficulty::Bronze, false),
+            ..Holds::default()
+        };
+        let out_24 = combat(&base, 1, holds_24, &[], &rules);
+        assert_eq!(out_24.attributes[0], 110.0);
+        let base_phys_min = out_24.damage[0][0] / out_24.multipliers[0];
+        let base_phys_max = out_24.damage[0][1] / out_24.multipliers[0];
+        assert!(
+            (base_phys_min - 20.0).abs() < 1e-4 && (base_phys_max - 20.0).abs() < 1e-4,
+            "base_phys={base_phys_min}..{base_phys_max}"
+        );
+
+        // 2. Festive set 33@3 with lower set 8@3 (+10 Str, +8 Con) and higher set 55@6 (+10 Str):
+        // reads a0 = 50 -> damage [25, 50], a1 = 38 -> base resistance 38 (excluding item +50/+50
+        // and set 55's +10), while final attributes include item +50/+50 and set 55's +10.
+        let worn_33 = Worn::of([
+            (1, 8),
+            (2, 8),
+            (3, 8),
+            (10, 33),
+            (11, 33),
+            (12, 33),
+            (20, 55),
+            (21, 55),
+            (22, 55),
+            (23, 55),
+            (24, 55),
+            (25, 55),
+        ]);
+        let holds_33 = Holds {
+            weapon: true,
+            items: vec![attr_item],
+            sets: stats(&worn_33, Difficulty::Bronze, false),
+            ..Holds::default()
+        };
+        let out_33 = combat(&base, 1, holds_33, &[], &rules);
+        assert_eq!((out_33.attributes[0], out_33.attributes[1]), (110.0, 88.0));
+        // Fire (kind 1) has `a2 = 0`, so flat resistance before `resistance_factors[1]` is `a1 = 38`.
+        let fire_min = out_33.damage[1][0] / out_33.multipliers[1];
+        let fire_max = out_33.damage[1][1] / out_33.multipliers[1];
+        let fire_res = out_33.resistance[1] / out_33.resistance_factors[1];
+        assert!(
+            (fire_min - 25.0).abs() < 1e-4 && (fire_max - 50.0).abs() < 1e-4,
+            "fire damage={fire_min}..{fire_max}"
+        );
+        assert!((fire_res - 38.0).abs() < 1e-4, "fire_res={fire_res}");
+    }
+
+    #[test]
+    fn set_46_pace_curve_runs_before_set_51_pace_multiplier() {
+        use crate::drops::Difficulty;
+        use crate::set_bonuses::{Worn, stats};
+
+        let rules = Rules::default();
+        let mage = Base {
+            id: 3,
+            ..Base::default()
+        };
+        let worn = Worn::of([
+            (1, 46),
+            (2, 46),
+            (3, 46),
+            (4, 46),
+            (5, 51),
+            (6, 51),
+            (7, 51),
+            (8, 51),
+        ]);
+        // On Silver (default base pace 130): (130 + 3.745 -> 133) * 1.541 = 204.95 -> 204 (not 203).
+        let silver = Holds {
+            sets: stats(&worn, Difficulty::Silver, false),
+            ..Holds::default()
+        };
+        assert_eq!(combat(&mage, 40, silver, &[], &rules).pace, 204.0);
+
+        // On Gold with a -30 pace item (base pace 100): (100 + 3.745 -> 103) * 1.9205 = 197.81 -> 197 (not 195).
+        let slow_item = ItemValues {
+            bonuses: [
+                Bonus {
+                    effect: 812,
+                    value: -30,
+                    ..Bonus::default()
+                },
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+            ],
+            ..ItemValues::default()
+        };
+        let gold = Holds {
+            items: vec![slow_item],
+            sets: stats(&worn, Difficulty::Gold, false),
+            ..Holds::default()
+        };
+        assert_eq!(combat(&mage, 40, gold, &[], &rules).pace, 197.0);
+    }
+
+    #[test]
+    fn kept_boon_effect_40_clamps_defence_multiplier_to_least() {
+        let rules = Rules::default();
+        let base = Base {
+            id: 2,
+            attributes: [20; 6],
+            ..Base::default()
+        };
+        // Item 810 of -200 drops defence_times from 1.0 to -1.0; kept boon adds +0.7 -> -0.3 -> clamped to 0.01.
+        let penalty = ItemValues {
+            bonuses: [
+                Bonus {
+                    effect: 810,
+                    value: -200,
+                    ..Bonus::default()
+                },
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+                Bonus::default(),
+            ],
+            ..ItemValues::default()
+        };
+        let holds = Holds {
+            items: vec![penalty],
+            ..Holds::default()
+        };
+        let kept = Effect {
+            art: crate::set_bonuses::KEPT_ART,
+            ..Effect::new(effects::KEPT, 0.7)
+        };
+        let out = combat_with(&base, 1, holds, &[], &[kept], &rules);
+        assert_eq!(out.defence_factor, LEAST_DEFENCE_TIMES);
+        // Positive set `defence_times` raises `defence_factor` (`combat_with` adds `sets.defence_times`).
+        let raised = combat_with(
+            &base,
+            1,
+            Holds {
+                sets: crate::set_bonuses::Stats {
+                    defence_times: 0.25,
+                    ..Default::default()
+                },
+                ..Holds::default()
+            },
+            &[],
+            &[],
+            &rules,
+        );
+        assert!((raised.defence_factor - 1.25).abs() < 1e-6);
+    }
 }

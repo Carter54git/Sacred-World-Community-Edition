@@ -9,6 +9,7 @@
 //! Bevy's `MapEntities` to indices of its own table of names ([`Refs`], [`Saving`]), and a load's
 //! back to the entities that bear those names then ([`Loading`]), none where none does.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use bevy::ecs::entity::{EntityMapper, MapEntities};
@@ -30,6 +31,9 @@ pub enum Id {
     /// An item lying or flying, by its place in a save's list of the drops (`drops::laid`),
     /// which its load lays again in that order (#3763).
     Drop(u32),
+    /// A hidden stash or mouse event (`stashes::Stash`), by its cell and floor, which
+    /// `stashes::place` makes again from the saved scripts' stashes (#6796).
+    Stash((i32, i32), i32),
 }
 
 /// The name of a creature or a thing.
@@ -156,92 +160,126 @@ pub fn mapped<T: MapEntities>(mut value: T, mapper: &mut impl EntityMapper) -> T
     value
 }
 
-/// A saved reference, kept as its entity's bits (`#[serde(with)]`): bits that name no entity
-/// read as [`Entity::PLACEHOLDER`], none's mark.
+thread_local! {
+    /// Whether [`required`], [`many`] and [`optional`] are reading a pre-v170 save whose entity
+    /// references were written as raw Bevy 0.20 `Entity::to_bits()` (`u64`) values.
+    static LEGACY_BITS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `read` with [`required`], [`many`] and [`optional`] decoding legacy Bevy 0.20
+/// `Entity::to_bits()` values when `legacy` is true, restoring the previous setting on return or
+/// unwind.
+pub(crate) fn with_legacy_bits<T>(legacy: bool, read: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEGACY_BITS.set(self.0);
+        }
+    }
+    let previous = LEGACY_BITS.replace(legacy);
+    let _reset = Reset(previous);
+    read()
+}
+
+/// Encodes a mapped entity reference as a version-independent 1-based [`Refs`] index (`0` for
+/// [`Entity::PLACEHOLDER`], `index + 1` for `refs[index]`).
+fn encode_ref(entity: Entity) -> u32 {
+    if entity == Entity::PLACEHOLDER {
+        0
+    } else {
+        entity.index_u32().checked_add(1).unwrap_or(0)
+    }
+}
+
+/// Decodes a version-independent 1-based [`Refs`] index (`0` for [`Entity::PLACEHOLDER`]).
+fn decode_ref(raw: u32) -> Entity {
+    raw.checked_sub(1)
+        .and_then(Entity::from_raw_u32)
+        .unwrap_or(Entity::PLACEHOLDER)
+}
+
+/// Decodes a legacy pre-v170 Bevy 0.20 `Entity::to_bits()` value without calling
+/// `Entity::try_from_bits`, so older saves remain readable across future Bevy upgrades:
+/// `1` is [`Entity::PLACEHOLDER`], and generation-0 mapped indices store `index ^ u32::MAX` in
+/// the low 32 bits.
+fn decode_legacy_bits(bits: u64) -> Entity {
+    if bits == 1 {
+        return Entity::PLACEHOLDER;
+    }
+    let Ok(low) = u32::try_from(bits) else {
+        return Entity::PLACEHOLDER;
+    };
+    Entity::from_raw_u32(low ^ u32::MAX).unwrap_or(Entity::PLACEHOLDER)
+}
+
+/// A saved reference, kept as a version-independent 1-based [`Refs`] index (`#[serde(with)]`, `0`
+/// for [`Entity::PLACEHOLDER`]); under [`with_legacy_bits`], reads pre-v170 Bevy 0.20 bit values.
 pub mod required {
     use bevy::prelude::Entity;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+    use super::{LEGACY_BITS, decode_legacy_bits, decode_ref, encode_ref};
+
     pub fn serialize<S: Serializer>(entity: &Entity, to: S) -> Result<S::Ok, S::Error> {
-        entity.to_bits().serialize(to)
+        encode_ref(*entity).serialize(to)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Entity, D::Error> {
-        let bits = u64::deserialize(from)?;
-        Ok(Entity::try_from_bits(bits).unwrap_or(Entity::PLACEHOLDER))
+        if LEGACY_BITS.get() {
+            Ok(decode_legacy_bits(u64::deserialize(from)?))
+        } else {
+            Ok(decode_ref(u32::deserialize(from)?))
+        }
     }
 }
 
-/// Saved references, kept as their entities' bits (`#[serde(with)]`), as [`required`] reads each.
+/// Saved references, kept as version-independent 1-based [`Refs`] indices (`#[serde(with)]`), as
+/// [`required`] reads each.
 pub mod many {
     use bevy::prelude::Entity;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+    use super::{LEGACY_BITS, decode_legacy_bits, decode_ref, encode_ref};
+
     pub fn serialize<S: Serializer>(entities: &[Entity], to: S) -> Result<S::Ok, S::Error> {
         entities
             .iter()
-            .map(|entity| entity.to_bits())
-            .collect::<Vec<u64>>()
+            .map(|entity| encode_ref(*entity))
+            .collect::<Vec<u32>>()
             .serialize(to)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Entity>, D::Error> {
-        let bits = Vec::<u64>::deserialize(from)?;
-        Ok(bits
-            .into_iter()
-            .map(|bits| Entity::try_from_bits(bits).unwrap_or(Entity::PLACEHOLDER))
-            .collect())
+        if LEGACY_BITS.get() {
+            let bits = Vec::<u64>::deserialize(from)?;
+            Ok(bits.into_iter().map(decode_legacy_bits).collect())
+        } else {
+            let indices = Vec::<u32>::deserialize(from)?;
+            Ok(indices.into_iter().map(decode_ref).collect())
+        }
     }
 }
 
-/// A trample's creatures to strike, each kept as its entity's bits with its time and its count
-/// (`#[serde(with)]`), as [`required`] reads each.
-pub mod trampled {
-    use bevy::prelude::Entity;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(
-        pending: &[(Entity, f32, u8)],
-        to: S,
-    ) -> Result<S::Ok, S::Error> {
-        pending
-            .iter()
-            .map(|&(entity, time, count)| (entity.to_bits(), time, count))
-            .collect::<Vec<(u64, f32, u8)>>()
-            .serialize(to)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        from: D,
-    ) -> Result<Vec<(Entity, f32, u8)>, D::Error> {
-        let kept = Vec::<(u64, f32, u8)>::deserialize(from)?;
-        Ok(kept
-            .into_iter()
-            .map(|(bits, time, count)| {
-                (
-                    Entity::try_from_bits(bits).unwrap_or(Entity::PLACEHOLDER),
-                    time,
-                    count,
-                )
-            })
-            .collect())
-    }
-}
-
-/// A saved reference that may be none, kept as its entity's bits (`#[serde(with)]`): bits that
-/// name no entity read as [`Entity::PLACEHOLDER`], none's mark, rather than failing the save's
-/// read.
+/// A saved reference that may be none, kept as an optional version-independent 1-based [`Refs`]
+/// index (`#[serde(with)]`), as [`required`] reads it.
 pub mod optional {
     use bevy::prelude::Entity;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+    use super::{LEGACY_BITS, decode_legacy_bits, decode_ref, encode_ref};
+
     pub fn serialize<S: Serializer>(entity: &Option<Entity>, to: S) -> Result<S::Ok, S::Error> {
-        entity.map(Entity::to_bits).serialize(to)
+        entity.map(encode_ref).serialize(to)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Entity>, D::Error> {
-        let bits = Option::<u64>::deserialize(from)?;
-        Ok(bits.map(|bits| Entity::try_from_bits(bits).unwrap_or(Entity::PLACEHOLDER)))
+        if LEGACY_BITS.get() {
+            let bits = Option::<u64>::deserialize(from)?;
+            Ok(bits.map(decode_legacy_bits))
+        } else {
+            let index = Option::<u32>::deserialize(from)?;
+            Ok(index.map(decode_ref))
+        }
     }
 }
 
@@ -316,8 +354,39 @@ mod tests {
         assert_eq!(refs.len(), 2);
         assert_eq!(kept[2], Entity::PLACEHOLDER);
         assert_eq!(kept[0], kept[3]);
-        let text = crate::saves::text_of(&(&refs, &kept)).unwrap();
-        let (refs, kept): (Refs, Vec<Entity>) = ron::from_str(&text).unwrap();
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Envelope {
+            #[serde(with = "required")]
+            first: Entity,
+            #[serde(with = "many")]
+            kept: Vec<Entity>,
+            #[serde(with = "optional")]
+            maybe: Option<Entity>,
+            #[serde(with = "optional")]
+            missing: Option<Entity>,
+        }
+
+        let wire = Envelope {
+            first: kept[1],
+            kept,
+            maybe: Some(Entity::PLACEHOLDER),
+            missing: None,
+        };
+        let text = crate::saves::text_of(&(&refs, &wire)).unwrap();
+        // Clean 1-based u32 Refs indices (0 = PLACEHOLDER, 1 = refs[0], 2 = refs[1]), never
+        // Bevy 0.20 opaque Entity::to_bits() values (e.g. 4294967295).
+        assert!(text.contains("first: 2,"), "{text}");
+        assert!(
+            text.contains("kept: [\n        1,\n        2,\n        0,\n        1,\n    ]"),
+            "{text}"
+        );
+        assert!(text.contains("maybe: Some(0),"), "{text}");
+        assert!(text.contains("missing: None,"), "{text}");
+        let (refs, wire): (Refs, Envelope) = ron::from_str(&text).unwrap();
+        assert_eq!(wire.maybe, Some(Entity::PLACEHOLDER));
+        assert_eq!(wire.missing, None);
+        let kept = wire.kept;
         // The loaded world makes them anew, at other slots, the goblin not yet.
         let mut loaded = app();
         loaded.world_mut().spawn_batch((0..5).map(|_| ()));
@@ -333,5 +402,51 @@ mod tests {
         assert_eq!(back[0], Entity::PLACEHOLDER);
         assert_eq!(back[2], Entity::PLACEHOLDER);
         assert_eq!(loading.lost, 2);
+    }
+
+    #[test]
+    fn legacy_bevy_0_20_bits_decode_under_with_legacy_bits() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Envelope {
+            #[serde(with = "required")]
+            first: Entity,
+            #[serde(with = "required")]
+            placeholder: Entity,
+            #[serde(with = "many")]
+            list: Vec<Entity>,
+            #[serde(with = "optional")]
+            opt: Option<Entity>,
+            #[serde(with = "optional")]
+            high_gen: Option<Entity>,
+        }
+
+        let r0 = Entity::from_raw_u32(0).unwrap();
+        let r1 = Entity::from_raw_u32(1).unwrap();
+        assert_eq!(
+            decode_legacy_bits(Entity::PLACEHOLDER.to_bits()),
+            Entity::PLACEHOLDER
+        );
+        assert_eq!(decode_legacy_bits(r0.to_bits()), r0);
+        assert_eq!(decode_legacy_bits(r1.to_bits()), r1);
+        assert_eq!(decode_legacy_bits(0), Entity::PLACEHOLDER);
+
+        let ron = format!(
+            "(first: {}, placeholder: {}, list: [{}, {}, {}], opt: Some({}), high_gen: Some({}))",
+            r0.to_bits(),
+            Entity::PLACEHOLDER.to_bits(),
+            r1.to_bits(),
+            Entity::PLACEHOLDER.to_bits(),
+            r0.to_bits(),
+            r1.to_bits(),
+            1_u64 << 40,
+        );
+        let decoded: Envelope = with_legacy_bits(true, || ron::from_str(&ron).unwrap());
+        assert_eq!(decoded.first, r0);
+        assert_eq!(decoded.placeholder, Entity::PLACEHOLDER);
+        assert_eq!(decoded.list, vec![r1, Entity::PLACEHOLDER, r0]);
+        assert_eq!(decoded.opt, Some(r1));
+        assert_eq!(decoded.high_gen, Some(Entity::PLACEHOLDER));
+        // Guard restores default non-legacy mode after return.
+        assert!(!LEGACY_BITS.get());
     }
 }

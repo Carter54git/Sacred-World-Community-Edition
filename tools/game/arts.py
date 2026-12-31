@@ -528,8 +528,24 @@ def made_line(result, art, original):
     return head + (f"; to run {after['run']} s" if after else '') + timing
 
 
+def finish_game_run(ep, log_after, coverage):
+    """Audits game logs since `log_after`, flushes live coverage into `coverage`, and returns whether zero ERRORs
+    occurred."""
+    if ep.original:
+        return True
+    records = ep.records(log_after)
+    errors, warnings = remote.audit_logs(records)
+    for line in remote.format_log_audit(errors, warnings):
+        print(line, flush=True)
+    remote.flush_live_coverage(ep.port, coverage)
+    return not errors
+
+
 def command_capture(args):
     ep = endpoint(args)
+    log_after = ep.last_log()
+    if not ep.original:
+        remote.start_live_coverage(ep.port, args.coverage)
     table = read_launches(args.arts_table)
     for cls in args.classes.split(','):
         root = os.path.join(args.root, ep.name, args.set, cls + args.suffix)
@@ -549,6 +565,7 @@ def command_capture(args):
                 print(f'{cls} {art}: ERROR {e}', flush=True)
         os.makedirs(root, exist_ok=True)
         write_json(os.path.join(root, 'summary.json'), {'arts': arts, 'summary': summary})
+    return finish_game_run(ep, log_after, args.coverage)
 
 
 def snapshot(ep):
@@ -561,6 +578,9 @@ def snapshot(ep):
 
 def command_levels(args):
     ep = endpoint(args)
+    log_after = ep.last_log()
+    if not ep.original:
+        remote.start_live_coverage(ep.port, args.coverage)
     for cls in args.classes.split(','):
         folder = os.path.join(args.root, ep.name, 'levels', cls)
         os.makedirs(folder, exist_ok=True)
@@ -598,6 +618,7 @@ def command_levels(args):
             result['error'] = str(e)
             print(f'{cls}: ERROR {e}', flush=True)
         write_json(os.path.join(folder, 'levels.json'), result)
+    return finish_game_run(ep, log_after, args.coverage)
 
 
 def new_game(ep, cls):
@@ -907,6 +928,8 @@ def tally(events, target):
 
 def command_hits(args):
     ep = Endpoint(compare.game_port(args.port, args.worktree), False)
+    log_after = ep.last_log()
+    remote.start_live_coverage(ep.port, args.coverage)
     fresh(ep, args.save_prefix + args.cls, '12:00')
     if args.setup:
         run_setup(ep, setup_steps(args.setup))
@@ -933,6 +956,7 @@ def command_hits(args):
     spread = f'{min(damages)}-{max(damages)}' if damages else '0-0'
     print(f'{args.cls} {args.art}: {makes} makes, {len(damages)} hits, {misses} misses, {share:.0f} % landed, '
           f'damage mean {mean:.1f} ({spread})')
+    return finish_game_run(ep, log_after, args.coverage)
 
 
 def main():
@@ -946,6 +970,7 @@ def main():
         if original:
             p.add_argument('--original', action='store_true', help='the original under its driver (15703)')
         p.add_argument('--save-prefix', default='all-arts-', help="the saves' names before the class")
+        p.add_argument('--coverage', help='merge content coverage into this RON file (--coverage FILE)')
 
     p = sub.add_parser('capture', help="the arts of classes' saves made, framed and read in one game")
     driving(p)
@@ -1037,11 +1062,11 @@ def main():
 
     args = parser.parse_args()
     try:
-        args.run(args)
+        ok = args.run(args)
     except (ConnectionError, OSError, RuntimeError, TimeoutError) as e:
         print(f'arts.py: {e}', file=sys.stderr)
         return 1
-    return 0
+    return 1 if ok is False else 0
 
 
 if __name__ == '__main__':

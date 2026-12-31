@@ -685,6 +685,31 @@ impl Heights {
         }
     }
 
+    /// Whether global cell `cell` at `level` is loaded (in a loaded sector on ground, or within
+    /// the loaded inside layer's grid; `0x634C50`).
+    pub(crate) fn holds_at(&self, cell: (i32, i32), level: Level) -> bool {
+        match level {
+            None => self.holds(cell),
+            Some(key) => self
+                .layers
+                .get(&key)
+                .and_then(|layer| layer.spot(cell))
+                .is_some(),
+        }
+    }
+
+    /// Whether global `cell` lies within the loaded floor-`floor` grid of the building at `cell`
+    /// (`0x6354D0`, `0x634C50`), or in a loaded ground sector when `floor == 0`.
+    pub(crate) fn has_floor_at(&self, cell: (i32, i32), floor: i32) -> bool {
+        match usize::try_from(floor) {
+            Ok(0) => self.holds(cell),
+            Ok(floor) => self
+                .on_floor(cell, floor)
+                .is_some_and(|key| self.holds_at(cell, Some(key))),
+            Err(_) => false,
+        }
+    }
+
     /// Whether `cell` on `level` carries static door flag bit 2 (`DOOR`, `0x4`; `0x636C55`–
     /// `0x636C7B`, docs/re/movement.md, "Which cells may be walked on").
     pub fn has_door_flag(&self, (cx, cy): (i32, i32), level: Level) -> bool {
@@ -761,6 +786,21 @@ impl Heights {
             && !self.occupied.contains(&((cx, cy), level))
             && match (u32::try_from(cx), u32::try_from(cy)) {
                 (Ok(x), Ok(y)) => self.cells.get(&(x, y)).is_some_and(|cell| cell.wadable),
+                _ => false,
+            }
+    }
+
+    /// Whether boat `1879` (`opensacred_rules::horses::BOAT`) may step into a ground water cell
+    /// of nibble 2 (`0x90`, `0xA0`, `0x4EBCA0`; docs/re/horses.md, "The types and the links")
+    /// when no closed trigger holds.
+    pub fn boat_water_on(&self, (cx, cy): (i32, i32), level: Level) -> bool {
+        level.is_none()
+            && !self.occupied.contains(&((cx, cy), level))
+            && match (u32::try_from(cx), u32::try_from(cy)) {
+                (Ok(x), Ok(y)) => self
+                    .cells
+                    .get(&(x, y))
+                    .is_some_and(|cell| cell.ground == 0x92 || cell.ground == 0xA2),
                 _ => false,
             }
     }
@@ -1072,6 +1112,14 @@ impl Heights {
             .get(usize::try_from(to - 1).ok()?)?;
         let [dx, dy] = stair.offsets.map(i32::from);
         Some(((cell.0 + dx, cell.1 + dy), Some(next)))
+    }
+
+    /// Returns heights containing only `lift` for floor `level`, for tests of floor height lifts.
+    #[cfg(test)]
+    pub(crate) fn for_test_lift(level: LayerKey, lift: f32) -> Self {
+        let mut heights = Self::default();
+        heights.lifts.insert(level, lift);
+        heights
     }
 
     /// How high over its grid's heights a creature at a level stands: a building's floor's height
@@ -1439,15 +1487,26 @@ impl Heights {
         false
     }
 
-    /// The bed of the global cell `(cx, cy)` under a liquid, the natures `WATERA` and `WATERB`: its
-    /// four first corner heights as its sector's file has them, by which the crabs and fish take
-    /// their cells (`0x47C5B0`); `None` for any other cell and outside the loaded sectors.
-    pub fn liquid_bed(&self, (cx, cy): (i32, i32)) -> Option<[i8; 4]> {
-        let key = (u32::try_from(cx).ok()?, u32::try_from(cy).ok()?);
+    /// The bed of the global cell `(cx, cy)` under a liquid, the natures `WATERA` and `WATERB`:
+    /// [`opensacred_rules::spawning::Bed::Water`] with its four first corner heights as its
+    /// sector's file has them (`0x47C5B0`), [`opensacred_rules::spawning::Bed::Dry`] for a loaded
+    /// non-liquid or drained cell, and [`opensacred_rules::spawning::Bed::Unloaded`] outside the
+    /// loaded sectors (docs/decisions/spawning.md, "Crabs and fish by the loaded sectors").
+    pub fn liquid_bed(&self, (cx, cy): (i32, i32)) -> opensacred_rules::spawning::Bed {
+        let (Ok(x), Ok(y)) = (u32::try_from(cx), u32::try_from(cy)) else {
+            return opensacred_rules::spawning::Bed::Unloaded;
+        };
+        let key = (x, y);
+        let Some(cell) = self.cells.get(&key) else {
+            return opensacred_rules::spawning::Bed::Unloaded;
+        };
         if self.dry(key) {
-            return None;
+            return opensacred_rules::spawning::Bed::Dry;
         }
-        self.cells.get(&key)?.bed
+        match cell.bed {
+            Some(bed) => opensacred_rules::spawning::Bed::Water(bed),
+            None => opensacred_rules::spawning::Bed::Dry,
+        }
     }
 
     /// The liquid material [`liquids::DRAINED`] drained, or filled again: its cells no liquid's

@@ -33,7 +33,7 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use bevy::ui_render::prelude::MaterialNode;
 use opensacred_rules::equipment::{
-    Glow, LEFT_HAND, RIGHT_HAND, Refusal, Wearer, frames, glow, refusal, slot_for, takes,
+    Glow, LEFT_HAND, RIGHT_HAND, Refusal, Wearer, frames, glow, refusal, slot_for_class, takes,
 };
 use opensacred_rules::fight::{combat_with, regeneration_with};
 use opensacred_rules::{horses, set_bonuses};
@@ -371,6 +371,7 @@ fn lay_out(
             Scene,
             Model(key, slot),
             Matte,
+            crate::model_effects::ItemType(item),
             crate::models::scene(&assets, model),
             placed,
             RenderLayers::layer(WORN),
@@ -463,12 +464,17 @@ fn tint(
     reason = "a Bevy system takes its resources and queries as arguments, grouped"
 )]
 fn click(
-    (shown, page): (Res<Shown>, Res<crate::inventory::Page>),
+    (shown, page, modals): (
+        Res<Shown>,
+        Res<crate::inventory::Page>,
+        crate::inventory::Modals,
+    ),
     buttons: Res<ButtonInput<MouseButton>>,
     (pointer, ui_scale): (Res<Pointer>, Res<UiScale>),
     windows: Query<&Window>,
     mut pack: ResMut<Pack>,
     (wearing, rules, tables): (Wearing, Res<Rules>, Option<Res<Tables>>),
+    heroes: Query<&crate::fight::Health, (With<Body>, Without<crate::npcs::Dies>)>,
     frames: Query<&SlotFrame>,
     (mut sounds, mut refusals, mut bridles): (
         MessageWriter<sfx::Play>,
@@ -480,11 +486,20 @@ fn click(
         buttons.just_pressed(MouseButton::Left),
         buttons.just_pressed(MouseButton::Right),
     );
-    let (true, true, Some(wearer), Some(tables)) =
-        (shown.0, left || right, wearing.wearer(), tables)
-    else {
+    let alive = heroes.iter().any(|health| health.current > 0);
+    let (false, true, true, true, Some(wearer), Some(tables)) = (
+        modals.blocks(),
+        alive,
+        shown.0,
+        left || right,
+        wearing.wearer(),
+        tables,
+    ) else {
         return;
     };
+    // Not followed (#6668): in hardcore mode (0x182EE50) after a death (0x4246F0 != 0), ignore
+    // inventory, equipment, gold-line and weapon-set clicks (0x6C01E7, 0x6B6B4D, 0x6A629E,
+    // 0x6E1E0C).
     let size = |item: u32| tables.size(item);
     let put = |sounds: &mut MessageWriter<sfx::Play>, item: u32| {
         let (id, rate) = crate::held::put_sound(tables.category(item));
@@ -512,11 +527,10 @@ fn click(
             return;
         };
         let asks = tables.asks(&dropped, &rules);
-        let slot = slot_for(asks.category, |slot| {
+        let slot = slot_for_class(wearer.creature, asks.category, |slot| {
             pack.worn
                 .get(usize::from(slot))
                 .is_some_and(Option::is_none)
-                && frames.iter().any(|frame| frame.0 == slot)
         });
         if slot.is_none() && asks.category == crate::riding::BRIDLES {
             match refusal(&wearer, &asks) {
@@ -577,6 +591,11 @@ fn click(
         }
         return;
     };
+    // Cursor kind 5 (a held smith upgrade) is ignored silently (`0x6B6690`; docs/re/blacksmith.md,
+    // "The window (`cUI_Blacksmith`)").
+    if crate::blacksmith::holds_upgrade(&pack, &tables) {
+        return;
+    }
     let asks = tables.asks(&held.dropped, &rules);
     if let Some(why) = refusal(&wearer, &asks) {
         debug!("equipment: {} refused: {why:?}", held.dropped.item);
@@ -600,17 +619,23 @@ fn click(
 pub(crate) enum Dress {
     /// Lists what the hero holds and wears.
     List,
-    /// Puts an item of the type `item` on, in the slot `slot` or in its own.
-    On { item: u32, slot: Option<u8> },
-    /// Takes the item worn in the slot off into the backpack.
-    Off(u8),
+    /// Puts an item of the type `item` on, in the slot `slot` or in its own; when `discard` is
+    /// true, any replaced item is discarded instead of placed into the backpack.
+    On {
+        item: u32,
+        slot: Option<u8>,
+        discard: bool,
+    },
+    /// Takes the item worn in the slot off into the backpack, or discards it when `discard` is
+    /// true.
+    Off { slot: u8, discard: bool },
 }
 
 /// The command `wear` (#4110), as the original's driver's (#973): an item of a type as
 /// `item --plain` makes it ([`Tables::plain`]) put on in the slot asked where the class has it
 /// and it takes the item, else in a hand of the selected weapon set ([`hold`]) for a weapon or a
 /// shield (`opensacred_rules::equipment::first_hand`, #5807) or in the slot that the right button
-/// sends it to from the grid ([`slot_for`]), the class's and the level's refusals kept and what
+/// sends it to from the grid ([`slot_for_class`]), the class's and the level's refusals kept and what
 /// the slot held put into the backpack, a hand's slot asked filling the selected weapon set
 /// ([`hold`]); or the item of a slot put into the backpack ([`unhold`] of a hand). Its lines tell
 /// what it did, then what the hero holds and wears by the original's slots ([`dressed`]).
@@ -633,6 +658,7 @@ pub(crate) fn dress_by_command(
         Dress::On {
             item,
             slot: Some(slot @ (LEFT_HAND | RIGHT_HAND)),
+            discard,
         } => {
             let sets = weapon_sets.as_deref_mut().ok_or("no weapon sets")?;
             lines.extend(hold(
@@ -642,27 +668,43 @@ pub(crate) fn dress_by_command(
                 (&wearer, &rules),
                 item,
                 slot,
+                discard,
             )?);
         }
-        Dress::Off(slot @ (LEFT_HAND | RIGHT_HAND)) => {
+        Dress::Off {
+            slot: slot @ (LEFT_HAND | RIGHT_HAND),
+            discard,
+        } => {
             let sets = weapon_sets.as_deref_mut().ok_or("no weapon sets")?;
-            lines.extend(unhold(sets, &mut pack, &tables, slot)?);
+            lines.extend(unhold(sets, &mut pack, &tables, slot, discard)?);
         }
-        Dress::Off(slot) => {
+        Dress::Off { slot, discard } => {
             let (key, old) =
                 worn(&pack, slot).ok_or_else(|| format!("slot {slot} holds nothing"))?;
-            if !pack.unwear(slot, tables.size(old.item)) {
-                return Err(format!(
-                    "no room in the backpack for {key} type {}",
+            if discard {
+                pack.discard_worn(slot);
+                lines.push(format!(
+                    "discarded {key} type {} from slot {slot}",
+                    old.item
+                ));
+            } else {
+                if !pack.unwear(slot, tables.size(old.item)) {
+                    return Err(format!(
+                        "no room in the backpack for {key} type {}",
+                        old.item
+                    ));
+                }
+                lines.push(format!(
+                    "took {key} type {} off slot {slot} into the backpack",
                     old.item
                 ));
             }
-            lines.push(format!(
-                "took {key} type {} off slot {slot} into the backpack",
-                old.item
-            ));
         }
-        Dress::On { item, slot } => {
+        Dress::On {
+            item,
+            slot,
+            discard,
+        } => {
             let dropped = tables
                 .plain(item)
                 .ok_or_else(|| format!("item {item} is not in the items' table"))?;
@@ -679,6 +721,7 @@ pub(crate) fn dress_by_command(
                     (&wearer, &rules),
                     item,
                     hand,
+                    discard,
                 )?);
             } else {
                 let fits = |slot: u8| class.contains(&slot) && takes(slot, asks.category);
@@ -687,26 +730,33 @@ pub(crate) fn dress_by_command(
                     Some(slot) => {
                         return Err(format!("slot {slot} of the class takes no item {item}"));
                     }
-                    None => slot_for(asks.category, |slot| {
-                        class.contains(&slot) && worn(&pack, slot).is_none()
+                    None => slot_for_class(wearer.creature, asks.category, |slot| {
+                        worn(&pack, slot).is_none()
                     })
-                    .filter(|&slot| fits(slot))
                     .ok_or_else(|| format!("no slot of the class takes item {item}"))?,
                 };
                 if let Some(why) = refusal(&wearer, &asks) {
                     return Err(format!("the hero may not use item {item}: {why:?}"));
                 }
                 if let Some((key, old)) = worn(&pack, slot) {
-                    if !pack.unwear(slot, tables.size(old.item)) {
-                        return Err(format!(
-                            "no room in the backpack for {key} type {}",
+                    if discard {
+                        pack.discard_worn(slot);
+                        lines.push(format!(
+                            "discarded {key} type {} from slot {slot}",
+                            old.item
+                        ));
+                    } else {
+                        if !pack.unwear(slot, tables.size(old.item)) {
+                            return Err(format!(
+                                "no room in the backpack for {key} type {}",
+                                old.item
+                            ));
+                        }
+                        lines.push(format!(
+                            "took {key} type {} off slot {slot} into the backpack",
                             old.item
                         ));
                     }
-                    lines.push(format!(
-                        "took {key} type {} off slot {slot} into the backpack",
-                        old.item
-                    ));
                 }
                 if !pack.wear_picked(dropped, slot) {
                     return Err(format!("slot {slot} takes nothing"));
@@ -796,6 +846,7 @@ fn hold(
     (wearer, rules): (&Wearer, &Rules),
     item: u32,
     slot: u8,
+    discard: bool,
 ) -> Result<Vec<String>, String> {
     let dropped = tables
         .plain(item)
@@ -812,16 +863,20 @@ fn hold(
         )?;
     let mut lines = Vec::new();
     if let Some(replaced) = replaced {
-        if !pack.take(replaced.clone(), tables.size(replaced.item)) {
-            return Err(format!(
-                "no room in the backpack for type {}",
+        if discard {
+            lines.push(format!("discarded type {} from the hands", replaced.item));
+        } else {
+            if !pack.take(replaced.clone(), tables.size(replaced.item)) {
+                return Err(format!(
+                    "no room in the backpack for type {}",
+                    replaced.item
+                ));
+            }
+            lines.push(format!(
+                "took type {} out of the hands into the backpack",
                 replaced.item
             ));
         }
-        lines.push(format!(
-            "took type {} out of the hands into the backpack",
-            replaced.item
-        ));
     }
     sets.halves[selected] = made;
     lines.push(format!(
@@ -831,26 +886,32 @@ fn hold(
     Ok(lines)
 }
 
-/// The command `wear --off`'s hand `slot` emptied into the backpack (#5063): its item taken out
-/// of the selected weapon set ([`crate::sets::taken_out`]).
+/// The command `wear --off`'s hand `slot` emptied into the backpack (#5063), or discarded when
+/// `discard` is true: its item taken out of the selected weapon set ([`crate::sets::taken_out`]).
 fn unhold(
     sets: &mut crate::sets::WeaponSets,
     pack: &mut Pack,
     tables: &Tables,
     slot: u8,
+    discard: bool,
 ) -> Result<Vec<String>, String> {
     let selected = sets.selected;
     let halves = sets.halves.get(selected).ok_or("no weapon set selected")?;
     let (left, taken) = crate::sets::taken_out(tables, halves, usize::from(slot - LEFT_HAND))
         .ok_or_else(|| format!("slot {slot} holds nothing"))?;
-    if !pack.take(taken.clone(), tables.size(taken.item)) {
+    if !discard && !pack.take(taken.clone(), tables.size(taken.item)) {
         return Err(format!("no room in the backpack for type {}", taken.item));
     }
     sets.halves[selected] = left;
-    Ok(vec![format!(
-        "took type {} out of slot {slot} into the backpack",
-        taken.item
-    )])
+    let line = if discard {
+        format!("discarded type {} from slot {slot}", taken.item)
+    } else {
+        format!(
+            "took type {} out of slot {slot} into the backpack",
+            taken.item
+        )
+    };
+    Ok(vec![line])
 }
 
 /// What the hero holds and wears by the original's slots 0 to 18 (docs/re/equipment.md): each
@@ -884,6 +945,16 @@ pub(crate) fn refit_now(world: &mut World) -> Result<(), String> {
 #[derive(Component, Clone, Debug, Default)]
 pub struct Worn(pub Vec<fight::ItemValues>);
 
+/// Incremented on `OnExit(AppState::InGame)` so [`refit`] and [`dress`] discard their `Local`
+/// caches across game transitions and reloads with identical worn items.
+#[derive(Resource, Default)]
+struct ResetEpoch(u64);
+
+/// Marks the leaving game's [`refit`] and [`dress`] caches stale.
+fn leave(mut epoch: ResMut<ResetEpoch>) {
+    epoch.0 = epoch.0.wrapping_add(1);
+}
+
 /// Makes the hero's fight anew as the items it wears in the window change (`0x5796A0`): its
 /// arms' items and the worn ones' values, its effects, at its level.
 #[expect(
@@ -893,10 +964,16 @@ pub struct Worn(pub Vec<fight::ItemValues>);
 fn refit(
     mut commands: Commands,
     pack: Res<Pack>,
-    (experience, rules, tables): (Res<Experience>, Res<Rules>, Option<Res<Tables>>),
-    (weapon_sets, difficulty): (
+    (experience, rules, tables, epoch): (
+        Res<Experience>,
+        Res<Rules>,
+        Option<Res<Tables>>,
+        Option<Res<ResetEpoch>>,
+    ),
+    (weapon_sets, difficulty, arsenal): (
         Option<Res<crate::sets::WeaponSets>>,
         Option<Res<crate::game::Difficulty>>,
+        Option<Res<crate::arsenal::Arsenal>>,
     ),
     mut hero: Option<ResMut<Hero>>,
     mut heroes: Query<
@@ -912,9 +989,12 @@ fn refit(
         ),
         With<Body>,
     >,
-    (bridles, mut seen, mut carried, mut scratch): (
+    (bridles, mut seen, mut seen_hero, mut seen_bridle, mut seen_hands, mut carried, mut scratch): (
         Query<&crate::riding::Bridle>,
         Local<Vec<(u32, usize)>>,
+        Local<Option<(u64, Entity)>>,
+        Local<Option<Option<opensacred_rules::drops::Dropped>>>,
+        Local<Option<Vec<opensacred_rules::drops::Dropped>>>,
         Local<Vec<u32>>,
         Local<Vec<(u32, usize)>>,
     ),
@@ -922,6 +1002,10 @@ fn refit(
     let Some(tables) = tables else {
         return;
     };
+    let Some(hero_entity) = heroes.iter().next().map(|(entity, ..)| entity) else {
+        return;
+    };
+    let epoch = epoch.map_or(0, |epoch| epoch.0);
     // The Vampiress by night, her type 7, whose set 42 raises every art she holds; her change of
     // form makes her values anew, as the original's (#2930).
     let night = hero
@@ -935,13 +1019,22 @@ fn refit(
     let bridle = ridden
         .and_then(|horse| bridles.get(horse).ok())
         .map(|bridle| &bridle.0);
-    // The items in the hands, the selected weapon set's halves, whose sets count (#1727).
-    let hands_iter = || {
-        weapon_sets
+    // The items in the hands: the Seraphim's 1018 replaces slots 12–13 with `BFG_ITEM`, and 1019
+    // empties them (`0x555E00`, `0x556A30`; docs/re/arts.md, "The hands as the effects come and
+    // go"); otherwise the selected weapon set's halves, whose sets and dominance count (#1727).
+    let borne = arsenal.as_deref().and_then(crate::arsenal::Arsenal::borne);
+    let hands_now: Vec<opensacred_rules::drops::Dropped> = match borne {
+        Some(opensacred_rules::arts::BFG) => {
+            vec![tables.held_item(opensacred_rules::arts::BFG_ITEM, 0, None)]
+        }
+        Some(opensacred_rules::arts::RAILGUN) => Vec::new(),
+        _ => weapon_sets
             .as_deref()
             .and_then(|sets| sets.halves.get(sets.selected))
             .into_iter()
             .flat_map(|halves| halves.iter().flatten())
+            .cloned()
+            .collect(),
     };
     // Set 23's statues carried in the pack, each once (`0x57AD5B`, #1808).
     carried.clear();
@@ -954,21 +1047,28 @@ fn refit(
     );
     carried.sort_unstable();
     carried.dedup();
-    // The worn items by their keys and their sockets filled, the hands' items, the statues
-    // carried, the ridden horse's bridle and the ride itself, which a change of any makes anew.
+    // The worn items by their keys and their sockets filled, the statues carried, the ridden
+    // horse's bridle, the ride itself, the Vampiress's night form, and the Seraphim's borne arms;
+    // the full hand items and bridle are compared directly so same-type swaps with different
+    // values or socketed pieces always recompute.
     scratch.clear();
     scratch.extend(
         pack.worn
             .iter()
             .flatten()
             .map(|(key, d)| (*key, d.socketed.len()))
-            .chain(hands_iter().map(|d| (d.item, usize::MAX - d.socketed.len())))
             .chain(carried.iter().map(|&item| (item, usize::MAX - 1)))
             .chain(bridle.iter().map(|d| (d.item, usize::MAX - 2)))
             .chain(ridden.map(|_| (0, usize::MAX - 3)))
-            .chain(night.then_some((0, usize::MAX - 4))),
+            .chain(night.then_some((0, usize::MAX - 4)))
+            .chain(borne.map(|effect| (effect, usize::MAX - 5))),
     );
-    if *seen == *scratch {
+    let bridle_now = bridle.cloned();
+    if *seen_hero == Some((epoch, hero_entity))
+        && *seen == *scratch
+        && seen_bridle.as_ref() == Some(&bridle_now)
+        && seen_hands.as_ref() == Some(&hands_now)
+    {
         return;
     }
     // What the sets of the pieces worn and held give the hero, the items in their sockets pieces
@@ -978,7 +1078,7 @@ fn refit(
     let items = bridle
         .into_iter()
         .chain(pack.worn.iter().flatten().map(|(_, d)| d))
-        .chain(hands_iter())
+        .chain(hands_now.iter())
         .map(|d| {
             let sockets: Vec<(u32, u8)> = d
                 .socketed
@@ -999,7 +1099,7 @@ fn refit(
     let own: Vec<fight::ItemValues> = bridle
         .into_iter()
         .chain(pack.worn.iter().flatten().map(|(_, d)| d))
-        .chain(hands_iter())
+        .chain(hands_now.iter())
         .map(|d| tables.values(d))
         .collect();
     set_stats.dominance = set_bonuses::dominance(&own);
@@ -1054,15 +1154,21 @@ fn refit(
         );
     }
     seen.clone_from(&scratch);
+    *seen_hero = Some((epoch, hero_entity));
+    *seen_bridle = Some(bridle_now);
+    *seen_hands = Some(hands_now);
 }
 
 /// Whether the hero shows the item worn in the slot `slot` of its equipment (#1307): those of
 /// the slots 0 to 7 and 14 to 16 on its skeleton, the amulets of 6 and 7 among them (#1334), and
 /// the wings of 17 on its back; the rings (8 to 11), which the original carries on its fingers,
-/// not.
+/// are omitted (docs/decisions/items.md, "Rings not drawn on hands").
 fn shows(slot: u8) -> bool {
     matches!(slot, 0..=7 | 14..=17)
 }
+
+/// Last dressed `(ResetEpoch, worn (slot, item))` snapshot cached by [`dress`].
+type SeenWorn = Option<(u64, Vec<(u8, u32)>)>;
 
 /// Dresses the hero in the items it wears in the window as they change (#1307): each one's model
 /// and texture on it ([`shows`]), its template's items in their slots taken off and given back
@@ -1071,12 +1177,14 @@ fn dress(
     pack: Res<Pack>,
     tables: Option<Res<Tables>>,
     hero: Option<ResMut<Hero>>,
+    epoch: Option<Res<ResetEpoch>>,
     assets: Res<AssetServer>,
-    mut seen: Local<Vec<(u8, u32)>>,
+    mut seen: Local<SeenWorn>,
 ) {
     let (Some(tables), Some(mut hero)) = (tables, hero) else {
         return;
     };
+    let epoch = epoch.map_or(0, |epoch| epoch.0);
     let worn: Vec<(u8, u32)> = pack
         .worn
         .iter()
@@ -1084,7 +1192,11 @@ fn dress(
         .filter(|&(_, slot)| shows(slot))
         .filter_map(|(worn, slot)| Some((slot, worn.as_ref()?.1.item)))
         .collect();
-    if *seen == worn {
+    if !hero.is_added()
+        && seen
+            .as_ref()
+            .is_some_and(|(seen_epoch, prev)| *seen_epoch == epoch && *prev == worn)
+    {
         return;
     }
     let wears = worn
@@ -1101,7 +1213,7 @@ fn dress(
         .collect();
     debug!("equipment: the hero is dressed in {worn:?}");
     hero.dress(wears, &assets);
-    *seen = worn;
+    *seen = Some((epoch, worn));
 }
 
 /// The equipment window's slots.
@@ -1109,18 +1221,32 @@ pub struct EquipmentPlugin;
 
 impl Plugin for EquipmentPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            Update,
-            (
-                (show, hide, click, lay_out, lay_icons, tint)
-                    .chain()
-                    .after(crate::inventory::Opened)
-                    .before(backpack::layer),
-                (refit, dress).after(click),
-                tips.after(click),
-            )
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<ResetEpoch>()
+            .add_systems(OnExit(AppState::InGame), leave)
+            .add_systems(
+                Update,
+                (
+                    (
+                        show,
+                        hide,
+                        click.in_set(crate::frame::Unpaused),
+                        lay_out,
+                        lay_icons,
+                        tint,
+                    )
+                        .chain()
+                        .after(crate::inventory::Opened)
+                        .before(backpack::layer),
+                    refit
+                        .after(click)
+                        .after(crate::frame::Step::HeroSpawn)
+                        .after(crate::saves::Import)
+                        .before(crate::frame::Step::Npcs),
+                    dress.after(click),
+                    tips.after(click),
+                )
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 
@@ -1232,7 +1358,14 @@ mod tests {
         world.insert_resource(hero);
         let wear = |world: &mut World, item| {
             world
-                .run_system_once_with(dress_by_command, Dress::On { item, slot: None })
+                .run_system_once_with(
+                    dress_by_command,
+                    Dress::On {
+                        item,
+                        slot: None,
+                        discard: false,
+                    },
+                )
                 .unwrap()
         };
         let musket = wear(&mut world, 1853).expect("wear 1853 without --slot succeeds");
@@ -1285,5 +1418,605 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn refit_recomputes_stats_when_swapping_same_type_bridle_or_socketing() {
+        let mut app = App::new();
+        app.insert_resource(Pack::default())
+            .insert_resource(Rules::default())
+            .insert_resource(Experience::default())
+            .insert_resource(Tables::of_items(&[(3197, 26, 0)]))
+            .add_systems(Update, refit);
+
+        let mut bridle_a = plain(3197);
+        bridle_a.values = Some(opensacred_rules::fight::ItemValues {
+            resistance: [10.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        });
+        let mut bridle_b = plain(3197);
+        bridle_b.values = Some(opensacred_rules::fight::ItemValues {
+            resistance: [40.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        });
+
+        let horse = app
+            .world_mut()
+            .spawn(crate::riding::Bridle(bridle_a.clone()))
+            .id();
+        let base = opensacred_rules::fight::Base::default();
+        let rules = opensacred_rules::fight::Rules::default();
+        let hero = app
+            .world_mut()
+            .spawn((
+                Body::standing(),
+                Base(base),
+                Holding::default(),
+                Combat(opensacred_rules::fight::combat(
+                    &base,
+                    1,
+                    opensacred_rules::fight::Holds::default(),
+                    &[],
+                    &rules,
+                )),
+                Regenerates(opensacred_rules::fight::Regenerates::new(0.0)),
+                crate::riding::Seat::Riding {
+                    horse,
+                    speeds: [100.0, 200.0],
+                    offset: Vec3::ZERO,
+                },
+            ))
+            .id();
+
+        app.update();
+        let res_a = app.world().get::<Combat>(hero).unwrap().0.resistance[0];
+
+        // Swap to a second bridle of the exact same item type ID (3197) with higher resistance.
+        app.world_mut()
+            .get_mut::<crate::riding::Bridle>(horse)
+            .unwrap()
+            .0 = bridle_b.clone();
+        app.update();
+        let res_b = app.world().get::<Combat>(hero).unwrap().0.resistance[0];
+        assert!(res_b > res_a, "res_a={res_a} res_b={res_b}");
+
+        // Socket a bonus item into the same bridle and verify `refit` recomputes again.
+        let gem_vals = opensacred_rules::fight::ItemValues {
+            resistance: [25.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        app.world_mut()
+            .get_mut::<crate::riding::Bridle>(horse)
+            .unwrap()
+            .0
+            .socketed
+            .push(opensacred_rules::smith::Socketed {
+                item: plain(3197),
+                values: gem_vals,
+                tier: 1,
+            });
+        app.update();
+        let res_c = app.world().get::<Combat>(hero).unwrap().0.resistance[0];
+        assert!(res_c > res_b, "res_b={res_b} res_c={res_c}");
+    }
+
+    #[test]
+    fn refit_recomputes_sets_and_dominance_on_same_type_hand_weapon_and_socket_swaps() {
+        // `0x5796A0` (docs/re/sets.md §1): switching weapon sets between two weapons of the exact
+        // same item type ID (`d.item`) with different dominance values or different socketed set
+        // pieces of the same socket count must recompute `set_stats` and `dominance`.
+        let fire_vals = opensacred_rules::fight::ItemValues {
+            damage: [[0.0, 0.0], [10.0, 20.0], [0.0, 0.0], [0.0, 0.0]],
+            resistance: [0.0, 15.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let plain_vals = opensacred_rules::fight::ItemValues::default();
+
+        let mut pack = Pack::default();
+        // Two worn fire-dominant items give 4 fire dominance points (need > 5 for fire).
+        let mut helm = plain(3847);
+        helm.values = Some(fire_vals);
+        let mut chest = plain(3848);
+        chest.values = Some(fire_vals);
+        assert!(pack.wear_picked(helm, 0));
+        assert!(pack.wear_picked(chest, 1));
+
+        // Weapon set 0: sword 7900 with fire dominance + 1 socketed piece of set 1 (item 9001).
+        let mut sword_a = plain(7900);
+        sword_a.values = Some(fire_vals);
+        sword_a.socketed.push(opensacred_rules::smith::Socketed {
+            item: plain(9001),
+            values: plain_vals,
+            tier: 1,
+        });
+        // Weapon set 1: SAME item type 7900, neutral values (drops fire dominance) + 1 socketed
+        // piece of set 2 (item 9002) — same `d.item` and same `socketed.len()`.
+        let mut sword_b = plain(7900);
+        sword_b.values = Some(plain_vals);
+        sword_b.socketed.push(opensacred_rules::smith::Socketed {
+            item: plain(9002),
+            values: plain_vals,
+            tier: 1,
+        });
+        let mut weapon_sets = crate::sets::WeaponSets::default();
+        weapon_sets.halves[0][1] = Some(sword_a);
+        weapon_sets.halves[1][1] = Some(sword_b);
+
+        let mut app = App::new();
+        app.insert_resource(pack)
+            .insert_resource(weapon_sets)
+            .insert_resource(Rules::default())
+            .insert_resource(Experience::default())
+            .insert_resource(
+                Tables::of_items(&[(3847, 1, 0), (3848, 1, 0), (7900, 5, 0)])
+                    .with_sets(&[(9001, 1), (9002, 2)]),
+            )
+            .add_systems(Update, refit);
+
+        let base = opensacred_rules::fight::Base::default();
+        let rules = opensacred_rules::fight::Rules::default();
+        let hero = app
+            .world_mut()
+            .spawn((
+                Body::standing(),
+                Base(base),
+                Holding::default(),
+                Combat(opensacred_rules::fight::combat(
+                    &base,
+                    1,
+                    opensacred_rules::fight::Holds::default(),
+                    &[],
+                    &rules,
+                )),
+                Regenerates(opensacred_rules::fight::Regenerates::new(0.0)),
+            ))
+            .id();
+
+        app.update();
+        let sets_a = &app.world().get::<Holding>(hero).unwrap().0.sets;
+        assert!(sets_a.dominance[1], "fire dominance expected on set 0");
+        assert!(sets_a.worn.wears(9001));
+        assert!(!sets_a.worn.wears(9002));
+
+        // Switch to weapon set 1 (same `d.item` and `socketed.len()`).
+        app.world_mut()
+            .resource_mut::<crate::sets::WeaponSets>()
+            .selected = 1;
+        app.update();
+        let sets_b = &app.world().get::<Holding>(hero).unwrap().0.sets;
+        assert!(
+            !sets_b.dominance[1],
+            "fire dominance must clear after swapping to neutral same-type weapon"
+        );
+        assert!(!sets_b.worn.wears(9001));
+        assert!(sets_b.worn.wears(9002));
+    }
+
+    #[test]
+    fn refit_replaces_hand_weapons_during_seraphim_bfg_and_railgun() {
+        // `0x555E00`, `0x556A30` (docs/re/sets.md §1; docs/re/arts.md, "The hands as the effects
+        // come and go"): while Seraphim's 1018 (BFG) holds, slots 12–13 hold `BFG_ITEM` (3809)
+        // alone; while 1019 (RAILGUN) holds, hands are empty.
+        let fire_vals = opensacred_rules::fight::ItemValues {
+            damage: [[0.0, 0.0], [10.0, 20.0], [0.0, 0.0], [0.0, 0.0]],
+            resistance: [0.0, 15.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let magic_vals = opensacred_rules::fight::ItemValues {
+            damage: [[0.0, 0.0], [0.0, 0.0], [10.0, 20.0], [0.0, 0.0]],
+            resistance: [0.0, 0.0, 15.0, 0.0],
+            ..Default::default()
+        };
+        let plain_vals = opensacred_rules::fight::ItemValues::default();
+
+        let mut pack = Pack::default();
+        // Two worn fire-dominant items (4 fire pts) and two worn magic-dominant items (4 magic pts).
+        for (slot, item, vals) in [
+            (0, 3847, fire_vals),
+            (1, 3848, fire_vals),
+            (2, 3849, magic_vals),
+            (3, 3850, magic_vals),
+        ] {
+            let mut worn = plain(item);
+            worn.values = Some(vals);
+            assert!(pack.wear_picked(worn, slot));
+        }
+
+        // Hand weapon of set 61 with 3 sockets filled with set 61 pieces + fire dominance.
+        let mut set_sword = plain(9100);
+        set_sword.values = Some(fire_vals);
+        for piece in [9101, 9102, 9103] {
+            set_sword.socketed.push(opensacred_rules::smith::Socketed {
+                item: plain(piece),
+                values: plain_vals,
+                tier: 1,
+            });
+        }
+        let mut weapon_sets = crate::sets::WeaponSets::default();
+        weapon_sets.halves[0][1] = Some(set_sword);
+
+        let mut app = App::new();
+        app.insert_resource(pack)
+            .insert_resource(weapon_sets)
+            .insert_resource(crate::arsenal::Arsenal::test_borne(None))
+            .insert_resource(Rules::default())
+            .insert_resource(Experience::default())
+            .insert_resource(
+                Tables::of_items(&[
+                    (3847, 1, 0),
+                    (3848, 1, 0),
+                    (3849, 1, 0),
+                    (3850, 1, 0),
+                    (9100, 5, 0),
+                    (opensacred_rules::arts::BFG_ITEM, 5, 0),
+                ])
+                .with_sets(&[(9100, 61), (9101, 61), (9102, 61), (9103, 61)])
+                .with_record_values(&[(opensacred_rules::arts::BFG_ITEM, magic_vals)]),
+            )
+            .add_systems(Update, refit);
+
+        let base = opensacred_rules::fight::Base::default();
+        let rules = opensacred_rules::fight::Rules::default();
+        let hero = app
+            .world_mut()
+            .spawn((
+                Body::standing(),
+                Base(base),
+                Holding::default(),
+                Combat(opensacred_rules::fight::combat(
+                    &base,
+                    1,
+                    opensacred_rules::fight::Holds::default(),
+                    &[],
+                    &rules,
+                )),
+                Regenerates(opensacred_rules::fight::Regenerates::new(0.0)),
+            ))
+            .id();
+
+        // Own hands: set 61 (4 pieces, filled -> FIREBALLS flag) and fire dominance active.
+        app.update();
+        let own = &app.world().get::<Holding>(hero).unwrap().0.sets;
+        assert!(own.worn.wears(9100));
+        assert!(own.flags & opensacred_rules::set_bonuses::FIREBALLS != 0);
+        assert!(own.dominance[1] && !own.dominance[2]);
+
+        // BFG active: replaced weapon's set 61 & fire dominance vanish; BFG_ITEM grants magic
+        // dominance.
+        app.world_mut()
+            .resource_mut::<crate::arsenal::Arsenal>()
+            .set_borne(Some(opensacred_rules::arts::BFG));
+        app.update();
+        let bfg = &app.world().get::<Holding>(hero).unwrap().0.sets;
+        assert!(!bfg.worn.wears(9100));
+        assert_eq!(bfg.flags & opensacred_rules::set_bonuses::FIREBALLS, 0);
+        assert!(!bfg.dominance[1] && bfg.dominance[2]);
+
+        // RAILGUN active: empty hands -> neither fire nor magic dominance, no set 61.
+        app.world_mut()
+            .resource_mut::<crate::arsenal::Arsenal>()
+            .set_borne(Some(opensacred_rules::arts::RAILGUN));
+        app.update();
+        let rail = &app.world().get::<Holding>(hero).unwrap().0.sets;
+        assert!(!rail.worn.wears(9100));
+        assert_eq!(rail.flags & opensacred_rules::set_bonuses::FIREBALLS, 0);
+        assert!(!rail.dominance[1] && !rail.dominance[2]);
+
+        // Back to own hands: set 61, filled bonus, and fire dominance return.
+        app.world_mut()
+            .resource_mut::<crate::arsenal::Arsenal>()
+            .set_borne(None);
+        app.update();
+        let back = &app.world().get::<Holding>(hero).unwrap().0.sets;
+        assert!(back.worn.wears(9100));
+        assert!(back.flags & opensacred_rules::set_bonuses::FIREBALLS != 0);
+        assert!(back.dominance[1] && !back.dominance[2]);
+    }
+
+    #[test]
+    fn right_click_in_grid_does_not_equip_into_hidden_class_slot() {
+        let click_gloves = |creature: u32| {
+            let mut pack = Pack::default();
+            let gloves = plain(4200);
+            assert!(pack.put(gloves, (0, 0), (1, 1)));
+
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Right);
+
+            let mut hero = crate::hero::Hero::new(
+                String::new(),
+                [String::new(), String::new(), String::new()],
+                Vec3::ZERO,
+            );
+            hero.creature = creature;
+
+            let mut app = App::new();
+            app.add_message::<sfx::Play>()
+                .add_message::<NotMine>()
+                .add_message::<crate::riding::PutBridle>()
+                .insert_resource(Shown(true))
+                .insert_resource(crate::inventory::Page(0))
+                .insert_resource(buttons)
+                .insert_resource(Pointer(Some(crate::backpack::GRID + Vec2::splat(16.0))))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(pack)
+                .insert_resource(Rules::default())
+                .insert_resource(Experience::default())
+                .insert_resource(hero)
+                .insert_resource(Tables::of_items(&[(4200, 24, 0)]))
+                .add_systems(Update, click);
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            app.world_mut().spawn((
+                Body::standing(),
+                crate::fight::Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+            ));
+            app.update();
+
+            let pack = app.world().resource::<Pack>();
+            let equipped = pack.worn[4].is_some();
+            let in_grid = pack.grid.at((0, 0)).is_some();
+            let sounds = app.world().resource::<Messages<sfx::Play>>().len();
+            let refusals = app.world().resource::<Messages<NotMine>>().len();
+            (equipped, in_grid, sounds, refusals)
+        };
+
+        // Seraphim (1) has no gloves frame (slot 4): gloves stay in the backpack.
+        assert_eq!(click_gloves(1), (false, true, 0, 0));
+        // Gladiator (2) has slot 4: the same gloves equip cleanly.
+        assert_eq!(click_gloves(2), (true, false, 1, 0));
+    }
+
+    #[test]
+    fn click_requires_living_hero_and_yields_to_modals() {
+        let run = |health: u32, dies: bool, asking: bool, busy: bool| {
+            let mut pack = Pack::default();
+            assert!(pack.put(
+                opensacred_rules::drops::Dropped {
+                    kind: opensacred_rules::drops::Kind::Armour,
+                    item: 4200,
+                    level: 1,
+                    key: 16,
+                    quality: 0,
+                    amount: 1,
+                    values: None,
+                    named: None,
+                    socketed: Vec::new(),
+                    name_key: 0,
+                    script: None,
+                },
+                (0, 0),
+                (2, 1),
+            ));
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Right);
+            let mut hero = Hero::new(
+                String::new(),
+                [String::new(), String::new(), String::new()],
+                Vec3::ZERO,
+            );
+            hero.creature = 2;
+            let mut app = App::new();
+            app.add_message::<sfx::Play>()
+                .add_message::<NotMine>()
+                .add_message::<crate::riding::PutBridle>()
+                .insert_resource(Shown(true))
+                .insert_resource(crate::inventory::Page(0))
+                .insert_resource(buttons)
+                .insert_resource(Pointer(Some(crate::backpack::GRID + Vec2::splat(16.0))))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(pack)
+                .insert_resource(Rules::default())
+                .insert_resource(Experience::default())
+                .insert_resource(hero)
+                .insert_resource(Tables::of_items(&[(4200, 24, 0)]))
+                .add_systems(Update, click);
+            if asking {
+                app.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Sell,
+                    price: 5,
+                });
+            }
+            if busy {
+                app.insert_resource(crate::pause::Busy(true));
+            }
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            let mut body = app.world_mut().spawn((
+                Body::standing(),
+                crate::fight::Health {
+                    current: health,
+                    most: 100,
+                    level: 1,
+                },
+            ));
+            if dies {
+                body.insert(crate::npcs::Dies::default());
+            }
+            app.update();
+            app.world().resource::<Pack>().worn[4].is_some()
+        };
+
+        assert!(!run(0, false, false, false));
+        assert!(!run(50, true, false, false));
+        assert!(!run(100, false, true, false));
+        assert!(!run(100, false, false, true));
+        assert!(run(100, false, false, false));
+    }
+
+    #[test]
+    fn clicking_an_occupied_slot_while_holding_a_high_level_smith_upgrade_is_ignored_silently() {
+        let worn_item = opensacred_rules::drops::Dropped {
+            kind: opensacred_rules::drops::Kind::Other,
+            item: 4200,
+            level: 1,
+            key: 16,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        };
+        let upgrade = opensacred_rules::drops::Dropped {
+            item: 8000,
+            ..worn_item.clone()
+        };
+        let mut pack = Pack::default();
+        pack.worn[4] = Some((1, worn_item));
+        pack.hold(upgrade, (1, 1));
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(MouseButton::Left);
+        let mut hero = Hero::new(String::new(), Default::default(), Vec3::ZERO);
+        hero.creature = 2;
+        let at = EQUIPMENT.min + Vec2::splat(8.0);
+        let mut app = App::new();
+        app.add_message::<NotMine>()
+            .add_message::<crate::sfx::Play>()
+            .add_message::<crate::riding::PutBridle>()
+            .insert_resource(Shown(true))
+            .insert_resource(crate::inventory::Page(0))
+            .insert_resource(buttons)
+            .insert_resource(Pointer(Some(at)))
+            .insert_resource(UiScale(1.0))
+            .insert_resource(pack)
+            .insert_resource(Rules::default())
+            .insert_resource(Experience::default())
+            .insert_resource(hero)
+            .insert_resource(
+                Tables::of_items(&[(4200, 24, 0), (8000, opensacred_rules::smith::UPGRADES, 0)])
+                    .with_requirements(&[(8000, [50, 0, 0, 0, 0, 50, 0, 0])]),
+            )
+            .add_systems(Update, click);
+        app.world_mut().spawn(SlotFrame(
+            4,
+            Rect::from_corners(Vec2::ZERO, Vec2::splat(32.0)),
+        ));
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        app.world_mut().spawn((
+            Body::standing(),
+            crate::fight::Health {
+                current: 100,
+                most: 100,
+                level: 1,
+            },
+        ));
+        app.update();
+        let pack = app.world().resource::<Pack>();
+        assert_eq!(pack.worn[4].as_ref().map(|(_, d)| d.item), Some(4200));
+        assert_eq!(pack.held.as_ref().map(|h| h.dropped.item), Some(8000));
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Messages<NotMine>>()
+                .drain()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn refit_waits_for_hero_body_and_recomputes_for_new_hero_entity() {
+        let mut pack = Pack::default();
+        let mut helm = plain(4000);
+        helm.values = Some(fight::ItemValues {
+            defence: 25.0,
+            ..fight::ItemValues::default()
+        });
+        pack.worn[0] = Some((1, helm));
+
+        let mut app = App::new();
+        app.insert_resource(pack)
+            .insert_resource(Rules::default())
+            .insert_resource(Experience::default())
+            .insert_resource(Tables::of_items(&[(4000, 17, 0)]))
+            .insert_resource(ResetEpoch::default())
+            .add_systems(Update, refit);
+
+        // Frame 1 with no hero `Body` yet: must not poison the `Local` cache.
+        app.update();
+
+        let base = opensacred_rules::fight::Base::default();
+        let rules = opensacred_rules::fight::Rules::default();
+        let spawn_hero = |world: &mut World| {
+            world
+                .spawn((
+                    Body::standing(),
+                    Base(base),
+                    Holding::default(),
+                    Combat(opensacred_rules::fight::combat(
+                        &base,
+                        1,
+                        opensacred_rules::fight::Holds::default(),
+                        &[],
+                        &rules,
+                    )),
+                    Regenerates(opensacred_rules::fight::Regenerates::new(0.0)),
+                ))
+                .id()
+        };
+
+        let first = spawn_hero(app.world_mut());
+        app.update();
+        assert!(app.world().get::<Worn>(first).is_some());
+        assert!(app.world().get::<Combat>(first).unwrap().0.defence >= 25.0);
+
+        // Despawn hero and spawn a second hero with identical worn pack (reload/new game):
+        // must refit the new entity even without changing `Pack`.
+        app.world_mut().despawn(first);
+        let second = spawn_hero(app.world_mut());
+        app.update();
+        assert!(app.world().get::<Worn>(second).is_some());
+        assert!(app.world().get::<Combat>(second).unwrap().0.defence >= 25.0);
+    }
+
+    #[test]
+    fn dress_reapplies_identical_worn_gear_after_epoch_reset() {
+        let mut pack = Pack::default();
+        pack.worn[0] = Some((1, plain(4000)));
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(pack)
+            .insert_resource(Tables::of_items(&[(4000, 17, 0)]))
+            .insert_resource(Hero::new(String::new(), Default::default(), Vec3::ZERO))
+            .insert_resource(ResetEpoch::default())
+            .add_systems(Update, dress);
+
+        app.update();
+        let after_first = app
+            .world()
+            .get_resource_ref::<Hero>()
+            .unwrap()
+            .last_changed();
+
+        // Second frame with unchanged pack and epoch skips redressing.
+        app.update();
+        let after_second = app
+            .world()
+            .get_resource_ref::<Hero>()
+            .unwrap()
+            .last_changed();
+        assert_eq!(after_first, after_second);
+
+        // Leaving InGame increments `ResetEpoch`: next frame must redress even with identical pack.
+        app.world_mut().resource_mut::<ResetEpoch>().0 += 1;
+        app.update();
+        let after_reset = app
+            .world()
+            .get_resource_ref::<Hero>()
+            .unwrap()
+            .last_changed();
+        assert_ne!(after_second, after_reset);
     }
 }

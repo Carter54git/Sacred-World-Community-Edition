@@ -107,7 +107,7 @@ fn laid(overlay: &Items<'_>, base: u32) -> Result<Vec<(usize, Vec<u8>)>> {
         if record[CATEGORY] == 0 {
             continue;
         }
-        let slot = usize::from(u16::from_le_bytes([record[OWN_SLOT], record[OWN_SLOT + 1]]));
+        let slot = usize::try_from(word(&record, OWN_SLOT))?;
         ensure!(
             slot < SLOTS,
             "the record {index} names the slot {slot}, past the table"
@@ -345,6 +345,27 @@ mod tests {
         // A value of the first marker's span at an odd offset.
         table[5..9].copy_from_slice(&(MARKERS[0] + 0xFF).to_le_bytes());
         assert_eq!(marker(&table).unwrap(), MARKERS[1]);
+    }
+
+    #[test]
+    fn laid_reads_32_bit_own_slot_and_rejects_out_of_range() {
+        let mut record = [0u8; RECORD];
+        record[CATEGORY] = 9;
+        record[OWN_SLOT..OWN_SLOT + 4].copy_from_slice(&0x0001_000A_u32.to_le_bytes());
+        let dir_offset = 0x100usize;
+        let data_offset = dir_offset + 12;
+        let mut buf = vec![0u8; data_offset];
+        buf[0..3].copy_from_slice(&opensacred_formats::items::MAGIC);
+        buf[3] = opensacred_formats::items::VERSION;
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[dir_offset..dir_offset + 4].copy_from_slice(&2u32.to_le_bytes());
+        buf[dir_offset + 4..dir_offset + 8]
+            .copy_from_slice(&u32::try_from(data_offset).unwrap().to_le_bytes());
+        buf[dir_offset + 8..dir_offset + 12].copy_from_slice(&128u32.to_le_bytes());
+        buf.extend_from_slice(&record);
+        let overlay = Items::parse(&buf).unwrap();
+        let err = laid(&overlay, 0).unwrap_err().to_string();
+        assert!(err.contains("65546"), "{err}");
     }
 
     #[test]

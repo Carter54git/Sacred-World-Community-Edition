@@ -1,16 +1,12 @@
-//! The surfaces of water, lava and sulphur (docs/re/liquids.md). A cell of ground nature `0x90`
-//! (`WATERA`) takes the liquid material of its sector's first slot, one of `0xA0` (`WATERB`) that
-//! of its second. A material is a series of frames of `texture.pak` (`B_WATER00` to `49`) with a
-//! few parameters, the table that the original fills at `0x4189DF`: the clear waters, the opaque
-//! ones (the swamp's `E_WATER`, one kind of `B_WATER`), the lavas and the sulphur.
+//! The surfaces of water, lava and sulphur (docs/re/liquids.md). Nature `0x90` (`WATERA`) takes a
+//! sector's first liquid slot, `0xA0` (`WATERB`) its second. Each material is a `texture.pak`
+//! frame series (`0x4189DF`): clear waters, translucent `B_WATER` without a second layer
+//! (material 13, `+0xD0 = -12`), and opaque `-255` materials (`E_WATER`, lavas, sulphur).
 //!
-//! As the original draws them (`0x62DD00`, `0x62E0E2`): a frame spans 4 × 4 cells along the grid,
-//! and every material runs through its frames once in `CYCLE_MS`, whatever their count; a cell's
-//! surface lies flat at height 0 over its bed, each corner as opaque as the bed is deep there,
-//! the bed's height times the material's factor, and blended by that alpha. Before the
-//! surfaces, the clear waters have a second layer on their beds: the frames again, a frame over
-//! 2 × 2 cells, added to the frame, brighter over the deeper bed and gone by night (#118,
-//! docs/decisions/drawing.md, "Clear waters' second layer per cell").
+//! As drawn (`0x62DD00`, `0x62E0E2`): each surface lies flat at height 0 over 4 × 4 cells, cycling
+//! in `CYCLE_STEPS` half-millisecond steps, with corner alpha from bed depth times `+0xD0`. Clear
+//! waters add a 2 × 2 bed layer brighter over deeper beds and gone by night
+//! (docs/decisions/drawing.md, "Clear waters' second layer per cell").
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -23,8 +19,8 @@ use bevy::image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamp
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::{
     AlphaMode, App, AssetServer, Assets, Color, Commands, Component, DetectChangesMut, Entity,
-    Handle, Image, IntoScheduleConfigs, Mesh, Mesh3d, MeshMaterial3d, Plugin, Query, Res, ResMut,
-    Resource, StandardMaterial, Time, Update, Visibility, With, default,
+    Handle, Image, IntoScheduleConfigs, Mesh, Mesh3d, MeshMaterial3d, OnExit, Plugin, Query, Res,
+    ResMut, Resource, StandardMaterial, Time, Update, Visibility, With, Without, default,
 };
 use opensacred_data::world::{Cell, SIDE, Sector};
 
@@ -101,11 +97,12 @@ fn bed_light(minutes: f64) -> f32 {
 
 /// Ground natures (the high nibble of a cell's ground byte) of the two liquid slots.
 const SLOTS: [u8; 2] = [0x9, 0xA];
-/// The original's cycle of the frames: the time in milliseconds, halved, modulo 1,024.
-const CYCLE_MS: u128 = 2048;
+/// The original's cycle of the frames (`0x62DD00`): `(ms >> 1) & 0x3FF`, 1,024 steps of 2 ms
+/// each.
+const CYCLE_STEPS: u128 = 1024;
 /// Cells a frame spans along each axis of the grid.
 const FRAME_CELLS: f32 = 4.0;
-/// Cells a frame of the second layer spans: its template steps by 0.5 (`0x624AB6`).
+/// Cells a frame of the second layer spans: its template steps by 0.5 (`0x624CA2`).
 const BED_CELLS: f32 = 2.0;
 /// How far back along the line of sight the surfaces lie: in front of the ground and of the
 /// miniatures of the liquid cells, which the original draws before them, behind the underlays
@@ -139,8 +136,9 @@ struct Piece {
     indices: Vec<u32>,
 }
 
-/// Whether the liquid material `material` is a clear water (the byte `+0xCC` of its record),
-/// whose cells the water's sound counts (`0x62DD00`).
+/// Whether the liquid material `material` is a clear water (`+0xCC`), whose cells gate and centre
+/// the water's ambient loops (`0x62DD00`, `0x62E093`; `ambience::waters_seen`), while the loop
+/// count includes every liquid material.
 pub fn clear(material: u8) -> bool {
     MATERIALS
         .get(usize::from(material))
@@ -160,15 +158,19 @@ pub const DRAINED: u8 = 13;
 pub const PUMP_GATE: crate::buildings::Anchor = (3563, 1336);
 const PUMPED: u8 = 2;
 
-/// Whether the material [`DRAINED`] is drained now, which the sectors built from now take for
-/// their miniatures ([`wet`]).
+/// Whether the material [`DRAINED`] is drained now, which newly built sectors read for their
+/// miniatures ([`is_drained`]).
 static DRAINED_NOW: AtomicBool = AtomicBool::new(false);
 
-/// Whether `cell` of `sector` lies under a liquid that is drawn: a liquid cell, but one of
-/// [`DRAINED`] while it is drained, whose miniatures and objects go to their dry lists.
-pub fn wet(sector: &Sector, cell: &Cell) -> bool {
-    liquid(cell)
-        && !(DRAINED_NOW.load(Ordering::Relaxed) && material_of(sector, cell) == Some(DRAINED))
+/// Whether `cell` of `sector` is a liquid cell of the drainable material [`DRAINED`]
+/// (`0x62B4A1`–`0x62B550`; docs/re/drawing.md, "The drained cells").
+pub fn drains_material(sector: &Sector, cell: &Cell) -> bool {
+    liquid(cell) && material_of(sector, cell) == Some(DRAINED)
+}
+
+/// Whether the material [`DRAINED`] is currently drained.
+pub fn is_drained() -> bool {
+    DRAINED_NOW.load(Ordering::Relaxed)
 }
 
 /// The liquid material of `cell` of `sector`, by its slot: its nature `WATERA` the first and
@@ -180,32 +182,47 @@ fn material_of(sector: &Sector, cell: &Cell) -> Option<u8> {
     sector.liquids.get(slot).copied()
 }
 
-/// A surface or a second layer of the material [`DRAINED`], hidden while it is drained.
+/// A surface, second layer, or wet underwater miniature batch of the material [`DRAINED`], hidden
+/// while it is drained (`0x62B4A1`–`0x62B550`).
 #[derive(Component)]
 pub struct Drains;
 
+/// A dry list-0 miniature batch of the material [`DRAINED`], shown only while it is drained
+/// (`0x62B4A1`–`0x62B550`, `0x62BB09`; docs/re/drawing.md, "The liquid cells").
+#[derive(Component)]
+pub struct Drained;
+
 /// Drains the material [`DRAINED`] while the gate [`PUMP_GATE`] has the state 2, and fills it
-/// again where it has not: its surfaces hidden, its cells no liquid's to the beds, the water's
-/// sound and the steps (`terrain::Heights::drain`), the sectors built from now laying its
-/// miniatures dry ([`wet`]).
+/// again where it has not: its surfaces and wet underwater miniatures hidden, its dry list-0
+/// miniatures shown, and its cells no liquid's to the beds, the water's sound and the steps
+/// (`terrain::Heights::drain`).
 fn drain(
     buildings: Option<Res<crate::buildings::Buildings>>,
     mut heights: ResMut<crate::terrain::Heights>,
-    mut surfaces: Query<&mut Visibility, With<Drains>>,
+    mut wet_meshes: Query<&mut Visibility, (With<Drains>, Without<Drained>)>,
+    mut dry_meshes: Query<&mut Visibility, (With<Drained>, Without<Drains>)>,
 ) {
     let drained = buildings.is_some_and(|buildings| buildings.state(PUMP_GATE) == PUMPED);
     if DRAINED_NOW.swap(drained, Ordering::Relaxed) != drained {
         bevy::log::info!("liquids: the material {DRAINED} drained {drained}");
     }
     heights.drain(drained);
-    let visibility = if drained {
-        Visibility::Hidden
+    let (wet_vis, dry_vis) = if drained {
+        (Visibility::Hidden, Visibility::Inherited)
     } else {
-        Visibility::Inherited
+        (Visibility::Inherited, Visibility::Hidden)
     };
-    for mut shown in &mut surfaces {
-        shown.set_if_neq(visibility);
+    for mut shown in &mut wet_meshes {
+        shown.set_if_neq(wet_vis);
     }
+    for mut shown in &mut dry_meshes {
+        shown.set_if_neq(dry_vis);
+    }
+}
+
+/// Resets [`DRAINED_NOW`] when leaving play so a subsequent new game starts wet.
+fn leave() {
+    DRAINED_NOW.store(false, Ordering::Relaxed);
 }
 
 /// Builds the surfaces of `sector`'s liquid cells, and the second layer of its clear waters.
@@ -260,7 +277,8 @@ pub fn build(sector: &Sector) -> Surfaces {
                 // without the bed's heights (`0x62DD00`).
                 let point = iso::ground(gx, gy) + iso::forward() * BACK;
                 positions.push(point.to_array());
-                // A frame spans 4 × 4 cells; which grid axis is u is not verified.
+                // A frame spans 4 × 4 cells with sector column `cx` -> `u` and row `cy` -> `v`
+                // (`0x624A00`, `0x62DD00`).
                 uvs.push([gx / FRAME_CELLS, gy / FRAME_CELLS]);
                 colours.push([1.0, 1.0, 1.0, corner_alpha(spec, cell.heights[k])]);
             }
@@ -362,7 +380,7 @@ struct Animated {
 }
 
 /// The frames of every liquid material, loaded when a surface first needs them.
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub struct Liquids {
     /// The frame files of each series, relative to the asset directory, in order.
     files: HashMap<&'static str, Vec<String>>,
@@ -419,12 +437,14 @@ impl Liquids {
     }
 
     /// The materials of liquid `material`, the surfaces' and the second layer's, its frames
-    /// loaded on first use.
+    /// loaded on first use, with the second layer's initial light taken from `clock` (or white
+    /// when `clock` is absent, as in synthetic scene tests).
     fn material(
         &mut self,
         material: u8,
         assets: &AssetServer,
         materials: &mut Assets<Sorted>,
+        clock: Option<&Clock>,
     ) -> Option<&Animated> {
         if self.animated.contains_key(&material) {
             return self.animated.get(&material);
@@ -459,10 +479,14 @@ impl Liquids {
             Layer::Liquids,
         ));
         // Added to the frame (`ONE`, `ONE`), filtered linearly.
+        let bed_color = clock.map_or(Color::WHITE, |clock| {
+            let light = bed_light(clock.minutes());
+            Color::srgb(light, light, light)
+        });
         let bed = spec.clear.then(|| {
             materials.add(blended::sorted(
                 StandardMaterial {
-                    base_color: Color::WHITE,
+                    base_color: bed_color,
                     base_color_texture: frames.first().cloned(),
                     unlit: true,
                     cull_mode: None,
@@ -484,7 +508,13 @@ impl Liquids {
     }
 }
 
-/// Spawns a sector's liquid surfaces; returns the entities.
+/// Spawns a sector's liquid surfaces with initial bed visibility from `detail`, initial drained
+/// surface visibility from [`is_drained`], and initial bed light from `clock`; returns the
+/// entities.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spawning liquid meshes takes ECS commands, assets and initial detail/clock state"
+)]
 pub fn spawn(
     commands: &mut Commands,
     surfaces: Surfaces,
@@ -492,6 +522,8 @@ pub fn spawn(
     assets: &AssetServer,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<Sorted>,
+    detail: u8,
+    clock: Option<&Clock>,
 ) -> Vec<Entity> {
     let mut entities = Vec::new();
     if !surfaces.vents.is_empty() {
@@ -501,6 +533,16 @@ pub fn spawn(
                 .id(),
         );
     }
+    let bed_vis = if detail == 2 {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    let drains_vis = if is_drained() {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
     let all = surfaces
         .surfaces
         .into_iter()
@@ -512,7 +554,7 @@ pub fn spawn(
                 .map(|(material, mesh)| (material, mesh, true)),
         );
     for (material, mesh, bed) in all {
-        let Some(animated) = liquids.material(material, assets, materials) else {
+        let Some(animated) = liquids.material(material, assets, materials, clock) else {
             continue;
         };
         let handle = if bed {
@@ -525,10 +567,10 @@ pub fn spawn(
         };
         let mut entity = commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(handle)));
         if bed {
-            entity.insert(Bed);
+            entity.insert((Bed, bed_vis));
         }
         if material == DRAINED {
-            entity.insert((Drains, Visibility::Inherited));
+            entity.insert((Drains, drains_vis));
         }
         entities.push(entity.id());
     }
@@ -554,16 +596,18 @@ pub fn beds(
     }
 }
 
-/// The frame of `count` to show at `ms` milliseconds, as the original picks it: the share of the
-/// cycle that has passed, times the frames.
+/// The frame of `count` to show at `ms` milliseconds (`0x62DD00`, `0x890710`, `0x84A1F4`;
+/// docs/re/liquids.md, "Frames over time"): `(((ms >> 1) & 0x3FF) * count) / 1024`.
 fn frame_at(ms: u128, count: usize) -> Option<usize> {
     let count = u128::try_from(count).ok()?;
-    usize::try_from(ms % CYCLE_MS * count / CYCLE_MS).ok()
+    let phase = (ms >> 1) % CYCLE_STEPS;
+    usize::try_from(phase * count / CYCLE_STEPS).ok()
 }
 
 /// Shows each material's frame of the moment, once it has loaded, on its surfaces and its
 /// second layer: a material whose texture is not loaded is not drawn at all. The second layer
-/// takes the night's share by the clock.
+/// always takes the night's share by the clock (even while the target frame image is loading),
+/// and frames advance on virtual time (docs/decisions/drawing.md, "Liquids pause with the game").
 pub fn animate(
     time: Res<Time>,
     clock: Option<Res<Clock>>,
@@ -581,34 +625,31 @@ pub fn animate(
     let light = bed_light(clock.map_or(0.0, |clock| clock.minutes()));
     let light = Color::srgb(light, light, light);
     for animated in liquids.animated.values() {
-        let Some(frame) = frame_at(ms, animated.frames.len())
+        let frame = frame_at(ms, animated.frames.len())
             .and_then(|i| animated.frames.get(i))
-            .filter(|frame| images.contains(*frame))
-        else {
+            .filter(|frame| images.contains(*frame));
+        if let Some(frame) = frame
+            && let Some(material) = materials.get(&animated.material)
+            && material.base.base_color_texture.as_ref() != Some(frame)
+            && let Some(mut material) = materials.get_mut(&animated.material)
+        {
+            material.base.base_color_texture = Some(frame.clone());
+        }
+        let Some(handle) = animated.bed.as_ref() else {
             continue;
         };
-        let layers = [
-            (Some(&animated.material), None),
-            (animated.bed.as_ref(), Some(light)),
-        ];
-        for (handle, colour) in layers {
-            let Some(handle) = handle else {
-                continue;
-            };
-            let Some(material) = materials.get(handle) else {
-                continue;
-            };
-            if material.base.base_color_texture.as_ref() == Some(frame)
-                && colour.is_none_or(|colour| material.base.base_color == colour)
-            {
-                continue;
-            }
-            if let Some(mut material) = materials.get_mut(handle) {
+        let Some(material) = materials.get(handle) else {
+            continue;
+        };
+        let texture_differs = frame.is_some() && material.base.base_color_texture.as_ref() != frame;
+        if !texture_differs && material.base.base_color == light {
+            continue;
+        }
+        if let Some(mut material) = materials.get_mut(handle) {
+            if let Some(frame) = frame {
                 material.base.base_color_texture = Some(frame.clone());
-                if let Some(colour) = colour {
-                    material.base.base_color = colour;
-                }
             }
+            material.base.base_color = light;
         }
     }
 }
@@ -618,7 +659,13 @@ pub struct LiquidsPlugin;
 
 impl Plugin for LiquidsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (animate, beds, drain).in_set(crate::frame::Playing));
+        app.add_systems(
+            Update,
+            (animate, beds, drain)
+                .in_set(crate::frame::Playing)
+                .after(crate::frame::Step::Sectors),
+        )
+        .add_systems(OnExit(crate::game::AppState::InGame), leave);
     }
 }
 
@@ -783,10 +830,397 @@ mod tests {
     #[test]
     fn every_material_runs_through_its_frames_in_two_seconds() {
         assert_eq!(frame_at(0, 50), Some(0));
+        assert_eq!(frame_at(41, 50), Some(0));
+        assert_eq!(frame_at(42, 50), Some(1));
         assert_eq!(frame_at(2047, 50), Some(49));
         assert_eq!(frame_at(2048, 50), Some(0));
-        // 20 frames take as long as 50.
+        // 20 frames take as long as 50, stepping on halved milliseconds.
+        assert_eq!(frame_at(103, 20), Some(0));
+        assert_eq!(frame_at(104, 20), Some(1));
         assert_eq!(frame_at(1024, 20), Some(10));
         assert_eq!(frame_at(1024, 50), Some(25));
+        for count in [20_usize, 50] {
+            for ms in 0..2048_u128 {
+                let expected = usize::try_from(((ms >> 1) & 0x3FF) * count as u128 / 1024).unwrap();
+                assert_eq!(frame_at(ms, count), Some(expected), "ms={ms} count={count}");
+            }
+        }
+    }
+
+    #[test]
+    fn drain_updates_wet_and_dry_meshes_live_and_resets_on_game_exit() {
+        // docs/re/drawing.md, "The liquid cells" (`0x62B4A1`–`0x62B550`, `0x62BB09`): toggling
+        // building `(3563, 1336)` state 1 -> 2 flips already-spawned wet/dry meshes immediately,
+        // and exiting `AppState::InGame` resets `DRAINED_NOW` so `is_drained()` is `false` again.
+        use bevy::prelude::{MinimalPlugins, NextState};
+        use bevy::state::app::AppExtStates;
+        let cell = Cell {
+            tile: 0,
+            overlays: Vec::new(),
+            heights: [0; 4],
+            light: [255; 4],
+            heights2: [0; 4],
+            offsets: [0; 2],
+            flags: 0,
+            ground: 0x90,
+        };
+        let sector = Sector {
+            x: 29,
+            y: 72,
+            id: 0,
+            liquids: [DRAINED, 0],
+            cells: vec![cell.clone()],
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        };
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(crate::game::AppState::InGame)
+            .init_resource::<crate::buildings::Buildings>()
+            .init_resource::<crate::terrain::Heights>()
+            .add_systems(
+                Update,
+                drain.run_if(bevy::state::condition::in_state(
+                    crate::game::AppState::InGame,
+                )),
+            )
+            .add_systems(OnExit(crate::game::AppState::InGame), leave);
+
+        let wet_mesh = app.world_mut().spawn((Drains, Visibility::Inherited)).id();
+        let dry_mesh = app.world_mut().spawn((Drained, Visibility::Hidden)).id();
+
+        app.update();
+        assert!(drains_material(&sector, &cell));
+        assert!(!is_drained());
+        assert_eq!(
+            app.world().get::<Visibility>(wet_mesh).copied(),
+            Some(Visibility::Inherited)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(dry_mesh).copied(),
+            Some(Visibility::Hidden)
+        );
+
+        // Drain the basin live while meshes are already loaded.
+        app.world_mut()
+            .insert_resource(crate::buildings::Buildings::inside(PUMP_GATE, 1));
+        app.update();
+        assert!(is_drained());
+        assert_eq!(
+            app.world().get::<Visibility>(wet_mesh).copied(),
+            Some(Visibility::Hidden)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(dry_mesh).copied(),
+            Some(Visibility::Inherited)
+        );
+
+        // Exit play: `DRAINED_NOW` resets so a subsequent game starts wet.
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::Menu);
+        app.update();
+        assert!(!is_drained());
+    }
+
+    #[test]
+    fn waiting_pump_state_drains_material_13_when_sector_55_20_is_unloaded() {
+        use bevy::prelude::{MinimalPlugins, NextState};
+        use bevy::state::app::AppExtStates;
+        let cell = Cell {
+            tile: 0,
+            overlays: Vec::new(),
+            heights: [0; 4],
+            light: [255; 4],
+            heights2: [0; 4],
+            offsets: [0; 2],
+            flags: 0,
+            ground: 0x90,
+        };
+        let sector = Sector {
+            x: 29,
+            y: 72,
+            id: 0,
+            liquids: [DRAINED, 0],
+            cells: vec![cell; SIDE * SIDE],
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        };
+        let mut heights = crate::terrain::Heights::default();
+        heights.add(&sector);
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            crate::frame::FramePlugin,
+            crate::buildings::BuildingsPlugin,
+        ))
+        .insert_state(crate::game::AppState::InGame)
+        .insert_resource(heights)
+        .insert_resource(crate::scripts::BuildingStates(vec![((3563, 1336), 2)]))
+        .add_systems(
+            Update,
+            drain
+                .in_set(crate::frame::Playing)
+                .after(crate::frame::Step::Buildings),
+        )
+        .add_systems(OnExit(crate::game::AppState::InGame), leave);
+
+        let wet_mesh = app.world_mut().spawn((Drains, Visibility::Inherited)).id();
+        let dry_mesh = app.world_mut().spawn((Drained, Visibility::Hidden)).id();
+
+        app.update();
+        assert!(is_drained());
+        assert!(
+            app.world()
+                .resource::<crate::terrain::Heights>()
+                .liquid_material((29 * 64, 72 * 64))
+                .is_none()
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(wet_mesh).copied(),
+            Some(Visibility::Hidden)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(dry_mesh).copied(),
+            Some(Visibility::Inherited)
+        );
+
+        // Restoring a save with `(3563, 1336)` in `waiting` alone also keeps material 13 drained.
+        app.world_mut()
+            .resource_mut::<crate::buildings::Buildings>()
+            .again(crate::buildings::SavedBuildings {
+                states: Vec::new(),
+                waiting: vec![((3563, 1336), 2)],
+            });
+        app.update();
+        assert!(is_drained());
+
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::Menu);
+        app.update();
+        assert!(!is_drained());
+    }
+
+    #[test]
+    fn newly_streamed_sectors_apply_bed_visibility_drain_and_night_light_on_same_frame() {
+        use std::time::Duration;
+
+        use bevy::asset::AssetPlugin;
+        use bevy::prelude::{AppExtStates, AssetApp, MinimalPlugins, NextState};
+
+        let make_liquids = |images: &mut Assets<Image>, materials: &mut Assets<Sorted>| {
+            let loaded_frame = images.add(Image::default());
+            let mut frames_0 = vec![Handle::default(); 50];
+            frames_0[0] = loaded_frame.clone();
+            let surf_0 = materials.add(blended::sorted(
+                StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(loaded_frame.clone()),
+                    ..default()
+                },
+                Layer::Liquids,
+            ));
+            let bed_0 = materials.add(blended::sorted(
+                StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(loaded_frame.clone()),
+                    ..default()
+                },
+                Layer::LiquidBeds,
+            ));
+            let surf_13 = materials.add(blended::sorted(
+                StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(loaded_frame),
+                    ..default()
+                },
+                Layer::Liquids,
+            ));
+            let mut liquids = Liquids::default();
+            liquids.animated.insert(
+                0,
+                Animated {
+                    frames: frames_0,
+                    material: surf_0,
+                    bed: Some(bed_0.clone()),
+                },
+            );
+            liquids.animated.insert(
+                DRAINED,
+                Animated {
+                    frames: Vec::new(),
+                    material: surf_13,
+                    bed: None,
+                },
+            );
+            (liquids, bed_0)
+        };
+
+        let make_surfaces = || {
+            let mut cells = vec![
+                Cell {
+                    tile: 0,
+                    overlays: Vec::new(),
+                    heights: [0; 4],
+                    light: [255; 4],
+                    heights2: [0; 4],
+                    offsets: [0; 2],
+                    flags: 0,
+                    ground: 0x40,
+                };
+                SIDE * SIDE
+            ];
+            cells[0].ground = 0x90;
+            cells[0].heights = [-10; 4];
+            cells[1].ground = 0xA0;
+            cells[1].heights = [-10; 4];
+            build(&Sector {
+                x: 29,
+                y: 72,
+                id: 0,
+                liquids: [0, DRAINED],
+                cells,
+                statics: Vec::new(),
+                layers: Vec::new(),
+                buildings: Vec::new(),
+            })
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+            crate::frame::FramePlugin,
+            LiquidsPlugin,
+        ))
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<Sorted>()
+        .insert_state(crate::game::AppState::InGame)
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_millis(1024),
+        ))
+        .insert_resource(Clock::at(0, 0))
+        .init_resource::<crate::terrain::Heights>()
+        .init_resource::<crate::buildings::Buildings>();
+
+        let mut settings = crate::settings::Settings::default();
+        settings.graphics.detail = 1;
+        app.insert_resource(settings);
+
+        let bed_0 = {
+            let world = app.world_mut();
+            let mut images = world.remove_resource::<Assets<Image>>().unwrap();
+            let mut materials = world.remove_resource::<Assets<Sorted>>().unwrap();
+            let (liquids, bed_0) = make_liquids(&mut images, &mut materials);
+            world.insert_resource(images);
+            world.insert_resource(materials);
+            world.insert_resource(liquids);
+            bed_0
+        };
+
+        #[derive(Resource, Default)]
+        struct PendingSpawn(Option<Surfaces>);
+        app.insert_resource(PendingSpawn(Some(make_surfaces())));
+        app.add_systems(
+            Update,
+            (|mut buildings: ResMut<crate::buildings::Buildings>| {
+                *buildings = crate::buildings::Buildings::inside(PUMP_GATE, 1);
+            })
+            .in_set(crate::frame::Step::Buildings),
+        );
+        app.add_systems(
+            Update,
+            (|mut commands: Commands,
+              mut pending: ResMut<PendingSpawn>,
+              mut liquids: ResMut<Liquids>,
+              assets: Res<AssetServer>,
+              mut meshes: ResMut<Assets<Mesh>>,
+              mut materials: ResMut<Assets<Sorted>>,
+              settings: Option<Res<crate::settings::Settings>>,
+              clock: Option<Res<Clock>>| {
+                if let Some(surfaces) = pending.0.take() {
+                    spawn(
+                        &mut commands,
+                        surfaces,
+                        &mut liquids,
+                        &assets,
+                        &mut meshes,
+                        &mut materials,
+                        crate::settings::detail(settings.as_deref()),
+                        clock.as_deref(),
+                    );
+                }
+            })
+            .in_set(crate::frame::Step::Sectors),
+        );
+
+        app.update();
+        let bed_vis = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<Bed>>()
+            .single(app.world())
+            .unwrap();
+        let drains_vis = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<Drains>>()
+            .single(app.world())
+            .unwrap();
+        let bed_mat = app
+            .world()
+            .resource::<Assets<Sorted>>()
+            .get(&bed_0)
+            .unwrap();
+        assert_eq!(bed_vis, Visibility::Hidden);
+        assert_eq!(drains_vis, Visibility::Hidden);
+        assert_eq!(bed_mat.base.base_color, Color::srgb(0.0, 0.0, 0.0));
+
+        // At detail = 2 during midnight, Bed becomes Inherited while bed material stays black even
+        // with frames[25] absent.
+        app.world_mut()
+            .resource_mut::<crate::settings::Settings>()
+            .graphics
+            .detail = 2;
+        app.update();
+        let bed_vis = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<Bed>>()
+            .single(app.world())
+            .unwrap();
+        let bed_mat = app
+            .world()
+            .resource::<Assets<Sorted>>()
+            .get(&bed_0)
+            .unwrap();
+        assert_eq!(bed_vis, Visibility::Inherited);
+        assert_eq!(bed_mat.base.base_color, Color::srgb(0.0, 0.0, 0.0));
+
+        // Direct `spawn` while drained sets Drains to Hidden and Bed to Hidden at detail 1.
+        app.world_mut().resource_mut::<PendingSpawn>().0 = Some(make_surfaces());
+        app.world_mut()
+            .resource_mut::<crate::settings::Settings>()
+            .graphics
+            .detail = 1;
+        app.update();
+        for vis in app
+            .world_mut()
+            .query_filtered::<&Visibility, With<Drains>>()
+            .iter(app.world())
+        {
+            assert_eq!(*vis, Visibility::Hidden);
+        }
+
+        // Reset global `DRAINED_NOW` on exit.
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::Menu);
+        app.update();
+        assert!(!is_drained());
     }
 }

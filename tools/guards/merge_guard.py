@@ -53,6 +53,22 @@ TRUSTED = ('opensacred-deps[bot]',)
 # Lock files that only a dependency pull request (labeled `deps`) may edit (AGENTS.md, "Work order"; #5874).
 LOCKFILES = ('Cargo.lock', 'uv.lock')
 DEPS_LABEL = 'deps'
+# Asset format version guard (#7071): production code edits in opensacred-convert/src or opensacred-data/src must
+# either bump `ASSET_FORMAT_VERSION` in `crates/opensacred-data/src/converted.rs` or declare
+# `Asset-format: unchanged (<reason>)` in the pull request description.
+ASSET_FORMAT_FILE = 'crates/opensacred-data/src/converted.rs'
+ASSET_FORMAT_PREFIXES = ('crates/opensacred-convert/src/', 'crates/opensacred-data/src/')
+ASSET_FORMAT_TEST_FILES = (
+    'crates/opensacred-data/src/round_trips.rs',
+    'crates/opensacred-data/src/layouts.rs',
+    'crates/opensacred-convert/src/testing.rs',
+)
+ASSET_FORMAT_VERSION_ADDED = re.compile(
+    r'^\+\s*pub\s+const\s+ASSET_FORMAT_VERSION\s*:\s*u32\s*=\s*([0-9_]+)\s*;', re.MULTILINE)
+ASSET_FORMAT_VERSION_REMOVED = re.compile(
+    r'^-\s*pub\s+const\s+ASSET_FORMAT_VERSION\s*:\s*u32\s*=\s*([0-9_]+)\s*;', re.MULTILINE)
+ASSET_FORMAT_UNCHANGED = re.compile(
+    r'^\s*(?:[-*]\s+)?Asset-format:\s*unchanged\s*\(([^)]*)\)\s*$', re.IGNORECASE | re.MULTILINE)
 # Branch naming convention for repository branches (docs/03 §3.6; #5874): `<type>/<N>-<slug>` or
 # `deps/cargo-update-<YYYY-MM-DD>`. External contributor forks are exempt (and already wait for the maintainer).
 BRANCH_RE = re.compile(r'^(?:bug|deps|feature|research|infra|docs)/\d+-[a-z0-9][a-z0-9-]*$'
@@ -95,10 +111,20 @@ class GitHub:
         """The pull request's labels now: the event tells them as they were when it was made."""
         return set(self.lines(f'repos/{self.repo}/issues/{number}/labels', '.[] | .name | @json'))
 
+    def files(self, number):
+        """Each file the pull request touches as `(filename, previous_filename, patch)`."""
+        return [tuple(item) for item in self.lines(
+            f'repos/{self.repo}/pulls/{number}/files',
+            '.[] | [.filename, (.previous_filename // ""), (.patch // "")] | @json')]
+
     def paths(self, number):
         """Every path the pull request touches, a renamed file's old one too."""
-        return self.lines(f'repos/{self.repo}/pulls/{number}/files',
-                          '.[] | .filename, (.previous_filename // empty) | @json')
+        out = []
+        for filename, previous, _ in self.files(number):
+            out.append(filename)
+            if previous:
+                out.append(previous)
+        return out
 
     def messages(self, number):
         """The messages of the pull request's commits, of which the squash's message is made."""
@@ -217,6 +243,57 @@ def branch_name(pr, repo):
             '(AGENTS.md, "Issues and pull requests"; docs/03 §3.6).')
 
 
+def is_asset_format_prod_path(path):
+    """Whether `path` is production Rust code in `opensacred-convert` or `opensacred-data`."""
+    if not path.endswith('.rs') or not any(path.startswith(prefix) for prefix in ASSET_FORMAT_PREFIXES):
+        return False
+    if path in ASSET_FORMAT_TEST_FILES or path.endswith('/tests.rs') or '/tests/' in path:
+        return False
+    return True
+
+
+def asset_format_bumped(files):
+    """Whether the diff of `ASSET_FORMAT_FILE` raises (or introduces) `ASSET_FORMAT_VERSION`."""
+    for filename, _, patch in files:
+        if filename != ASSET_FORMAT_FILE or not patch:
+            continue
+        added = ASSET_FORMAT_VERSION_ADDED.search(patch)
+        if not added:
+            return False
+        new_value = int(added.group(1).replace('_', ''))
+        removed = ASSET_FORMAT_VERSION_REMOVED.search(patch)
+        if not removed:
+            return new_value >= 1
+        old_value = int(removed.group(1).replace('_', ''))
+        return new_value > old_value
+    return False
+
+
+def asset_format(pr, files):
+    """Why an asset-format check fails, or None: a pull request touching production code in
+    `crates/opensacred-convert/src/` or `crates/opensacred-data/src/` must either bump
+    `ASSET_FORMAT_VERSION` in `crates/opensacred-data/src/converted.rs` or declare
+    `Asset-format: unchanged (<reason>)` in its description (#7071)."""
+    touched = sorted({
+        path
+        for filename, previous, _ in files
+        for path in (filename, previous)
+        if path and is_asset_format_prod_path(path)
+    })
+    if not touched or asset_format_bumped(files):
+        return None
+    body = pr.get('body') or ''
+    if any(match.group(1).strip() for match in ASSET_FORMAT_UNCHANGED.finditer(body)):
+        return None
+    return (f'pull request #{pr["number"]} changes {shown(touched)} without bumping '
+            f'`ASSET_FORMAT_VERSION` in `{ASSET_FORMAT_FILE}` or declaring '
+            '`Asset-format: unchanged (<reason>)` in the pull request description (#7071). '
+            'If existing converted `assets/` must be rebuilt on update, bump `ASSET_FORMAT_VERSION` '
+            '(and run `UPDATE_ASSET_LAYOUT=1 cargo nextest run -p opensacred-data -E \'test(/layouts::/)\'` '
+            'if schemas changed); otherwise add a line `Asset-format: unchanged (<reason>)` to the '
+            'pull request body explaining why existing `assets/` remain compatible.')
+
+
 def judge(event, github):
     """Why the event's pull request does not merge, a line a reason, none when nothing holds it. The label is put on
     a pull request that has grounds to wait and lacks it, but in the run that its removal by the repository's owner
@@ -227,7 +304,8 @@ def judge(event, github):
     number, owner = pr['number'], event['repository']['owner']['login']
     repo = event['repository']['full_name']
     labels = github.labels(number)
-    paths = github.paths(number)
+    files = github.files(number)
+    paths = [path for filename, previous, _ in files for path in (filename, previous) if path]
     found = grounds(pr, owner, paths)
     removed = (event.get('action') == 'unlabeled' and (event.get('label') or {}).get('name') == LABEL
                and (event.get('sender') or {}).get('login', '').lower() == owner.lower())
@@ -249,6 +327,9 @@ def judge(event, github):
     branch = branch_name(pr, repo)
     if branch:
         reasons.append(branch)
+    format_reason = asset_format(pr, files)
+    if format_reason:
+        reasons.append(format_reason)
     return reasons
 
 

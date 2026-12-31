@@ -46,10 +46,16 @@ pub enum Layer {
     LiquidBeds,
     /// The liquids' surfaces (`0x62DD00`).
     Liquids,
+    /// Footprints and water ripples (`0x62FF60`, `0x639B50`; docs/re/drawing.md, "The rows",
+    /// "The footprints"): drawn after liquid surfaces and before list 0.
+    Footprints,
     /// The sprites of list 0.
     Underlays,
     /// The statics' shadows of list 1 (`0x631EB0`).
     StaticShadows,
+    /// The statics' shadows drawn right before their sprites in list 2 (entries of kind `0x11`,
+    /// `0x62FF60`; docs/re/drawing.md, "The statics' shadows").
+    LateUnderlayShadows,
     /// The sprites of list 2.
     LateUnderlays,
     /// The health rings on the ground, which the original lays with their creatures in list 3,
@@ -57,16 +63,20 @@ pub enum Layer {
     /// shadow, which darkens them (`health_rings`, #2701).
     Rings,
     /// The models' shadows, which the original draws with their models, in list 3
-    /// (`cGranny::renderShadow`), and the shadows that it draws right before their statics in
-    /// their lists (entries of kind `0x11`).
+    /// (`cGranny::renderShadow`), and the shadows that it draws right before their list-3 statics
+    /// (entries of kind `0x11`).
     Shadows,
-    /// The sprites of lists 3 and 4, and the models' translucent texels, which the original draws
-    /// with their models, in list 3 (`models::Pass::Fringe`).
+    /// The sprites of list 3, and the models' translucent texels, which the original draws with
+    /// their models, in list 3 (`models::Pass::Fringe`).
     Objects,
     /// The lamps' glows, which the original draws over their lamps (`0x62FF60`).
     Glows,
-    /// The FX objects of list 4, the chimneys' smokes, which the original draws last, over every
-    /// sprite (`0x62AE90`, `fx::Particles`, #3286).
+    /// The statics' shadows drawn right before their sprites in list 4 (entries of kind `0x11`,
+    /// `0x62FF60`; docs/re/drawing.md, "The statics' shadows").
+    OverlayShadows,
+    /// The sprites and FX objects of list 4 (the overlays and chimneys' smokes), which the
+    /// original draws last, over every list-3 sprite and glow (`0x62AE90`, `fx::Particles`,
+    /// #3286).
     Overlays,
 }
 
@@ -77,14 +87,17 @@ impl Layer {
             Layer::UnderLiquids => -2.0,
             Layer::LiquidBeds => -1.0,
             Layer::Liquids => 0.0,
-            Layer::Underlays => 1.0,
-            Layer::StaticShadows => 2.0,
-            Layer::LateUnderlays => 3.0,
-            Layer::Rings => 4.0,
-            Layer::Shadows => 5.0,
-            Layer::Objects => 6.0,
-            Layer::Glows => 7.0,
-            Layer::Overlays => 8.0,
+            Layer::Footprints => 1.0,
+            Layer::Underlays => 2.0,
+            Layer::StaticShadows => 3.0,
+            Layer::LateUnderlayShadows => 4.0,
+            Layer::LateUnderlays => 5.0,
+            Layer::Rings => 6.0,
+            Layer::Shadows => 7.0,
+            Layer::Objects => 8.0,
+            Layer::Glows => 9.0,
+            Layer::OverlayShadows => 10.0,
+            Layer::Overlays => 11.0,
         }
     }
 }
@@ -114,9 +127,9 @@ impl MaterialExtension for Unbiased {
 }
 
 /// A blended [`StandardMaterial`] in its layer, dimmed by the faded sprites before it (`veil`,
-/// `standard.wesl`'s `VEILED`): the lamps' glows, which the original draws right after their
-/// lamps, so that a sprite drawn after a glow, a column that fades about the hero, lies over it by
-/// its alpha (#3889).
+/// `standard.wesl`'s `VEILED`; docs/decisions/drawing.md, "Effects dimmed by the faded sprites
+/// before them"): the lamps' glows, which the original draws right after their lamps, so that a
+/// sprite drawn after a glow, a column that fades about the hero, lies over it by its alpha.
 pub type Veiled = ExtendedMaterial<StandardMaterial, UnderVeil>;
 
 /// The extension of [`Veiled`]: [`Unbiased`]'s, with the veil (`veil::VEIL`) that it reads.
@@ -220,13 +233,16 @@ mod tests {
             Layer::UnderLiquids,
             Layer::LiquidBeds,
             Layer::Liquids,
+            Layer::Footprints,
             Layer::Underlays,
             Layer::StaticShadows,
+            Layer::LateUnderlayShadows,
             Layer::LateUnderlays,
             Layer::Rings,
             Layer::Shadows,
             Layer::Objects,
             Layer::Glows,
+            Layer::OverlayShadows,
             Layer::Overlays,
         ];
         for pair in layers.windows(2) {

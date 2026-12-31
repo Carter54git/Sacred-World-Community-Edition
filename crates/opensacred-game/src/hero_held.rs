@@ -85,7 +85,7 @@ fn hold(
             let playing = playing.is_some_and(|playing| under_way(playing.is_added()));
             let picking = picking.is_some_and(|picking| under_way(picking.is_added()));
             let mut dropped = commands.entity(hero);
-            dropped.remove::<crate::pickup::Picks>();
+            dropped.remove::<(crate::pickup::Picks, crate::signposts::Reads)>();
             match attack {
                 Some(mut attack) if striking => attack.ends_with_strike(),
                 _ => {

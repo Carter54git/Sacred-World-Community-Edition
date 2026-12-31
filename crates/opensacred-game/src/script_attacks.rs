@@ -8,8 +8,9 @@
 //! friendly fights not. The target is sent nothing: it fights back by its own mind.
 //!
 //! A creature's teleport that an `Attack` of `ECS_TELEPORT` orders ([`Phase`], #1831) is carried
-//! out here too: its cast where it is drawn on the screen, its place at once where it is not; and
-//! its own cast of the spell (`creature_casts`, [`cast_teleport`], #4760).
+//! out here too: its cast whenever it runs on the timer (`Without<sectors::OffTimer>`,
+//! `0x6405D0`), its place at once when off the timer (`0x4A3E75`, `sdk_ENGINE_TP`); and its own
+//! cast of the spell (`creature_casts`, [`cast_teleport`], #4760).
 
 use bevy::prelude::*;
 use opensacred_rules::minds::{self, AGAINST_EVERY_SIDE, Sided};
@@ -80,7 +81,8 @@ impl Phase {
 
     /// To the cell `(x, y)` on the floor `floor`, as the record gives it: a cell of negative
     /// numbers is the cell `|c| − 1` along each axis, which the cell's point loses its sign at
-    /// (`⌊(c + 0.5) · 53.6656⌋`), reached with no test of the way, on the ground (`0x522742`).
+    /// (`⌊(c + 0.5) · 53.6656⌋`), reached with no test of the way while keeping `|floor|`
+    /// (`0x522742`, `0x4A3E75`).
     pub fn to_cell((x, y, floor): (i32, i32, i32), heights: &Heights) -> Option<Self> {
         let direct = x < 0 && y < 0;
         let along = |c: i32| {
@@ -91,13 +93,13 @@ impl Phase {
             }
         };
         let (x, y) = (i32::try_from(along(x)).ok()?, i32::try_from(along(y)).ok()?);
-        let floor = usize::try_from(floor)
-            .ok()
-            .filter(|&floor| floor > 0 && !direct);
-        let level = floor.and_then(|floor| {
-            let building = heights.building_on_floor((x, y), floor)?;
-            heights.floor_level(building, floor)
-        });
+        let floor = if direct {
+            usize::try_from(floor.unsigned_abs()).ok()
+        } else {
+            usize::try_from(floor).ok()
+        }
+        .filter(|&floor| floor > 0);
+        let level = floor.and_then(|floor| heights.on_floor((x, y), floor));
         Some(Self {
             direct,
             ..Self::to(iso::ground(x as f32 + 0.5, y as f32 + 0.5), level)
@@ -269,19 +271,20 @@ fn send(attacker: Entity, target: Target, groups: bool, creatures: &mut Creature
     info!("script_attacks: {attacker} sent at {target:?}: {goes}");
 }
 
-/// Carries out the scripts' teleports: a creature drawn on the screen casts `PHASEN`, its cast's
-/// clip once (the slot of `0x522030` for the spell 1, 163 but for the dragons and Anducar, #2753),
-/// its sound at it and the teleport's sights at its feet and at its end (774 and 775,
-/// `teleports`, #2751),
-/// and stands at its end as its departure's sight's hold ends, 3.35 s over its cast's rate later
+/// Carries out the scripts' teleports: a creature on the timer (`Without<sectors::OffTimer>`,
+/// `+8` bit 7 via `0x6405D0`, including every queued `Attack` step, `0x59E5A6`) casts `PHASEN`
+/// regardless of whether it is on screen, playing its cast's clip once (the slot of `0x522030`
+/// for the spell 1, 163 but for the dragons and Anducar, #2753), its sound at it and the
+/// teleport's sights at its feet and at its end (774 and 775, `teleports`, #2751), and stands at
+/// its end as its departure's sight's hold ends, 3.35 s over its cast's rate later
 /// (`teleports::Arrives`, #4079), as the hero's teleport takes it (`spells::teleport`): along the
-/// line to the place in steps, as far as the spell's value at the
-/// level that a creature lacking it casts it at, `⌊level / 5⌋ + 1`, or onto a cell of negative
-/// numbers with no test, its end worked out as it casts (`0x522742`); one not drawn (no timer
-/// listener, `+8` bit 7, which the draw registers) is put on the place at once
-/// (`sdk_ENGINE_TP`). The departure's sight's end stamps the land about the arrival explored
-/// (`explored::stamp_about`, `0x771B19`), where it puts its caster there; the hero's own stamp is
-/// that of its first cell there (`explored`).
+/// line to the place in steps, as far as the spell's value at the level that a creature lacking
+/// it casts it at, `⌊level / 5⌋ + 1`, or onto a cell of negative numbers with no test, its end
+/// worked out as it casts (`0x522742`). One off the timer (`sectors::OffTimer`, `0x6405D0 == 0`)
+/// on an unqueued `Attack` is put on the place at once (`0x4A3E75`, `sdk_ENGINE_TP`), moving its
+/// followers and mount and stamping fog explored with no cast or sights. The departure's sight's
+/// end stamps the land about the arrival explored (`explored::stamp_about`, `0x771B19`), where it
+/// puts its caster there; the hero's own stamp is that of its first cell there (`explored`).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
@@ -294,17 +297,22 @@ fn phase(
         Option<Res<crate::arts::HeroArts>>,
         Option<Res<crate::fight::Rules>>,
     ),
-    (children, drawn): (Query<&Children>, Query<&ViewVisibility>),
+    heroes: Query<(), With<Body>>,
     mut phasing: Query<
         (
             Entity,
             &mut Phase,
             &mut Transform,
-            Option<&Mind>,
+            Option<&mut Mind>,
             Option<&crate::fight::Combat>,
             Option<&crate::fight::Ranked>,
             Option<&mut crowd::InTheWay>,
             Option<&mut buildings::Layered>,
+            (
+                Has<crate::sectors::OffTimer>,
+                Has<crate::riding::OwnHorse>,
+                Option<&crate::riding::Ridden>,
+            ),
         ),
         Without<Dies>,
     >,
@@ -319,14 +327,22 @@ fn phase(
     ),
 ) {
     let arrived: Vec<Entity> = arrives.read().map(|arrives| arrives.0).collect();
-    for (entity, mut phase, mut transform, mind, combat, ranked, way, layered) in &mut phasing {
+    for (
+        entity,
+        mut phase,
+        mut transform,
+        mut mind,
+        combat,
+        ranked,
+        way,
+        layered,
+        (off_timer, own_horse, ridden),
+    ) in &mut phasing
+    {
         let here = transform.translation;
-        match phase.left {
+        let instant = match phase.left {
             None => {
-                let seen = children
-                    .iter_descendants(entity)
-                    .any(|child| drawn.get(child).is_ok_and(|seen| seen.get()));
-                if seen {
+                if !off_timer {
                     sounds.write(Play {
                         sound: Of::Id(PHASE_SOUND),
                         at: Some(entity),
@@ -337,7 +353,7 @@ fn phase(
                     if !phase.direct {
                         let level = way.as_ref().and_then(|way| way.level);
                         let rank = ranked.map_or(opensacred_rules::fight::Rank::Common, |r| r.0);
-                        let spell_level = mind.map_or(1, |mind| {
+                        let spell_level = mind.as_deref().map_or(1, |mind| {
                             rules.as_deref().map_or_else(
                                 || {
                                     opensacred_rules::fight::Rules::of(None)
@@ -358,11 +374,11 @@ fn phase(
                     if let Some(y) = heights.standing(phase.to.x, phase.to.z, phase.level) {
                         phase.to.y = y;
                     }
-                    let rate = combat
-                        .map_or(opensacred_rules::fight::CAST_SPEED, |combat| combat.0.cast)
-                        / 100.0;
+                    let rate = opensacred_rules::arts::cast_rate(
+                        combat.map_or(opensacred_rules::fight::CAST_SPEED, |combat| combat.0.cast),
+                    );
                     phase.left = Some(spells::TELEPORT_TIME / rate);
-                    let creature = mind.map_or(0, |mind| mind.creature);
+                    let creature = mind.as_deref().map_or(0, |mind| mind.creature);
                     let slot = opensacred_rules::casts::clip(
                         spells::TELEPORT,
                         creature,
@@ -371,10 +387,26 @@ fn phase(
                     commands
                         .entity(entity)
                         .remove::<Walk>()
-                        .insert(crate::npcs::ScriptClip::cast(slot));
+                        .insert(crate::npcs::ScriptClip::cast(slot, rate));
                     crate::teleports::spawn(&mut commands, entity, (here, phase.to), rate);
                     continue;
                 }
+                // `0x4A3E75` -> `sdk_ENGINE_TP`: refuses dungeon cells for a player-owned or
+                // hero-ridden horse (`0x63D1C0`).
+                let player_horse =
+                    own_horse || ridden.is_some_and(|ridden| heroes.contains(ridden.rider));
+                if player_horse
+                    && dungeons
+                        .as_deref()
+                        .is_some_and(|dungeons| dungeons.holds(phase.to.x, phase.to.z))
+                {
+                    info!(
+                        "script_attacks: off-timer ECS_TELEPORT of {entity} refused: dungeon cell for player horse"
+                    );
+                    commands.entity(entity).remove::<Phase>();
+                    continue;
+                }
+                true
             }
             Some(left) => {
                 let left = left - time.delta_secs();
@@ -382,15 +414,16 @@ fn phase(
                     phase.left = Some(left);
                     continue;
                 }
+                false
             }
-        }
+        };
         let level = phase.level;
         let mut to = phase.to;
         if let Some(y) = heights.standing(to.x, to.z, level) {
             to.y = y;
         }
         info!("script_attacks: {entity} teleports to {to}");
-        if arrived.contains(&entity)
+        if (instant || arrived.contains(&entity))
             && let Some(land) = land.as_deref_mut()
         {
             crate::explored::stamp_about(
@@ -407,7 +440,21 @@ fn phase(
         if let Some(mut layered) = layered {
             *layered = buildings::Layered::at(&heights, to.x, to.z, level);
         }
-        commands.entity(entity).remove::<(Phase, Walk)>();
+        if instant {
+            if let Some(mind) = mind.as_deref_mut() {
+                mind.stop();
+            }
+            let facing = transform.rotation;
+            commands.queue(move |world: &mut bevy::prelude::World| {
+                crate::npcs::sync_teleported_party(world, entity, to, facing, level);
+            });
+            commands
+                .entity(entity)
+                .remove::<(Phase, Walk)>()
+                .insert(crate::npcs::JustPlaced);
+        } else {
+            commands.entity(entity).remove::<(Phase, Walk)>();
+        }
     }
 }
 
@@ -502,7 +549,7 @@ impl Plugin for ScriptAttacksPlugin {
         app.init_resource::<Dice>().add_systems(
             Update,
             (attack, phase)
-                .after(crate::npcs::script_records)
+                .after(crate::frame::Step::Models)
                 .in_set(Playing),
         );
     }
@@ -650,13 +697,22 @@ mod tests {
     }
 
     #[test]
-    fn a_teleport_to_a_cell_of_negative_numbers_lands_a_cell_short_with_no_test() {
-        let heights = Heights::house();
+    fn a_teleport_to_a_cell_of_negative_numbers_lands_a_cell_short_with_no_test_and_keeps_floor() {
+        let heights = Heights::built_house();
         // Quest 1002's (−1655, −2409, 0): on 1654, 2408 of the ground, straight there.
         let phase = Phase::to_cell((-1655, -2409, 0), &heights).unwrap();
         assert!(phase.direct);
         assert_eq!(phase.to, iso::ground(1654.5, 2408.5));
         assert_eq!(phase.level, None);
+        // `Init61`'s `posMagierEnklaveShareefECS` form: negative cell with floor 1 keeps floor 1
+        // (`0x522742`, `abs(floor)`). `Heights::built_house()` puts floor 1 over cell (5, 5).
+        let floor1 = heights.on_floor((5, 5), 1).expect("floor 1 at (5, 5)");
+        let upper = Phase::to_cell((-6, -6, 1), &heights).unwrap();
+        assert!(upper.direct);
+        assert_eq!(upper.to, iso::ground(5.5, 5.5));
+        assert_eq!(upper.level, Some(floor1));
+        let neg_floor = Phase::to_cell((-6, -6, -1), &heights).unwrap();
+        assert_eq!(neg_floor.level, Some(floor1));
         // A cell of its own, by the way's tests.
         let phase = Phase::to_cell((3252, 2583, 0), &heights).unwrap();
         assert!(!phase.direct && phase.left.is_none());
@@ -712,7 +768,7 @@ mod tests {
             if let Some(rank) = rank {
                 entity.insert(crate::fight::Ranked(rank));
             }
-            entity.with_child(ViewVisibility::VISIBLE).id()
+            entity.id()
         };
         let common = spawn(&mut app, None);
         let champion = spawn(&mut app, Some(opensacred_rules::fight::Rank::Champion));
@@ -752,8 +808,11 @@ mod tests {
             spells: [1.0; 4],
             cast: 200.0,
             attributes: [0.0; 6],
+            attribute_blue: 0,
             attack_factor: 1.0,
             defence_factor: 1.0,
+            attack_base: 10.0,
+            defence_base: 10.0,
         });
         let fast = app
             .world_mut()
@@ -768,7 +827,6 @@ mod tests {
                 Mind::new(here, 0, (false, true), None, [0.0; 2], (76, 0)),
                 combat,
             ))
-            .with_child(ViewVisibility::VISIBLE)
             .id();
         app.update();
         let left = app.world().get::<Phase>(fast).unwrap().left.unwrap();
@@ -777,6 +835,131 @@ mod tests {
             "expected {}, got {left}",
             spells::TELEPORT_TIME / 2.0
         );
+        // Teleport cast clip also plays at cast speed (`200 / 100 = 2.0`, `0x521C14`).
+        let clip_rate = app
+            .world()
+            .get::<crate::npcs::ScriptClip>(fast)
+            .and_then(crate::npcs::ScriptClip::rate);
+        assert_eq!(clip_rate, Some(2.0));
+    }
+
+    #[test]
+    fn active_offscreen_creature_casts_phasen_while_off_timer_teleports_immediately() {
+        // `0x4A3E75` / `0x6405D0` / `0x59E5A6` (docs/re/netscript.md, "The other kinds, the waits
+        // and the cinema"): an active creature (`Without<OffTimer>`) casts `PHASEN` even with no
+        // `ViewVisibility` (off-screen), playing sound 2023 and waiting on `774`/`775`; an
+        // `OffTimer` creature teleports immediately via `sdk_ENGINE_TP`, syncing followers and
+        // stamping explored without sound or sights, and refuses dungeon cells for player horses.
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Heights::row(&[0x40; 20]))
+            .init_resource::<crate::explored::Land>()
+            .insert_resource(crate::daynight::Dungeons::with_sectors([
+                crate::music::sector_of(iso::ground(15.5, 0.5).x, iso::ground(15.5, 0.5).z),
+            ]))
+            .add_message::<Play>()
+            .add_message::<crate::teleports::Arrives>()
+            .add_systems(Update, phase);
+
+        let here = iso::ground(0.5, 0.5);
+        let far = iso::ground(15.5, 0.5);
+        // 1. Active creature without any `ViewVisibility` child (off-screen, e.g. quest 1002's
+        //    inquisitor 29.7 cells away from the bell) MUST cast `PHASEN`, not snap immediately.
+        let active = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(here),
+                Phase {
+                    to: far,
+                    level: None,
+                    direct: true,
+                    left: None,
+                },
+                Mind::new(here, 0, (false, true), None, [0.0; 2], (267, 14)),
+            ))
+            .id();
+        // 2. Off-timer creature (`0x6405D0 == 0`, e.g. quest 11 Valor's ghost) teleports at once
+        //    skipping `0x522742` range/LOS, stamping explored, stopping combat, and syncing its
+        //    follower.
+        let mut off_mind = Mind::new(here, 0, (false, true), None, [0.0; 2], (76, 2));
+        off_mind.send_at_hero();
+        let off = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(here),
+                Phase {
+                    to: far,
+                    level: None,
+                    direct: false,
+                    left: None,
+                },
+                off_mind,
+                crate::sectors::OffTimer,
+            ))
+            .id();
+        let follower = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(here),
+                crate::followers::Follower::of(off),
+                crowd::InTheWay::object(None),
+            ))
+            .id();
+        // 3. Off-timer player-owned horse refuses dungeon destination (`0x63D1C0`).
+        let horse = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(here),
+                Phase {
+                    to: far,
+                    level: None,
+                    direct: true,
+                    left: None,
+                },
+                crate::sectors::OffTimer,
+                crate::riding::OwnHorse,
+            ))
+            .id();
+
+        app.update();
+
+        // Active off-screen caster stayed at `here` with `left: Some(...)`, clip 163, and sound 2023.
+        assert_eq!(
+            app.world().get::<Transform>(active).unwrap().translation,
+            here
+        );
+        assert!(app.world().get::<Phase>(active).unwrap().left.is_some());
+        assert!(app.world().get::<crate::npcs::ScriptClip>(active).is_some());
+        let plays: Vec<Play> = app
+            .world_mut()
+            .resource_mut::<Messages<Play>>()
+            .drain()
+            .collect();
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].sound, Of::Id(PHASE_SOUND));
+        assert_eq!(plays[0].at, Some(active));
+
+        // Off-timer creature jumped immediately to `far`, stamped explored, stopped combat,
+        // marked `JustPlaced`, and moved its follower.
+        let off_pos = app.world().get::<Transform>(off).unwrap().translation;
+        assert!((off_pos - far).xz().length() < 1e-3, "{off_pos}");
+        assert!(app.world().get::<Phase>(off).is_none());
+        assert!(app.world().get::<crate::npcs::JustPlaced>(off).is_some());
+        assert!(!app.world().get::<Mind>(off).unwrap().fighting());
+        assert!(
+            app.world()
+                .resource::<crate::explored::Land>()
+                .explored(crate::paths::cell_of(far.x, far.z))
+        );
+        let fol_pos = app.world().get::<Transform>(follower).unwrap().translation;
+        assert!((fol_pos - far).xz().length() < iso::CELL * 4.0);
+
+        // Off-timer player horse stayed at `here` and cleared `Phase`.
+        assert_eq!(
+            app.world().get::<Transform>(horse).unwrap().translation,
+            here
+        );
+        assert!(app.world().get::<Phase>(horse).is_none());
     }
 
     #[test]

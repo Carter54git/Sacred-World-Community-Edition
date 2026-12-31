@@ -48,14 +48,16 @@ pub const MENU_PICTURE: &str = "mainmenu.png";
 pub const EXE_PICTURES: [(&str, u32); 3] =
     [("witz1.png", 125), ("witz2.png", 124), ("witz3.png", 126)];
 pub const CREDITS: [&str; 2] = ["credits.txt", "credits2.txt"];
-/// The screens and texts that `Sacred.exe` never names, which `build` leaves out of the game's
-/// assets (#2650): the loading screens other than `LOADING0.BMP`, which it would show only from a
-/// `GFXLOADING` of `Settings.cfg` that the installation's does not list (`0x818A80`), and the
-/// first credits, as it reads only `credits2.txt`.
-pub const UNREAD: [&str; 4] = [
+/// The screens and texts that `build` leaves out of the game's assets (#2650, #6895): the loading
+/// screens other than `LOADING0.BMP` (which `Sacred.exe` would show only from a `GFXLOADING` of
+/// `Settings.cfg` that the installation's does not list, `0x818A80`), the first credits (as it
+/// reads only `credits2.txt`), and `PAK/savegame.bmp` (docs/decisions/saves.md, "Saving splash
+/// screen omitted").
+pub const UNREAD: [&str; 5] = [
     "PAK/loading1.bmp",
     "PAK/LoadingUW00.bmp",
     "PAK/LoadingUW01.bmp",
+    "PAK/savegame.bmp",
     "credits.txt",
 ];
 
@@ -321,6 +323,7 @@ mod tests {
             "ui/screens/loading1.png",
             "ui/screens/loadinguw00.png",
             "ui/screens/loadinguw01.png",
+            "ui/screens/savegame.png",
             "ui/texts/credits.txt",
         ] {
             assert!(is_unread(path), "{path}");

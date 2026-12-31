@@ -29,7 +29,7 @@ use bevy::image::{ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui_render::prelude::MaterialNode;
-use opensacred_data::tables::{UI_IMAGES, UiImage};
+use opensacred_data::tables::UiImage;
 use opensacred_data::texture;
 use opensacred_rules::spawning::Rng;
 
@@ -37,7 +37,6 @@ use crate::ai::Mind;
 use crate::arts::HeroArts;
 use crate::daynight::Clock;
 use crate::fight::{Experience, Health};
-use crate::files;
 use crate::fixed_step::LoadTracked as _;
 use crate::followers::Follower;
 use crate::frame::HoldsControl;
@@ -285,9 +284,7 @@ const EXPERIENCE_WIDTH: f32 = 73.0;
 /// horse (`riding::Owned`, #2301).
 pub(crate) const MOUNT_FRAME: (u32, Vec2) = (77, Vec2::new(940.0, 133.0));
 const MOUNT_FILL: (u32, Vec2) = (78, Vec2::new(940.0, 133.0));
-const MOUNT_WIDTH: f32 = 72.0;
 pub(crate) const HORSE_BUTTON: (u32, Vec2) = (365, Vec2::new(986.0, 86.0));
-pub(crate) const HORSE_BUTTON_SIZE: Vec2 = Vec2::splat(34.0);
 /// The followers' entries under the hero's, 132 pixels apart, four at most (`0x6D6430`).
 pub(crate) const ENTRY_STEP: f32 = 132.0;
 const MOST_FOLLOWERS: usize = 4;
@@ -311,7 +308,7 @@ fn crisp(assets: &AssetServer, path: String) -> Handle<Image> {
 /// its file is not of 8-bit texels (it is, as its alpha is not all 255, docs/02 §12.2).
 #[derive(Resource, Default)]
 pub struct UiImages {
-    images: Vec<UiImage>,
+    images: HashMap<u32, UiImage>,
     files: HashMap<String, String>,
     rail_texels: Option<texture::Rgba>,
 }
@@ -320,13 +317,16 @@ impl UiImages {
     /// Reads `tables/ui_images.ron` through `tables` and finds its textures in `assets`; none
     /// without the table (assets converted before it).
     pub fn read(tables: &crate::tables::Tables, assets: &Path) -> Result<Self> {
-        if !files::exists(tables.path(UI_IMAGES)) {
+        let Some(entries) = tables.ui_images()? else {
             return Ok(Self::default());
-        }
-        let images = tables.ui_images()?.to_vec();
+        };
+        let images: HashMap<u32, UiImage> = entries
+            .iter()
+            .map(|image| (image.id, image.clone()))
+            .collect();
         let tiles = crate::world_map::tiles();
         let mut names: Vec<&str> = images
-            .iter()
+            .values()
             .map(|image| image.texture.as_str())
             .chain([
                 DISC,
@@ -352,9 +352,8 @@ impl UiImages {
             .zip(found)
             .filter_map(|(name, file)| Some((name.to_owned(), file?)))
             .collect();
-        let rail_texels = usize::try_from(RAIL_LEFT.0)
-            .ok()
-            .and_then(|index| images.get(index))
+        let rail_texels = images
+            .get(&RAIL_LEFT.0)
             .and_then(|image| files.get(&image.texture))
             .and_then(|file| crate::files::read(assets.join(file)).ok())
             .and_then(|data| texture::read(&data).ok());
@@ -374,23 +373,19 @@ impl UiImages {
     /// A minimal table for tests with `(index, [x, y, w, h], turned)` entries on `"gui"`.
     #[cfg(test)]
     pub(crate) fn for_test_entries(entries: &[(usize, [u16; 4], [bool; 2])]) -> Self {
-        let len = entries.iter().map(|&(i, ..)| i + 1).max().unwrap_or(0);
-        let mut images = vec![
-            UiImage {
-                texture: String::new(),
-                rect: [0; 4],
-                turned: [false; 2],
-                anchors: [0; 4],
-            };
-            len
-        ];
+        let mut images = HashMap::new();
         for &(index, rect, turned) in entries {
-            images[index] = UiImage {
-                texture: "gui".to_owned(),
-                rect,
-                turned,
-                anchors: [0; 4],
-            };
+            let id = u32::try_from(index).expect("test image index fits in u32");
+            images.insert(
+                id,
+                UiImage {
+                    id,
+                    texture: "gui".to_owned(),
+                    rect,
+                    turned,
+                    anchors: [0; 4],
+                },
+            );
         }
         Self {
             images,
@@ -404,12 +399,16 @@ impl UiImages {
     #[cfg(test)]
     pub(crate) fn for_test_with_sonar() -> Self {
         Self {
-            images: vec![UiImage {
-                texture: "gui".to_owned(),
-                rect: [0, 0, 16, 16],
-                turned: [false; 2],
-                anchors: [0; 4],
-            }],
+            images: HashMap::from([(
+                0,
+                UiImage {
+                    id: 0,
+                    texture: "gui".to_owned(),
+                    rect: [0, 0, 16, 16],
+                    turned: [false; 2],
+                    anchors: [0; 4],
+                },
+            )]),
             files: HashMap::from([
                 ("gui".to_owned(), "gui.png".to_owned()),
                 (crate::low_health::SONAR.to_owned(), "sonar.png".to_owned()),
@@ -418,15 +417,33 @@ impl UiImages {
         }
     }
 
+    /// Inserts a texture file mapping for unit tests without touching disk.
+    #[cfg(test)]
+    pub(crate) fn insert_file_for_test(&mut self, name: &str, file: &str) {
+        self.files.insert(name.to_owned(), file.to_owned());
+    }
+
     /// The file of the texture `name`, one of those found beside the images'.
     pub(crate) fn file(&self, name: &str) -> Option<&str> {
         self.files.get(name).map(String::as_str)
     }
 
+    /// A `UiImages` holding only the named texture files, for tests.
+    #[cfg(test)]
+    pub(crate) fn test_files(files: &[(&str, &str)]) -> Self {
+        Self {
+            files: files
+                .iter()
+                .map(|&(name, file)| (name.to_owned(), file.to_owned()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     /// The image `index`: its texture's file and its part in it, its left, top, width and height
     /// in whole pixels.
     pub(crate) fn pixels(&self, index: u32) -> Option<(&str, [u16; 4])> {
-        let image = self.images.get(usize::try_from(index).ok()?)?;
+        let image = self.images.get(&index)?;
         Some((self.files.get(&image.texture)?.as_str(), image.rect))
     }
 
@@ -438,7 +455,7 @@ impl UiImages {
     /// The image `index`: its texture's file, its part in it, and whether it is turned about
     /// across and along (#1236).
     pub(crate) fn turned_part(&self, index: u32) -> Option<(&str, Rect, [bool; 2])> {
-        let image = self.images.get(usize::try_from(index).ok()?)?;
+        let image = self.images.get(&index)?;
         let file = self.files.get(&image.texture)?;
         let [x, y, w, h] = image.rect.map(f32::from);
         Some((file.as_str(), Rect::new(x, y, x + w, y + h), image.turned))
@@ -447,9 +464,8 @@ impl UiImages {
     /// The image `index`'s anchors relative to its part's top left (#1267), none for an image
     /// it does not have.
     pub(crate) fn anchors(&self, index: u32) -> [f32; 4] {
-        usize::try_from(index)
-            .ok()
-            .and_then(|index| self.images.get(index))
+        self.images
+            .get(&index)
             .map_or([0.0; 4], |image| image.anchors.map(f32::from))
     }
 
@@ -998,7 +1014,7 @@ fn compose(
     texels: &texture::Rgba,
     pieces: &[(u32, Vec2)],
 ) -> Option<(Rect, texture::Rgba)> {
-    let image = |index: u32| images.images.get(usize::try_from(index).ok()?);
+    let image = |index: u32| images.images.get(&index);
     let name = &image(pieces.first()?.0)?.texture;
     let parts = pieces
         .iter()
@@ -1243,8 +1259,8 @@ fn experience_flash(
 }
 
 /// The horse's button and the mount's bar while the hero owns a horse, ridden or not
-/// (`0x6D7A5C`–`0x6D7AE0`): the bar's fill ⌊72·f⌋ pixels of `f` the horse's health over its most
-/// (`0x55C630`), cut as the experience's.
+/// (`0x6D7A5C`–`0x6D7AE0`): the bar's fill `⌊w·f⌋` pixels of image 78's width `w` (`tables/ui_images.ron`)
+/// times `f`, the horse's health over its most (`0x55C630`), cut as the experience's.
 fn mount_pieces(
     images: Res<UiImages>,
     owned: Option<Res<crate::riding::Owned>>,
@@ -1252,8 +1268,10 @@ fn mount_pieces(
     mut pieces: Query<&mut Visibility, (With<HorsePiece>, Without<MountFill>)>,
     mut fills: Query<(&mut Visibility, &mut ImageNode, &mut Node), With<MountFill>>,
 ) {
-    let horse = owned.and_then(|owned| owned.0);
-    let shown = if horse.is_some() {
+    let health = owned
+        .and_then(|owned| owned.0)
+        .and_then(|horse| horses.get(horse).ok());
+    let shown = if health.is_some() {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -1261,13 +1279,11 @@ fn mount_pieces(
     for mut visibility in &mut pieces {
         visibility.set_if_neq(shown);
     }
-    let share = horse
-        .and_then(|horse| horses.get(horse).ok())
-        .map_or(0.0, health_share);
-    let width = (MOUNT_WIDTH * share).floor();
+    let share = health.map_or(0.0, health_share);
     if let (Some((_, f)), Ok((mut visibility, mut image, mut node))) =
         (images.part(MOUNT_FILL.0), fills.single_mut())
     {
+        let width = (f.width() * share).floor();
         visibility.set_if_neq(shown);
         let cut = Some(Rect::new(f.min.x, f.min.y, f.min.x + width, f.max.y));
         if image.rect != cut {
@@ -1437,10 +1453,10 @@ fn art_icon(
         Option<Res<crate::art_slots::HeldArt>>,
         Option<Res<crate::inventory::Shown>>,
     ),
-    (arts, combos, timer, riders, forms): (
+    (arts, combos, cooldowns, riders, forms): (
         Option<Res<HeroArts>>,
         Option<Res<crate::combos::HeroCombos>>,
-        Option<Res<crate::trample::Timer>>,
+        Query<&crate::trample::Cooldown>,
         Query<
             (Option<&crate::riding::Seat>, Option<&crate::fight::Holding>),
             With<crate::hero::Body>,
@@ -1458,17 +1474,17 @@ fn art_icon(
         return;
     };
     let editing = inventory.is_some_and(|inventory| inventory.0);
-    // Riding, whether with a bow or a crossbow in hand, and the share of the trample's timer.
-    let horse = riders
-        .iter()
-        .next()
-        .and_then(|(seat, holding)| crate::riding::riding_with(seat, holding))
-        .map(|bow| {
-            (
-                bow,
-                timer.as_deref().map_or(1.0, crate::trample::Timer::share),
-            )
-        });
+    // Riding, whether with a bow or a crossbow in hand, and the share of the ridden horse's
+    // trample regeneration timer (docs/decisions/horses.md,
+    // "Art-slot trample bar reads the ridden horse's cooldown").
+    let horse = riders.iter().next().and_then(|(seat, holding)| {
+        let bow = crate::riding::riding_with(seat, holding)?;
+        let share = seat
+            .and_then(crate::riding::Seat::ridden)
+            .and_then(|horse| cooldowns.get(horse).ok())
+            .map_or(1.0, crate::trample::Cooldown::share);
+        Some((bow, share))
+    });
     let takes = held.and_then(|held| held.0).is_some_and(|art| {
         !crate::combos::is_combo(art) && (crate::art_slots::is_spell(art) || editing)
     });
@@ -1716,6 +1732,13 @@ impl Plugin for BarPlugin {
             .hold_clicks(off_the_bar)
             .add_systems(OnEnter(AppState::InGame), spawn)
             .add_systems(
+                OnExit(AppState::InGame),
+                |mut flash: ResMut<ExperienceFlash>, mut collect: ResMut<CollectDown>| {
+                    *flash = ExperienceFlash::default();
+                    *collect = CollectDown::default();
+                },
+            )
+            .add_systems(
                 Update,
                 (
                     rebuild,
@@ -1762,12 +1785,18 @@ mod tests {
         assert_eq!(button_image(5, true), None);
         // Each image its own part of one texture, its index its left.
         let images = UiImages {
-            images: (0..200)
-                .map(|index| UiImage {
-                    texture: "gui".to_owned(),
-                    rect: [index, 0, 1, 1],
-                    turned: [false; 2],
-                    anchors: [0; 4],
+            images: (0..200_u16)
+                .map(|index| {
+                    (
+                        u32::from(index),
+                        UiImage {
+                            id: u32::from(index),
+                            texture: "gui".to_owned(),
+                            rect: [index, 0, 1, 1],
+                            turned: [false; 2],
+                            anchors: [0; 4],
+                        },
+                    )
                 })
                 .collect(),
             files: HashMap::from([("gui".to_owned(), "gui.png".to_owned())]),
@@ -1844,12 +1873,18 @@ mod tests {
     fn a_sets_choice_changes_its_orbs_alone_and_the_rail_stays() {
         // Each image its own part of one texture, its index its left.
         let images = UiImages {
-            images: (0..700)
-                .map(|index| UiImage {
-                    texture: "gui".to_owned(),
-                    rect: [index, 0, 1, 1],
-                    turned: [false; 2],
-                    anchors: [0; 4],
+            images: (0..700_u16)
+                .map(|index| {
+                    (
+                        u32::from(index),
+                        UiImage {
+                            id: u32::from(index),
+                            texture: "gui".to_owned(),
+                            rect: [index, 0, 1, 1],
+                            turned: [false; 2],
+                            anchors: [0; 4],
+                        },
+                    )
                 })
                 .collect(),
             files: HashMap::from([("gui".to_owned(), "gui.png".to_owned())]),
@@ -1920,15 +1955,18 @@ mod tests {
     /// A table of twelve images, `parts` of their textures at their parts by their indices, the
     /// others a texel of "gui".
     fn table(parts: &[(u32, &str, [u16; 4])]) -> UiImages {
-        let image = |texture: &str, rect: [u16; 4]| UiImage {
+        let image = |id: u32, texture: &str, rect: [u16; 4]| UiImage {
+            id,
             texture: texture.to_owned(),
             rect,
             turned: [false; 2],
             anchors: [0; 4],
         };
-        let mut images = vec![image("gui", [0, 0, 1, 1]); 12];
+        let mut images: HashMap<u32, UiImage> = (0..12_u32)
+            .map(|id| (id, image(id, "gui", [0, 0, 1, 1])))
+            .collect();
         for &(index, texture, rect) in parts {
-            images[usize::try_from(index).unwrap()] = image(texture, rect);
+            images.insert(index, image(index, texture, rect));
         }
         let files = ["gui", "rail", "other"]
             .map(|name| (name.to_owned(), format!("{name}.png")))
@@ -1938,6 +1976,13 @@ mod tests {
             files,
             rail_texels: None,
         }
+    }
+
+    #[test]
+    fn ui_images_resolves_non_contiguous_ids() {
+        let images = UiImages::for_test_entries(&[(42, [10, 20, 30, 40], [false, false])]);
+        assert!(images.pixels(0).is_none());
+        assert_eq!(images.pixels(42), Some(("gui.png", [10, 20, 30, 40])));
     }
 
     #[test]
@@ -2134,5 +2179,77 @@ mod tests {
         assert_eq!(app.world().resource::<ExperienceFlash>().remaining, 0.0);
         app.update();
         assert_eq!(glow_vis(&mut app), Visibility::Hidden);
+    }
+
+    #[test]
+    fn mount_pieces_hides_horse_button_and_bar_when_owned_entity_is_despawned() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(UiImages::for_test_entry(
+            usize::try_from(MOUNT_FILL.0).unwrap(),
+            [72, 10],
+        ));
+        let horse = world
+            .spawn(Health {
+                current: 50,
+                most: 100,
+                level: 1,
+            })
+            .id();
+        world.insert_resource(crate::riding::Owned(Some(horse)));
+        let button = world.spawn((HorsePiece, Visibility::Hidden)).id();
+        let fill = world
+            .spawn((
+                MountFill,
+                Visibility::Hidden,
+                ImageNode::default(),
+                Node::default(),
+            ))
+            .id();
+        // Living (or dead-but-present) owned horse shows the button and fill.
+        world.run_system_once(mount_pieces).unwrap();
+        assert_eq!(
+            world.get::<Visibility>(button),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(world.get::<Visibility>(fill), Some(&Visibility::Inherited));
+        // Once the owned entity is despawned, both hide even if `Owned` still holds its id.
+        world.despawn(horse);
+        world.run_system_once(mount_pieces).unwrap();
+        assert_eq!(world.get::<Visibility>(button), Some(&Visibility::Hidden));
+        assert_eq!(world.get::<Visibility>(fill), Some(&Visibility::Hidden));
+    }
+
+    #[test]
+    fn mount_pieces_reads_mount_fill_width_from_ui_images() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        // Custom width 108 (not hardcoded 72) at 50% health -> 54 px.
+        world.insert_resource(UiImages::for_test_entry(
+            usize::try_from(MOUNT_FILL.0).unwrap(),
+            [108, 15],
+        ));
+        let horse = world
+            .spawn(Health {
+                current: 50,
+                most: 100,
+                level: 1,
+            })
+            .id();
+        world.insert_resource(crate::riding::Owned(Some(horse)));
+        let fill = world
+            .spawn((
+                MountFill,
+                Visibility::Hidden,
+                ImageNode::default(),
+                Node::default(),
+            ))
+            .id();
+        world.run_system_once(mount_pieces).unwrap();
+        assert_eq!(world.get::<Node>(fill).unwrap().width, Val::Px(54.0));
+        assert_eq!(
+            world.get::<ImageNode>(fill).unwrap().rect,
+            Some(Rect::new(0.0, 0.0, 54.0, 15.0))
+        );
     }
 }

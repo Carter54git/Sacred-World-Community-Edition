@@ -35,6 +35,16 @@ pub(crate) struct Carried {
     rotation: Quat,
 }
 
+impl Carried {
+    #[cfg(test)]
+    pub(crate) fn for_test(by: Entity) -> Self {
+        Self {
+            by,
+            rotation: Quat::IDENTITY,
+        }
+    }
+}
+
 impl bevy::ecs::entity::MapEntities for Carried {
     fn map_entities<E: bevy::ecs::entity::EntityMapper>(&mut self, mapper: &mut E) {
         self.by = mapper.get_mapped(self.by);

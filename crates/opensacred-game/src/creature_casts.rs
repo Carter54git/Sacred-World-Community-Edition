@@ -155,6 +155,16 @@ impl Casting {
             begun: false,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn spell(&self) -> u16 {
+        self.spell
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target(&self) -> Entity {
+        self.target
+    }
 }
 
 /// Begins each cast's clip: its slot by spell and type, its spell acting at the spell's share
@@ -164,7 +174,7 @@ impl Casting {
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
 )]
-fn begin(
+pub(crate) fn begin(
     mut commands: Commands,
     mut casting: Query<
         (
@@ -239,12 +249,13 @@ fn begin(
             });
         }
         // Its cast's sights in its hands (`0x51E110`; `cast_sights`), on its clip's rate.
+        let cast_rate = opensacred_rules::arts::cast_rate(
+            combat.map_or(opensacred_rules::fight::CAST_SPEED, |combat| combat.cast),
+        );
         sights.write(crate::cast_sights::CreatureCast {
             caster: entity,
             spell: cast.spell,
-            rate: opensacred_rules::arts::cast_rate(
-                combat.map_or(opensacred_rules::fight::CAST_SPEED, |combat| combat.cast),
-            ),
+            rate: cast_rate,
         });
         let played = acts_after(cast.spell, mind.creature);
         debug!(
@@ -256,8 +267,16 @@ fn begin(
             // (`0x509FF5`, `0x50A02D`; #3160).
             let reach = flower_reach(arts.as_deref(), &rules, (mind.level, rank));
             ScriptClip::leap(slot, opensacred_rules::arts::panther_rate(reach), played)
+        } else if matches!(
+            cast.spell,
+            casts::SPIDER_SHOT | casts::DRAGON_FIRE | casts::GHOUL_FIREBALL | casts::SPIT
+        ) {
+            // State-9 coming-on pseudo-spells play at rate 1.0 and blend 0.25 (`0x4E3464`).
+            ScriptClip::special_cast(slot, played)
         } else {
-            ScriptClip::casting(slot, played)
+            // Spells 1..=72 play at cast speed (`+0x3E / 100`) and blend 0.2 (`0x51E110`,
+            // `0x521C14`).
+            ScriptClip::casting(slot, played, cast_rate)
         };
         commands.entity(entity).insert(clip);
     }
@@ -302,7 +321,7 @@ fn act(
             (Option<&crate::fight::Combat>, Option<&crate::npcs::Arms>),
             Option<&ScriptClip>,
         ),
-        With<ClipActs>,
+        (With<ClipActs>, Without<Dies>),
     >,
     arts: Option<Res<crate::arts::HeroArts>>,
     mut acts: Acts,
@@ -386,6 +405,8 @@ struct Acts<'w, 's> {
     places: Query<'w, 's, &'static GlobalTransform>,
     /// The effects that each target bears.
     held: Query<'w, 's, Option<&'static crate::effects::Effects>>,
+    /// Other creatures' minds, for big-type checks when a turned stone acts (`0x52494F`).
+    target_minds: Query<'w, 's, &'static crate::ai::Mind, Without<ClipActs>>,
     /// The creatures' children, among which their bones are found.
     children: Query<'w, 's, &'static Children>,
     /// The bones' names and places.
@@ -605,7 +626,9 @@ impl Plugin for CreatureCastsPlugin {
                     spread,
                     druid_thorns,
                 )
-                    .in_set(Playing),
+                    .after(crate::frame::Step::Models)
+                    .in_set(Playing)
+                    .in_set(crate::frame::Unpaused),
             );
     }
 }

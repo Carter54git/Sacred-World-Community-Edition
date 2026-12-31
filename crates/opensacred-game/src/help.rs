@@ -67,9 +67,69 @@ impl Row {
 type Place = (&'static str, &'static [(Row, &'static str)]);
 
 /// The keys and what they do, by where they work, the places in two columns side by side, so
-/// that the help keeps within the screen's height (#1952): everywhere and in the game, then in the
+/// that the help keeps within the screen's height (#1952): in the game, then everywhere, in the
 /// menus and in the console.
 pub const KEYS: [&[Place]; 2] = [
+    &[(
+        "help-in-the-game",
+        &[
+            (of(&[Action::Help]), "help-help"),
+            (words("help-left-button"), "help-run"),
+            (of(&[Action::Walk]), "help-walk"),
+            (words("help-left-button-on-a-foe"), "help-strike"),
+            (
+                Row {
+                    before: "",
+                    actions: &[Action::StrikeAtOnce],
+                    after: "help-and-left-button",
+                },
+                "help-strike-at-once",
+            ),
+            (words("help-right-button-on-a-foe"), "help-make-art"),
+            (words("help-glowing-cursor"), "help-art-ready"),
+            (of(&[Action::Labels]), "help-labels"),
+            (of(&[Action::Inventory]), "help-inventory"),
+            (of(&[Action::QuestBook]), "help-quest-book"),
+            (of(&[Action::WorldMap]), "help-world-map"),
+            (of(&[Action::Overview]), "help-overview"),
+            (of(&[Action::CombatArts]), "help-combat-arts"),
+            (of(&[Action::Combos]), "help-combos"),
+            (of(&[Action::ZoomIn, Action::ZoomOut]), "help-zoom-keys"),
+            (of(&[Action::ZoomBack]), "help-zoom-back"),
+            (of(&WEAPON_SETS), "help-weapon-sets"),
+            (of(&ART_SLOTS), "help-art-slots"),
+            (of(&ART_KEYS), "help-art-keys"),
+            (words("help-the-same-over-an-art"), "help-bind"),
+            (of(&[Action::BeltPotion]), "help-belt-potion"),
+            (
+                of(&[
+                    Action::PurplePotion,
+                    Action::BluePotion,
+                    Action::GreenPotion,
+                    Action::YellowPotion,
+                ]),
+                "help-potions",
+            ),
+            (of(&[Action::FollowerPotion]), "help-follower-potion"),
+            (of(&[Action::Collect]), "help-collect"),
+            (
+                Row {
+                    before: "",
+                    actions: &[Action::SendItem],
+                    after: "help-and-click-on-an-item",
+                },
+                "help-send-item",
+            ),
+            (words("help-wheel"), "help-zoom-wheel"),
+            (of(&[Action::Pause]), "help-pause"),
+            (of(&[Action::QuickSave]), "help-quick-save"),
+            (of(&[Action::QuickLoad]), "help-quick-load"),
+            (of(&[Action::Saves]), "help-saves"),
+            (of(&[Action::Options]), "help-options"),
+            (of(&[Action::Screenshot]), "help-screenshot"),
+            (of(&[Action::Back]), "help-pause-menu"),
+        ],
+    )],
     &[
         (
             "help-everywhere",
@@ -81,67 +141,6 @@ pub const KEYS: [&[Place]; 2] = [
                 (of(&[Action::SkipMovie]), "help-skip-movie"),
             ],
         ),
-        (
-            "help-in-the-game",
-            &[
-                (of(&[Action::Help]), "help-help"),
-                (words("help-left-button"), "help-run"),
-                (of(&[Action::Walk]), "help-walk"),
-                (words("help-left-button-on-a-foe"), "help-strike"),
-                (
-                    Row {
-                        before: "",
-                        actions: &[Action::StrikeAtOnce],
-                        after: "help-and-left-button",
-                    },
-                    "help-strike-at-once",
-                ),
-                (words("help-right-button-on-a-foe"), "help-make-art"),
-                (words("help-glowing-cursor"), "help-art-ready"),
-                (of(&[Action::Labels]), "help-labels"),
-                (of(&[Action::Inventory]), "help-inventory"),
-                (of(&[Action::QuestBook]), "help-quest-book"),
-                (of(&[Action::WorldMap]), "help-world-map"),
-                (of(&[Action::Overview]), "help-overview"),
-                (of(&[Action::CombatArts]), "help-combat-arts"),
-                (of(&[Action::Combos]), "help-combos"),
-                (of(&[Action::ZoomIn, Action::ZoomOut]), "help-zoom-keys"),
-                (of(&[Action::ZoomBack]), "help-zoom-back"),
-                (of(&WEAPON_SETS), "help-weapon-sets"),
-                (of(&ART_SLOTS), "help-art-slots"),
-                (of(&ART_KEYS), "help-art-keys"),
-                (words("help-the-same-over-an-art"), "help-bind"),
-                (of(&[Action::BeltPotion]), "help-belt-potion"),
-                (
-                    of(&[
-                        Action::PurplePotion,
-                        Action::BluePotion,
-                        Action::GreenPotion,
-                        Action::YellowPotion,
-                    ]),
-                    "help-potions",
-                ),
-                (of(&[Action::FollowerPotion]), "help-follower-potion"),
-                (of(&[Action::Collect]), "help-collect"),
-                (
-                    Row {
-                        before: "",
-                        actions: &[Action::SendItem],
-                        after: "help-and-click-on-an-item",
-                    },
-                    "help-send-item",
-                ),
-                (words("help-wheel"), "help-zoom-wheel"),
-                (of(&[Action::Pause]), "help-pause"),
-                (of(&[Action::QuickSave]), "help-quick-save"),
-                (of(&[Action::QuickLoad]), "help-quick-load"),
-                (of(&[Action::Saves]), "help-saves"),
-                (of(&[Action::Options]), "help-options"),
-                (of(&[Action::Back]), "help-pause-menu"),
-            ],
-        ),
-    ],
-    &[
         (
             "help-in-the-menus",
             &[
@@ -161,6 +160,16 @@ pub const KEYS: [&[Place]; 2] = [
                     },
                     "help-do-it",
                 ),
+                (
+                    of(&[
+                        Action::PageUp,
+                        Action::PageDown,
+                        Action::ScrollStart,
+                        Action::ScrollEnd,
+                    ]),
+                    "help-scroll-list",
+                ),
+                (of(&[Action::MenuScreenshot]), "help-screenshot"),
                 (of(&[Action::Back]), "help-back"),
             ],
         ),
@@ -317,8 +326,9 @@ fn keys(
         Option<Res<crate::saves_window::Listing>>,
         Option<Res<crate::options::Draft>>,
     ),
-    (busy, exporting): (
+    (busy, portals, exporting): (
         Option<Res<crate::pause::Busy>>,
+        Option<Res<crate::portals::Menu>>,
         Option<Res<State<crate::pause::Exporting>>>,
     ),
 ) {
@@ -327,6 +337,7 @@ fn keys(
         || listing.is_some()
         || draft.is_some()
         || busy.is_some_and(|busy| busy.0)
+        || portals.is_some_and(|portals| portals.0.is_some())
         || exporting.is_some_and(|state| *state.get() == crate::pause::Exporting::Shown);
     if !in_game || covered {
         return;
@@ -371,7 +382,11 @@ impl Plugin for HelpPlugin {
             .add_systems(OnExit(crate::game::AppState::InGame), clear)
             .add_systems(
                 PreUpdate,
-                keys.after(InputSystems).after(crate::console::keys),
+                keys.after(InputSystems)
+                    .after(crate::console::keys)
+                    .before(crate::world_map::toggle)
+                    .before(crate::quest_book::toggle)
+                    .before(crate::inventory::toggle),
             )
             .add_systems(Update, show.after(crate::help_boxes::choose));
     }
@@ -535,6 +550,7 @@ mod tests {
             HelpPlugin,
         ))
         .init_state::<crate::game::AppState>()
+        .add_sub_state::<crate::pause::Play>()
         .add_sub_state::<crate::pause::Exporting>()
         .init_resource::<Escaped>()
         .init_resource::<crate::help_boxes::Mode>()
@@ -642,20 +658,35 @@ mod tests {
             },
         );
         check_modal(
+            "portals::Menu",
+            |world| {
+                world.insert_resource(crate::portals::Menu(Some(
+                    opensacred_rules::portals::Mode::Ancaria,
+                )));
+            },
+            |world| {
+                world.remove_resource::<crate::portals::Menu>();
+            },
+        );
+        check_modal(
             "pause::Exporting::Shown",
             |world| {
+                world
+                    .resource_mut::<NextState<crate::pause::Play>>()
+                    .set(crate::pause::Play::Paused);
+                world.run_schedule(StateTransition);
                 world
                     .resource_mut::<NextState<crate::pause::Exporting>>()
                     .set(crate::pause::Exporting::Shown);
             },
             |world| {
                 world
-                    .resource_mut::<NextState<crate::pause::Exporting>>()
-                    .set(crate::pause::Exporting::Hidden);
+                    .resource_mut::<NextState<crate::pause::Play>>()
+                    .set(crate::pause::Play::Running);
             },
         );
 
-        // Help opened before P-pause hides its Panel while pause::Busy(true) holds.
+        // Help opened before P-pause or the portal dialog hides its Panel while either holds.
         app.world_mut().resource_mut::<Help>().shown = true;
         app.update();
         assert!(panel_visible(&mut app));
@@ -665,6 +696,14 @@ mod tests {
         app.world_mut().remove_resource::<crate::pause::Busy>();
         app.update();
         assert!(panel_visible(&mut app));
+        app.world_mut().insert_resource(crate::portals::Menu(Some(
+            opensacred_rules::portals::Mode::Ancaria,
+        )));
+        app.update();
+        assert!(!panel_visible(&mut app));
+        app.world_mut().remove_resource::<crate::portals::Menu>();
+        app.update();
+        assert!(panel_visible(&mut app));
 
         // Leaving InGame clears help.shown.
         app.world_mut()
@@ -672,5 +711,68 @@ mod tests {
             .set(crate::game::AppState::Menu);
         app.update();
         assert!(!app.world().resource::<Help>().shown);
+    }
+
+    #[test]
+    fn escape_closes_help_alone_over_world_map_quest_book_and_inventory() {
+        let mut map = crate::world_map::Map::default();
+        map.shown = true;
+        let mut book = crate::quest_book::Book::default();
+        book.shown = true;
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_state::<crate::game::AppState>()
+        .init_state::<crate::pause::Play>()
+        .add_sub_state::<crate::pause::Exporting>()
+        .add_message::<crate::sfx::Play>()
+        .insert_resource(crate::hud::Pointer::default())
+        .insert_resource(UiScale(1.0))
+        .insert_resource(crate::bar::UiImages::default())
+        .insert_resource(map)
+        .insert_resource(crate::pause::Still::default())
+        .insert_resource(book)
+        .insert_resource(crate::inventory::Shown(true))
+        .insert_resource(crate::inventory::Page(0))
+        .insert_resource(crate::inventory::Opening::default())
+        .insert_resource(crate::inventory::PendingPageSound::default())
+        // Register the three window toggles BEFORE `HelpPlugin`'s `keys` to verify the explicit
+        // `.before(...)` ordering closes Help alone on Escape.
+        .add_systems(
+            PreUpdate,
+            (
+                crate::world_map::toggle,
+                crate::quest_book::toggle,
+                crate::inventory::toggle,
+            )
+                .chain()
+                .after(InputSystems)
+                .run_if(in_state(crate::game::AppState::InGame)),
+        )
+        .add_plugins(HelpPlugin);
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::InGame);
+        app.update();
+
+        app.world_mut().resource_mut::<Help>().shown = true;
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::Escape,
+            logical_key: Key::Escape,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+
+        assert!(!app.world().resource::<Help>().shown);
+        assert!(app.world().resource::<crate::world_map::Map>().shown);
+        assert!(app.world().resource::<crate::quest_book::Book>().shown);
+        assert!(app.world().resource::<crate::inventory::Shown>().0);
     }
 }

@@ -122,20 +122,40 @@ pub fn add_wound<E: TimedEffect>(
     true
 }
 
-/// Adds the effect [`SPARED_BY_FIRE`] from `source` for `seconds` (`0x56E0A4`): its own of that
-/// source takes the new seconds, else a new one at the list's end.
-pub fn add_spare<E: TimedEffect>(list: &mut Vec<E>, seconds: f32, source: E::Source) {
+/// Adds a strike's effect [`SPARED_BY_FIRE`] from `source` as `0x582D50` adds case 38
+/// (`0x583173`–`0x583480`; docs/re/sets.md, "Sets 27 and 31's burn (effect 38)"): an existing
+/// effect 38 from the same `source` discards the new call (`false`); one from another source
+/// merges both doses over the longer time and takes the larger dose's source (`true`, keeping its
+/// whole value and gathered key; [`poison_added`], [`poison_outweighs`]); else appends a new
+/// entry at the list's end (`true`).
+pub fn add_spare<E: TimedEffect>(list: &mut Vec<E>, spare: Spared, source: E::Source) -> bool {
     let held = list
         .iter_mut()
-        .find(|timed| timed.effect().id == SPARED_BY_FIRE && timed.source() == Some(source));
-    match held {
-        Some(timed) => *timed.left_mut() = seconds,
-        None => list.push(E::new(
-            Effect::new(SPARED_BY_FIRE, 0.0),
-            seconds,
+        .find(|timed| timed.effect().id == SPARED_BY_FIRE);
+    let Some(timed) = held else {
+        list.push(E::new(
+            Effect {
+                whole: spare.whole,
+                art: spare.gathered,
+                ..Effect::new(SPARED_BY_FIRE, spare.value)
+            },
+            spare.seconds,
             Some(source),
-        )),
+        ));
+        return true;
+    };
+    if timed.source() == Some(source) {
+        return false;
     }
+    let was = (timed.effect().value, timed.left());
+    let added = (spare.value, spare.seconds);
+    if poison_outweighs(was, added) {
+        *timed.source_mut() = Some(source);
+    }
+    let (value, left) = poison_added(was, added);
+    timed.effect_mut().value = value;
+    *timed.left_mut() = left;
+    true
 }
 
 /// Adds a potion's effect 33 for `seconds` as `0x582D50` does (`0x584328`): one of the same whole
@@ -339,21 +359,50 @@ mod tests {
     }
 
     #[test]
-    fn add_spare_renews_its_own_source_and_appends_another() {
+    fn add_spare_discards_same_source_and_merges_another() {
+        let spare = |whole, value, seconds, gathered| Spared {
+            whole,
+            value,
+            seconds,
+            gathered,
+        };
         let mut list: Vec<Entry> = Vec::new();
         add_effect(&mut list, Effect::new(effects::ATTACK, 0.1), 5.0, Some(1));
-        add_spare(&mut list, 3.0, 1);
-        add_spare(&mut list, 4.0, 2);
-        add_spare(&mut list, 9.0, 1);
-        assert_eq!(list.len(), 3);
+        assert!(add_spare(&mut list, spare(18, 2.0, 3.0, 3), 1));
+        assert_eq!(list.len(), 2);
         assert_eq!(
-            (list[1].effect.id, list[1].left, list[1].source),
-            (SPARED_BY_FIRE, 9.0, Some(1))
+            (
+                list[1].effect.id,
+                list[1].effect.whole,
+                list[1].effect.value,
+                list[1].effect.art,
+                list[1].left,
+                list[1].source,
+            ),
+            (SPARED_BY_FIRE, 18, 2.0, 3, 3.0, Some(1))
         );
+        // Same source is discarded without refreshing seconds or value.
+        assert!(!add_spare(&mut list, spare(99, 9.0, 9.0, 9), 1));
+        assert_eq!(list.len(), 2);
         assert_eq!(
-            (list[2].effect.id, list[2].left, list[2].source),
-            (SPARED_BY_FIRE, 4.0, Some(2))
+            (list[1].effect.value, list[1].left, list[1].source),
+            (2.0, 3.0, Some(1))
         );
+        // Smaller dose from another source merges without replacing source or whole.
+        assert!(add_spare(&mut list, spare(99, 1.0, 2.0, 9), 2));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].source, Some(1));
+        assert_eq!(list[1].effect.whole, 18);
+        assert_eq!(list[1].effect.art, 3);
+        assert!((list[1].effect.value - (2.0 + 2.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(list[1].left, 3.0);
+        // Larger dose from another source takes over source and lengthens time.
+        assert!(add_spare(&mut list, spare(77, 5.0, 6.0, 5), 3));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].source, Some(3));
+        assert_eq!(list[1].left, 6.0);
+        assert_eq!(list[1].effect.whole, 18);
+        assert!((list[1].effect.value - ((2.0 + 2.0 / 3.0) * 0.5 + 5.0)).abs() < 1e-5);
     }
 
     #[test]

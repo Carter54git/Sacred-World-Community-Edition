@@ -931,6 +931,33 @@ def script_lines(run_dir, compiled):
         return [line.strip() for line in f if line.strip()]
 
 
+def log_findings(case, run_dir):
+    """Audits `game.log` of `run_dir` for ERROR and WARN records, excluding expected command failures of steps with
+    `fails = true`."""
+    log = os.path.join(run_dir, 'game.log')
+    records = remote.read_log_file(log)
+    if not records:
+        return []
+    expected_failures = {step['run'] for step in case['steps'] if step.get('fails') and 'run' in step}
+    allow_errors = ()
+    if expected_failures:
+        allow_errors = (lambda rec: rec.get('target') == 'opensacred_game::command' and any(
+            rec.get('message', '').startswith(f'{line}: ') for line in expected_failures),)
+    errors, warnings = remote.audit_logs(records, allow_errors=allow_errors)
+    found = []
+    if errors:
+        detail = '; '.join(remote.format_log_record(r) for r in errors[:5])
+        if len(errors) > 5:
+            detail += f'; ... (+{len(errors) - 5} more)'
+        found.append(finding('game log', 'FAIL', rows=len(errors), detail=detail))
+    if warnings:
+        detail = '; '.join(remote.format_log_record(r) for r in warnings[:5])
+        if len(warnings) > 5:
+            detail += f'; ... (+{len(warnings) - 5} more)'
+        found.append(finding('game log warnings', 'NONE', rows=len(warnings), detail=detail))
+    return found
+
+
 def check(run_dir, case, against=None, require=(), again='', extra=(), store=None):
     """The findings of the run in `run_dir` of `case`, compared `against` the runs' directories by name, written to
     its `findings.json`, the findings `extra` of the runner after its own; a run named in `require` and not given
@@ -948,6 +975,7 @@ def check(run_dir, case, against=None, require=(), again='', extra=(), store=Non
     if rows:
         references.report(run_dir, rows, None, 'scenario.py')
     checks += list(extra)
+    checks += log_findings(case, run_dir)
     why = unrepeated(side)
     if why:
         checks.append(finding('the run repeats', 'FAIL', detail=why))
@@ -1014,9 +1042,10 @@ def manifest_of(case, run_dir, given):
     }
 
 
-def command_of(compiled, game, assets, port):
-    """The game's command line of a run: the program, the assets, remote control's port, then the case's."""
-    return [game, '--assets', assets, '--remote', str(port), *compiled['args']]
+def command_of(compiled, game, assets, port, coverage=None):
+    """The game's command line of a run: the program, the assets, remote control's port, optional coverage, then the
+    case's."""
+    return [game, '--assets', assets, '--remote', str(port), *remote.coverage_args(coverage), *compiled['args']]
 
 
 def poll(port, process, timeout, end):
@@ -1058,7 +1087,7 @@ def write_events(run_dir, events):
             f.write(json.dumps(event) + '\n')
 
 
-def run_case(case, run_dir, game, assets, given):
+def run_case(case, run_dir, game, assets, given, coverage=None):
     """Runs `case` in the game into `run_dir`, written anew: its script, the game polled until the script's end and
     ended, its events and its manifest; gives why the run fell short, none where it did not."""
     shutil.rmtree(run_dir, ignore_errors=True)
@@ -1066,7 +1095,7 @@ def run_case(case, run_dir, game, assets, given):
         os.makedirs(os.path.join(run_dir, sub))
     compiled = compile_case(case, run_dir)
     write_case(case, run_dir, compiled)
-    command = command_of(compiled, game, assets, sizes.free_port())
+    command = command_of(compiled, game, assets, sizes.free_port(), coverage=coverage)
     port = int(command[command.index('--remote') + 1])
     started, start = datetime.datetime.now(datetime.timezone.utc).isoformat(), time.monotonic()
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1180,7 +1209,7 @@ def twice_findings(first_dir, second_dir, case):
 def again_line(path, case, out, args):
     """The line that runs one case again, as it ran."""
     words = ['run', path, '--case', case['case'], '--out', out]
-    for flag in ('seed', 'game', 'assets', 'store'):
+    for flag in ('seed', 'game', 'assets', 'store', 'coverage'):
         value = getattr(args, flag, None)
         if value is not None and value != DEFAULTS.get(flag):
             words += [f'--{flag}', str(value)]
@@ -1218,12 +1247,12 @@ def run_scenario(args):
             case = dict(case, run=dict(case['run'], seed=args.seed))
         run_dir = os.path.join(args.out, case['case'])
         extra = []
-        short = run_case(case, run_dir, args.game, assets, given)
+        short = run_case(case, run_dir, args.game, assets, given, coverage=args.coverage)
         if short:
             extra.append(finding('run', 'FAIL', detail=short))
         if args.twice:
             second = f'{run_dir}-twice'
-            short = run_case(case, second, args.game, assets, given)
+            short = run_case(case, second, args.game, assets, given, coverage=args.coverage)
             extra += [finding('run twice', 'FAIL', detail=short)] if short else twice_findings(run_dir, second, case)
         if args.approve and not short:
             approve(run_dir, case, args.store)
@@ -1304,6 +1333,7 @@ def main():
     p.add_argument('--game', default=DEFAULTS['game'], help="the game's build: the checkout's release build by default")
     p.add_argument('--assets', default=DEFAULTS['assets'],
                    help="the converted assets: the checkout's, or the main checkout's from a worktree")
+    p.add_argument('--coverage', help='merge content coverage into this RON file (--coverage FILE)')
     p.add_argument('--against', action='append', default=[], metavar='NAME=DIR',
                    help="the runs to compare with, by the name that the expectations' against give: DIR/<case>, "
                         "or DIR itself")

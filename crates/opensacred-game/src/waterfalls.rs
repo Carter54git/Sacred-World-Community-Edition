@@ -195,6 +195,7 @@ mod tests {
             type_flags: 0,
             mask: 0,
             sprite: 0,
+            animation: None,
             miniature: None,
             shadow: None,
             floor: None,

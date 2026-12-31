@@ -432,16 +432,14 @@ fn creature_types(tables: &Tables) -> Result<std::collections::HashSet<u32>> {
 /// The template of the hero of `class` (`heroes.ron`, docs/02 §9): the items it wears and holds
 /// at the start and its combat arts; none where the index or the class's template is lacking
 /// (docs/decisions/interface.md, "A new game's hero of its class's template").
-fn template(assets: &Path, class: Class) -> Option<opensacred_data::heroes::HeroEntry> {
-    files::read_to_string(assets.join("heroes").join(opensacred_data::heroes::INDEX))
-        .ok()
-        .and_then(|text| ron::from_str::<opensacred_data::heroes::Heroes>(&text).ok())
-        .and_then(|index| {
-            index
-                .heroes
-                .into_iter()
-                .find(|hero| hero.class == class.creature())
-        })
+fn template(tables: &Tables, class: Class) -> Option<opensacred_data::heroes::HeroEntry> {
+    tables
+        .heroes()
+        .ok()?
+        .heroes
+        .iter()
+        .find(|hero| hero.class == class.creature())
+        .cloned()
 }
 
 /// Loads the game `game` would start, of the seed `seed`: the hero at its start, the first sector
@@ -455,6 +453,7 @@ fn load(
     (game, seed): (&NewGame, crate::seed::Game),
     speed: f32,
     resume: Option<(crate::saves::Scripts, npcs::Creatures)>,
+    quest_bits: Option<opensacred_rules::quests::QuestBits>,
 ) -> Result<Loaded> {
     let assets = &shared.assets;
     let tables = &shared.tables;
@@ -482,6 +481,7 @@ fn load(
             |at| areas.get(&at).copied(),
             creature_types(tables)?,
             seed,
+            quest_bits,
         )?
     };
     let scripts::Ran {
@@ -554,7 +554,7 @@ fn load(
     };
     // The hero's template's items (#486): their values in its fight, the class of those in its
     // hands, by which it picks its clips, and their models (#488).
-    let template = template(assets, class);
+    let template = template(tables, class);
     let backpack = crate::pickup::Starting(
         template
             .as_ref()
@@ -573,11 +573,12 @@ fn load(
         .chain(seraphim.then_some(opensacred_rules::arts::BFG_ITEM))
         .collect();
     let difficulty = game.difficulty.unwrap_or_default();
+    let texts = lines::Texts::read(assets);
     let mut npcs = npcs::Npcs::read(
         shared,
         (&scripts, &started.loaded_places(), started.index()),
         &items,
-        (difficulty, seed),
+        (difficulty, seed, &texts),
     )?;
     if let Some(saved) = played {
         npcs.resume(saved, |at| areas.get(&at).copied());
@@ -746,9 +747,17 @@ fn load(
             .collect(),
     };
     let mut hero = hero::Hero::new(model, [idle, walk, run], center);
+    // Initial facing from the hero type's `items.pak +0x57` (`0x5FB530`, `0x5FB726`;
+    // docs/re/drawing.md, "The models' turn").
+    hero.heading = tables
+        .items()?
+        .iter()
+        .find(|item| item.slot == record.id)
+        .map_or(90.0, opensacred_data::tables::Item::angle);
     hero.floor = floor;
     hero.stance = clips.stance;
     hero.attacks = clips.attacks;
+    hero.attacks_stand_in = clips.attacks_stand_in;
     hero.bolts = clips.bolts;
     hero.arts = clips.arts;
     hero.size = opensacred_rules::minds::size(class.creature(), held_class != 0);
@@ -761,7 +770,7 @@ fn load(
     // Its template's combat arts not marked new to the spells page, with their records' times
     // shortened by its skills (#506, #507).
     let arts = arts::HeroArts::new_game(
-        assets,
+        tables,
         class.creature(),
         template.as_ref().map_or(&[][..], |hero| &hero.arts),
         skills.clone(),
@@ -781,6 +790,7 @@ fn load(
     );
     // Its walk and run, and their clips' rate, by its pace (`0x4F75F0`, #599; kept as floats,
     // docs/decisions/movement.md, "Walk and run speeds kept as floats").
+    hero.set_gait_fallbacks(clips.gait_fallbacks);
     hero.set_speeds(
         record.speed,
         speed,
@@ -837,7 +847,7 @@ fn load(
             doubled: class == Class::WoodElf,
         },
         daemon: ai::Daemon(class == Class::Daemon),
-        texts: lines::Texts::read(assets),
+        texts,
         difficulty: Difficulty(difficulty),
         rules,
         arts,
@@ -867,6 +877,28 @@ pub fn clips_of(
     points: &std::collections::HashMap<String, Vec<f32>>,
 ) -> forms::Clips {
     let slots = motions::Slots::read(&assets.join(model)).ok();
+    clips_of_slots(slots.as_ref(), presets, (kind, class, gun), hits, points)
+}
+
+/// Pure helper backing [`clips_of`]: builds [`forms::Clips`] (including `0x5467A0` walk/run gait
+/// fallbacks) directly from parsed `slots`.
+pub(crate) fn clips_of_slots(
+    slots: Option<&motions::Slots>,
+    presets: [&str; 3],
+    (kind, class, gun): (u32, u8, bool),
+    hits: &std::collections::HashMap<String, [f32; 2]>,
+    points: &std::collections::HashMap<String, Vec<f32>>,
+) -> forms::Clips {
+    let gait_fallbacks = slots.map_or([false; 2], |slots| {
+        [
+            slots
+                .clip(motions::Action::Walk, class)
+                .is_some_and(|(_, gait)| gait == motions::Action::Run),
+            slots
+                .clip(motions::Action::Run, class)
+                .is_some_and(|(_, gait)| gait == motions::Action::Walk),
+        ]
+    });
     let moving = [
         motions::Action::Stand,
         motions::Action::Walk,
@@ -876,23 +908,26 @@ pub fn clips_of(
     .zip(presets)
     .map(|(action, preset)| {
         slots
-            .as_ref()
             .and_then(|slots| slots.clip(action, class))
             .map_or_else(|| preset.to_owned(), |(name, _)| name.to_owned())
     })
     .collect::<Vec<_>>();
-    let mut stance = slots
-        .as_ref()
-        .and_then(|slots| slots.stance(class).map(str::to_owned));
+    let mut stance = slots.and_then(|slots| slots.stance(class).map(str::to_owned));
     let mut moving = moving;
     // The heroes' own standing cases, where the model has their clips (`0x5467A0` from
     // `0x546971`, #3891, #3892): the Gladiator's stance with the class 2, the Vampiress's day's
     // idle with the classes 1 and 2 and her bare hands' stance.
-    if let Some(slots) = slots.as_ref() {
-        if let Some(slot) = motions::own_stance(kind, class)
-            && let Some(name) = slots.slot(slot)
-        {
-            stance = Some(name.to_owned());
+    if let Some(slots) = slots {
+        match motions::own_stance(kind, class) {
+            Some(motions::OwnStance::Slot(slot)) => {
+                if let Some(name) = slots.slot(slot) {
+                    stance = Some(name.to_owned());
+                }
+            }
+            Some(motions::OwnStance::Stand) => {
+                stance = None;
+            }
+            None => {}
         }
         match motions::own_idle(kind, class) {
             Some(motions::OwnIdle::Stance) => {
@@ -911,13 +946,12 @@ pub fn clips_of(
     let arts = making::clips(
         kind,
         opensacred_rules::arts::executors_class(class, gun),
-        slots.as_ref(),
+        slots,
         points,
     );
     // The dying clips, and the death on horseback where the model has it (docs/re/horses.md,
     // "Getting off and being thrown off").
     let dying = slots
-        .as_ref()
         .map(|slots| {
             let mut dying = crate::npcs::dying_names(slots);
             let death = opensacred_rules::horses::DEATH;
@@ -925,12 +959,9 @@ pub fn clips_of(
             dying
         })
         .unwrap_or_default();
-    let pickup = slots
-        .as_ref()
-        .and_then(|slots| slots.pickup().map(str::to_owned));
+    let pickup = slots.and_then(|slots| slots.pickup().map(str::to_owned));
     // The rider's mount, ride and dismount (`opensacred_rules::horses`, #2299).
     let riding = slots
-        .as_ref()
         .map(|slots| {
             use opensacred_rules::horses;
             let named =
@@ -953,22 +984,20 @@ pub fn clips_of(
     // bolts' effects ending as she mounts, `riding::unbolt`).
     let bolts = BOLTS.map(|bolt| {
         slots
-            .as_ref()
             .and_then(|slots| slots.slot(bolt.slot()))
             .map(|name| with_fractions(name.to_owned()))
     });
     // The rider's strike from the saddle (#2302).
     let riding_attack = slots
-        .as_ref()
         .and_then(|slots| slots.riding_attack(class))
         .map(|name| with_fractions(name.to_owned()));
     // The fall of a hero knocked down (#2311).
     let knocked = slots
-        .as_ref()
         .and_then(|slots| slots.slot(opensacred_rules::fight::KNOCKED_DOWN_SLOT))
         .map(str::to_owned);
-    // The defending clip under Shift (`0x5467A0(5)`, #3392).
-    let defend = slots.as_ref().and_then(|slots| {
+    // The defending clip under Shift (`0x5467A0(5)`, #3392; docs/decisions/fight.md, "Hero Shift
+    // defence requires a defending slot (53–65)").
+    let defend = slots.and_then(|slots| {
         slots
             .defend_slot(class)
             .and_then(|slot| slots.slot(slot))
@@ -976,17 +1005,13 @@ pub fn clips_of(
     });
     // The hit clip laid over the clip in play (#3637).
     let hit = slots
-        .as_ref()
         .and_then(|slots| slots.slot(opensacred_rules::arts::HIT_CLIP))
         .map(str::to_owned);
     // The talk clip, slot 177 (`*_TALK_A`, `0x52AB70`).
-    let talk = slots
-        .as_ref()
-        .and_then(|slots| slots.talk().map(str::to_owned));
+    let talk = slots.and_then(|slots| slots.talk().map(str::to_owned));
     // The Daemon's clips in the form of 1094, the hero's of the type 9, where the model has all
     // three (#3887).
     let soaring = slots
-        .as_ref()
         .filter(|_| kind == Class::Daemon.creature())
         .and_then(|slots| {
             let formed = opensacred_rules::arts::formed_slots(class);
@@ -1017,8 +1042,10 @@ pub fn clips_of(
         .collect();
     forms::Clips {
         moving: [moving[0].clone(), moving[1].clone(), moving[2].clone()],
+        gait_fallbacks,
         stance,
         attacks,
+        attacks_stand_in: stand_in,
         bolts,
         arts,
         dying,
@@ -1073,6 +1100,7 @@ fn begin(
     mut commands: Commands,
     request: Res<Request>,
     resume: Option<Res<crate::saves::Resume>>,
+    settings: Option<Res<crate::settings::SettingsFile>>,
     data: Res<Data>,
     index: Res<sound::Index>,
     speed: Res<hero::GameSpeed>,
@@ -1088,6 +1116,15 @@ fn begin(
         None => commands.remove_resource::<crate::saves::Chosen>(),
     }
     let (game, speed) = (request.0.clone(), speed.0);
+    // Pre-read an imported hero's quest bits when its file is already on disk so `StartCode`
+    // sees them (`0x60DB60` → `0x6058A0` before `0x46F9B0`; docs/re/underworld.md, "The engine's
+    // start").
+    let quest_bits = game.chosen.and_then(|slot| {
+        let dir = crate::exports::directory_of(settings.as_deref())?;
+        let hero = crate::exports::read(&crate::exports::file(&dir, slot)).ok()?;
+        let class = game.class.unwrap_or_default();
+        (hero.class == class).then_some(hero.quest_bits)
+    });
     let resume = resume.map(|resume| (resume.0.clone(), resume.1.clone()));
     commands.remove_resource::<crate::saves::Resume>();
     let seed = resume.as_ref().map_or_else(
@@ -1097,7 +1134,7 @@ fn begin(
     *games += 1;
     commands.insert_resource(seed);
     let task = AsyncComputeTaskPool::get()
-        .spawn(async move { load(&shared, &sound, (&game, seed), speed, resume) });
+        .spawn(async move { load(&shared, &sound, (&game, seed), speed, resume, quest_bits) });
     commands.insert_resource(Pending(task));
     let mut root = commands.spawn((
         DespawnOnExit(AppState::Loading),
@@ -1314,7 +1351,7 @@ impl Plugin for GamePlugin {
                     .in_set(crate::fixed_step::Builds),
             )
             .add_systems(OnEnter(AppState::InGame), place_camera)
-            .add_systems(OnExit(AppState::InGame), leave)
+            .add_systems(OnExit(AppState::InGame), leave.after(sectors::leave))
             .add_systems(OnEnter(AppState::Menu), leftovers)
             .hold_steps("a game loading", in_state(AppState::Loading));
     }
@@ -1467,5 +1504,54 @@ mod tests {
         drop(floating);
         // The resource's handle still keeps the font strong after the transient handle drops.
         assert_eq!(app.world().resource::<KeptFonts>()._handles[0].id(), id);
+    }
+
+    #[test]
+    fn sectors_leave_runs_before_game_leave_removes_streamer() {
+        #[derive(Resource, Default)]
+        struct SawStreamer(bool);
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .insert_state(AppState::InGame)
+        .init_resource::<SawStreamer>()
+        .add_systems(
+            OnExit(AppState::InGame),
+            (
+                sectors::leave,
+                (|streamer: Option<Res<sectors::Streamer>>, mut saw: ResMut<SawStreamer>| {
+                    saw.0 = streamer.is_some();
+                })
+                .after(sectors::leave)
+                .before(leave),
+                leave.after(sectors::leave),
+            ),
+        );
+        let shared = Arc::new(sectors::Shared {
+            assets: std::path::PathBuf::new(),
+            world: opensacred_data::world::World {
+                sectors: Vec::new(),
+                sheets: Vec::new(),
+                atlases: Vec::new(),
+                assembled_from: Vec::new(),
+            },
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(std::path::Path::new("")),
+            shadows: None,
+        });
+        app.insert_resource(sectors::Streamer::empty(shared));
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Menu);
+        app.update();
+        assert!(app.world().resource::<SawStreamer>().0);
+        assert!(!app.world().contains_resource::<sectors::Streamer>());
     }
 }

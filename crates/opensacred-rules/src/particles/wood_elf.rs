@@ -79,6 +79,7 @@ fn speed_ramp(variant: usize) -> Ramp {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpeedSight {
     pub system: System,
+    #[serde(with = "crate::fixed::index")]
     variant: usize,
     growth: f32,
     seconds: f32,

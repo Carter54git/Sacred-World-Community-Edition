@@ -444,6 +444,36 @@ pub fn effect(
     })
 }
 
+/// Clears every active effect on creature `id`, the hero by default (`effect --clear`).
+pub fn clear_effects(world: &mut World, id: Option<Entity>) -> Result<String, String> {
+    let entity = match id {
+        None => {
+            let mut heroes = world.query_filtered::<Entity, With<Body>>();
+            heroes
+                .iter(world)
+                .next()
+                .ok_or("the hero is not in the world yet")?
+        }
+        Some(id) => {
+            let mut creatures = world.query_filtered::<Entity, (With<ai::Mind>, Without<Dies>)>();
+            creatures
+                .get(world, id)
+                .map_err(|_| format!("{id} is no living creature"))?
+        }
+    };
+    let removed = world
+        .entity_mut(entity)
+        .get_mut::<Effects>()
+        .map_or(0, |mut effects| effects.clear());
+    if id.is_none() {
+        let _ = crate::equipment::refit_now(world);
+    }
+    Ok(match id {
+        Some(id) => format!("{id}: cleared {removed} effects"),
+        None => format!("cleared {removed} effects"),
+    })
+}
+
 /// Creature `id`'s health, the hero's by default, to its most or to `to` (`heal`), at most its
 /// most.
 pub fn heal(world: &mut World, id: Option<Entity>, to: Option<u32>) -> Result<String, String> {
@@ -610,8 +640,11 @@ mod tests {
             spells: [1.0; 4],
             cast: opensacred_rules::fight::CAST_SPEED,
             attributes: [0.0; 6],
+            attribute_blue: 0,
             attack_factor: 1.0,
             defence_factor: 1.0,
+            attack_base: 31.0,
+            defence_base: 25.5,
         })
     }
 

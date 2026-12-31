@@ -7,14 +7,16 @@
 //! (`fx_lights`). It goes at once as her form ends (`opensacred_rules::particles::DemonForm`).
 //! The items fastened to the bearer take the form's vision's look meanwhile (`skins`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, DEMON_FORM_SQUARES, DemonForm};
 
 use crate::bolt_looks::world;
 use crate::effects::Effects;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Quads, empty, particle_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Quads, empty, particle_texture, whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 
@@ -169,6 +171,7 @@ fn show(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                     ChildOf(entity),
                 ));
             }
@@ -251,20 +254,25 @@ fn crest_square(head: &GlobalTransform, half: f32, turn: f32) -> ([Vec3; 4], [Ve
 fn whirl(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(Entity, &mut Shown, &mut Transform)>,
-    mut lights: Query<&mut Transform, (With<crate::fx_lights::FxLight>, Without<Shown>)>,
+    mut shown: Query<
+        (Entity, &mut Shown, (&mut Transform, &mut GlobalTransform)),
+        (Without<crate::fx_lights::FxLight>, LaidApart),
+    >,
+    mut lights: Query<
+        (&mut Transform, &mut GlobalTransform),
+        (With<crate::fx_lights::FxLight>, Without<Shown>, LaidApart),
+    >,
     (bearers, children, bones, worn): (
         Query<Option<&Effects>>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: crate::fx::Orders,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, crate::fx::Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
-    for (entity, mut look, mut transform) in &mut shown {
+    for (entity, mut look, (mut transform, mut global)) in &mut shown {
         let look = &mut *look;
         look.look.update(dt);
         let holds = bearers
@@ -277,12 +285,19 @@ fn whirl(
             commands.entity(entity).despawn();
             continue;
         };
-        transform.translation = head.translation();
+        crate::fx::lay(
+            head.translation(),
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         // At her place, each quad at its own depth from her root, as the original draws the
         // system after the creature it follows (#3458).
         let order = orders.borne_by(look.bearer);
-        if let Ok(mut light) = lights.get_mut(look.light) {
-            light.translation = world(look.look.ring(0)[0]);
+        if let Ok((mut light, mut light_global)) = lights.get_mut(look.light) {
+            let offset = world(look.look.ring(0)[0]);
+            light.translation = offset;
+            *light_global = GlobalTransform::from_translation(head.translation() + offset);
         }
         let colour = look.look.colour();
         // The ribbons, their texture's `v` from the head to the tail, and the flares at the heads.
@@ -351,14 +366,22 @@ pub struct DemonFormsPlugin;
 
 impl Plugin for DemonFormsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Looks>().add_systems(
-            Update,
-            (show, whirl)
-                .chain()
-                .in_set(Playing)
-                .in_set(Unpaused)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Looks>()
+            .add_systems(
+                Update,
+                show.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                whirl
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 

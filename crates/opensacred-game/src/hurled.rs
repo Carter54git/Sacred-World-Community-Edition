@@ -112,17 +112,32 @@ pub(crate) fn saved(world: &mut World) -> Vec<SavedHurled> {
 pub(crate) fn again(world: &mut World, hurled: Vec<SavedHurled>) {
     let assets = world.resource::<AssetServer>().clone();
     for saved in hurled {
+        let item = saved.flying.item.item;
         let look = world
             .get_resource::<Npcs>()
-            .and_then(|npcs| look(npcs, saved.flying.item.item));
+            .and_then(|npcs| look(npcs, item));
+        let layered = world.get_resource::<Heights>().map(|heights| {
+            crate::buildings::Layered::at(heights, saved.at.x, saved.at.z, saved.flying.level)
+        });
+        let visibility = layered.map_or(Visibility::Inherited, |layered| {
+            world
+                .get_resource::<crate::buildings::Buildings>()
+                .map_or(Visibility::Inherited, |buildings| {
+                    layered.visibility(buildings)
+                })
+        });
         let entity = world
             .spawn((
                 Transform::from_translation(saved.at).with_scale(Vec3::splat(iso::MODEL_SCALE)),
+                visibility,
                 saved.flying,
                 DespawnOnExit(AppState::InGame),
             ))
             .id();
-        dress(&mut world.commands(), entity, &assets, look);
+        if let Some(layered) = layered {
+            world.entity_mut(entity).insert(layered);
+        }
+        dress(&mut world.commands(), entity, &assets, item, look);
     }
     world.flush();
 }
@@ -138,13 +153,18 @@ fn dress(
     commands: &mut Commands,
     entity: Entity,
     assets: &AssetServer,
+    item: u32,
     look: Option<(String, Option<String>)>,
 ) {
     let Some((model, texture)) = look else {
         return;
     };
     let mut entity = commands.entity(entity);
-    entity.insert((models::scene(assets, &model), models::Ordered::default()));
+    entity.insert((
+        models::scene(assets, &model),
+        crate::model_effects::ItemType(item),
+        models::Ordered::default(),
+    ));
     if let Some(texture) = texture {
         entity.insert(Retexture::load(assets, &texture));
     }
@@ -222,10 +242,18 @@ fn throw_bone(category: u8) -> &'static [&'static str] {
 /// The hero's item leaves its hand as its throw comes: out of the selected weapon set's half, its
 /// arms made anew without it (`sets`), and the item in flight from its right-hand socket at its
 /// bone's height toward the end of the arc (`0x501D39`, `0x501EA5`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn throw(
     mut commands: Commands,
     mut sets: Option<ResMut<WeaponSets>>,
     (npcs, tables): (Option<Res<Npcs>>, Option<Res<Tables>>),
+    (heights, buildings): (
+        Option<Res<Heights>>,
+        Option<Res<crate::buildings::Buildings>>,
+    ),
     mut emptied: MessageWriter<crate::sets::Hurled>,
     assets: Option<Res<AssetServer>>,
     heroes: Query<(Entity, &Transform, &Body, &Hurls)>,
@@ -252,28 +280,41 @@ fn throw(
             "hurled: the hero hurls {} toward {:.0},{:.0}",
             item.item, to[0], to[1]
         );
-        let look = npcs.as_deref().and_then(|npcs| look(npcs, item.item));
-        let entity = commands
-            .spawn((
-                Transform::from_translation(start).with_scale(Vec3::splat(iso::MODEL_SCALE)),
-                Flying {
-                    item,
-                    from,
-                    to: to.into(),
-                    height: arts::throw_height(true),
-                    time: arts::throw_time(d),
-                    flown: 0.0,
-                    level: body.level(),
-                    thrower: hero,
-                    art: (hurls.level, hurls.factor),
-                    clip_left: hurls.clip_left,
-                    size: crate::arrows::size(0),
-                },
-                DespawnOnExit(AppState::InGame),
-            ))
-            .id();
+        let item_id = item.item;
+        let look = npcs.as_deref().and_then(|npcs| look(npcs, item_id));
+        let level = body.level();
+        let layered = heights
+            .as_deref()
+            .map(|heights| crate::buildings::Layered::at(heights, start.x, start.z, level));
+        let visibility = layered.map_or(Visibility::Inherited, |layered| {
+            buildings
+                .as_deref()
+                .map_or(Visibility::Inherited, |b| layered.visibility(b))
+        });
+        let mut spawned = commands.spawn((
+            Transform::from_translation(start).with_scale(Vec3::splat(iso::MODEL_SCALE)),
+            visibility,
+            Flying {
+                item,
+                from,
+                to: to.into(),
+                height: arts::throw_height(true),
+                time: arts::throw_time(d),
+                flown: 0.0,
+                level,
+                thrower: hero,
+                art: (hurls.level, hurls.factor),
+                clip_left: hurls.clip_left,
+                size: crate::arrows::size(0),
+            },
+            DespawnOnExit(AppState::InGame),
+        ));
+        if let Some(layered) = layered {
+            spawned.insert(layered);
+        }
+        let entity = spawned.id();
         if let Some(assets) = assets.as_deref() {
-            dress(&mut commands, entity, assets, look);
+            dress(&mut commands, entity, assets, item_id, look);
         }
     }
 }
@@ -288,7 +329,7 @@ fn throw(
 fn fly(
     mut commands: Commands,
     time: Res<Time>,
-    heights: Res<Heights>,
+    (heights, buildings): (Res<Heights>, Option<Res<crate::buildings::Buildings>>),
     rules: Res<fight::Rules>,
     arts: Option<Res<HeroArts>>,
     tables: Option<Res<Tables>>,
@@ -429,12 +470,19 @@ fn fly(
             .standing(land.x, land.y, flight.level)
             .unwrap_or(ground);
         transform.translation = Vec3::new(land.x, ground_y, land.y);
+        let layered = crate::buildings::Layered::at(&heights, land.x, land.y, flight.level);
+        let visibility = buildings
+            .as_deref()
+            .map_or(Visibility::Inherited, |b| layered.visibility(b));
         commands.entity(entity).remove::<Flying>().insert((
             Lying {
                 dropped: flight.item.clone(),
                 resting: true,
+                level: flight.level,
             },
             models::Sinks,
+            layered,
+            visibility,
         ));
     }
 }
@@ -449,7 +497,7 @@ impl Plugin for HurledPlugin {
                 Update,
                 (throw, fly)
                     .chain()
-                    .after(Step::Npcs)
+                    .after(Step::Models)
                     .in_set(Playing)
                     .in_set(Unpaused),
             );
@@ -694,5 +742,110 @@ mod tests {
         assert_eq!(hits, [target]);
         assert!(app.world().get::<Flying>(item).is_none());
         assert!(app.world().get::<Lying>(item).is_some());
+    }
+
+    #[test]
+    fn hurled_weapon_on_building_floor_carries_layered_and_toggles_visibility() {
+        // docs/re/drawing.md, "Buildings: masks and layers" (`0x62AE90`, `0x5FBA40`, `0x5FCCB0`):
+        // a hurled weapon thrown and landed on floor 1 carries `Layered` and `Visibility`, hiding
+        // when the building is closed (`OUTSIDE`) and showing when entered (`INSIDE`).
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Heights::built_house())
+            .init_resource::<crate::buildings::Buildings>()
+            .init_resource::<fight::Rules>()
+            .insert_resource(Tables::of_items(&[]))
+            .insert_resource(Dice(crate::seed::dice(1)))
+            .add_message::<crate::sets::Hurled>()
+            .add_message::<fight::Hit>()
+            .add_message::<crate::hit_sparks::Spark>()
+            .add_systems(Update, (throw, fly, crate::buildings::enter).chain());
+
+        let floor1 = app
+            .world()
+            .resource::<Heights>()
+            .on_floor((5, 5), 1)
+            .expect("built_house has floor 1 at (5, 5)");
+        let at = iso::ground(5.5, 5.5);
+        let mut sets = WeaponSets::default();
+        sets.halves[0][1] = Some(Dropped {
+            kind: opensacred_rules::drops::Kind::Other,
+            item: 7900,
+            level: 1,
+            key: 0,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        });
+        app.insert_resource(sets);
+        let hero = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(at),
+                Body::standing_on(Some(floor1)),
+                Hurls {
+                    at,
+                    level: 1,
+                    factor: 3.0,
+                    clip_left: 0.5,
+                },
+            ))
+            .id();
+
+        app.update();
+        let hurled = app
+            .world_mut()
+            .query_filtered::<Entity, With<Flying>>()
+            .single(app.world())
+            .expect("hurled weapon spawned in flight");
+        let layered = app
+            .world()
+            .get::<crate::buildings::Layered>(hurled)
+            .copied()
+            .expect("flying hurled weapon has Layered");
+        assert_eq!(layered.building, Some((4, 4)));
+        assert_eq!(layered.layer, 1);
+        assert_eq!(
+            app.world().get::<Visibility>(hurled).copied(),
+            Some(Visibility::Inherited)
+        );
+
+        // Hero leaves the building; hurled weapon lands at (5, 5) on floor 1 and hides.
+        app.world_mut().entity_mut(hero).insert((
+            Transform::from_translation(iso::ground(1.5, 1.5)),
+            Body::standing(),
+        ));
+        {
+            let mut flying = app.world_mut().get_mut::<Flying>(hurled).unwrap();
+            flying.to = at.xz();
+            flying.flown = flying.time + 1.0;
+        }
+        app.update();
+        assert!(app.world().get::<Lying>(hurled).is_some());
+        assert_eq!(
+            app.world()
+                .get::<crate::buildings::Layered>(hurled)
+                .copied(),
+            Some(layered)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(hurled).copied(),
+            Some(Visibility::Hidden)
+        );
+
+        // Hero re-enters floor 1: landed weapon shows again.
+        app.world_mut().entity_mut(hero).insert((
+            Transform::from_translation(at),
+            Body::standing_on(Some(floor1)),
+        ));
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(hurled).copied(),
+            Some(Visibility::Inherited)
+        );
     }
 }

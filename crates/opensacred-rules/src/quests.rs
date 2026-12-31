@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::spawning::{Dice, Fill};
 
+pub mod eval;
+pub mod npcs;
+
 /// A quest's flags (`+0x120` of its record of 0x124 bytes, `0xAABF18`): set up, finished,
 /// entered, and while it is being set up.
 pub const SET_UP: u32 = 1;
@@ -300,6 +303,11 @@ impl Quests {
                     } else {
                         Standing::Lost
                     };
+                }
+                // `0x46CBE0` (`0x46CD96`–`0x46CDD2`) clears the tracked side-quest slot `+0x3A8`
+                // on exit or loss while leaving `+0x3A4` (newest main quest) intact.
+                if self.newest[1] == Some(quest) {
+                    self.newest[1] = None;
                 }
                 None
             }
@@ -625,11 +633,11 @@ fn dice_below(dice: &mut impl Dice, n: u32) -> u32 {
 pub struct Regions(BTreeSet<u16>);
 
 impl Regions {
-    /// Whether the `Init` of the region `region`, which the tree holds, runs as a sector of the
-    /// region runs its own `Init` (`0x492880`, which the sector's runner `0x493680` calls before
-    /// it): the first time alone, the region marked run then. In a game of one player a region
-    /// runs its `Init` once, whichever of its areas' sectors comes first; a region whose function
-    /// the tree lacks is never marked.
+    /// Whether the `Init` of the region `region` runs as a sector of the region runs its own
+    /// `Init` (`0x492880`, which the sector's runner `0x493680` calls before it): the first time
+    /// alone, the region marked run then whether or not the tree holds a `Region<n>Init` for it.
+    /// In a game of one player a region runs its `Init` once, whichever of its areas' sectors
+    /// comes first.
     pub fn init(&mut self, region: u16) -> bool {
         self.0.insert(region)
     }
@@ -990,6 +998,11 @@ impl Triggers {
     /// boxes that holds it on its layer, the layers 0 and 1 alike (`0x6230C0`).
     pub fn at(&self, (x, y): (i32, i32), layer: u8) -> Option<&str> {
         self.at_in_sector((x.div_euclid(SIDE), y.div_euclid(SIDE)), (x, y), layer)
+    }
+
+    /// The base trigger boxes registered in `sector`, in the order they were set.
+    pub fn in_sector(&self, sector: (i32, i32)) -> &[TriggerBox] {
+        self.0.get(&sector).map_or(&[], Vec::as_slice)
     }
 
     /// Each sector that holds a part of a base trigger's box, and its parts in their order.
@@ -1681,11 +1694,40 @@ pub struct Scripts {
     /// The places that the maps' lens draws (`SetMapIcon` of a kind, #2932).
     #[serde(default)]
     pub map_places: MapPlaces,
+    /// Container-fill balance weights initialized at `0x4614CB` and updated by `BalanceSpawnItem`
+    /// (107, `0x475EBE`; docs/re/containers.md, "The contents (`FillChest`)").
+    #[serde(default)]
+    pub spawn_item: SpawnItem,
+    /// Functions marked done by `DeleteFunktionBlock` (`0x46BA90`, `0x46BD87`), keyed by
+    /// `(file, key)` so namesakes in separate files stay independent (#2810).
+    #[serde(default)]
+    pub done: BTreeSet<(String, String)>,
     /// The hero's quest bits, which `HeroQBit` sets and clears and the `IF`s' tags `0x9B` and
     /// `0x9C` test at [`Self::difficulty`]: its character's, which carries them from game to game
     /// and keeps them in a save, not the scripts'.
     #[serde(skip)]
     pub quest_bits: QuestBits,
+}
+
+/// Live `BalanceSpawnItem` (107, `0x475EBE`) weights, defaulting to `0x4614CB`'s
+/// [`crate::containers::DEFAULT_SPAWN_ITEM`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnItem(pub [i64; 8]);
+
+impl Default for SpawnItem {
+    fn default() -> Self {
+        Self(crate::containers::DEFAULT_SPAWN_ITEM)
+    }
+}
+
+impl SpawnItem {
+    /// Updates the eight balance weights in order from `BalanceSpawnItem`'s `0x0B` operands
+    /// (`0x475EBE`).
+    pub fn set(&mut self, values: &[i32]) {
+        for (slot, &value) in self.0.iter_mut().zip(values) {
+            *slot = i64::from(value);
+        }
+    }
 }
 
 /// The hero's quest bits (the statistics' `+0x5724`; docs/re/saves.md, "The hero's quest bits"):
@@ -1857,8 +1899,9 @@ impl Stashes {
     /// `MouseEvent` (94, `0x4A6950`): an event at the cell (`x`, `y`) and the floor `floor` of the
     /// function `function` and the text `text` (a `res:` name's key, none where empty), of one
     /// use where `once` (`0x66`), else endless; the flags 1 (`0x10`) show nothing, the flags 2
-    /// (`0x0F`) the stash's blink, neither the sparks; of the box `boxed` where its first or its
-    /// third number is not 0 (`0x62CF8D`).
+    /// (`0x0F`) the stash's blink, neither the sparks; of the box `boxed` whenever any of its four
+    /// numbers (`x0`, `y0`, `x1`, `y1`) is non-zero (`0x4A6560`; screen pick-box emission tests
+    /// `x0 != 0 || x1 != 0` at `0x62CF8D`).
     pub fn mouse_event(
         &mut self,
         (x, y, floor): (i32, i32, i32),
@@ -1880,7 +1923,7 @@ impl Stashes {
             text: text_key(text).to_owned(),
             uses: if once { 1 } else { ENDLESS },
             look,
-            boxed: (boxed[0] != 0 || boxed[2] != 0).then_some(boxed),
+            boxed: boxed.iter().any(|&v| v != 0).then_some(boxed),
         });
     }
 
@@ -1907,10 +1950,13 @@ impl Stashes {
         }
     }
 
-    /// The event at `cell` used as the hero arrives (`0x53BA29`): it loses a use unless endless,
-    /// and leaves the list with none left (`0x4AB640`); the event as it stood before.
-    pub fn search(&mut self, cell: (i32, i32)) -> Option<Stash> {
-        let at = self.0.iter().position(|stash| stash.cell == cell)?;
+    /// The event at `cell` on `floor` used as the hero arrives (`0x53BA29`): it loses a use unless
+    /// endless, and leaves the list with none left (`0x4AB640`); the event as it stood before.
+    pub fn search(&mut self, cell: (i32, i32), floor: i32) -> Option<Stash> {
+        let at = self
+            .0
+            .iter()
+            .position(|stash| stash.cell == cell && stash.floor == floor)?;
         let event = self.0[at].clone();
         let left = &mut self.0[at].uses;
         if *left < ENDLESS {

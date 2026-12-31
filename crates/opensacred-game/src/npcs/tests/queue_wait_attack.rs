@@ -492,8 +492,11 @@ fn set_cv_caps_sector_highest_horse_250_and_spares_big_boss() {
                     spells: [1.0; 4],
                     cast: opensacred_rules::fight::CAST_SPEED,
                     attributes: [0.0; 6],
+                    attribute_blue: 0,
                     attack_factor: 1.0,
                     defence_factor: 1.0,
+                    attack_base: 10.0,
+                    defence_base: 10.0,
                 }),
                 Arms {
                     base: fight::Base::default(),
@@ -502,7 +505,6 @@ fn set_cv_caps_sector_highest_horse_250_and_spares_big_boss() {
                     holding: Vec::new(),
                     worn: Vec::new(),
                     mounted: false,
-                    horse_pace: None,
                 },
                 Npc {
                     gltf: Handle::default(),
@@ -857,7 +859,6 @@ fn npc_bow_speaks_attack_on_arrow_release_while_gun_and_bolt_speak_none() {
         )],
         worn: Vec::new(),
         mounted: false,
-        horse_pace: None,
     };
 
     let (bow_npc, bow_player) = striking_npc(
@@ -1071,7 +1072,6 @@ fn npc_gun_fires_immediate_hit_without_blow_shot_or_arrow() {
         )],
         worn: Vec::new(),
         mounted: false,
-        horse_pace: None,
     };
     let (gun_npc, gun_player) = striking_npc(
         &mut app,
@@ -1138,4 +1138,76 @@ fn npc_gun_fires_immediate_hit_without_blow_shot_or_arrow() {
         .drain()
         .collect();
     assert!(shots.is_empty(), "{shots:?}");
+}
+
+#[test]
+fn mounted_striker_updates_mount_facing_across_ticks_as_target_moves() {
+    // docs/re/horses.md, "Fighting from horseback" (`0x4E65D5`, `0x4DD645`): while `Strikes`
+    // plays, a mounted NPC turns its mount by `mount_facing` on each tick as the target moves.
+    use opensacred_rules::horses::MountTurn;
+
+    for ranged in [false, true] {
+        let (mut app, graph, node, clip) = strike_app();
+        let target = app
+            .world_mut()
+            .spawn(GlobalTransform::from_xyz(100.0, 0.0, 0.0))
+            .id();
+        let horse = app
+            .world_mut()
+            .spawn((
+                GlobalTransform::default(),
+                ai::Mind::new(
+                    Vec3::ZERO,
+                    0,
+                    (false, false),
+                    None,
+                    [100.0, 200.0],
+                    (minds::BLACK_HORSE, 4),
+                ),
+            ))
+            .id();
+        let strikes = if ranged {
+            Strikes::shot(target, 0, 1.0)
+        } else {
+            Strikes::at(target, 0)
+        };
+        let (rider, _) = striking_npc(&mut app, graph, node, clip, strikes, None, None);
+        let mut rider_mind = ai::Mind::new(
+            Vec3::ZERO,
+            0x1,
+            (ranged, false),
+            None,
+            [100.0, 200.0],
+            (minds::BLACK_RIDER, 2),
+        );
+        rider_mind.thinks.rides = true;
+        app.world_mut().entity_mut(rider).insert((
+            Transform::default(),
+            rider_mind,
+            crate::riding::Seat::Riding {
+                horse,
+                speeds: [100.0, 200.0],
+                offset: Vec3::ZERO,
+            },
+        ));
+        let turn = if ranged {
+            MountTurn::Shot
+        } else {
+            MountTurn::Strike
+        };
+        for moved in [Vec3::new(0.0, 0.0, 120.0), Vec3::new(-90.0, 0.0, 60.0)] {
+            *app.world_mut().get_mut::<GlobalTransform>(target).unwrap() =
+                GlobalTransform::from_translation(moved);
+            app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.1);
+            app.world_mut().run_system_cached(striking::strike).unwrap();
+            let expected =
+                crate::riding::mount_facing(moved, turn, (minds::BLACK_RIDER, minds::BLACK_HORSE))
+                    .unwrap();
+            let actual = app.world().get::<Transform>(rider).unwrap().rotation;
+            assert!(
+                actual.dot(expected).abs() > 0.999,
+                "ranged={ranged} moved={moved:?} actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
 }

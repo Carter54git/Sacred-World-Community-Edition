@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use opensacred_data::world::{
     Building, Cell, INDEX, Layer, LayerCell, Miniature, Overlay, SPRITES_DIR, SPRITES_FILE, Sector,
-    SectorEntry, SectorWeather, Shadow, Sprite, Sprites, StaticObject, WeatherKind, World,
-    sprite_image,
+    SectorEntry, SectorWeather, Shadow, Sprite, SpriteAnimation, Sprites, StaticObject,
+    WeatherKind, World, sprite_image,
 };
 use opensacred_formats::items::Items;
 use opensacred_formats::mixed::Sprites as MixedPak;
@@ -607,6 +607,18 @@ fn chain_objects(tables: &Tables, head: u32, cell: u16, depth: usize) -> Result<
             }
             _ => None,
         };
+        let (sprite, animation) = match (item, &miniature) {
+            (Some(item), None) => (
+                item.sprite,
+                (item.sprite != 0 && item.anim_frames > 1 && item.anim_delay > 0).then_some(
+                    SpriteAnimation {
+                        frames: item.anim_frames,
+                        delay: item.anim_delay,
+                    },
+                ),
+            ),
+            _ => (0, None),
+        };
         out.push(StaticObject {
             cell,
             kind: object.kind,
@@ -616,10 +628,8 @@ fn chain_objects(tables: &Tables, head: u32, cell: u16, depth: usize) -> Result<
             record,
             type_flags: item.map_or(0, |i| i.flags),
             mask: object.mask,
-            sprite: match (item, &miniature) {
-                (Some(item), None) => item.sprite,
-                _ => 0,
-            },
+            sprite,
+            animation,
             miniature,
             shadow: item
                 .filter(|item| item.flags & CASTS_SHADOW != 0)

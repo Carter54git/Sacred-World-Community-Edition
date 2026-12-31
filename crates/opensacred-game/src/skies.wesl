@@ -128,8 +128,9 @@ fn snow(p: vec2<f32>, lit: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
     let p = in.uv * params.screen.xy;
-    // The world's light where a drop or a flake falls (`0x41B510`), the world camera's view
-    // spanning the screen as this layer does.
+    // The world's light where a drop or a flake falls (`0x41B510`), sampled through the world
+    // camera's view (docs/decisions/weather.md,
+    // "Rain and snow lit in zoom-1 world-locked coordinates").
     var lit = vec3(1.0);
     if (params.rain.x > 0.0 || params.snow.w > 0.0) {
         lit = light::colour(night, in.uv);

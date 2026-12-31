@@ -1,14 +1,15 @@
-//! The packaged game's first start (#1498, #1494): when the player's assets are not there, or a
-//! converter of another version made them, a window of its own runs the converter that the
-//! release carries beside the game: `locate --json` finds the installation, `install --json`
-//! converts it, its stages shown as a bar with the time left; with none found, or one refused,
-//! the player picks the installation's folder; a failure says what failed. Once the assets are
-//! made, the game starts again on them, as one process makes one window's event loop alone.
+//! The packaged game's first start (#1498, #1494, #7071): when the player's assets are not
+//! there, a converter of another [`opensacred_data::converted::ASSET_FORMAT_VERSION`] made them,
+//! or `--reconvert` is passed, a window of its own runs the converter that the release carries
+//! beside the game: `locate --json` finds the installation, `install --json` converts it, its
+//! stages shown as a bar with the time left; with none found, or one refused, the player picks
+//! the installation's folder; a failure says what failed. Once the assets are made, the game
+//! starts again on them, as one process makes one window's event loop alone.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitCode, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use web_time::{Duration, Instant};
@@ -18,7 +19,7 @@ use bevy::picking::events::PointerClick;
 use bevy::picking::pointer::PointerButton;
 use bevy::prelude::*;
 use bevy::window::WindowResolution;
-use opensacred_data::converted::{Converted, MARK};
+use opensacred_data::converted::{ASSET_FORMAT_VERSION, Converted, MARK};
 use serde_json::Value;
 
 /// The converter's run on the development machine, in seconds (docs/03 §1, #1497), by which the
@@ -28,21 +29,23 @@ const RUN_SECONDS: f32 = 483.0;
 /// Why the assets are to be made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Need {
-    /// They are there, of this version.
+    /// They are there, matching [`ASSET_FORMAT_VERSION`].
     Nothing,
     /// They are not there, or not whole.
     First,
-    /// A converter of another version made them: the game was updated.
+    /// A converter of another asset format made them: the asset schema changed on update.
     Update { from: String },
+    /// The player explicitly requested reconversion with `--reconvert`.
+    Reconvert,
 }
 
-/// What the assets in `assets` need for the game of `version`, by their mark.
-pub fn need(assets: &Path, version: &str) -> Need {
+/// What the assets in `assets` need for a game expecting `expected_format`, by their mark.
+pub fn need(assets: &Path, expected_format: u32) -> Need {
     let Ok(text) = std::fs::read_to_string(assets.join(MARK)) else {
         return Need::First;
     };
     match ron::from_str::<Converted>(&text) {
-        Ok(mark) if mark.version == version => Need::Nothing,
+        Ok(mark) if mark.asset_format == expected_format => Need::Nothing,
         Ok(mark) => Need::Update { from: mark.version },
         Err(_) => Need::First,
     }
@@ -69,17 +72,25 @@ pub enum Told {
     Said(String),
 }
 
-/// Whether the assets in `assets` that the converter has just made are the game's of `version`:
-/// a converter of another version beside the game makes assets that the game would make again at
-/// each of its starts, without end (#1510).
-pub fn made(assets: &Path, version: &str) -> Result<(), String> {
-    match need(assets, version) {
-        Need::Nothing => Ok(()),
-        Need::Update { from } => Err(format!(
-            "the converter beside the game is of version {from}, and the game of version \
-             {version}: unpack the release again, the game and its converter together"
+/// Whether the assets in `assets` that the converter has just made match `expected_format`:
+/// a converter of another format beside the game makes assets that the game would make again at
+/// each of its starts, without end (#1510, #7071).
+pub fn made(assets: &Path, expected_format: u32) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(assets.join(MARK)) else {
+        return Err(format!(
+            "the converter wrote no assets that the game reads in {}",
+            assets.display()
+        ));
+    };
+    match ron::from_str::<Converted>(&text) {
+        Ok(mark) if mark.asset_format == expected_format => Ok(()),
+        Ok(mark) => Err(format!(
+            "the converter beside the game wrote asset format {} (version {}), and the game \
+             expects asset format {expected_format}: unpack the release again, the game and its \
+             converter together",
+            mark.asset_format, mark.version
         )),
-        Need::First => Err(format!(
+        Err(_) => Err(format!(
             "the converter wrote no assets that the game reads in {}",
             assets.display()
         )),
@@ -157,21 +168,49 @@ enum Phase {
     Made,
 }
 
-/// The run of the converter: its process, and what it tells.
+/// How long [`Run::drop`] waits after closing stdin for the converter's EOF watchdog to kill any
+/// active FFmpeg child processes and exit before falling back to `std::process::Child::kill`
+/// (#7050).
+const ABORT_GRACE: Duration = Duration::from_secs(2);
+
+/// The run of the converter: its process, its open stdin pipe (whose close signals abort), and
+/// what it tells.
 #[derive(Resource)]
 struct Run {
     child: Option<Child>,
+    stdin: Option<ChildStdin>,
     told: Mutex<Receiver<Told>>,
     started: Instant,
 }
 
-impl Drop for Run {
-    /// A window closed or the game quit stops the conversion.
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
+/// Closes `stdin` so the converter's EOF watchdog terminates its child FFmpeg processes cleanly,
+/// waits up to `grace` for `child` to exit, and falls back to `std::process::Child::kill` if it
+/// is still alive.
+fn stop_child(stdin: Option<ChildStdin>, child: Option<Child>, grace: Duration) {
+    drop(stdin);
+    let Some(mut child) = child else {
+        return;
+    };
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
         }
+    }
+}
+
+impl Drop for Run {
+    /// A window closed or the game quit stops the conversion and any active FFmpeg children.
+    fn drop(&mut self) {
+        stop_child(self.stdin.take(), self.child.take(), ABORT_GRACE);
     }
 }
 
@@ -220,8 +259,9 @@ fn start(args: &[OsString]) -> Result<Run, String> {
     })?;
     let mut command = Command::new(&program);
     command
+        .arg("--abort-on-stdin-eof")
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -235,12 +275,14 @@ fn start(args: &[OsString]) -> Result<Run, String> {
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
     let (sender, receiver) = channel();
+    let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     std::thread::spawn(move || read(stdout, stderr, &sender));
     info!("first start: {} {:?}", program.display(), args);
     Ok(Run {
         child: Some(child),
+        stdin,
         told: Mutex::new(receiver),
         started: Instant::now(),
     })
@@ -334,6 +376,18 @@ fn minutes(seconds: f32) -> String {
     }
 }
 
+/// Builds Bevy's render plugin for the first-start window using the same GPU adapter priority
+/// (`--gpu`, `[graphics] gpu`, Windows multi-GPU auto-selection) as the main game
+/// (`crate::gpu::wgpu_settings`).
+fn render_plugin(cli_gpu: Option<&str>, settings_gpu: &str) -> bevy::render::RenderPlugin {
+    bevy::render::RenderPlugin {
+        render_creation: bevy::render::settings::RenderCreation::Automatic(Box::new(
+            crate::gpu::wgpu_settings(cli_gpu, settings_gpu),
+        )),
+        ..default()
+    }
+}
+
 /// Runs the first start's window for `need`; once the assets are made, starts the game again
 /// with the same arguments.
 pub fn run(
@@ -341,6 +395,7 @@ pub fn run(
     hidden: bool,
     log_file: Option<PathBuf>,
     shot: Option<PathBuf>,
+    (cli_gpu, settings_gpu): (Option<&str>, &str),
 ) -> ExitCode {
     let mut app = App::new();
     app.insert_resource(crate::journal::Journal::new(log_file));
@@ -359,8 +414,10 @@ pub fn run(
                     ..default()
                 }),
                 ..default()
-            }),
+            })
+            .set(render_plugin(cli_gpu, settings_gpu)),
     )
+    .add_plugins(crate::gpu::GpuPlugin)
     .insert_resource(ClearColor(Color::srgb(0.06, 0.05, 0.04)))
     .insert_resource(Screen {
         phase: Phase::Locating,
@@ -369,7 +426,7 @@ pub fn run(
         shot,
         picking: None,
     })
-    .add_systems(Startup, (spawn, locate))
+    .add_systems(Startup, (report, spawn, locate))
     .add_systems(Update, (pump, answer, show, keys, photograph));
     let exit = app.run();
     // The window and the converter are gone with the app.
@@ -380,15 +437,32 @@ pub fn run(
     }
 }
 
-/// Starts the game again with this run's arguments, on the assets now made.
+/// Filters the process arguments passed to the relaunched game, stripping `--reconvert` so an
+/// explicit reconversion runs once rather than looping.
+fn relaunch_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    args.into_iter()
+        .skip(1)
+        .filter(|arg| arg != "--reconvert")
+        .collect()
+}
+
+/// Starts the game again with this run's arguments (minus `--reconvert`), on the assets now made.
 fn relaunch() -> ExitCode {
     let Ok(exe) = std::env::current_exe() else {
         return ExitCode::FAILURE;
     };
-    match Command::new(exe).args(std::env::args_os().skip(1)).spawn() {
+    match Command::new(exe)
+        .args(relaunch_args(std::env::args_os()))
+        .spawn()
+    {
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// Logs engine version, OS/arch and build mode at the start of the first-start converter window.
+fn report(journal: Res<crate::journal::Journal>) {
+    crate::journal::log_startup(&journal, "first start", None);
 }
 
 fn locate(mut commands: Commands, mut screen: ResMut<Screen>) {
@@ -611,7 +685,7 @@ fn pump(
                     since: Instant::now(),
                 };
             }
-            Told::Done => match made(&screen.assets, env!("OPENSACRED_VERSION")) {
+            Told::Done => match made(&screen.assets, ASSET_FORMAT_VERSION) {
                 Ok(()) => {
                     info!(
                         "first start: the assets are made in {:.0} s",
@@ -652,7 +726,13 @@ fn show(
     let elapsed = run.map_or(0.0, |run| run.started.elapsed().as_secs_f32());
     let reason = match &screen.need {
         Need::Update { from } => {
-            format!("The game was updated from {from}: its assets are made again from your copy.")
+            format!(
+                "The game's asset format was updated (assets from {from}): its assets are made \
+                 again from your copy."
+            )
+        }
+        Need::Reconvert => {
+            "Reconverting the game's assets from your copy of Sacred Gold 2.28.".to_owned()
         }
         _ => "The game makes its assets from your copy of Sacred Gold 2.28, once.".to_owned(),
     };
@@ -793,19 +873,25 @@ mod tests {
         assert_eq!(told("{ not json"), Told::Said("{ not json".into()));
     }
 
-    /// Assets made by a converter of another version are refused, not made again (#1510).
+    /// Assets made by a converter of another format are refused, not made again (#1510, #7071).
     #[test]
     fn assets_of_another_version_are_refused_once_made() {
         let dir = std::env::temp_dir().join(format!("opensacred-made-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(made(&dir, "1.0.0").unwrap_err().contains("no assets"));
-        std::fs::write(dir.join(MARK), "(version: \"1.1.0\", release: \"gog\")").unwrap();
-        let error = made(&dir, "1.0.0").unwrap_err();
+        assert!(made(&dir, 2).unwrap_err().contains("no assets"));
+        std::fs::write(
+            dir.join(MARK),
+            "(asset_format: 1, version: \"1.1.0\", release: \"gog\")",
+        )
+        .unwrap();
+        let error = made(&dir, 2).unwrap_err();
         assert!(
-            error.contains("1.1.0") && error.contains("1.0.0"),
+            error.contains("asset format 1")
+                && error.contains("1.1.0")
+                && error.contains("asset format 2"),
             "{error}"
         );
-        assert_eq!(made(&dir, "1.1.0"), Ok(()));
+        assert_eq!(made(&dir, 1), Ok(()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -827,6 +913,19 @@ mod tests {
         assert_eq!(answered(&picking), None);
         drop(send);
         assert_eq!(answered(&picking), Some(None));
+    }
+
+    #[test]
+    fn first_start_render_plugin_honors_cli_and_settings_gpu() {
+        let adapter = |cli: Option<&str>, cfg: &str| match render_plugin(cli, cfg).render_creation {
+            bevy::render::settings::RenderCreation::Automatic(settings) => settings.adapter_name,
+            _ => panic!("expected Automatic render creation"),
+        };
+        assert_eq!(
+            adapter(Some("RTX 4090"), "RTX 3060").as_deref(),
+            Some("RTX 4090")
+        );
+        assert_eq!(adapter(None, "RTX 3060").as_deref(), Some("RTX 3060"));
     }
 
     #[test]
@@ -858,17 +957,73 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("opensacred-first-start-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(need(&dir, "1.0.0"), Need::First);
+        assert_eq!(need(&dir, 1), Need::First);
+        // Legacy mark written before `asset_format` existed defaults to 0 and triggers update once.
         std::fs::write(dir.join(MARK), "(version: \"1.0.0\", release: \"gog\")").unwrap();
-        assert_eq!(need(&dir, "1.0.0"), Need::Nothing);
         assert_eq!(
-            need(&dir, "1.1.0"),
+            need(&dir, 1),
+            Need::Update {
+                from: "1.0.0".into()
+            }
+        );
+        // Matching `asset_format` skips reconversion even when `version` differs across patches.
+        std::fs::write(
+            dir.join(MARK),
+            "(asset_format: 1, version: \"1.0.0\", release: \"gog\")",
+        )
+        .unwrap();
+        assert_eq!(need(&dir, 1), Need::Nothing);
+        assert_eq!(
+            need(&dir, 2),
             Need::Update {
                 from: "1.0.0".into()
             }
         );
         std::fs::write(dir.join(MARK), "not ron").unwrap();
-        assert_eq!(need(&dir, "1.0.0"), Need::First);
+        assert_eq!(need(&dir, 1), Need::First);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relaunch_args_strip_reconvert_flag() {
+        let args = [
+            OsString::from("opensacred-game"),
+            OsString::from("--reconvert"),
+            OsString::from("--hidden"),
+            OsString::from("--gpu"),
+            OsString::from("RTX"),
+        ];
+        assert_eq!(
+            relaunch_args(args),
+            vec![
+                OsString::from("--hidden"),
+                OsString::from("--gpu"),
+                OsString::from("RTX"),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_child_closes_stdin_so_eof_watcher_exits_before_kill() {
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("findstr");
+            c.arg(".*").creation_flags(0x0800_0000);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("cat");
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let start = Instant::now();
+        stop_child(stdin, Some(child), Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 }

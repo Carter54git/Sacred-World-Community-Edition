@@ -1,9 +1,10 @@
-//! The iron frame of the merchant's and the combat master's windows (#2940; docs/re/trade.md, "The
-//! merchant's window (`cUI_Merchant`)"): their layouts' pieces (`0x6DC010`, `0x6D1460`) over the
-//! window of 640 × 336 at the screen's corner, each placed by its image's anchors as the original
-//! places them: down the panel's left side ten of the image 34 and down its right nine more and
-//! the corner 57, along its top the images 54, 21, 21 and 55, along the window's foot ten of the
-//! images 15 to 19, a roll each once a game, and over the pages' tabs sixteen of the image 21.
+//! The iron frame of the merchant's and the combat master's windows (docs/re/trade.md, "The
+//! merchant's window (`cUI_Merchant`)"; docs/decisions/interface.md, "Trade windows share one foot
+//! frame rolled per game"): their layouts' pieces (`0x6DC010`, `0x6D1460`) over the window of 640 ×
+//! 336 at the screen's corner, each placed by its image's anchors as the original places them: down
+//! the panel's left side ten of the image 34 and down its right nine more and the corner 57, along
+//! its top the images 54, 21, 21 and 55, along the window's foot ten of the images 15 to 19, a roll
+//! each once a game, and over the pages' tabs sixteen of the image 21.
 
 use bevy::prelude::*;
 use opensacred_rules::spawning::Rng;
@@ -26,7 +27,8 @@ const FOOT: usize = 10;
 const TABS_BAR: u32 = 21;
 const TABS_BARS: usize = 16;
 
-/// The foot's images, rolled once a game (`0x6DC3A0`: `15 + ⌊5·r⌋`).
+/// The foot's images, rolled once a game (`0x6DC010`: `15 + ⌊5·r⌋`; docs/decisions/interface.md,
+/// "Trade windows share one foot frame rolled per game").
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Foot([u32; FOOT]);
 
@@ -98,7 +100,8 @@ pub(crate) fn spawn(
     }
 }
 
-/// A new game's foot, of the game's seed.
+/// A new game's foot, of the game's seed (docs/decisions/interface.md, "Trade windows share one
+/// foot frame rolled per game").
 fn roll(mut commands: Commands, game: Option<Res<crate::seed::Game>>) {
     let seed = game.map_or_else(crate::seed::Game::default, |game| *game);
     commands.insert_resource(Foot::rolled(&mut seed.dice(2940)));

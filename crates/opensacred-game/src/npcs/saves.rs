@@ -20,14 +20,17 @@ use super::*;
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Creatures {
     pub(super) kept: Kept,
+    #[serde(with = "crate::saves::fixed::pairs")]
     pub(super) placements: Vec<(usize, Placement)>,
+    #[serde(with = "crate::saves::fixed::pairs")]
     pub(super) queues: Vec<(usize, SavedQueue)>,
-    #[serde(default)]
+    #[serde(default, with = "crate::saves::fixed::pairs")]
     pub(super) left: Vec<(usize, Left)>,
     /// The `Enter` creatures of the sectors in the world, by their placements: where each stood,
     /// or none where it was killed (#3761), as the original's sectors of the bit `0x800` run no
     /// `Enter` at a load and their creatures come back from the save as they stood (docs/re/
     /// saves.md, "The file").
+    #[serde(with = "crate::saves::fixed::pairs")]
     pub(super) entered: Vec<(usize, Option<Stood>)>,
 }
 
@@ -70,7 +73,7 @@ pub fn creatures(world: &mut bevy::prelude::World) -> Option<Creatures> {
         placed,
         (at, way, ridden, corpse, changed),
         health,
-        dying,
+        (dying, talk),
         (on_death, queue),
         (follows, owned, rises, marked),
     ) in standing.iter(world)
@@ -79,8 +82,13 @@ pub fn creatures(world: &mut bevy::prelude::World) -> Option<Creatures> {
         let Some(level) = level_of(way, ridden, corpse) else {
             continue;
         };
-        let stood =
-            stood_of((at, level), health, dying, heights).map(|stood| Stood { marked, ..stood });
+        let stood = stood_of(
+            (at, level),
+            health,
+            (dying, body_held(talk, corpse)),
+            heights,
+        )
+        .map(|stood| Stood { marked, ..stood });
         // A kept one leaves the death's functions it still has, as [`keep`] notes them, and the
         // scripts' mark to rise again as a hero's strike may have cleared it or Sharifa taken it
         // (`fight::marked_after`, #3294).
@@ -158,8 +166,9 @@ pub fn creatures(world: &mut bevy::prelude::World) -> Option<Creatures> {
 }
 
 /// The `Enter` creatures of the sectors in `world`, by their placements, as a save keeps them
-/// (#3761): where each living one stands, or its body lies that its dialogue holds, and none for
-/// each that is not in the world, killed; a follower goes with the hero.
+/// (#3761): where each living one stands, or its body lies that its dialogue or `undead::LIES_ON`
+/// holds ([`body_held`]), and none for each that is not in the world, killed; a follower goes
+/// with the hero.
 pub(super) fn entered_of(world: &mut bevy::prelude::World) -> Vec<(usize, Option<Stood>)> {
     let mut made = world.query_filtered::<(
         &PlacementIndex,
@@ -189,10 +198,17 @@ pub(super) fn entered_of(world: &mut bevy::prelude::World) -> Vec<(usize, Option
                 .is_some_and(|placement| placement.made.0 && !placement.object)
         })
         .map(
-            |(index, (at, way, ridden, corpse, changed), health, (dying, held, marked))| {
+            |(index, (at, way, ridden, corpse, changed), health, (dying, talk, marked))| {
                 let way = way.or_else(|| changed.map(crate::spells::Changed::way));
                 let stood = level_of(way, ridden, corpse)
-                    .and_then(|level| stood_of((at, level), health, (dying, held), heights))
+                    .and_then(|level| {
+                        stood_of(
+                            (at, level),
+                            health,
+                            (dying, body_held(talk, corpse)),
+                            heights,
+                        )
+                    })
                     .map(|stood| Stood { marked, ..stood });
                 (index.0, stood)
             },
@@ -270,6 +286,11 @@ pub struct Following {
 }
 
 impl Following {
+    /// The follower's saved active effects, if any.
+    pub(crate) fn effects(&self) -> Option<&crate::effects::Effects> {
+        self.effects.as_ref()
+    }
+
     /// Takes the sources of its effects that a load found no creature for for none
     /// (`effects::Effects::forget_lost`).
     pub fn forget_lost(&mut self) {
@@ -284,8 +305,12 @@ impl Following {
 /// one, `followers`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Made {
-    Kept((u32, u32), usize),
+    Kept(
+        (u32, u32),
+        #[serde(with = "crate::saves::fixed::index")] usize,
+    ),
     Filled((u32, u32), Box<Placement>),
+    RegionFilled((u32, u32), Box<Placement>),
     Roams {
         creature: u32,
         rank: fight::Rank,
@@ -485,8 +510,8 @@ pub struct SavedBody {
 
 /// The dead creatures' bodies in `world` as a save keeps them (#3762): every named one that lies
 /// or dies, but a follower's, which goes with the hero ([`following`]), and a kept placement's
-/// whose dialogue holds it, which its sector keeps ([`Kept`], #2457); a dying one lies as its
-/// fall will end.
+/// held by its dialogue or `undead::LIES_ON` ([`body_held`]), which its sector keeps ([`Kept`],
+/// #2457); a dying one lies as its fall will end.
 pub fn bodies(world: &mut bevy::prelude::World) -> Vec<SavedBody> {
     let mut dead = world.query_filtered::<(
         Entity,
@@ -506,7 +531,7 @@ pub fn bodies(world: &mut bevy::prelude::World) -> Vec<SavedBody> {
         (mind, way, talk),
     ) in dead.iter(world)
     {
-        if named.is_none() || (talk && placed.is_some_and(|placed| placed.kept().is_some())) {
+        if named.is_none() || (body_held(talk, corpse) && placed.is_some_and(Placed::persistent)) {
             continue;
         }
         let Some(mind) = stashed.map(|stashed| &stashed.mind).or(mind) else {
@@ -682,6 +707,10 @@ pub(super) fn made_of(
             at,
             source: Source::Filled(placement),
         }) => Made::Filled(*at, placement.clone()),
+        Some(Placed {
+            at,
+            source: Source::RegionFilled(placement),
+        }) => Made::RegionFilled(*at, placement.clone()),
         None => Made::Roams {
             creature: mind.creature,
             rank: ranked.map_or(fight::Rank::Common, |ranked| ranked.0),
@@ -772,6 +801,120 @@ pub fn mount_again(world: &mut bevy::prelude::World, horse: Following) -> Option
     Some(entity)
 }
 
+/// The hero's living own horse and equipped bridle for a hero export (`0x604C85`–`0x604D06`;
+/// docs/re/horses.md, "Saves, loads and teleports"); none if the hero owns no living horse.
+pub fn exported_horse(world: &mut bevy::prelude::World) -> Option<crate::saves::ExportedHorse> {
+    let mut horses = world.query_filtered::<(
+        &ai::Mind,
+        &crate::riding::Horse,
+        Option<&fight::Health>,
+        Option<&Called>,
+        Option<&crate::riding::Bridle>,
+    ), (With<crate::riding::OwnHorse>, Without<Dies>)>();
+    let (mind, horse, health, called, bridle) = horses.iter(world).next()?;
+    Some(crate::saves::ExportedHorse {
+        creature: mind.creature,
+        class: horse.class,
+        level: mind.level,
+        health: health.map_or(0, |health| health.current),
+        name: called.map(|called| called.0),
+        bridle: bridle.map(|bridle| bridle.0.clone()),
+    })
+}
+
+/// Spawns an exported hero's own horse unmounted beside the imported hero and links it as the
+/// hero's own with its bridle (`0x6058A0`; docs/re/horses.md, "Saves, loads and teleports").
+pub fn spawn_exported_horse(
+    world: &mut bevy::prelude::World,
+    exported: &crate::saves::ExportedHorse,
+    (hero_at, heading, level): (Vec3, f32, crate::terrain::Level),
+) -> Option<Entity> {
+    let assets_dir = world
+        .get_resource::<crate::game::Data>()
+        .map(|data| data.0.assets.clone());
+    let mut placement = world.resource_scope(|_, mut npcs: bevy::prelude::Mut<Npcs>| {
+        if !npcs.templates.contains_key(&exported.creature)
+            && let Some(dir) = assets_dir.as_deref()
+        {
+            let _ = npcs.template(exported.creature, dir);
+        }
+        npcs.templates.get(&exported.creature).cloned()
+    })?;
+    placement.class = HORSES_CLASS;
+    placement.horse_class = opensacred_rules::horses::class(exported.class);
+    placement.called = exported.name;
+    placement.side = 4;
+    let spot = world
+        .get_resource::<Heights>()
+        .and_then(|heights| {
+            crate::followers::near_master(hero_at, heading, (0, 0), 200.0, heights)
+                .map(|(at, _)| at)
+        })
+        .unwrap_or(hero_at);
+    let (cx, cy) = paths::cell_of(spot.x, spot.z);
+    placement.cell = (
+        u32::try_from(cx).unwrap_or(0),
+        u32::try_from(cy).unwrap_or(0),
+    );
+    placement.layer = world
+        .get_resource::<Heights>()
+        .and_then(|heights| heights.floor(level))
+        .map_or(0, |(_, floor)| i32::from(floor));
+    placement.heading = 0.0;
+    let horse_level = exported.level.max(1);
+    let entity = world
+        .run_system_cached_with(spawn_exported_horse_system, (placement, horse_level))
+        .ok()?;
+    let serial = world.resource_mut::<Npcs>().kept.mint();
+    if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+        entity_mut.insert((
+            Named(Id::Born(serial)),
+            bevy::prelude::DespawnOnExit(crate::game::AppState::InGame),
+        ));
+    }
+    if exported.health > 0
+        && let Some(mut health) = world.get_mut::<fight::Health>(entity)
+    {
+        health.most = health.most.max(exported.health);
+        health.current = exported.health;
+    }
+    crate::riding::own(world, entity);
+    crate::riding::bridle_again(world, exported.bridle.clone());
+    bevy::log::info!(
+        "npcs: exported horse {entity} (type {}, class {}, level {}) restored unmounted",
+        exported.creature,
+        exported.class,
+        exported.level,
+    );
+    Some(entity)
+}
+
+/// Spawns an exported horse's entity from `placement` at `level` via [`spawn`].
+fn spawn_exported_horse_system(
+    In((placement, level)): In<(Placement, u32)>,
+    mut commands: Commands,
+    (npcs, heights, states, assets): (
+        Res<Npcs>,
+        Res<Heights>,
+        Res<buildings::Buildings>,
+        Res<AssetServer>,
+    ),
+) -> Entity {
+    spawn(
+        &mut commands,
+        &placement,
+        &heights,
+        &states,
+        &assets,
+        (
+            level,
+            &npcs.fight,
+            (&npcs.items, &npcs.sockets),
+            &npcs.horses,
+        ),
+    )
+}
+
 /// What a follower made of a placement whose hands hold `made` changes to hold `hands` again
 /// (#1959): each hand whose item differs emptied, and the item it held taken with its values;
 /// none where they are the same.
@@ -779,12 +922,7 @@ pub(super) fn rearms_for(
     hands: &[(u32, Hand, Option<fight::ItemValues>)],
     made: &[InHand],
 ) -> Option<Rearms> {
-    let mut rearms = Rearms {
-        away: Vec::new(),
-        takes: Vec::new(),
-        disarmed: false,
-        wears: Vec::new(),
-    };
+    let mut rearms = Rearms::default();
     for hand in [Hand::Left, Hand::Right] {
         let held = hands.iter().find(|&&(_, held, _)| held == hand);
         let item = made
@@ -840,6 +978,11 @@ pub(super) fn respawn_following(
             let source = Source::Filled(placement);
             (made, Some(Placed { at, source }))
         }
+        Made::RegionFilled(at, placement) => {
+            let made = (*placement).clone();
+            let source = Source::RegionFilled(placement);
+            (made, Some(Placed { at, source }))
+        }
         Made::Roams {
             creature,
             rank,
@@ -866,7 +1009,7 @@ pub(super) fn respawn_following(
         &placement,
         stood,
         (&heights, &states, &assets),
-        (&npcs.fight, &npcs.items, &npcs.horses),
+        (&npcs.fight, (&npcs.items, &npcs.sockets), &npcs.horses),
     );
     let mut creature = commands.entity(entity);
     creature.insert(bevy::prelude::DespawnOnExit(crate::game::AppState::InGame));
@@ -931,7 +1074,7 @@ pub fn place_again(
         &heights,
         &states,
         &assets,
-        (0, &npcs.fight, &npcs.items, &npcs.horses),
+        (0, &npcs.fight, (&npcs.items, &npcs.sockets), &npcs.horses),
     );
     let mut made = commands.entity(entity);
     made.insert(Named(Id::Placed(index)));
@@ -966,7 +1109,7 @@ pub(super) fn named(
             Ok(index) => Id::Placed(index),
             Err(_) => return,
         },
-        Source::Filled(placement) => {
+        Source::Filled(placement) | Source::RegionFilled(placement) => {
             Id::Born(*placement.born.get_or_insert_with(|| npcs.kept.mint()))
         }
     };
@@ -979,13 +1122,17 @@ pub(super) fn named(
 /// (`followers::take_hires`); its kept placement stays out of its sector ([`Npcs::remember`]).
 /// One kept to rise again keeps it ([`RisesAgain`]), and one that lay dead to rise lies down again
 /// at once, to rise once it has lain its whole time (`followers::rise_again`, #2947).
-pub fn follow_again(world: &mut bevy::prelude::World, followers: Vec<Following>) {
+pub fn follow_again(
+    world: &mut bevy::prelude::World,
+    followers: Vec<Following>,
+) -> Vec<Option<Entity>> {
     let mut heroes = world.query_filtered::<Entity, With<hero::Body>>();
     let Some(master) = heroes.iter(world).next() else {
-        return;
+        return Vec::new();
     };
     let count = followers.len();
     let mut hired = Vec::new();
+    let mut spawned = Vec::with_capacity(count);
     for following in followers {
         let (flags, side, stands, escorted, listed) = (
             following.flags,
@@ -999,16 +1146,20 @@ pub fn follow_again(world: &mut bevy::prelude::World, followers: Vec<Following>)
             Ok(Ok(entity)) => entity,
             Ok(Err(e)) => {
                 bevy::log::warn!("npcs: a saved follower is not made: {e}");
+                spawned.push(None);
                 continue;
             }
             Err(e) => {
                 bevy::log::warn!("npcs: a saved follower is not made: {e}");
+                spawned.push(None);
                 continue;
             }
         };
         let Ok(mut creature) = world.get_entity_mut(entity) else {
+            spawned.push(None);
             continue;
         };
+        spawned.push(Some(entity));
         creature.remove::<(crate::followers::Hired, fight::Unfought)>();
         crate::followers::rehire(world, entity, master, (escorted, listed));
         hired.push(entity);
@@ -1046,4 +1197,5 @@ pub fn follow_again(world: &mut bevy::prelude::World, followers: Vec<Following>)
         list.0 = hired;
     }
     bevy::log::info!("npcs: the save's {count} followers back beside the hero");
+    spawned
 }

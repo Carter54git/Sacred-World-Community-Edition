@@ -95,6 +95,15 @@ impl Look {
     pub fn hold(&mut self) {
         self.held = true;
     }
+
+    /// A shown cinema look, for tests of systems gated on [`free`].
+    #[cfg(test)]
+    pub(crate) fn for_test_shown() -> Self {
+        Self {
+            shown: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// One of the two bars, the top one or the bottom one.

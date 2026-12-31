@@ -6,7 +6,7 @@
 //! (`opensacred_rules::particles::KillerPlant`); after its seconds it sinks as it rose, and goes
 //! with its thorn.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, KillerPlant};
 
@@ -172,8 +172,14 @@ impl Plugin for KillerPlantsPlugin {
             .init_resource::<Looks>()
             .add_systems(
                 Update,
-                (grow, run)
-                    .chain()
+                grow.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

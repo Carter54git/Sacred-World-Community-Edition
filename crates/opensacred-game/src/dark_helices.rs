@@ -7,12 +7,15 @@
 //! depth tested (`fx::Orders::borne_by`) (`opensacred_rules::particles::DarkHelix`). Its
 //! `DELF_CAST` is `art_sounds`'.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{DarkHelix, HELIX_TEXTURE};
 
 use crate::frame::{Playing as Running, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::making::{Making, Playing};
@@ -147,6 +150,7 @@ fn start(
                 Transform::IDENTITY,
                 NoFrustumCulling,
                 RenderLayers::layer(iso::UNTINTED),
+                BoneMesh,
             ));
         }
         helix.insert(Helix { caster, look, mesh });
@@ -156,16 +160,27 @@ fn start(
 /// Runs each helix a frame on (`0x793E50`) and draws it (`0x793FD0`, `0x762C30`): at its Dark
 /// Elf's root, its two ribbons in its colour once it shows; it goes once its phase is done, or
 /// with him.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut helices: Query<(Entity, &mut Helix, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    mut helices: Query<
+        (
+            Entity,
+            &mut Helix,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Helix>, Without<BoneMesh>)>,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs();
-    for (entity, mut helix, mut transform) in &mut helices {
+    for (entity, mut helix, (mut transform, mut global), parts) in &mut helices {
         let Ok(root) = places.get(helix.caster).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
             continue;
@@ -175,7 +190,7 @@ fn run(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation = root;
+        crate::fx::lay(root, (&mut transform, &mut global), parts, &mut laid);
         let mut quads = Quads::default();
         if helix.look.shows() {
             crate::beacons::ribbon_quads(&mut quads, &helix.look.ribbons(), helix.look.colour());
@@ -196,8 +211,15 @@ impl Plugin for DarkHelicesPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (start, run)
-                    .chain()
+                start
+                    .in_set(Running)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Running)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

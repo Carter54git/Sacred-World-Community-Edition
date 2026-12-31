@@ -160,8 +160,10 @@ struct StepFires {
 /// creature's cast (#2898) or a bounce of the Daemon's breath (#3301): its variant's data, its
 /// particles and dice, its layers' meshes and its ground's, whether its particles draw at the top
 /// detail alone, the level of its place, the creature whose strike its strikes are, and how long
-/// until it may strike again.
+/// until it may strike again; ends as its sector leaves the 3 × 3 about the hero, as the
+/// original's 878 does (`0x495711`, `0x5A6210`; [`crate::sectors::EndsIdle`]).
 #[derive(Component)]
+#[require(crate::sectors::EndsIdle)]
 pub struct StepFire {
     fire: Arc<Fire>,
     system: System,
@@ -1213,7 +1215,7 @@ const ON_FLOOR_SQUEEZE: f32 = 0.002;
 pub(crate) struct BoneMesh;
 
 /// The meshes of the systems that follow a model's bones ([`BoneMesh`]), apart from the models'
-/// roots and the cameras that [`Orders`] reads.
+/// roots, the cameras that [`Orders`] reads, and named bone entities (`making::bone`).
 pub(crate) type BoneMeshes<'w, 's> = Query<
     'w,
     's,
@@ -1222,15 +1224,17 @@ pub(crate) type BoneMeshes<'w, 's> = Query<
         With<BoneMesh>,
         Without<crate::models::Ordered>,
         Without<Camera3d>,
+        Without<Name>,
     ),
 >;
 
 /// The filter of a system's own entity that [`lay`] places: apart from its meshes, the models'
-/// roots and the cameras that [`Orders`] reads.
+/// roots, the cameras that [`Orders`] reads, and named bone entities (`making::bone`).
 pub(crate) type LaidApart = (
     Without<BoneMesh>,
     Without<crate::models::Ordered>,
     Without<Camera3d>,
+    Without<Name>,
 );
 
 /// Lays a system that follows a model's bones, its entity and its meshes ([`BoneMesh`]), at
@@ -1302,6 +1306,15 @@ impl Orders<'_, '_> {
         })
     }
 
+    /// The depth of a system drawn just behind `bearer`'s model (such as its shadow dots,
+    /// `0x44B776`, `0x407960`; docs/re/drawing.md, "The shadow dots"): at `bearer`'s cell anchor
+    /// (including sunk offset and upper-storey floor clamp), [`BODY`] units of a model's own depth
+    /// behind `bearer`'s root so the model covers it while it stays in front of the ground and any
+    /// upper storey's floor.
+    pub(crate) fn under(&self, bearer: Entity) -> Option<InOrder> {
+        self.borne(bearer, |_| BODY)
+    }
+
     /// The depth of a system that `bearer` carries, `behind` units of its own depth behind its
     /// root, given how far the root's own depth lies before its own depth along the ground.
     fn borne(&self, bearer: Entity, behind: impl Fn(f32) -> f32) -> Option<InOrder> {
@@ -1321,6 +1334,16 @@ impl Orders<'_, '_> {
     /// place of its cell, as just behind a creature standing there.
     pub(crate) fn at(&self, position: Vec3) -> Option<InOrder> {
         self.order(crate::models::place_of(position), 0.0, position)
+    }
+
+    /// [`Self::at`] for a sunk object under a liquid's surface (`models::Sunk`,
+    /// `statics::UNDER_LIQUIDS_BACK`; docs/re/drawing.md, "The liquid cells").
+    pub(crate) fn sunk_at(&self, position: Vec3) -> Option<InOrder> {
+        self.order(
+            crate::models::place_of(position),
+            crate::statics::UNDER_LIQUIDS_BACK,
+            position,
+        )
     }
 
     /// The depth of a system whose object stands at `position`, carried by no model, that the
@@ -1391,10 +1414,10 @@ impl Orders<'_, '_> {
 
     /// The depth of a system whose object has stood at `position` from the world's start, a
     /// fire of the world's: after the statics of its cell, at the last place of its chain short of
-    /// the next cell of its diagonal (33.8 places on, see `models::PLACE`), as the row walk draws a
-    /// cell's chain and then its objects (`0x62AE90`); a creature that came into the cell later is
-    /// chained before it and drawn first (`0x5FCCB0`, docs/re/drawing.md, "The models"), but for
-    /// the texels of its model's own depth before its place.
+    /// the next cell of its diagonal (33.8 places on, see `models::PLACE`), as `0x62AE90` walks
+    /// each cell's wobj chain twice — non-FX objects first, then FX objects (`docs/re/drawing.md`,
+    /// "The models") — so FX objects draw after creatures regardless of chain order, but for the
+    /// texels of a model's own depth before its place.
     pub(crate) fn after_statics(&self, position: Vec3) -> Option<InOrder> {
         let place = crate::models::place_of(position);
         let anchor = Vec4::new(place.x, 0.0, place.z, LAST_PLACE);
@@ -1411,8 +1434,8 @@ impl Orders<'_, '_> {
         Some(InOrder::in_list_0(position, self.looked()?))
     }
 
-    /// Translation along the line of sight that adjusts a stationary list-0 mesh built with
-    /// [`InOrder::in_list_0_local`] at `origin` for the current camera position.
+    /// Translation along the line of sight that adjusts a stationary footprint mesh built with
+    /// [`InOrder::in_footprints_local`] at `origin` for the current camera position.
     pub(crate) fn list_0_shift(&self, origin: Vec3) -> Option<Vec3> {
         Some(InOrder::list_0_shift(origin, self.looked()?))
     }
@@ -1488,7 +1511,30 @@ const LAST_PLACE: f32 = 33.0;
 const _: () = assert!(32.0 < LAST_PLACE && crate::models::PLACE < LAST_PLACE);
 const _: () = assert!(CHAIN * LAST_PLACE < ACROSS * iso::CELL * std::f32::consts::SQRT_2);
 
+/// How far back along the line of sight footprints lie (`0x62FF60`, `0x639B50`; docs/re/
+/// drawing.md, "The rows", "The footprints"): strictly in front of the liquids' surfaces
+/// (`liquids::BACK`) and strictly behind every static of list 0 (`statics::LIST_0_BACK`).
+pub(crate) const FOOTPRINTS_BACK: f32 = 4_200.0;
+const _: () = assert!(
+    crate::statics::LIST_0_BACK < FOOTPRINTS_BACK && FOOTPRINTS_BACK < crate::liquids::BACK
+);
+
 impl InOrder {
+    /// The order of a footprint on the ground at `position`, the camera looking at `looked`
+    /// (`0x62FF60`, `0x639B50`; docs/re/drawing.md, "The footprints"): over liquids and before
+    /// list 0.
+    pub(crate) fn in_footprints(position: Vec3, looked: Vec3) -> Self {
+        let place = crate::models::place_of(position);
+        let anchor = Vec4::new(place.x, 0.0, place.z, 0.0);
+        Self::of(anchor, FOOTPRINTS_BACK, anchor.xyz(), looked, 0.0)
+    }
+
+    /// Static footprint order anchored at `position` with `looked = position`, paired with
+    /// [`Self::list_0_shift`] so stationary footprint meshes are built once.
+    pub(crate) fn in_footprints_local(position: Vec3) -> Self {
+        Self::in_footprints(position, position)
+    }
+
     /// The order of an FX object of list 0 on the ground at `position`, the camera looking at
     /// `looked` ([`Orders::in_list_0`]).
     pub(crate) fn in_list_0(position: Vec3, looked: Vec3) -> Self {
@@ -1503,14 +1549,8 @@ impl InOrder {
         )
     }
 
-    /// Static list-0 order anchored at `position` with `looked = position`, paired with
-    /// [`Self::list_0_shift`] so stationary list-0 meshes (such as footprints) are built once.
-    pub(crate) fn in_list_0_local(position: Vec3) -> Self {
-        Self::in_list_0(position, position)
-    }
-
-    /// View-dependent shift along the line of sight matching [`Self::in_list_0`] at `looked`
-    /// when added to vertices built with [`Self::in_list_0_local`] at `origin`.
+    /// View-dependent shift along the line of sight matching [`Self::in_footprints`] at `looked`
+    /// when added to vertices built with [`Self::in_footprints_local`] at `origin`.
     pub(crate) fn list_0_shift(origin: Vec3, looked: Vec3) -> Vec3 {
         iso::forward() * (ACROSS * (looked - origin).dot(iso::right()))
     }
@@ -1733,12 +1773,20 @@ fn begin(
 
 /// Leaves a small fire at each step of the hero that wears six pieces of set 23 (`0x63918C`,
 /// #1808), at its place on its level, untinted by the night as the fires; and one where a Big
-/// Demon's step or a creature's cast asks for one ([`SmallFire`], #2898, #3028).
+/// Demon's step or a creature's cast asks for one ([`SmallFire`], #2898, #3028), on its building
+/// floor's layer (`buildings::Layered::at`, `0x62AE90`; docs/re/drawing.md, "Buildings: masks and
+/// layers").
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system takes its resources, readers, and queries as arguments"
+)]
 fn kindle(
     mut commands: Commands,
     mut steps: MessageReader<crate::sound::HeroStep>,
     mut cast: MessageReader<SmallFire>,
     step_fires: Option<Res<StepFires>>,
+    heights: Option<Res<crate::terrain::Heights>>,
+    buildings: Option<Res<crate::buildings::Buildings>>,
     heroes: Query<(
         Entity,
         &crate::hero::Body,
@@ -1765,10 +1813,14 @@ fn kindle(
         } else {
             &step_fires.fire
         };
+        let anchor_at = object.unwrap_or(at);
+        let layered = heights
+            .as_deref()
+            .map(|heights| crate::buildings::Layered::at(heights, anchor_at.x, anchor_at.z, level));
         light_small_fire(
             &mut commands,
             (&step_fires, fire, &mut meshes),
-            (at, level, None),
+            (at, level, layered, buildings.as_deref()),
             (caster, !breath),
             object,
         );
@@ -1786,7 +1838,7 @@ fn kindle(
         light_small_fire(
             &mut commands,
             (&step_fires, &step_fires.fire, &mut meshes),
-            (point, body.level(), layered.copied()),
+            (point, body.level(), layered.copied(), buildings.as_deref()),
             (Some(hero), true),
             Some(at),
         );
@@ -1799,10 +1851,11 @@ fn kindle(
 fn light_small_fire(
     commands: &mut Commands,
     (step_fires, variant, meshes): (&StepFires, &Arc<Fire>, &mut Assets<Mesh>),
-    (at, level, layered): (
+    (at, level, layered, buildings): (
         Vec3,
         crate::terrain::Level,
         Option<crate::buildings::Layered>,
+        Option<&crate::buildings::Buildings>,
     ),
     (caster, burnt): (Option<Entity>, bool),
     object: Option<Vec3>,
@@ -1810,9 +1863,14 @@ fn light_small_fire(
     {
         let mut handles = Vec::new();
         let mut ground = None;
+        let visibility = layered
+            .zip(buildings)
+            .map_or(Visibility::default(), |(layered, buildings)| {
+                layered.visibility(buildings)
+            });
         let mut fire = commands.spawn((
             Transform::from_translation(at),
-            Visibility::default(),
+            visibility,
             daynight::Light(variant.light),
             DespawnOnExit(AppState::InGame),
         ));
@@ -2012,7 +2070,8 @@ fn smoulder(
 /// the hostile alike, as nobody's (`0x5A6680`, `0x5AB490`, `0x5FF7C0`; `0x5ABD80`'s cases `0x32D`,
 /// `0x36C` and `0x36F`; #2518): the fire's physical and fire damage, sure, through their
 /// resistances (`fight::Burn`, `opensacred_rules::fight::scald`); its reach and its cooldown are
-/// `opensacred_rules::fight::scalds` and `scald_cooled`.
+/// `opensacred_rules::fight::scalds` and `scald_cooled`. Fires standing outside the active 3 × 3
+/// about the hero stand off the timer (`0x495711`, `0x5FE930`; [`crate::sectors::active`]).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their filters"
@@ -2021,6 +2080,10 @@ fn scald(
     time: Res<Time>,
     mut burns: MessageWriter<crate::fight::Burn>,
     mut fires: Query<(&mut Burning, &GlobalTransform)>,
+    (bodies, hero): (
+        Query<&Transform, With<crate::hero::Body>>,
+        Option<Res<crate::hero::Hero>>,
+    ),
     creatures: Query<
         (
             Entity,
@@ -2043,7 +2106,12 @@ fn scald(
     >,
 ) {
     let dt = time.delta_secs();
+    let hero_at =
+        crate::sectors::hero_point(bodies.iter().map(|at| at.translation), hero.as_deref());
     for (mut fire, at) in &mut fires {
+        if hero_at.is_some_and(|hero| !crate::sectors::active(hero, at.translation())) {
+            continue;
+        }
         fire.cooldown = opensacred_rules::fight::scald_cooled(fire.cooldown, dt);
         let bursting = fire
             .geyser

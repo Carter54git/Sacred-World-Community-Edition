@@ -43,7 +43,7 @@ pub(crate) struct Dummy;
 /// A ghost: its dummy, its level, whether it stands at its height yet, the creature it hunts, its
 /// heading and its time to its next strike.
 #[derive(Component)]
-struct Ghost {
+pub(crate) struct Ghost {
     dummy: Entity,
     level: Level,
     placed: bool,

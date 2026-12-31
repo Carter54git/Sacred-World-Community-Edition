@@ -71,9 +71,7 @@ impl Row {
     }
 }
 
-/// The balance image's word of the horses' base prices (`0xAD4CC0`, its `+0x830`): three floats
-/// a class from 1 to 9, `a`, `b` and `c₂`, which no name of the file's list keys.
-const PRICES_AT: usize = 0x830 / 4;
+/// Number of horse classes with base prices (classes 1 to 9, `Balance.bin +0x830`, `0x426920`).
 const PRICED_CLASSES: usize = 9;
 
 /// The horses' base prices' floats by the class (`a`, `b` and `c₂`: 1,000 times the class, 100
@@ -92,15 +90,15 @@ impl Default for Prices {
 }
 
 impl Prices {
-    /// The floats of the balance `balance`'s image, the file's where it lacks them.
+    /// The floats of `balance.horse_prices` by class 1 to 9, the file's defaults where lacking.
     pub fn of(balance: Option<&Balance>) -> Self {
         let mut prices = Self::default();
-        if let Some(words) =
-            balance.and_then(|b| b.image.get(PRICES_AT..PRICES_AT + 3 * PRICED_CLASSES))
-        {
-            for (row, floats) in prices.0.iter_mut().zip(words.as_chunks::<3>().0) {
-                for (value, &word) in row.iter_mut().zip(floats) {
-                    *value = f32::from_bits(word);
+        if let Some(balance) = balance {
+            for (index, row) in prices.0.iter_mut().enumerate() {
+                if let Ok(class) = u8::try_from(index + 1)
+                    && let Some(coeffs) = balance.horse_price(class)
+                {
+                    *row = coeffs;
                 }
             }
         }
@@ -124,7 +122,9 @@ impl Prices {
 }
 
 /// The asking price of a horse of the base price `price` ([`Prices::price`]) for a hero of the
-/// trading skill (21) `trading` (`0x6BEB90`): `P − ⌊0.005·s·P⌋`, at least `⌊P/2⌋`.
+/// trading skill (21) `trading` (`0x6BEB90`; docs/decisions/horses.md,
+/// "Asking price clamped instead of wrapping at trading above 200"): `P − ⌊0.005·s·P⌋`, clamped
+/// at `⌊P/2⌋`.
 pub fn asking(price: u32, trading: u32) -> u32 {
     let discount = whole(f64::from(0.005_f32) * f64::from(trading) * f64::from(price));
     price.saturating_sub(discount).max(price / 2)
@@ -142,8 +142,9 @@ pub fn paid_for(asking: u32) -> u32 {
     whole(0.66 * f64::from(asking))
 }
 
-/// What a trader's healing of a horse of the base price `price` and the health `shown` of `most`
-/// costs (`0x6BEB90`): `⌊⌊price/most⌋·(most − shown)·0.25⌋`, at most a quarter of the price.
+/// What a trader's healing of a horse of the discounted asking price `price` ([`asking`]) and the
+/// health `shown` of `most` costs (`0x6BEB90` at `0x6BEC7D`–`0x6BED0A`):
+/// `⌊⌊price/most⌋·(most − shown)·0.25⌋`, at most a quarter of `price`.
 pub fn healing(price: u32, (shown, most): (u32, u32)) -> u32 {
     if most == 0 {
         return 0;
@@ -236,8 +237,9 @@ fn single(x: f64) -> f32 {
     x as f32
 }
 
-/// A horse's size, its rider's in the reach of a strike from the saddle (`0x4DBC60`, the mean of
-/// the two sizes; docs/re/horses.md, "Fighting from horseback").
+/// A horse's size (`0x4DBC60`, `0x59745A`; docs/re/horses.md, "Fighting from horseback"), used
+/// where the horse entity itself is passed (such as trample); melee reach from horseback uses the
+/// rider's own size.
 pub const SIZE: u32 = 130;
 
 /// How far the trample knocks a creature back (the creature event 3's 50 and its `+0x24D`,
@@ -298,9 +300,9 @@ pub fn rides(hero: u32, riding: u32, row: &Row) -> bool {
     hero != DWARF && row.riding <= riding
 }
 
-/// Whether a rider of the type `rider` mounts from, and gets off at, the place of the horse's
-/// [`START_BONE`] (`0x59A3E0`): the Seraphim, the Wood Elf, the Vampiress in both her forms, and
-/// the types 309, 691, 693 and 697.
+/// Whether a rider of the type `rider` mounts from the horse's [`START_BONE`] and dismounts at
+/// the horse's own centre (`0x59A3E0`): the Seraphim, the Wood Elf, the Vampiress in both her
+/// forms, and the types 309, 691, 693 and 697.
 pub fn by_start_bone(rider: u32) -> bool {
     matches!(rider, 1 | 5 | 6 | 7 | 0x135 | 0x2B3 | 0x2B5 | 0x2B9)
 }
@@ -519,6 +521,9 @@ mod tests {
         assert_eq!(sale(1_000), 660);
         assert_eq!(paid_for(1_000), 660);
         assert_eq!(paid_for(50), 33);
+        // Float 0.66 (`sale`) diverges by 1 gold from double 0.66 (`paid_for`) at 762,603.
+        assert_eq!(sale(762_603), 503_318);
+        assert_eq!(paid_for(762_603), 503_317);
         // Healing: a share of the price by the health missing, a quarter at most.
         assert_eq!(healing(1_102, (52, 52)), 0);
         assert_eq!(healing(1_102, (26, 52)), (1_102 / 52 * 26) / 4);
@@ -527,16 +532,20 @@ mod tests {
     }
 
     #[test]
-    fn the_prices_are_read_from_the_balances_image() {
-        let mut image = vec![0_u32; PRICES_AT + 27];
-        image[PRICES_AT] = 500.0_f32.to_bits();
-        image[PRICES_AT + 1] = 10.0_f32.to_bits();
-        image[PRICES_AT + 2] = 1.0_f32.to_bits();
+    fn the_prices_are_read_from_the_balances_horse_prices() {
         let balance = Balance {
-            image,
+            horse_prices: vec![opensacred_data::tables::HorsePrice {
+                class: 1,
+                coefficients: [500.0, 10.0, 1.0],
+            }],
             ..Balance::default()
         };
         assert_eq!(Prices::of(Some(&balance)).price(1, 10), 500 + 9 * (10 + 9));
+        // Unpatched classes keep their defaults.
+        assert_eq!(
+            Prices::of(Some(&balance)).price(2, 10),
+            Prices::default().price(2, 10)
+        );
         assert_eq!(Prices::of(None), Prices::default());
     }
 

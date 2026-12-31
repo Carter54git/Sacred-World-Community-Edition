@@ -46,7 +46,7 @@ help-potions = a purple, blue, green or yellow potion
 help-follower-potion = a healing potion for a follower
 help-collect = collect the items about the hero
 help-and-click-on-an-item = +click on an item
-help-send-item = the stash's to the backpack, a potion to a follower
+help-send-item = stash/backpack, sell, drop (or gold), or potion to a follower
 help-wheel = Wheel
 help-zoom-wheel = zoom in and out
 help-pause = pause, and again go on
@@ -54,6 +54,7 @@ help-quick-save = the quick save
 help-quick-load = load the quick save
 help-saves = the saves' window
 help-options = the options window
+help-screenshot = save a screenshot
 help-pause-menu = pause: Options, Save Game, Export, Quit, Continue
 
 ## In the menus
@@ -63,6 +64,7 @@ help-mouse = Mouse
 help-choose = choose
 help-click = Click
 help-do-it = do it
+help-scroll-list = scroll a list or slider
 help-back = back
 
 ## In the console

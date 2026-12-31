@@ -57,6 +57,7 @@ pub(super) fn charge(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         tick,
         speed,
         animations,
+        factors,
         creatures,
         hits,
         blows,
@@ -70,6 +71,7 @@ pub(super) fn charge(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         making,
         holding,
         riding,
+        shooed,
         here,
         clips,
         ref mut body,
@@ -161,12 +163,9 @@ pub(super) fn charge(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     if let Some(record) = arts.tables.weapon_arts.iter().find(|a| a.id == making.art) {
         let blast = arts::Blast::of(record, playing.level);
         info!("making: the hero's charge lands, its blast {blast:?}");
-        commands.spawn(crate::blast::Blasting::new(
-            hero,
-            blast,
-            body.level(),
-            playing.level,
-            here,
+        commands.spawn((
+            crate::blast::Blasting::new(hero, blast, body.level(), playing.level, here),
+            DespawnOnExit(crate::game::AppState::InGame),
         ));
     }
     // Landed, she plays her fight stance (slot 14, [`hero::Clips::fight_stance`]) once over the
@@ -177,7 +176,7 @@ pub(super) fn charge(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let (stance, clip) = match clips.fight_stance() {
         Some(stance) => stance,
         None => {
-            let stance = clips.standing(nearest, holding, (riding, None));
+            let stance = clips.standing(nearest, holding, (riding, None, shooed));
             let Some(clip) = clips.clip_at(stance).cloned() else {
                 end(commands);
                 return;
@@ -186,16 +185,17 @@ pub(super) fn charge(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         }
     };
     let blend = arts::clip_blend(arts::CLIP_BLEND, 1.0);
+    let played = speed.0 * factors.of(&clip);
     transitions
         .play(player, stance, Duration::from_secs_f32(blend))
-        .set_speed(speed.0);
+        .set_speed(played);
     let length = animations
         .get(&clip)
         .map_or(1.0, AnimationClip::duration)
         .max(0.01);
     playing.node = stance;
     playing.length = length;
-    playing.seconds = length / speed.0.max(f32::EPSILON);
+    playing.seconds = length / played.max(f32::EPSILON);
     playing.clip = Some(clip);
     playing.struck = 2;
     playing.act();

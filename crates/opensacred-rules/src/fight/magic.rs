@@ -88,9 +88,9 @@ const BY_LEVEL: f32 = 1.192_092_9e-7;
 /// class (`every`): the entries tried in order, each by its roll `R(0, 99)` below its chance; the
 /// first that holds gives its condition and its effect, or the effect of its list drawn by
 /// `rand() % count` (none for a list of one), an art's hero type into the condition's bits 8 to
-/// 15 where `every`; its value `R(least, most)` times the difficulty's factor, held by the
-/// effect's record ([`value`]), the effect 820 of the value 1 for an entry of no least or most
-/// and no divisors; then an entry whose own effect is a skill's (600 to 798) takes the level's
+/// 15 where `every`; its value `R(least, most)` times the difficulty's factor (overwritten with
+/// effect 820 and float 1.0 before [`value`] for an entry of no least or most and no divisors,
+/// keeping the pre-fallback record), held by the effect's record ([`value`]); then an entry whose own effect is a skill's (600 to 798) takes the level's
 /// `⌊(level + 9)/d₂⌋` and one of a spell's or none (up to 200, the lists' among them)
 /// `⌊(level + 9)/d₁⌋`, at least 1, its divisors 10 and 20 where 0. None where no entry holds.
 pub(super) fn bonus(

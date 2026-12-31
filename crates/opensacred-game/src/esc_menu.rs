@@ -4,7 +4,8 @@
 //! is: its dark fill, the interface's standard frame (`choice::frame_about`) and its five items in
 //! the menus' letter, the one under the cursor lit (`cUI_EscMenu`, `0x6BBBD0`). Options opens the
 //! options window and Save Game the saves' window in its place (#1096, #1095), Export the choice
-//! of the hero in its export mode over the game going on (`pause::Exporting`, #2554); Continue
+//! of the hero in its export mode over the paused game (`pause::Exporting`, #2554;
+//! docs/decisions/interface.md, "Export screen pauses the game"); Continue
 //! goes on, and Quit asks first in the original's dialog
 //! (`DEFAULT_BUSYDLG`, `busy_dialog`): the screen darkened, its framed box, its question and the
 //! buttons OK, which leaves the game for the main menu, and Cancel, which closes the dialog alone.
@@ -13,6 +14,7 @@
 
 use bevy::picking::events::{PointerClick, PointerOut, PointerOver};
 use bevy::prelude::*;
+use bevy::text::LineBreak;
 
 use crate::bar::{self, UiImages};
 use crate::busy_dialog::{self, screen, word};
@@ -117,6 +119,33 @@ fn show(
     spawn(&mut commands, (&ui, &assets, texts.as_deref()));
 }
 
+/// Shows the window again over the still-paused game as Esc leaves the hero export screen
+/// (docs/decisions/interface.md, "Export screen pauses the game"), keeping the save's picture
+/// taken when the menu first opened.
+pub(crate) fn reopen(
+    mut commands: Commands,
+    ui: Option<Res<UiImages>>,
+    assets: Option<Res<AssetServer>>,
+    texts: Option<Res<Texts>>,
+    lit: Option<ResMut<Lit>>,
+    sounds: Option<ResMut<Messages<crate::sfx::Play>>>,
+) {
+    let (Some(ui), Some(assets)) = (ui, assets) else {
+        return;
+    };
+    if let Some(mut sounds) = sounds {
+        sounds.write(crate::sfx::Play {
+            sound: crate::sfx::Of::Id(crate::inventory::CLICK),
+            at: None,
+            rate: (0.5, crate::sfx::Roll::None),
+        });
+    }
+    if let Some(mut lit) = lit {
+        lit.0 = None;
+    }
+    spawn(&mut commands, (&ui, &assets, texts.as_deref()));
+}
+
 /// The window, hidden for its first frame ([`Unveils`]).
 fn spawn(commands: &mut Commands, (ui, assets, texts): (&UiImages, &AssetServer, Option<&Texts>)) {
     let atlases = Atlases::load(ui, assets);
@@ -173,10 +202,15 @@ fn spawn(commands: &mut Commands, (ui, assets, texts): (&UiImages, &AssetServer,
                             font_size: FontSize::Px(ITEM_SIZE),
                             ..default()
                         },
+                        TextLayout::new(Justify::Center, LineBreak::NoWrap),
                         TextColor(PALE),
                         TextShadow {
                             offset: Vec2::splat(1.0),
                             color: menu::OUTLINE,
+                        },
+                        Node {
+                            flex_shrink: 0.0,
+                            ..default()
                         },
                         Pickable::IGNORE,
                     ));
@@ -262,15 +296,15 @@ fn choose(
             }
             commands.queue(crate::options::open_in_game);
         }
-        // The choice of the hero in its export mode in the menu's place, the menu hidden and the
-        // game's time running under it (`0x6BBBD0` posts `UI_CHARACTER`, `0x70E8A0`'s mode 5).
+        // The choice of the hero in its export mode in the menu's place, keeping the game paused
+        // (docs/decisions/interface.md, "Export screen pauses the game"; `0x6BBBD0` posts
+        // `UI_CHARACTER`, `0x70E8A0`'s mode 5).
         Entry::Export => {
             for window in &windows {
                 commands.entity(window).despawn();
             }
             if let Some(mut export) = export {
                 export.set(Exporting::Shown);
-                play.set(Play::Running);
             }
         }
         Entry::SaveGame => {}
@@ -287,8 +321,12 @@ fn ask(commands: &mut Commands, ui: &UiImages, assets: &AssetServer, texts: Opti
             ("UI_BUSY_2MAINMENU", "Do you want to quit the game?"),
         ),
         &[
-            (Answer::Ok, busy_dialog::OK_BESIDE, busy_dialog::OK),
-            (Answer::Cancel, busy_dialog::CANCEL, ("1025", "Cancel")),
+            (Answer::Ok, busy_dialog::ok_beside(ui), busy_dialog::OK),
+            (
+                Answer::Cancel,
+                busy_dialog::cancel(ui),
+                busy_dialog::CANCEL_TEXT,
+            ),
         ],
     );
     for (button, answer) in buttons {
@@ -319,37 +357,35 @@ fn answered(
     }
 }
 
-/// Esc while the dialog asks closes it, as Cancel does, before the pause takes the key; and a click
-/// on the taskbar's Options button pauses the game under the menu, or goes on (`UI_TB_OPTIONS`),
-/// but under the key P's pause, whose window covers the screen.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a Bevy system takes its resources and queries as arguments"
-)]
+/// Esc while the dialog asks closes it, as Cancel does, before the pause takes the key
+/// (docs/decisions/interface.md, "Esc dismisses confirmation dialogs").
 fn keys(
     mut commands: Commands,
     mut keys: crate::controls::KeysMut,
-    buttons: Res<ButtonInput<MouseButton>>,
-    (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&bevy::window::Window>),
-    images: Res<UiImages>,
-    (play, mut next): (Res<State<Play>>, ResMut<NextState<Play>>),
-    (busy, exporting): (Res<Busy>, Option<Res<State<Exporting>>>),
     dialogs: Query<Entity, With<Dialog>>,
-    mut sounds: MessageWriter<crate::sfx::Play>,
 ) {
     if keys.just_pressed(crate::controls::Action::Back) && !dialogs.is_empty() {
         keys.clear(crate::controls::Action::Back);
         for dialog in &dialogs {
             commands.entity(dialog).despawn();
         }
-        return;
     }
-    // Nor under the export's screen, which covers the bar.
-    let exported = exporting.is_some_and(|exporting| *exporting.get() == Exporting::Shown);
+}
+
+/// A left click on the taskbar's Options button (`UI_TB_OPTIONS`) pauses the game under the Esc
+/// menu while running without a covering modal or horse window (`0x757840`).
+fn options_button(
+    buttons: Res<ButtonInput<MouseButton>>,
+    (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&bevy::window::Window>),
+    images: Res<UiImages>,
+    mut next: ResMut<NextState<Play>>,
+    busy: Res<Busy>,
+    dialogs: Query<(), With<Dialog>>,
+    mut sounds: MessageWriter<crate::sfx::Play>,
+) {
     let clicked = buttons.just_pressed(MouseButton::Left)
         && dialogs.is_empty()
         && !busy.0
-        && !exported
         && crate::inventory::screen_point(&pointer, &ui_scale, &windows).is_some_and(|at| {
             let (index, corner) = bar::OPTIONS_BUTTON;
             Rect::from_corners(corner, corner + images.size(index)).contains(at)
@@ -357,10 +393,7 @@ fn keys(
     if clicked {
         // The button's click (`UI_TB_OPTIONS`, seen, #1767).
         crate::inventory::play(&mut sounds, crate::inventory::CLICK);
-        next.set(match play.get() {
-            Play::Running => Play::Paused,
-            Play::Paused => Play::Running,
-        });
+        next.set(Play::Paused);
     }
 }
 
@@ -375,6 +408,10 @@ impl Plugin for EscMenuPlugin {
                 Update,
                 (
                     keys.before(crate::pause::toggle),
+                    options_button
+                        .in_set(crate::frame::Menus)
+                        .run_if(in_state(Play::Running))
+                        .run_if(not(resource_exists::<crate::stables::Opened>)),
                     (light, unveil).run_if(in_state(Play::Paused)),
                 )
                     .run_if(in_state(AppState::InGame)),
@@ -445,8 +482,9 @@ mod tests {
         press(&mut app, KeyCode::Escape);
         assert_eq!(asked(&mut app), 0);
         assert_eq!(play(&app), Some(Play::Paused));
-        // Export shows the export's screen in the menu's place, the menu gone and the game
-        // running under it; its Back leaves the game running with no menu.
+        // Export shows the export's screen in the menu's place, keeping the game paused; Esc
+        // hides the export and reopens the menu over the paused game, while resuming play exits
+        // Exporting cleanly.
         let exporting = |app: &App| {
             app.world()
                 .get_resource::<State<Exporting>>()
@@ -457,13 +495,28 @@ mod tests {
             .unwrap();
         app.update();
         assert_eq!(exporting(&app), Some(Exporting::Shown));
-        assert_eq!(play(&app), Some(Play::Running));
+        assert_eq!(play(&app), Some(Play::Paused));
         assert_eq!(count(&mut app), 0);
         app.world_mut()
             .resource_mut::<NextState<Exporting>>()
             .set(Exporting::Hidden);
+        app.world_mut().run_system_cached(reopen).unwrap();
         app.update();
         assert_eq!(exporting(&app), Some(Exporting::Hidden));
+        assert_eq!(count(&mut app), 5);
+        assert_eq!(play(&app), Some(Play::Paused));
+        // Entering Export again and resuming play (as Back does) exits both Exporting and pause.
+        app.world_mut()
+            .run_system_cached_with(choose, Entry::Export)
+            .unwrap();
+        app.update();
+        assert_eq!(exporting(&app), Some(Exporting::Shown));
+        assert_eq!(play(&app), Some(Play::Paused));
+        app.world_mut()
+            .resource_mut::<NextState<Play>>()
+            .set(Play::Running);
+        app.update();
+        assert_eq!(exporting(&app), None);
         assert_eq!(count(&mut app), 0);
         assert_eq!(play(&app), Some(Play::Running));
         press(&mut app, KeyCode::Escape);
@@ -554,5 +607,135 @@ mod tests {
             .run_system_cached_with(choose, Entry::Continue)
             .unwrap();
         assert!(drain_ids(&mut app).is_empty());
+    }
+
+    #[test]
+    fn options_button_is_blocked_while_modal_stables_or_paused_and_opens_when_running() {
+        use crate::frame::HoldsControl;
+
+        #[derive(Resource)]
+        struct ModalOpen(bool);
+
+        let (index, corner) = bar::OPTIONS_BUTTON;
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .insert_state(AppState::InGame)
+        .add_plugins((crate::pause::PausePlugin, EscMenuPlugin))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<choice::Images>()
+        .insert_resource(UiImages::for_test_entries(&[(
+            usize::try_from(index).unwrap(),
+            [0, 0, 34, 34],
+            [false; 2],
+        )]))
+        .insert_resource(Pointer(Some(corner + Vec2::new(10.0, 10.0))))
+        .insert_resource(UiScale(1.0))
+        .insert_resource(ModalOpen(true))
+        .add_message::<crate::sfx::Play>();
+        crate::frame::held_back(&mut app);
+        app.hold_control(|modal: Res<ModalOpen>| !modal.0);
+        app.world_mut().spawn(bevy::window::Window {
+            resolution: bevy::window::WindowResolution::new(1024, 768),
+            ..default()
+        });
+        app.update();
+
+        let click = |app: &mut App| {
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.press(MouseButton::Left);
+            app.update();
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.release(MouseButton::Left);
+            buttons.clear();
+            app.update();
+        };
+        let play = |app: &App| *app.world().resource::<State<Play>>().get();
+
+        // Blocked while another modal holds control (e.g. Export, Purchase, Portals, Console).
+        click(&mut app);
+        assert_eq!(play(&app), Play::Running);
+
+        // Blocked while the horse-purchase window (`stables::Opened`) is open.
+        app.world_mut().resource_mut::<ModalOpen>().0 = false;
+        let stables = crate::stables::opened(app.world_mut(), None, None);
+        app.insert_resource(stables);
+        click(&mut app);
+        assert_eq!(play(&app), Play::Running);
+
+        // Allowed while running with no covering modal.
+        app.world_mut().remove_resource::<crate::stables::Opened>();
+        click(&mut app);
+        assert_eq!(play(&app), Play::Paused);
+
+        // Clicking UI_TB_OPTIONS while already paused (e.g. under Saves or Options) does not emit
+        // a second CLICK or re-open the Esc menu.
+        app.world_mut()
+            .resource_mut::<Messages<crate::sfx::Play>>()
+            .clear();
+        click(&mut app);
+        assert_eq!(play(&app), Play::Paused);
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<crate::sfx::Play>>()
+                .drain()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn esc_menu_entries_stay_single_line_centred_without_shrinking() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .insert_state(AppState::InGame)
+        .add_plugins((crate::pause::PausePlugin, EscMenuPlugin))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<choice::Images>()
+        .init_resource::<UiImages>()
+        .init_resource::<Pointer>()
+        .init_resource::<UiScale>()
+        .add_message::<crate::sfx::Play>();
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<Play>>()
+            .set(Play::Paused);
+        app.update();
+
+        let entries: Vec<(Entry, Vec<Entity>)> = app
+            .world_mut()
+            .query::<(&Entry, &Children)>()
+            .iter(app.world())
+            .map(|(entry, children)| (*entry, children.iter().collect()))
+            .collect();
+        assert_eq!(entries.len(), Entry::ALL.len());
+        for (entry, children) in entries {
+            let mut found = 0;
+            for child in children {
+                if let (Some(layout), Some(node)) = (
+                    app.world().get::<TextLayout>(child),
+                    app.world().get::<Node>(child),
+                ) {
+                    assert_eq!(layout.linebreak, LineBreak::NoWrap, "entry {entry:?}");
+                    assert_eq!(layout.justify, Justify::Center, "entry {entry:?}");
+                    assert_eq!(node.flex_shrink, 0.0, "entry {entry:?}");
+                    found += 1;
+                }
+            }
+            assert_eq!(found, 1, "entry {entry:?} text child");
+        }
     }
 }

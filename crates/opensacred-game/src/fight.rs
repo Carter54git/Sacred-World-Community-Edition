@@ -10,10 +10,10 @@ use bevy::prelude::*;
 use opensacred_data::tables::{Balance, Creature};
 use opensacred_rules::fight::rare::Rare;
 pub use opensacred_rules::fight::{
-    BOSS_TAG, HERO_LEVEL, Holds, ItemValues, Played, Raise, Rank, Templates, combat,
-    creature_earns, experience_with, fill_level, filled_level, hero_health_held, hero_skills,
-    level_start, most_health, most_health_held, regeneration, scripted_level, skills, tagged_level,
-    takes_on,
+    BOSS_TAG, HERO_LEVEL, Holds, ItemValues, Kind, Landing, Played, Raise, Rank, Templates, Word,
+    caster_here, combat, creature_earns, experience_with, fill_level, filled_level, foe,
+    hero_health_held, hero_skills, level_start, most_health, most_health_held, object_strikes,
+    regeneration, scripted_level, skills, tagged_level, takes_on,
 };
 use opensacred_rules::fight::{
     HurledAt, Side, against_class, armour_comment, art_landed, poisons, range_factor,
@@ -66,111 +66,46 @@ pub struct Hit {
     pub weapon: Option<u32>,
 }
 
-/// The kind of a hit's record (`+0x14`; docs/re/fight.md, "The strikes' kinds"), which the
-/// resolution `0x56B130` asks for the hit's roll and the thrown item's damages.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Kind {
-    /// 0: the attack action's plain hit, a creature's melee, a plain arrow, a gun's shot, the
-    /// spells', the traps' and the effects' objects, the effects' ticks, the trample's knocks, the
-    /// Vampiress's bite 1030 and her 1032 at its landing and the Dwarf's cannon 1087; the plain
-    /// hit's roll (`0x56C0C7`).
-    #[default]
-    Plain,
-    /// 1: a combat art's strike of an executor's, a bow art's arrow at its hit, the Daemon's blast
-    /// 1168 and the horse's strike at a big creature; the arts' roll, or none with no art in play
-    /// (`0x56BF84`).
-    Art,
-    /// 2: the blow of a creature that the Dwarf's 1083 throws, at what it meets (`0x44F17A`).
-    Flung,
-    /// 3: a thrown item's (the Gladiator's 1013, a creature's dagger, `0x44E53F`), its own
-    /// damages taking the place of the four that the attacker's record rolled (`0x56BC81`), so
-    /// that they take neither the record's raises (the survival's, `0x56A50F`) nor the fixed
-    /// damages' (`0x56C156`).
-    Hurled([f32; 4]),
-    /// `0xFF`: set 58's kill of a creature that would flee its bearer (`0x4E10DA`).
-    StruckDown,
-}
-
-/// The second word of a hit's record (`+0x18`; docs/re/fight.md, "The strikes' kinds").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Word {
-    /// 0: a strike of no effect's tick.
-    #[default]
-    None,
-    /// 17: an effect's tick, the poison's own strike (`0x5607C3`; #1354), which meets no
-    /// resistance (`0x56B6AA`), leeches nothing (`0x5708DA`) and poisons no more (`0x56DFB3`).
-    Tick,
-    /// `0xFF`, beside the kind `0xFF` ([`Kind::StruckDown`], `0x4E10DA`).
-    StruckDown,
-}
-
-/// How a hit's roll is asked (`0x56B130`; docs/re/fight.md, "A strike's resolution").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Landing {
-    /// It lands without a roll.
-    Sure,
-    /// The plain hit's roll (`0x56C0C7`).
-    Plain,
-    /// The arts' roll of the art's level in play (`0x56BF84`).
-    Art(u32),
-}
-
 impl Hit {
-    /// Its fixed damages where their four come to more than 0 (`0x56B939`): a record of fixed
-    /// damages that come to 0 is its attacker's own strike, its damages rolled and its hit chance
-    /// asked (`0x56B130` at `0x56B1B9`; #1856), the big demons' laser and fire.
+    /// Its fixed damages where their four come to more than 0 (`opensacred_rules::fight::fixed_damages`).
     pub fn fixed_damages(&self) -> Option<[f32; 4]> {
-        self.fixed
-            .filter(|fixed| fixed.iter().any(|damage| damage.trunc() != 0.0))
+        opensacred_rules::fight::fixed_damages(self.fixed)
     }
 
     /// The thrown item's own damages of a record of the kind 3 ([`Kind::Hurled`]).
     pub fn hurled(&self) -> Option<[f32; 4]> {
-        match self.kind {
-            Kind::Hurled(damages) => Some(damages),
-            _ => None,
-        }
+        self.kind.hurled()
     }
 
-    /// Whether a death by it marks the struck one: its record's kind is not 0 (`0x532AF5`,
-    /// [`KnockMarks::SECOND`]).
+    /// Whether a death by it marks the struck one ([`Kind::marks`], [`KnockMarks::SECOND`]).
     pub fn marks(&self) -> bool {
-        self.kind != Kind::Plain
+        self.kind.marks()
     }
 
-    /// Whether it is an effect's tick, of the second word 17 ([`Word::Tick`]).
+    /// Whether it is an effect's tick ([`Word::ticks`]).
     pub fn ticks(&self) -> bool {
-        self.word == Word::Tick
+        self.word.ticks()
     }
 
-    /// Whether its record carries a weapon, an item of the category 5, by which the stun is
-    /// weighed (`0x56D47C`, `0x56D4D1`–`0x56D678`; docs/re/fight.md, "The rare effects"): a
-    /// thrown item's, the item itself; a plain strike's, a combat art's, an arrow's and a bow
-    /// art's arrow's, its attacker's weapon in hand (`wields`); not the blow of a creature
-    /// flung (the kind 2), nor an object's strike or an effect's tick, whose records name the
-    /// object or none, nor a strike of fixed damages (**hypothesis** for the shells and the
-    /// arts' strikes of fixed damages).
+    /// Whether its second word skips DoT triggers ([`Word::skips_dot_triggers`]).
+    pub fn skips_dot_triggers(&self) -> bool {
+        self.word.skips_dot_triggers()
+    }
+
+    /// Whether its record carries a weapon for stun weighing (`opensacred_rules::fight::carries_weapon`).
     pub fn carries_weapon(&self, wields: bool) -> bool {
-        match self.kind {
-            Kind::Hurled(_) => true,
-            Kind::Flung => false,
-            Kind::Plain | Kind::Art | Kind::StruckDown => {
-                wields && !self.object && !self.ticks() && self.fixed_damages().is_none()
-            }
-        }
+        opensacred_rules::fight::carries_weapon(
+            self.kind,
+            self.word,
+            self.fixed,
+            self.object,
+            wields,
+        )
     }
 
-    /// How its roll is asked: none for fixed damages (`0x56B939`), the plain hit's for the kind 0
-    /// (`0x56C0C7`), the arts' for any other where an art is in play, else none (`0x56BF84`).
+    /// How its roll is asked (`opensacred_rules::fight::landing`).
     pub(crate) fn landing(&self) -> Landing {
-        if self.fixed_damages().is_some() {
-            return Landing::Sure;
-        }
-        match (self.kind, self.art) {
-            (Kind::Plain, _) => Landing::Plain,
-            (_, Some(level)) => Landing::Art(level),
-            (_, None) => Landing::Sure,
-        }
+        opensacred_rules::fight::landing(self.kind, self.fixed, self.art)
     }
 }
 
@@ -446,18 +381,25 @@ pub struct Struck {
     pub through: Option<[f32; 4]>,
 }
 
+/// The Daemon's creature type (`0x4D22B0`), the only type whose weapon magic multiplier
+/// scales set 64's bolts (`0x535560`).
+const DAEMON_CREATURE: u32 = 9;
+
 /// A hit of the hero's of any kind that its struck one lives through, a miss, an arrow, an art's
 /// strike, an effect's object's and an effect's tick among them, after the open wound's rolls,
 /// where the hero holds a set's flag that acts on such hits (the event 5's handler, from
 /// `0x53533D`; docs/re/sets.md, "The blows' fireball and bolts"): the hero, the struck one, its
-/// level, its spells' damage multipliers, which the blow's objects take, and whether it is the
-/// strike of an effect's object ([`Hit::object`]).
+/// level, its spells' damage multipliers, its `0x4D22B0` magic multiplier for set 64's bolts, and
+/// whether it is the strike of an effect's object ([`Hit::object`]).
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct SetBlow {
     pub attacker: Entity,
     pub target: Entity,
     pub level: u32,
     pub multipliers: [f32; 4],
+    /// The struck creature's `0x4D22B0` weapon magic multiplier (`combat.0.multipliers[2]` when
+    /// the struck creature is a type-9 Daemon, else `1.0`).
+    pub daemon_magic: f32,
     pub object: bool,
 }
 
@@ -470,11 +412,22 @@ fn set_blow(strike: &Strike, around: &Around) -> Option<SetBlow> {
     if sets.flags & (FIREBALLS | BOLTS) == 0 || spared(strike, around) {
         return None;
     }
+    let struck_creature = if strike.struck.hero {
+        around.hero_arts.as_deref().map_or(0, |arts| arts.kind)
+    } else {
+        strike.struck.mind.map_or(0, |mind| mind.creature)
+    };
+    let daemon_magic = if struck_creature == DAEMON_CREATURE {
+        strike.struck.combat.0.multipliers[2]
+    } else {
+        1.0
+    };
     Some(SetBlow {
         attacker: strike.hit.attacker,
         target: strike.hit.target,
         level: strike.struck.level,
         multipliers: strike.struck.combat.0.spells,
+        daemon_magic,
         object: strike.hit.object,
     })
 }
@@ -671,6 +624,7 @@ type TargetData = (
     (
         Has<Immortal>,
         Option<&'static crate::ai::Mind>,
+        Option<&'static crate::crowd::InTheWay>,
         Option<&'static Holding>,
         Option<&'static crate::npcs::Arms>,
         Option<&'static crate::riding::Seat>,
@@ -687,6 +641,8 @@ type TargetData = (
             Has<crate::npcs::Talk>,
             Option<&'static crate::npcs::OnDeath>,
             Has<crate::undead::Marked>,
+            Option<&'static crate::npcs::ScriptName>,
+            Option<&'static crate::npcs::Called>,
         ),
     ),
 );
@@ -728,14 +684,19 @@ pub(crate) struct Around<'w, 's> {
     makes: Query<'w, 's, &'static crate::creature_arts::Makes>,
     /// The heroes that talk, and what each talks with.
     talking: Query<'w, 's, (Entity, &'static crate::talk::Talking)>,
-    /// The horses that the hero rides, which stand on their rider's side.
-    ridden: Query<'w, 's, (), With<crate::riding::Ridden>>,
+    /// Every ridden horse (`Ridden`), whether ridden by a hero or an NPC.
+    ridden: Query<'w, 's, &'static crate::riding::Ridden>,
     /// The cells that may be walked on, where a split's new creature may stand.
     heights: Option<Res<'w, crate::terrain::Heights>>,
     /// The creatures that stand in the cells.
     crowd: Option<Res<'w, crate::crowd::Crowd>>,
-    /// The heroes' levels and sizes, by which a split's new creature is placed.
-    heroes: Query<'w, 's, (&'static Body, Option<&'static crate::hero::Size>)>,
+    /// The heroes, for telling whether a ridden horse carries one.
+    heroes: Query<'w, 's, (), With<Body>>,
+    /// Creature base records attached as components (heroes), for `Creature.pak` opponent-class
+    /// bonuses (`0x568D70`).
+    bases: Query<'w, 's, &'static Base>,
+    /// The items' tables, for `0x427E80` weapon-kind checks on struck weapons (`0x56B6D1`).
+    tables: Option<Res<'w, crate::drops::Tables>>,
 }
 
 impl Around<'_, '_> {
@@ -746,6 +707,14 @@ impl Around<'_, '_> {
         self.talking
             .iter()
             .any(|(hero, talking)| hero == entity || talking.first_listener() == Some(entity))
+    }
+
+    /// Whether `entity` is a horse ridden by a hero (`0x423580`: a ridden horse stands on its
+    /// rider's side).
+    fn hero_ridden(&self, entity: Entity) -> bool {
+        self.ridden
+            .get(entity)
+            .is_ok_and(|ridden| self.heroes.contains(ridden.rider))
     }
 
     /// The game's difficulty, bronze where none is set.
@@ -815,8 +784,6 @@ struct Striker<'a> {
     mind: Option<&'a crate::ai::Mind>,
     /// Where it stands.
     from: Vec3,
-    /// Where it faces, a direction on the ground.
-    facing: Vec3,
     /// Its rank, a boss's or a champion's.
     ranked: Option<&'a Ranked>,
     /// Whom it follows.
@@ -842,6 +809,10 @@ struct StruckOne<'a> {
     combat: &'a Combat,
     /// Where it stands.
     at: Vec3,
+    /// Where it faces, a direction on the ground.
+    facing: Vec3,
+    /// The level it stands on, the ground's where it has none.
+    on: crate::terrain::Level,
     /// The experience it is worth.
     worth: Option<&'a Worth>,
     /// Whether it is a player's hero.
@@ -878,6 +849,8 @@ struct StruckOne<'a> {
     functions: bool,
     /// Whether it bears the mark of a bonus against the undead.
     undead_marked: bool,
+    /// Its custom `sdk_REFKEY` text hash (`0x44A1C0`), or `0` to fall back to creature type.
+    name: u32,
     /// Its level.
     level: u32,
 }
@@ -938,206 +911,383 @@ pub(crate) fn resolve(
     (attackers, mut targets): (Query<StrikerData>, Query<TargetData, Without<Dies>>),
 ) {
     for hit in hits.read() {
-        let (attacker_health, guards) = before_hit(hit, &targets, &guarding, followers.as_deref());
-        let (
-            Ok((
-                combat,
-                hero,
-                mind,
-                from,
-                (ranked, follower, holding, arms, saddle),
-                (making, makes),
-            )),
-            Ok((
-                mut health,
-                defender,
-                at,
-                worth,
-                hero_hit,
-                rank,
-                (
-                    immortal,
-                    victim,
-                    guarded,
-                    struck_arms,
-                    seat,
-                    (downed, knock_marks, clip, hero_defends, knock_held),
-                    (followed, rises, talks, on_death, undead_marked),
-                ),
-            )),
-        ) = (attackers.get(hit.attacker), targets.get_mut(hit.target))
-        else {
-            debug!(
-                "fight: {} hits {} ({:.1}), which takes no damage yet",
-                hit.attacker, hit.target, hit.share
-            );
-            continue;
-        };
-        if health.current == 0 {
-            continue;
-        }
-        let strike = Strike {
+        apply_hit(
+            &mut commands,
             hit,
-            striker: Striker {
-                combat,
-                hero,
-                mind,
-                from: from.translation(),
-                facing: from.rotation() * Vec3::X,
-                ranked,
-                follower,
-                holding,
-                arms,
-                saddle,
-                level: mind.map_or(experience.level, |mind| mind.level),
-                alive: attacker_health.is_some_and(|(current, _)| current > 0),
-                art: making
-                    .map(|making| making.art)
-                    .or(makes.map(crate::creature_arts::Makes::art)),
-            },
-            struck: StruckOne {
-                combat: defender,
-                at: at.translation(),
-                worth,
-                hero: hero_hit,
-                rank,
-                immortal,
-                mind: victim,
-                holding: guarded,
-                arms: struck_arms,
-                seat,
-                downed: downed.is_some(),
-                knock_marks: knock_marks.copied().unwrap_or_default(),
-                clip,
-                defends: hero_defends.is_some_and(|defends| defends.on),
-                knock_held,
-                followed,
-                rises,
-                talks,
-                functions: on_death.is_some_and(|on_death| on_death.0.holds()),
-                undead_marked,
-                level: health.level,
-            },
-            side: match (hero, hero_hit) {
-                (true, false) => Some(Side::Attacker),
-                (false, true) => Some(Side::Defender),
-                _ => None,
-            },
-            refused: refuses(
-                hit,
-                hero.then_some(holding).flatten(),
-                quest_weapons.get(hit.target).ok(),
+            (&mut kills, &mut signs, &mut statistics),
+            &around,
+            (
+                &mut dice,
+                &mut experience,
+                pack.as_deref_mut(),
                 sets.as_deref(),
+                followers.as_deref(),
             ),
-        };
-        if !enters(&strike, &around) || !reaches(&mut commands, &strike, &around, &mut dice) {
-            continue;
-        }
-        let unharmed = mark_to_rise(&mut commands, &strike);
-        let (striking, defending) = records(&strike, &around);
-        // The two's stored attributes, by which their items' rare effects grow (`0x568C40`).
-        let attributes = (striking.attributes, defending.attributes);
-        let (attacker, defender, blow) =
-            weigh(&strike, (striking, defending), &around, pack.as_deref());
-        let undead_marked = mark_undead(&mut commands, &strike, around.hero_arts.as_deref());
-        let landed = land(&strike, (&attacker, &defender, blow), &mut dice.0);
-        let rolls = wound_rolls(&strike, attributes.1, &around);
-        let Some(landed) = landed else {
-            if !hit.object {
-                signs.blows.write(crate::sfx::Blow::Target {
-                    striker: hit.attacker,
-                    target: hit.target,
-                    weapon: hit.weapon,
-                    landed: false,
-                    physical: false,
-                });
-            }
-            debug!("fight: {} misses {}", hit.attacker, hit.target);
-            signs.struck.write(Struck {
-                target: hit.target,
-                attacker: Some(hit.attacker),
-                damage: 0,
-                health: health.current,
-                most: health.most,
-                shooter: shooter(hit),
-                through: None,
-            });
-            wound(
-                &mut commands,
-                (hit.target, hit.attacker),
-                0,
-                rolls,
-                &mut dice.0,
-            );
-            if let Some(blow) = set_blow(&strike, &around) {
-                signs.set_blows.write(blow);
-            }
-            continue;
-        };
-        carry(
-            &mut commands,
-            &strike,
-            &landed,
-            (pack.as_deref_mut(), &mut signs.sounds),
-            &mut dice.0,
+            (&mut lusts, &guarding, &quest_weapons),
+            (&attackers, &mut targets),
         );
-        let damage = damage_of(
-            &mut commands,
-            &strike,
-            (&landed, health.most),
-            (&around, &mut lusts),
-            &mut signs.remarks,
+    }
+}
+
+/// Resolves a single [`Hit`] synchronously through the same pipeline as [`resolve`] and returns
+/// the post-resistance health taken (0 when ignored, refused, or missed): used by
+/// `trample::pass` (`0x4EA3F0`, `0x597B0C`) so each trample strike deducts its actual damage
+/// inline before the next target in the pass.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their filters"
+)]
+pub(crate) fn resolve_one(
+    In(hit): In<Hit>,
+    mut commands: Commands,
+    (mut kills, mut signs, mut statistics): (MessageWriter<Kill>, Signs, Statistics),
+    around: Around,
+    (mut dice, mut experience, mut pack, sets, followers): (
+        ResMut<Dice>,
+        ResMut<Experience>,
+        Option<ResMut<crate::pickup::Pack>>,
+        Option<Res<crate::sets::WeaponSets>>,
+        Option<Res<crate::followers::List>>,
+    ),
+    (mut lusts, guarding, quest_weapons): (
+        Query<&mut Bloodlust>,
+        Query<(Entity, &crate::followers::Follower, &crate::ai::Mind)>,
+        Query<&QuestWeapon>,
+    ),
+    (attackers, mut targets): (Query<StrikerData>, Query<TargetData, Without<Dies>>),
+) -> u32 {
+    apply_hit(
+        &mut commands,
+        &hit,
+        (&mut kills, &mut signs, &mut statistics),
+        &around,
+        (
+            &mut dice,
+            &mut experience,
+            pack.as_deref_mut(),
+            sets.as_deref(),
+            followers.as_deref(),
+        ),
+        (&mut lusts, &guarding, &quest_weapons),
+        (&attackers, &mut targets),
+    )
+}
+
+/// Resolves `hit` against the world's queries and returns the health taken (`take_health`), or `0`
+/// if ignored, refused, or missed.
+#[expect(
+    clippy::type_complexity,
+    reason = "shared body of resolve and resolve_one carrying their queries"
+)]
+fn apply_hit(
+    commands: &mut Commands,
+    hit: &Hit,
+    (kills, signs, statistics): (&mut MessageWriter<Kill>, &mut Signs, &mut Statistics),
+    around: &Around,
+    (dice, experience, pack, sets, followers): (
+        &mut Dice,
+        &mut Experience,
+        Option<&mut crate::pickup::Pack>,
+        Option<&crate::sets::WeaponSets>,
+        Option<&crate::followers::List>,
+    ),
+    (lusts, guarding, quest_weapons): (
+        &mut Query<&mut Bloodlust>,
+        &Query<(Entity, &crate::followers::Follower, &crate::ai::Mind)>,
+        &Query<&QuestWeapon>,
+    ),
+    (attackers, targets): (&Query<StrikerData>, &mut Query<TargetData, Without<Dies>>),
+) -> u32 {
+    let (attacker_health, guards) = before_hit(hit, targets, guarding, followers);
+    let (
+        Ok((combat, hero, mind, from, (ranked, follower, holding, arms, saddle), (making, makes))),
+        Ok((
+            mut health,
+            defender,
+            at,
+            worth,
+            hero_hit,
+            rank,
+            (
+                immortal,
+                victim,
+                struck_way,
+                guarded,
+                struck_arms,
+                seat,
+                (downed, knock_marks, clip, hero_defends, knock_held),
+                (followed, rises, talks, on_death, undead_marked, script_name, called),
+            ),
+        )),
+    ) = (attackers.get(hit.attacker), targets.get_mut(hit.target))
+    else {
+        debug!(
+            "fight: {} hits {} ({:.1}), which takes no damage yet",
+            hit.attacker, hit.target, hit.share
         );
-        let health_before = health.current;
-        let rare = rare_of(&strike, attributes.0, &around);
-        let damage = rare_effects(
-            &mut commands,
-            &strike,
-            (damage, &rare, attacker_health),
-            &mut health,
-            (&around, &mut dice.0),
-            (&mut signs.piles, &mut signs.sounds),
-        );
-        // The weapon hit or parry sound at the target (`0x5320B2`) reflects the final damage after
-        // Shaddar's ward (`damage_of`) and knock-down immunity (`0x56E38D`, `rare_effects`);
-        // `0x56DF95` truncates the physical part via `floor(c_0)` before `0x5320E0` tests `> 0`.
+        return 0;
+    };
+    if health.current == 0 {
+        return 0;
+    }
+    let strike = Strike {
+        hit,
+        striker: Striker {
+            combat,
+            hero,
+            mind,
+            from: from.translation(),
+            ranked,
+            follower,
+            holding,
+            arms,
+            saddle,
+            level: mind.map_or(experience.level, |mind| mind.level),
+            alive: attacker_health.is_some_and(|(current, _)| current > 0),
+            art: making
+                .map(|making| making.art)
+                .or(makes.map(crate::creature_arts::Makes::art)),
+        },
+        struck: StruckOne {
+            combat: defender,
+            at: at.translation(),
+            facing: at.rotation() * Vec3::X,
+            on: struck_way.and_then(|way| way.level),
+            worth,
+            hero: hero_hit,
+            rank,
+            immortal,
+            mind: victim,
+            holding: guarded,
+            arms: struck_arms,
+            seat,
+            downed: downed.is_some(),
+            knock_marks: knock_marks.copied().unwrap_or_default(),
+            clip,
+            defends: hero_defends.is_some_and(|defends| defends.on),
+            knock_held,
+            followed,
+            rises,
+            talks,
+            functions: on_death.is_some_and(|on_death| on_death.0.holds()),
+            undead_marked,
+            name: crate::statistics::foe_refkey(script_name, called),
+            level: health.level,
+        },
+        side: match (hero, hero_hit) {
+            (true, false) => Some(Side::Attacker),
+            (false, true) => Some(Side::Defender),
+            _ => None,
+        },
+        refused: refuses(
+            hit,
+            hero.then_some(holding).flatten(),
+            quest_weapons.get(hit.target).ok(),
+            sets,
+        ),
+    };
+    if !enters(&strike, around) || !reaches(commands, &strike, around, dice) {
+        return 0;
+    }
+    let unharmed = mark_to_rise(commands, &strike);
+    let (striking, defending) = records(&strike, around);
+    // The striker's stored attributes, by which its items' rare effects grow (`0x568C40`).
+    let striker_attributes = striking.attributes;
+    let (attacker, defender, blow) = weigh(&strike, (striking, defending), around, pack.as_deref());
+    let undead_marked = mark_undead(commands, &strike, around.hero_arts.as_deref());
+    let landed = land(&strike, (&attacker, &defender, blow), &mut dice.0);
+    let rolls = wound_rolls(&strike, around);
+    let Some(landed) = landed else {
         if !hit.object {
             signs.blows.write(crate::sfx::Blow::Target {
                 striker: hit.attacker,
                 target: hit.target,
                 weapon: hit.weapon,
-                landed: damage > 0,
-                physical: landed.through[0] >= 1.0,
+                landed: false,
+                physical: false,
             });
         }
-        let damage = take_health(
-            &mut commands,
-            &strike,
-            (damage, unharmed, &rare),
-            (&mut health, &guards),
-            (&around, &mut dice.0),
-            &mut signs.sounds,
-        );
-        show(
-            &mut commands,
-            &strike,
-            (&landed, damage, rolls),
-            (&health, health_before),
-            (&around, &mut dice.0),
-            &mut signs,
-        );
-        if health.current == 0 {
-            death(
-                &mut commands,
-                &strike,
-                (&landed, damage, undead_marked),
-                (&health, &attacker, attributes.0),
-                (&around, &attackers),
-                (&mut dice, &mut experience),
-                (&mut kills, &mut statistics),
-            );
+        debug!("fight: {} misses {}", hit.attacker, hit.target);
+        signs.struck.write(Struck {
+            target: hit.target,
+            attacker: Some(hit.attacker),
+            damage: 0,
+            health: health.current,
+            most: health.most,
+            shooter: shooter(hit),
+            through: None,
+        });
+        wound(commands, (hit.target, hit.attacker), 0, rolls, &mut dice.0);
+        if let Some(blow) = set_blow(&strike, around) {
+            signs.set_blows.write(blow);
         }
+        return 0;
+    };
+    carry(
+        commands,
+        &strike,
+        &landed,
+        (pack, &mut signs.sounds),
+        &mut dice.0,
+    );
+    let damage = damage_of(
+        commands,
+        &strike,
+        (&landed, health.most),
+        (around, lusts),
+        &mut signs.remarks,
+    );
+    let health_before = health.current;
+    let rare = rare_of(&strike, striker_attributes, around);
+    let (damage, thrown_off) = rare_effects(
+        commands,
+        &strike,
+        (damage, &rare, attacker_health),
+        &mut health,
+        (around, &mut dice.0),
+        (&mut signs.piles, &mut signs.sounds),
+    );
+    // The weapon hit or parry sound at the target (`0x5320B2`) reflects the final damage after
+    // Shaddar's ward (`damage_of`) and knock-down immunity (`0x56E38D`, `rare_effects`);
+    // `0x56DF95` truncates the physical part via `floor(c_0)` before `0x5320E0` tests `> 0`.
+    if !hit.object {
+        signs.blows.write(crate::sfx::Blow::Target {
+            striker: hit.attacker,
+            target: hit.target,
+            weapon: hit.weapon,
+            landed: damage > 0,
+            physical: landed.through[0] >= 1.0,
+        });
     }
+    let damage = take_health(
+        commands,
+        &strike,
+        (damage, unharmed, thrown_off, &rare),
+        (&mut health, &guards),
+        (around, &mut dice.0),
+        &mut signs.sounds,
+    );
+    show(
+        commands,
+        &strike,
+        (&landed, damage, rolls),
+        (&health, health_before),
+        (around, &mut dice.0),
+        signs,
+    );
+    if health.current == 0 {
+        death(
+            commands,
+            &strike,
+            (&landed, damage, undead_marked),
+            (&health, striker_attributes),
+            (around, attackers),
+            (dice, experience),
+            (kills, statistics),
+        );
+    }
+    // Effect 49's second event 5 in 0x4EA3F0 is omitted (docs/decisions/fight.md, "Unreachable
+    // effect 49 double-strike branch omitted").
+    // Melee disarming by skill 23 (Disarming) against target skill 2 (Weapon Lore)
+    // (`0x4EA702`–`0x4EA855`; docs/re/objects.md, "Making creatures, kills and drops").
+    maybe_melee_disarm(commands, &strike, health.current > 0, around, dice);
+    damage
+}
+
+/// Rolls melee disarming at the end of `0x4EA3F0` melee strike handling (`0x4EA702`–`0x4EA855`;
+/// docs/re/objects.md, "Making creatures, kills and drops", docs/re/fight.md, "The disarming",
+/// docs/re/ai.md, "The writers of bit 0"): throws a random occupied hand slot (`12` or `13`,
+/// falling back to the other) via `npcs::throw_hand` (refusing heroes, followers, and `RisesAgain`
+/// without `-1` stat penalties) and queues 2 s delayed `0x214` weapon recovery when a living
+/// creature drops an item.
+fn maybe_melee_disarm(
+    commands: &mut Commands,
+    strike: &Strike,
+    target_alive: bool,
+    around: &Around,
+    dice: &mut Dice,
+) {
+    let hit = strike.hit;
+    let is_melee = opensacred_rules::fight::is_melee_disarm_strike(
+        hit.kind, hit.word, hit.fixed, hit.ranged, hit.object,
+    );
+    if !is_melee || strike.struck.hero || strike.struck.followed || strike.struck.rises {
+        return;
+    }
+    let Some(target_arms) = strike.struck.arms else {
+        return;
+    };
+    let attacker_disarming = if strike.striker.hero {
+        around
+            .bases
+            .get(hit.attacker)
+            .ok()
+            .map(|base| {
+                let held = strike
+                    .striker
+                    .holding
+                    .map(|h| &h.0)
+                    .cloned()
+                    .unwrap_or_default();
+                hero_skills(&base.0, strike.striker.level, &held)
+                    .into_iter()
+                    .find(|&(skill, _)| skill == opensacred_rules::fight::DISARMING_SKILL)
+                    .map_or(0, |(_, level)| u8::try_from(level).unwrap_or(u8::MAX))
+            })
+            .unwrap_or(0)
+    } else {
+        strike.striker.arms.map_or(0, |arms| {
+            u8::try_from(arms.skill_level(
+                strike.striker.level,
+                opensacred_rules::fight::DISARMING_SKILL,
+            ))
+            .unwrap_or(u8::MAX)
+        })
+    };
+    let target_weapon_lore = u8::try_from(target_arms.skill_level(
+        strike.struck.level,
+        opensacred_rules::fight::WEAPON_LORE_SKILL,
+    ))
+    .unwrap_or(u8::MAX);
+    let chance =
+        opensacred_rules::fight::melee_disarm_chance(attacker_disarming, target_weapon_lore);
+    if chance == 0 {
+        return;
+    }
+    let roll = dice.0.below(opensacred_rules::fight::DISARM_ROLL_FACES);
+    if !opensacred_rules::fight::melee_disarms(attacker_disarming, target_weapon_lore, roll) {
+        return;
+    }
+    let first = if dice.0.below(2) != 0 {
+        opensacred_rules::equipment::RIGHT_HAND
+    } else {
+        opensacred_rules::equipment::LEFT_HAND
+    };
+    let second = if first == opensacred_rules::equipment::RIGHT_HAND {
+        opensacred_rules::equipment::LEFT_HAND
+    } else {
+        opensacred_rules::equipment::RIGHT_HAND
+    };
+    let slot = if target_arms.in_hand(first).is_some() {
+        first
+    } else if target_arms.in_hand(second).is_some() {
+        second
+    } else {
+        return;
+    };
+    let target = hit.target;
+    commands.queue(move |world: &mut World| {
+        if let Some(thrown) = crate::npcs::throw_hand(world, target, slot)
+            && target_alive
+            && world.get::<Dies>(target).is_none()
+            && world
+                .get::<Health>(target)
+                .is_none_or(|health| health.current > 0)
+            && let Ok(mut entity) = world.get_entity_mut(target)
+        {
+            entity.insert(crate::ai::DisarmRecovery::pending(thrown));
+        }
+    });
 }
 
 /// What a hit reads of its target's query before it takes the target's health: the attacker's
@@ -1194,11 +1344,11 @@ fn enters(strike: &Strike, around: &Around) -> bool {
         return false;
     }
     let striking = (
-        striker.hero || around.ridden.contains(hit.attacker),
+        striker.hero || around.hero_ridden(hit.attacker),
         striker.mind.map(std::ops::Deref::deref),
     );
     let struck_one = (
-        struck.hero || around.ridden.contains(hit.target),
+        struck.hero || around.hero_ridden(hit.target),
         struck.mind.map(std::ops::Deref::deref),
     );
     if hit.attacker != hit.target && !foe(striking, struck_one) {
@@ -1209,49 +1359,6 @@ fn enters(strike: &Strike, around: &Around) -> bool {
         return false;
     }
     true
-}
-
-/// Whether a creature takes another for a foe (`0x548F60`, `0x423580`; docs/re/fight.md,
-/// "Sides"), each given as whether it stands on the heroes' side, a hero or a horse that the hero
-/// rides, and its mind: one of the heroes' side and a creature by the creature's hostility to the
-/// heroes, two creatures by their sides and types, turned over where either's sides are; two of
-/// the heroes' side never; and always where either is no creature, of neither.
-pub(crate) fn foe(
-    striker: (bool, Option<&opensacred_rules::minds::Mind>),
-    struck: (bool, Option<&opensacred_rules::minds::Mind>),
-) -> bool {
-    match (striker, struck) {
-        ((true, _), (true, _)) => false,
-        ((true, _), (false, Some(creature))) | ((false, Some(creature)), (true, _)) => {
-            creature.hostile()
-        }
-        ((false, Some(one)), (false, Some(other))) => {
-            one.hostile_to(other) != (one.turned || other.turned)
-        }
-        _ => true,
-    }
-}
-
-/// Whether the caster of a spell's object or the shooter of a bolt, given as [`foe`] takes it,
-/// is in the world: a hero, or a creature of a mind, dying or not. An object whose caster is gone
-/// ends at its next gathering of its targets and strikes none, at once for one that gathers at
-/// every frame, as the original's gathering ends its system where its caster's stamp differs from
-/// the one it kept (`0x5AB4ED`–`0x5AB508`; docs/re/arts.md, "The
-/// objects' systems").
-pub(crate) fn caster_here(caster: (bool, Option<&opensacred_rules::minds::Mind>)) -> bool {
-    caster.0 || caster.1.is_some()
-}
-
-/// Whether a spell's object or a bolt strikes `target`, of the caster `caster`, each given as
-/// [`foe`] takes it: the caster's foes, the hero's the creatures hostile to the heroes, and a
-/// creature's the creatures hostile to it, the hero's followers among them, and the hero where it
-/// is hostile to the heroes (`0x5AB490` by `0x548F30`;
-/// docs/re/arts.md, "The objects' systems"); none for a caster gone ([`caster_here`]).
-pub(crate) fn object_strikes(
-    caster: (bool, Option<&opensacred_rules::minds::Mind>),
-    target: (bool, Option<&opensacred_rules::minds::Mind>),
-) -> bool {
-    caster_here(caster) && foe(caster, target)
 }
 
 /// The targets on the level `on` that an object of `caster` strikes ([`object_strikes`]), alive:
@@ -1306,6 +1413,12 @@ fn reaches(commands: &mut Commands, strike: &Strike, around: &Around, dice: &mut
     }
     let ward = magic_defence(
         struck.hero,
+        holder_of(
+            struck.hero,
+            struck.arms,
+            struck.mind,
+            around.hero_arts.as_deref(),
+        ),
         (struck.holding, struck.arms),
         struck.combat.0.attributes,
     );
@@ -1422,22 +1535,53 @@ fn records(
         mind.is_some_and(|mind| mind.class == opensacred_rules::undead::CLASS)
     };
     let (striker_undead, struck_undead) = (is_undead(striker.mind), is_undead(struck.mind));
+    let creature_class = |is_hero: bool, mind: Option<&crate::ai::Mind>| {
+        if is_hero {
+            opensacred_rules::minds::HEROES
+        } else {
+            mind.map_or(0, |mind| mind.class)
+        }
+    };
+    let (striker_class, struck_class) = (
+        creature_class(striker.hero, striker.mind),
+        creature_class(struck.hero, struck.mind),
+    );
+    let base_of = |entity: Entity, arms: Option<&crate::npcs::Arms>| {
+        arms.map(crate::npcs::Arms::base)
+            .copied()
+            .or_else(|| around.bases.get(entity).ok().map(|base| base.0))
+    };
+    let ranged_of = |holding: Option<&Holding>, arms: Option<&crate::npcs::Arms>| {
+        holding.is_some_and(|holding| holding.0.ranged)
+            || arms.is_some_and(crate::npcs::Arms::ranged)
+    };
     let mut striking = striker.combat.0;
     if hit.fixed_damages().is_none() {
         let against = HurledAt {
             thrower: attacker_type,
             ..opponent(
-                struck.hero,
+                (struck.hero, around.ridden.contains(hit.target)),
                 struck.mind,
                 (struck.holding, struck.arms, struck.seat),
             )
         };
-        let add = against_class(
+        let mut add = against_class(
             &items_of(striker.holding, striker.arms),
             striking.attributes,
             against,
-        )
-        .with_potions(
+        );
+        if let Some(base) = base_of(hit.attacker, striker.arms) {
+            add = add.with_creature_bonuses(
+                &base,
+                (
+                    striking.attributes,
+                    striker.level,
+                    ranged_of(striker.holding, striker.arms),
+                ),
+                struck_class,
+            );
+        }
+        let add = add.with_potions(
             &striker_potions,
             struck_undead,
             &struck_potions,
@@ -1457,17 +1601,28 @@ fn records(
         let against = HurledAt {
             thrower: target_type,
             ..opponent(
-                striker.hero,
+                (striker.hero, around.ridden.contains(hit.attacker)),
                 striker.mind,
                 (striker.holding, striker.arms, striker.saddle),
             )
         };
-        let add = against_class(
+        let mut add = against_class(
             &items_of(struck.holding, struck.arms),
             defending.attributes,
             against,
-        )
-        .with_potions(
+        );
+        if let Some(base) = base_of(hit.target, struck.arms) {
+            add = add.with_creature_bonuses(
+                &base,
+                (
+                    defending.attributes,
+                    struck.level,
+                    ranged_of(struck.holding, struck.arms),
+                ),
+                striker_class,
+            );
+        }
+        let add = add.with_potions(
             &struck_potions,
             striker_undead,
             &striker_potions,
@@ -1520,27 +1675,36 @@ fn weigh(
         (striker.level, struck.level),
         rules,
     );
-    // A poison's own strike makes no record of the struck one against its attacker, which
-    // gives the resistances, so that it meets none (`0x56B6AA`, `0x56B929`; docs/re/fight.md,
-    // "The poison", #3482).
-    if hit.ticks() {
-        defender.resistance = [0.0; opensacred_rules::fight::KINDS];
-    }
-    // The Dwarf's steel pierces what he strikes: its physical resistance over the effect's
-    // value over 100 (`0x56C723`).
-    if let Some(pierces) = around
-        .timed(hit.attacker, opensacred_rules::spells::PIERCES)
-        .filter(|&value| value > 0.0)
-    {
-        defender.resistance[0] *= 100.0 / pierces;
-    }
-    // The struck hero's sets against a shot: its defence times their factor (`0x56B6D1`,
-    // #1727).
-    if hit.ranged
+    opensacred_rules::fight::adjust_defender_resistances(
+        &mut defender.resistance,
+        hit.ticks(),
+        around.timed(hit.attacker, opensacred_rules::spells::PIERCES),
+    );
+    // The struck hero's sets against a ranged weapon (`0x56B6AA`, `0x56B6D1`; docs/re/sets.md §4,
+    // M11): skipped for ticks (`second_word == 17`), otherwise holds when the attacker wields a
+    // ranged weapon (`0x54A2A0`) or the strike's resolved weapon is a crossbow or musket
+    // (`0x427E80`, kinds 12 or 14).
+    if !hit.ticks()
         && side == Some(Side::Defender)
         && let Some(guarded) = struck.holding
     {
-        defender.defence *= guarded.0.sets.ranged_defence();
+        let holds_ranged = striker.holding.is_some_and(|holding| holding.0.ranged)
+            || striker.arms.map_or_else(
+                || striker.mind.is_some_and(|mind| mind.ranged),
+                crate::npcs::Arms::ranged,
+            );
+        let hit_bolt_gun = hit.weapon.is_some_and(|item| {
+            around.tables.as_deref().is_some_and(|tables| {
+                [
+                    opensacred_rules::equipment::CROSSBOW,
+                    opensacred_rules::equipment::GUNS[1],
+                ]
+                .contains(&tables.weapon_kind(item))
+            })
+        });
+        if holds_ranged || hit_bolt_gun {
+            defender.defence *= guarded.0.sets.ranged_defence();
+        }
     }
     let mut share = hit.share;
     if hit.ranged {
@@ -1601,7 +1765,7 @@ fn weigh(
             .played
             .as_deref()
             .map_or(0, crate::drops::Survival::minutes);
-        let raise = opensacred_rules::fight::survival_raise(minutes, set);
+        let raise = opensacred_rules::fight::survival_raise(minutes, set, rules.longevity_combat());
         attacker.damage = attacker.damage.map(|ends| {
             ends.map(|end| {
                 #[expect(
@@ -1696,6 +1860,12 @@ fn weigh(
     {
         let value = opensacred_rules::fight::item_effect(
             &guarded.0.items,
+            holder_of(
+                struck.hero,
+                struck.arms,
+                struck.mind,
+                around.hero_arts.as_deref(),
+            ),
             opensacred_rules::fight::GOLD_FOR_HEALTH,
             struck_attributes,
             None,
@@ -1716,6 +1886,12 @@ fn weigh(
     {
         let value = opensacred_rules::fight::item_effect(
             &holding.0.items,
+            holder_of(
+                striker.hero,
+                striker.arms,
+                striker.mind,
+                around.hero_arts.as_deref(),
+            ),
             opensacred_rules::fight::STUN,
             striker_attributes,
             None,
@@ -1822,11 +1998,12 @@ fn refuses(
 }
 
 /// The open wound's rolls of a strike that the struck one lives through, a miss's too (#1727,
-/// M15): the struck one's own items' effect 857 for the hero's strike, by its stored attributes
-/// `struck_attributes`, the attacker's sets' blocks, whether it bleeds already. None where the
+/// M15): the struck one's own items' raw effect 857 sum (`0x534FAB`–`0x53514A`;
+/// `opensacred_rules::fight::open_wounds`; docs/re/items.md, "Defects the community reports") for
+/// the hero's strike, the attacker's sets' blocks, whether it bleeds already. None where the
 /// struck one holds `+0x200` bit `0x10`, by an art that sets it or as a mind deaf to its foes
 /// (`0x534FB2`; docs/re/fight.md, "A strike at a holder of the bit `0x10`").
-fn wound_rolls(strike: &Strike, struck_attributes: [f32; 6], around: &Around) -> WoundRolls {
+fn wound_rolls(strike: &Strike, around: &Around) -> WoundRolls {
     let (striker, struck) = (&strike.striker, &strike.struck);
     if spared(strike, around) {
         return ((0.0, false), ([None; 2], 1.0), false);
@@ -1834,12 +2011,7 @@ fn wound_rolls(strike: &Strike, struck_attributes: [f32; 6], around: &Around) ->
     (
         (
             struck.arms.map_or(0.0, |arms| {
-                opensacred_rules::fight::item_effect(
-                    &arms.item_values(),
-                    opensacred_rules::fight::OPEN_WOUNDS,
-                    struck_attributes,
-                    None,
-                )
+                opensacred_rules::fight::open_wounds(&arms.item_values())
             }),
             strike.side == Some(Side::Attacker),
         ),
@@ -1895,7 +2067,7 @@ fn carry(
         );
         sounds.write(crate::pickup::gold_sound());
     }
-    if !hit.ticks()
+    if !hit.skips_dot_triggers()
         && let Some(poison) = poisons(landed, dice)
         && !refuses_poison(strike.struck.holding, &poison, hit.target)
     {
@@ -1912,23 +2084,35 @@ fn carry(
                 effects.poison(poison, source);
             });
     }
-    if !hit.ticks()
+    if !hit.skips_dot_triggers()
         && strike
             .striker
             .holding
             .is_some_and(|holding| holding.0.sets.marks_for_fire())
-        && let Some(seconds) = opensacred_rules::fight::spared_by_fire(landed)
+        && let Some(spare) = opensacred_rules::fight::spared_by_fire(landed)
     {
         let source = hit.attacker;
+        let target = hit.target;
         debug!(
-            "fight: {source} marks {} for the fires {seconds:.2} s",
-            hit.target
+            "fight: {source} marks {target} for the fires: {:.2} for {:.2} s",
+            spare.value, spare.seconds
         );
-        commands
-            .entity(hit.target)
-            .entry::<crate::effects::Effects>()
-            .or_default()
-            .and_modify(move |mut effects| effects.spare(seconds, source));
+        commands.queue(move |world: &mut World| {
+            let Ok(mut entity) = world.get_entity_mut(target) else {
+                return;
+            };
+            let added = if let Some(mut effects) = entity.get_mut::<crate::effects::Effects>() {
+                effects.spare(spare, source)
+            } else {
+                let mut effects = crate::effects::Effects::default();
+                let added = effects.spare(spare, source);
+                entity.insert(effects);
+                added
+            };
+            if added {
+                crate::burning_bones::blaze_all_in(world, target, spare.seconds);
+            }
+        });
     }
 }
 
@@ -2026,11 +2210,17 @@ fn rare_of(strike: &Strike, striker_attributes: [f32; 6], around: &Around) -> Ra
         .map_or(0.0, |effect| f32::from(effect.level));
     Rare::of(
         &items,
+        holder_of(
+            striker.hero,
+            striker.arms,
+            striker.mind,
+            around.hero_arts.as_deref(),
+        ),
         striker_attributes,
         striker.holding.map(|holding| &holding.0.sets),
         berserk,
         opponent(
-            struck.hero,
+            (struck.hero, around.ridden.contains(strike.hit.target)),
             struck.mind,
             (struck.holding, struck.arms, struck.seat),
         ),
@@ -2050,7 +2240,7 @@ fn rare_effects(
         &mut MessageWriter<crate::drops::PileFromHit>,
         &mut MessageWriter<crate::sfx::Play>,
     ),
-) -> u32 {
+) -> (u32, bool) {
     // The rare effect's kind 8, its drain (`0x56FB20`), no strike of a game of one player reaches
     // (docs/re/fight.md, "The rare effects").
     let (hit, striker, struck) = (strike.hit, &strike.striker, &strike.struck);
@@ -2064,6 +2254,7 @@ fn rare_effects(
     // an attacker more than 4 and a roll levels above it, for at least its health, twice at most
     // until its marks are cleared, falls (`knock_down`), thrown off its horse first, keeping a
     // ninth of its health.
+    let mut thrown_off = false;
     let damage = if struck.hero && !struck.immortal {
         let marks = struck.knock_marks;
         if struck.downed || struck.knock_held {
@@ -2091,6 +2282,7 @@ fn rare_effects(
             // Its butterflies, white for 6 s (the object 874, `0x56E7D2`; #3023).
             crate::knockouts::knocked_down(commands, hit.target);
             if struck.seat.and_then(crate::riding::Seat::ridden).is_some() {
+                thrown_off = true;
                 let me = hit.target;
                 commands.queue(move |world: &mut World| crate::riding::throw_off(world, me));
             }
@@ -2138,14 +2330,41 @@ fn rare_effects(
         });
         sounds.write(crate::pickup::gold_sound());
     }
-    damage
+    (damage, thrown_off)
+}
+
+/// The place for a split's new creature around `struck` (`0x56F0B7`–`0x56F164`;
+/// docs/decisions/fight.md, "The split places its new creature beside the struck one"): the first
+/// point outside the struck creature's own cell whose cell is walkable on `level` and free of
+/// blocking creatures, among the 360 angles tried from `struck`'s place and heading at its own
+/// reach (`opensacred_rules::minds::reach_f32(size, size)`).
+fn split_place(
+    struck: Entity,
+    (at, facing, size, level): (Vec3, Vec3, u32, crate::terrain::Level),
+    (heights, crowd): (&crate::terrain::Heights, &crate::crowd::Crowd),
+) -> Option<Vec3> {
+    use opensacred_rules::{fight::split, minds::Spot};
+    let reach = opensacred_rules::minds::reach_f32(size, size);
+    let heading = split::screen_heading(Spot::new(facing.x, facing.z));
+    let from = Spot::new(at.x, at.z);
+    let own = crate::paths::cell_of(from.x, from.y);
+    split::places(from, heading, reach)
+        .find(|place| {
+            let cell = crate::paths::cell_of(place.x, place.y);
+            cell != own
+                && heights.walkable_on(cell, level)
+                && !crowd.stops(cell, level, struck, false)
+        })
+        .map(|place| Vec3::new(place.x, at.y, place.y))
 }
 
 /// The split of a creature that the hero strikes, of its items' bonus 846 `value`
-/// (`0x56F011`–`0x56F679`, [`opensacred_rules::fight::split`]): where the struck one may be split
-/// and the roll holds, a new creature of its type stands on the first cell that it may stand on
-/// of the points tried from the hero's place and heading at their reach, on the hero's level;
-/// the struck one's `health` is halved, and the new one made with it ([`crate::splits::make`]).
+/// (`0x56F011`–`0x56F679`, [`opensacred_rules::fight::split`]; docs/decisions/fight.md, "The
+/// split places its new creature beside the struck one"): where the struck one may be split and
+/// the roll holds, a new creature of its type stands on the first cell other than the struck
+/// one's own that it may stand on of the points tried from the struck creature's place and
+/// heading at its own reach, on the struck creature's level ([`split_place`]); the struck one's
+/// `health` is halved, and the new one made with it ([`crate::splits::make`]).
 fn split(
     commands: &mut Commands,
     strike: &Strike,
@@ -2153,7 +2372,7 @@ fn split(
     (health, around): (&mut Health, &Around),
     dice: &mut Rng,
 ) {
-    use opensacred_rules::{fight::split, minds::Spot};
+    use opensacred_rules::fight::split;
     let (hit, striker, struck) = (strike.hit, &strike.striker, &strike.struck);
     let Some(mind) = struck.mind else {
         return;
@@ -2165,23 +2384,15 @@ fn split(
     {
         return;
     }
-    let (Some(heights), Some(crowd), Ok((body, size))) = (
-        around.heights.as_deref(),
-        around.crowd.as_deref(),
-        around.heroes.get(hit.attacker),
-    ) else {
+    let (Some(heights), Some(crowd)) = (around.heights.as_deref(), around.crowd.as_deref()) else {
         return;
     };
-    let level = body.level();
-    let hero_size = size.map_or(opensacred_rules::minds::SIZE, |size| size.0);
-    let reach = opensacred_rules::minds::reach_f32(mind.size(), hero_size);
-    let heading = split::screen_heading(Spot::new(striker.facing.x, striker.facing.z));
-    let from = Spot::new(striker.from.x, striker.from.z);
-    // The first point whose cell the struck creature may stand on (`0x4F7DD0`, `0x56F164`).
-    let Some(place) = split::places(from, heading, reach).find(|place| {
-        let cell = crate::paths::cell_of(place.x, place.y);
-        heights.walkable_on(cell, level) && !crowd.stops(cell, level, hit.target, false)
-    }) else {
+    let level = struck.on;
+    let Some(at) = split_place(
+        hit.target,
+        (struck.at, struck.facing, mind.size(), level),
+        (heights, crowd),
+    ) else {
         debug!(
             "fight: {} splits {}, which has no room",
             hit.attacker, hit.target
@@ -2196,7 +2407,7 @@ fn split(
     health.current = half;
     let made = crate::splits::Split {
         struck: hit.target,
-        at: Vec3::new(place.x, striker.from.y, place.y),
+        at,
         level,
         health: half,
     };
@@ -2212,7 +2423,7 @@ fn split(
 fn take_health(
     commands: &mut Commands,
     strike: &Strike,
-    (damage, unharmed, rare): (u32, bool, &Rare),
+    (damage, unharmed, thrown_off, rare): (u32, bool, bool, &Rare),
     (health, guards): (&mut Health, &[(Entity, u32)]),
     (around, dice): (&Around, &mut Rng),
     sounds: &mut MessageWriter<crate::sfx::Play>,
@@ -2223,7 +2434,10 @@ fn take_health(
     if !struck.immortal && !unharmed {
         health.current = health.current.saturating_sub(damage);
     }
+    // `crate::riding::throw_off` dismounts a knocked-down rider synchronously before `0x56F8DB`, so
+    // a knock-down hit whose critical proc exceeds remaining health never fells the horse.
     if health.current == 0
+        && !thrown_off
         && let Some(horse) = struck.seat.and_then(crate::riding::Seat::ridden)
     {
         health.current = 1;
@@ -2471,13 +2685,13 @@ fn show(
 /// (`0x532BD6`, #1199); and the kill's gains (`0x534763`–`0x534D71`, `0x57D860`; docs/re/fight.md,
 /// "Who is sent the experience"): a hero that killed it earns its experience, the hero's
 /// follower's kill too, a creature that killed it through a [`Kill`], and the hero's or its
-/// follower's kill makes the player's statistics' record. `attacker` is the attacker's values as
-/// the strike weighed them, `striker_attributes` its stored attributes.
+/// follower's kill makes the player's statistics' record. `striker_attributes` holds the
+/// attacker's stored attributes.
 fn death(
     commands: &mut Commands,
     strike: &Strike,
     (landed, damage, undead_marked): (&opensacred_rules::fight::Landed, u32, bool),
-    (health, attacker, striker_attributes): (&Health, &opensacred_rules::fight::Combat, [f32; 6]),
+    (health, striker_attributes): (&Health, [f32; 6]),
     (around, attackers): (&Around, &Query<StrikerData>),
     (dice, experience): (&mut Dice, &mut Experience),
     (kills, statistics): (&mut MessageWriter<Kill>, &mut Statistics),
@@ -2515,7 +2729,17 @@ fn death(
         .filter(|_| striker.hero)
         .map(|holding| &holding.0.sets);
     let exorcism = (
-        exorcist(striker.holding, striker.arms, striker_attributes),
+        exorcist(
+            holder_of(
+                striker.hero,
+                striker.arms,
+                striker.mind,
+                around.hero_arts.as_deref(),
+            ),
+            striker.holding,
+            striker.arms,
+            striker_attributes,
+        ),
         rules.rare(opensacred_rules::undead::EXORCISM),
     );
     // The killing blow's whole damage and its fire's part as it came through, which
@@ -2617,23 +2841,30 @@ fn death(
     let recorder = if !gains.records {
         None
     } else if striker.hero {
-        Some(*attacker)
+        // `0x424250` always computes hit-chance snapshots from unweighed getters (`0x56AA10`,
+        // `0x56AA90`), never strike-weighed values.
+        Some(striker.combat.0)
     } else {
         heros_follower.map(|(combat, ..)| combat.0)
     };
     if let Some(hero_combat) = recorder {
         // The kills' records, which also supply the last foe, with the hero's chances of the
-        // kill's moment (#1612).
-        if let Some(records) = statistics.records.as_deref_mut() {
-            let foe = crate::statistics::Foe::of(
-                struck.mind.map_or(0, |mind| mind.creature),
+        // kill's moment (`0x424250`; creature 0 is an unpopulated-slot sentinel in `0x6DDCC0`).
+        let creature = struck.mind.map_or(0, |mind| mind.creature);
+        if creature != 0
+            && let Some(records) = statistics.records.as_deref_mut()
+        {
+            let foe = crate::statistics::foe_of(
+                creature,
+                struck.name,
                 health,
                 &struck.combat.0,
                 rules.getters(rank_of),
+                rules,
             );
             let chances = (
-                crate::statistics::chance(hero_combat.attack, foe.defence),
-                crate::statistics::chance(foe.attack, hero_combat.defence),
+                opensacred_rules::statistics::chance(hero_combat.attack, foe.defence),
+                opensacred_rules::statistics::chance(foe.attack, hero_combat.defence),
             );
             records.record(foe, chances);
         }
@@ -2662,16 +2893,39 @@ fn death(
     let bonus = if gains.bonus == Bonus::None {
         0.0
     } else {
-        killers_bonus(holding_of, attributes_of, &killer)
+        killers_bonus(
+            gains.bonus,
+            around.hero_arts.as_deref().map_or(0, |arts| arts.kind),
+            holding_of,
+            attributes_of,
+            &killer,
+        )
     };
     let worth = struck
         .worth
         .filter(|_| gains.earner == Some(Earner::Hero) && gains.worth)
         .map(|worth| (*worth, struck.rank.copied(), (bonus, sets)));
+    let drop_as_hero = !striker.hero
+        && !struck.hero
+        && striker.mind.is_some_and(|mind| {
+            opensacred_rules::drops::counts_as_hero_killer(mind.creature, mind.side, mind.turned)
+        });
+    let killed_by = (!striker.hero && !struck.hero && !drop_as_hero)
+        .then(|| striker.mind.map(|mind| (mind.creature, striker.level)))
+        .flatten();
     fell(
         commands,
         (experience, rules),
-        (hit.target, (by_creature, heros_follower.is_some()), rises),
+        (
+            hit.target,
+            (
+                by_creature,
+                heros_follower.is_some(),
+                drop_as_hero,
+                killed_by,
+            ),
+            rises,
+        ),
         health,
         worth,
     );
@@ -2679,9 +2933,10 @@ fn death(
 
 /// A creature as a strike's opponent, against whose class the other's items' slots count
 /// (`opensacred_rules::fight::HurledAt`, #3417): the hero's side the heroes', a creature's its
-/// mind's; with a ranged weapon in a hand or of the type's mark 8; riding.
+/// mind's; with a ranged weapon in a hand or of the type's mark 8; riding or a ridden horse
+/// (`0x568D70`, `+0x1EC`).
 fn opponent(
-    is_hero: bool,
+    (is_hero, ridden): (bool, bool),
     mind: Option<&crate::ai::Mind>,
     (holds, arms, seat): (
         Option<&Holding>,
@@ -2699,7 +2954,8 @@ fn opponent(
         ranged: holds.is_some_and(|holds| holds.0.ranged)
             || arms.is_some_and(crate::npcs::Arms::ranged)
             || mind.is_some_and(|mind| mind.mark() & 0xFFF == MAGICIANS_MARK),
-        mounted: seat.and_then(crate::riding::Seat::ridden).is_some()
+        mounted: ridden
+            || seat.and_then(crate::riding::Seat::ridden).is_some()
             || mind.is_some_and(|mind| mind.rides),
     }
 }
@@ -2769,6 +3025,7 @@ pub(crate) fn die_suddenly(
     >,
     heroes: Query<
         (
+            Option<&Base>,
             Option<&crate::effects::Effects>,
             Option<&Holding>,
             Option<&Combat>,
@@ -2833,6 +3090,7 @@ fn suddenly_killed(
     (killer, hero): (
         Entity,
         Option<(
+            Option<&Base>,
             Option<&crate::effects::Effects>,
             Option<&Holding>,
             Option<&Combat>,
@@ -2841,9 +3099,9 @@ fn suddenly_killed(
     (target, health, worth, rank): (Entity, &Health, Option<&Worth>, Option<&Ranked>),
     dies: &mut Dies,
 ) {
-    if let Some((effects, holding, combat)) = hero {
+    if let Some((base, effects, holding, combat)) = hero {
         let effects = effects.map(|effects| effects.list()).unwrap_or_default();
-        let bonus = Slayer::of(&effects, holding, combat).bonus;
+        let bonus = Slayer::of(base.map_or(0, |base| base.id), &effects, holding, combat).bonus;
         let worth = worth.map(|worth| (*worth, rank.copied(), bonus));
         let earned = earn(experience, rules, target, health, worth);
         // Its mount takes the same, whole, where it rides (the event `0x10D`, #3393).
@@ -3045,20 +3303,40 @@ fn wound(
         });
 }
 
-/// The exorcism of a killer, the hero that holds `holding` or a creature of the `arms`, of the
-/// stored attributes `attributes` (`0x532D39`): its items' effect 863 against an opponent of no
-/// class (`0x570ED0`, any creature's, #4375), grown by the hero's sets
-/// (`set_bonuses::Stats::exorcist`, #1727's M20).
+/// The `Creature.pak` type id of a strike participant, used for `Bonus::holds(holder)` when
+/// testing whether its worn items set the `+0x2B7` bit `0x40` mark (`0x57A5AC`).
+fn holder_of(
+    hero: bool,
+    arms: Option<&crate::npcs::Arms>,
+    mind: Option<&crate::ai::Mind>,
+    hero_arts: Option<&crate::arts::HeroArts>,
+) -> u32 {
+    if hero {
+        hero_arts.map_or(0, |arts| arts.kind)
+    } else {
+        arms.map_or_else(
+            || mind.map_or(0, |mind| mind.creature),
+            |arms| arms.creature_id(),
+        )
+    }
+}
+
+/// The exorcism of a killer of type `holder`, the hero that holds `holding` or a creature of the
+/// `arms`, of the stored attributes `attributes` (`0x532D39`): its items' effect 863 with a null
+/// opponent (`0x570ED0(863, 0)`, so opponent-classed slots count too, #4375), grown by the hero's
+/// sets (`set_bonuses::Stats::exorcist`, #1727's M20).
 fn exorcist(
+    holder: u32,
     holding: Option<&Holding>,
     arms: Option<&crate::npcs::Arms>,
     attributes: [f32; 6],
 ) -> f32 {
     let value = opensacred_rules::fight::item_effect(
         &items_of(holding, arms),
+        holder,
         opensacred_rules::undead::EXORCISM,
         attributes,
-        Some(HurledAt::default()),
+        None,
     );
     holding.map_or(value, |holding| holding.0.sets.exorcist(value))
 }
@@ -3072,6 +3350,11 @@ fn exorcist(
 fn whole(damage: f32) -> u32 {
     damage.max(0.0) as u32
 }
+
+/// Who killed a fallen creature for drops and boss credit ([`fell`]): whether another creature
+/// killed it, whether that creature is the hero's follower, whether it counts as the local hero
+/// (`0x533BA8`), and the non-player killer's `(creature_type, level)` when distinct from the hero.
+type KillCredit = (bool, bool, bool, Option<(u32, u32)>);
 
 /// What a kill is worth to its earner: the victim's worth, its rank, and the earner's bonus and
 /// its sets' share ([`fell`]).
@@ -3088,9 +3371,9 @@ type KillWorth = (Worth, Option<Ranked>, (f32, f32));
 fn fell(
     commands: &mut Commands,
     (experience, rules): (&mut Experience, &Rules),
-    (target, (by_creature, by_follower), rises): (
+    (target, (by_creature, by_follower, drop_as_hero, killed_by), rises): (
         Entity,
-        (bool, bool),
+        KillCredit,
         Option<crate::undead::Rises>,
     ),
     health: &Health,
@@ -3102,6 +3385,8 @@ fn fell(
         Dies::default()
     };
     dies.by_follower = by_follower;
+    dies.drop_as_hero = drop_as_hero;
+    dies.killed_by = killed_by;
     dies.rises = rises.is_some();
     commands.entity(target).insert(dies);
     let Some(rises) = rises else {
@@ -3168,6 +3453,7 @@ pub fn kill(
     hero: Query<
         (
             &Transform,
+            Option<&Base>,
             Option<&crate::effects::Effects>,
             Option<&Combat>,
             Option<&Holding>,
@@ -3181,32 +3467,46 @@ pub fn kill(
             &mut Health,
             &crate::ai::Mind,
             Option<&Worth>,
-            (Option<&Ranked>, &Combat, Has<crate::undead::Marked>),
+            (
+                Option<&Ranked>,
+                &Combat,
+                Has<crate::undead::Marked>,
+                Option<&crate::npcs::ScriptName>,
+                Option<&crate::npcs::Called>,
+            ),
         ),
         (Without<Dies>, Without<Body>),
     >,
 ) -> Result<Vec<String>, String> {
-    let (at, effects, hero_combat, holding) = hero
+    let (at, base, effects, hero_combat, holding) = hero
         .iter()
         .next()
         .ok_or("the hero is not in the world yet")?;
     let at = at.translation;
     let effects = effects.map(|effects| effects.list()).unwrap_or_default();
-    let slayer = Slayer::of(&effects, holding, hero_combat);
+    let slayer = Slayer::of(
+        base.map_or(0, |base| base.id),
+        &effects,
+        holding,
+        hero_combat,
+    );
     let home = crate::paths::cell_of(at.x, at.z);
     let radius = i32::try_from(radius).unwrap_or(i32::MAX);
     let mut lines = Vec::new();
-    for (entity, transform, mut health, mind, worth, (rank, combat, marked)) in &mut creatures {
+    for (entity, transform, mut health, mind, worth, (rank, combat, marked, script_name, called)) in
+        &mut creatures
+    {
         let here = transform.translation;
         let cell = crate::paths::cell_of(here.x, here.z);
         if !mind.hostile() || (cell.0 - home.0).abs() > radius || (cell.1 - home.1).abs() > radius {
             continue;
         }
+        let name = crate::statistics::foe_refkey(script_name, called);
         let earned = slayer.slay(
             &mut commands,
             (&mut dice, &mut experience, &rules),
             (tally.as_deref_mut(), records.as_deref_mut()),
-            (entity, &mut health, mind, marked),
+            (entity, &mut health, mind, marked, name),
             (worth, rank, combat),
         );
         lines.push(format!(
@@ -3227,27 +3527,22 @@ pub fn kill(
     Ok(lines)
 }
 
-/// The shares of a kill's base experience that its killer earns more (`0x57D860`'s bonuses, in
-/// their order): its items' effect 843 ([`items_experience`]), its sets' flag
-/// (`opensacred_rules::set_bonuses::Stats::kill_share`) and its blue potions' of `effects`
-/// (`potions::mentored`).
+/// The shares of a kill's base experience that its killer earns more
+/// (`opensacred_rules::kills::killers_bonus`).
 fn killers_bonus(
+    kind: Bonus,
+    holder: u32,
     holding: Option<&Holding>,
     attributes: [f32; 6],
     effects: &[opensacred_rules::fight::Effect],
 ) -> f32 {
-    items_experience(holding, attributes)
-        + holding.map_or(0.0, |holding| holding.0.sets.kill_share())
-        + potions::mentored(effects)
-}
-
-/// The share of a kill's base experience that the items of the hero of `holding`, of the stored
-/// attributes `attributes`, earn it more, their effect 843
-/// (`opensacred_rules::fight::items_experience`, #2805); none without them.
-fn items_experience(holding: Option<&Holding>, attributes: [f32; 6]) -> f32 {
-    holding.map_or(0.0, |holding| {
-        opensacred_rules::fight::items_experience(&holding.0.items, attributes)
-    })
+    opensacred_rules::kills::killers_bonus(
+        kind,
+        holder,
+        holding.map(|holding| &holding.0),
+        attributes,
+        effects,
+    )
 }
 
 /// The hero's state that a creature's fall to it reads ([`kill`], [`terrify`]): whether its
@@ -3255,6 +3550,7 @@ fn items_experience(holding: Option<&Holding>, attributes: [f32; 6]) -> f32 {
 /// its sets and its items' exorcism, and its fight values for the statistics; and whether the
 /// fall is a last death.
 struct Slayer<'a> {
+    holder: u32,
     banished: bool,
     /// Whether it holds the tentacles' effect, under which a fall is a last death
     /// ([`crate::undead::Fate::last_under_tentacles`]).
@@ -3283,17 +3579,19 @@ fn attributes_of(combat: Option<&Combat>) -> [f32; 6] {
 
 impl<'a> Slayer<'a> {
     fn of(
+        holder: u32,
         effects: &[opensacred_rules::fight::Effect],
         holding: Option<&'a Holding>,
         combat: Option<&'a Combat>,
     ) -> Self {
         let sets = holding.map(|holding| &holding.0.sets);
         Self {
+            holder,
             banished: potions::banishes(effects),
             tentacled: tentacled(effects),
             last: false,
             bonus: (
-                killers_bonus(holding, attributes_of(combat), effects),
+                killers_bonus(Bonus::Hero, holder, holding, attributes_of(combat), effects),
                 sets.map_or(0.0, |sets| sets.experience()),
             ),
             sets,
@@ -3314,7 +3612,7 @@ impl<'a> Slayer<'a> {
             Option<&mut crate::statistics::Tally>,
             Option<&mut crate::statistics::Kills>,
         ),
-        (entity, health, mind, marked): (Entity, &mut Health, &crate::ai::Mind, bool),
+        (entity, health, mind, marked, name): (Entity, &mut Health, &crate::ai::Mind, bool, u32),
         (worth, rank, combat): (Option<&Worth>, Option<&Ranked>, &Combat),
     ) -> u32 {
         health.current = 0;
@@ -3330,7 +3628,7 @@ impl<'a> Slayer<'a> {
                 (
                     self.sets,
                     (
-                        exorcist(self.holding, None, attributes_of(self.combat)),
+                        exorcist(self.holder, self.holding, None, attributes_of(self.combat)),
                         rules.rare(opensacred_rules::undead::EXORCISM),
                     ),
                 ),
@@ -3352,7 +3650,7 @@ impl<'a> Slayer<'a> {
         let earned = fell(
             commands,
             (experience, rules),
-            (entity, (false, false), rises),
+            (entity, (false, false, false, None), rises),
             health,
             worth,
         );
@@ -3362,16 +3660,20 @@ impl<'a> Slayer<'a> {
         if let Some(tally) = tally {
             tally.killed();
         }
-        if let (Some(records), Some(hero)) = (records, self.combat) {
-            let foe = crate::statistics::Foe::of(
+        if mind.creature != 0
+            && let (Some(records), Some(hero)) = (records, self.combat)
+        {
+            let foe = crate::statistics::foe_of(
                 mind.creature,
+                name,
                 health,
                 combat,
                 rules.getters(rank.map_or(Rank::Common, |rank| rank.0)),
+                rules,
             );
             let chances = (
-                crate::statistics::chance(hero.attack, foe.defence),
-                crate::statistics::chance(foe.attack, hero.defence),
+                opensacred_rules::statistics::chance(hero.attack, foe.defence),
+                opensacred_rules::statistics::chance(foe.attack, hero.defence),
             );
             records.record(foe, chances);
         }
@@ -3405,6 +3707,7 @@ pub fn terrify(
     hero: Query<
         (
             &Transform,
+            Option<&Base>,
             Option<&crate::effects::Effects>,
             Option<&Combat>,
             Option<&Holding>,
@@ -3419,7 +3722,13 @@ pub fn terrify(
             &mut Health,
             &crate::ai::Mind,
             Option<&Worth>,
-            (Option<&Ranked>, &Combat, Has<crate::undead::Marked>),
+            (
+                Option<&Ranked>,
+                &Combat,
+                Has<crate::undead::Marked>,
+                Option<&crate::npcs::ScriptName>,
+                Option<&crate::npcs::Called>,
+            ),
             Has<crate::npcs::ScriptQueue>,
         ),
         (Without<Dies>, Without<Body>),
@@ -3428,15 +3737,18 @@ pub fn terrify(
     if !nearest.looked || nearest.hostiles.is_empty() {
         return;
     }
-    let Some((at, effects, hero_combat, holding, downed, knock_held)) = hero.iter().next() else {
+    let Some((at, base, effects, hero_combat, holding, downed, knock_held)) = hero.iter().next()
+    else {
         return;
     };
+    let holder = base.map_or(0, |base| base.id);
     // Held, down or knocked back, its terror fells none (`0x5474AB`, #4147), nor at the first
     // look at its hold's end, which finds it held still.
     let downed = downed || knock_held || nearest.looked_held;
     let value = holding.map_or(0.0, |holding| {
         opensacred_rules::fight::item_effect(
             &holding.0.items,
+            holder,
             opensacred_rules::fight::TERROR,
             attributes_of(hero_combat),
             None,
@@ -3450,12 +3762,18 @@ pub fn terrify(
     // Its falls are last deaths: no undead rises from them (#4395).
     let slayer = Slayer {
         last: true,
-        ..Slayer::of(&effects, holding, hero_combat)
+        ..Slayer::of(holder, &effects, holding, hero_combat)
     };
     let walks = nearest.hero_moves;
     for &entity in &nearest.hostiles {
-        let Ok((transform, mut health, mind, worth, (rank, combat, marked), queued)) =
-            creatures.get_mut(entity)
+        let Ok((
+            transform,
+            mut health,
+            mind,
+            worth,
+            (rank, combat, marked, script_name, called),
+            queued,
+        )) = creatures.get_mut(entity)
         else {
             continue;
         };
@@ -3479,11 +3797,12 @@ pub fn terrify(
             health.level,
             dice.0.below(101),
         );
+        let name = crate::statistics::foe_refkey(script_name, called);
         slayer.slay(
             &mut commands,
             (&mut dice, &mut experience, &rules),
             (tally.as_deref_mut(), records.as_deref_mut()),
-            (entity, &mut health, mind, marked),
+            (entity, &mut health, mind, marked, name),
             (worth, rank, combat),
         );
         if disarms {
@@ -3549,10 +3868,12 @@ fn regenerate(
     }
 }
 
-/// The hero's level-up (`0x564D60` from `0x57E160`): its attack, defence, damage, resistances,
-/// most health and regeneration by its new level, with what it holds and wears and its effects,
-/// its pace and its arts' skills with them, as every other recomputation makes them (`0x5796A0`,
-/// `statistics::refit`, #2821), its health refilled; a rise sounds `LEVELUP01` in the middle (`0x57E160` at `0x57EE84`, the event
+/// The hero's level-up (`0x564D60` from `0x57E160`): records the hero's pre-level-up values into
+/// [`crate::statistics::History`] for each level passed (`0x424CA0`, `0x57F150`–`0x57F3AF`), then
+/// recomputes its attack, defence, damage, resistances, most health and regeneration by its new
+/// level, with what it holds and wears and its effects, its pace and its arts' skills with them,
+/// as every other recomputation makes them (`0x5796A0`, `statistics::refit`, #2821), its health
+/// refilled; a rise sounds `LEVELUP01` in the middle (`0x57E160` at `0x57EE84`, the event
 /// `(9, 0x10)`; #1167) and bursts the hero into its gold sparks (`0x57F4FF`, `level_sparks`,
 /// #2762).
 #[expect(
@@ -3579,9 +3900,11 @@ pub(crate) fn level_up(
         (With<Body>, Without<Dies>),
     >,
     mut sounds: Option<MessageWriter<crate::sfx::Play>>,
-    (mut pace, mut arts): (
+    (mut pace, mut arts, mut history, pack): (
         Option<ResMut<crate::hero::Hero>>,
         Option<ResMut<crate::arts::HeroArts>>,
+        Option<ResMut<crate::statistics::History>>,
+        Option<Res<crate::pickup::Pack>>,
     ),
 ) {
     for (hero, base, holding, mut values, mut health, mut regenerates, (saddle, effects)) in
@@ -3598,6 +3921,20 @@ pub(crate) fn level_up(
                     at: None,
                     rate: (0.5, crate::sfx::Roll::None),
                 });
+            }
+            if let Some(history) = history.as_deref_mut() {
+                let gold = pack.as_deref().map_or(0, |pack| pack.gold);
+                let share = holding.map_or(1.0, |holding| holding.0.share());
+                history.rise(
+                    health.level,
+                    level,
+                    crate::statistics::LevelRecord::of(
+                        values.damage,
+                        values.resistance,
+                        gold,
+                        share,
+                    ),
+                );
             }
             commands.entity(hero).insert(crate::level_sparks::Rises);
             // The followers it keeps rise with it (`0x564D60` at its end, #2896).
@@ -3634,7 +3971,7 @@ pub(crate) fn level_up(
             pace.set_pace(values.pace_factor_for(base.id, &list, &rules));
         }
         if let Some(arts) = arts.as_deref_mut() {
-            arts.refit(base, level, &holds, &list);
+            arts.refit(base, level, &holds, &list, &rules);
         }
     }
 }
@@ -3904,6 +4241,7 @@ pub(crate) enum Turned {
 /// is the hero), else its arms' items'.
 fn magic_defence(
     hero: bool,
+    holder: u32,
     (guarded, arms): (Option<&Holding>, Option<&crate::npcs::Arms>),
     attributes: [f32; 6],
 ) -> f32 {
@@ -3914,6 +4252,7 @@ fn magic_defence(
                 .sets
                 .magic_defence(opensacred_rules::fight::item_effect(
                     &guarded.0.items,
+                    holder,
                     opensacred_rules::fight::MAGIC_DEFENCE,
                     attributes,
                     None,
@@ -3922,6 +4261,7 @@ fn magic_defence(
         _ => arms.map_or(0.0, |arms| {
             opensacred_rules::fight::item_effect(
                 &arms.item_values(),
+                arms.creature_id(),
                 opensacred_rules::fight::MAGIC_DEFENCE,
                 attributes,
                 None,
@@ -4018,12 +4358,14 @@ pub(crate) struct Wards<'w, 's> {
             Option<&'static crate::npcs::Arms>,
         ),
     >,
-    /// The targets alive: whether the hero, its holding, a creature's arms, the stored attributes.
+    /// The targets alive: whether the hero, its base, its holding, a creature's arms, the stored
+    /// attributes.
     targets: Query<
         'w,
         's,
         (
             Has<Body>,
+            Option<&'static Base>,
             Option<&'static Holding>,
             Option<&'static crate::npcs::Arms>,
             Option<&'static Combat>,
@@ -4042,17 +4384,30 @@ impl Wards<'_, '_> {
     /// the target's magic defence against the caster's level and magic lore, then its effect
     /// `0x1A`; none where the spell reaches it.
     pub(crate) fn turned_aside(&mut self, caster: Entity, target: Entity) -> Option<Turned> {
-        let (hero_hit, guarded, arms, combat) = self
+        let (hero_hit, base, guarded, arms, combat) = self
             .targets
             .get(target)
-            .unwrap_or((false, None, None, None));
+            .unwrap_or((false, None, None, None, None));
         let (hero, mind, caster_arms) = self.casters.get(caster).unwrap_or((false, None, None));
         let hero_level = self
             .experience
             .as_ref()
             .map_or(1, |experience| experience.level);
         let level = mind.map_or(hero_level, |mind| mind.level);
-        let ward = magic_defence(hero_hit, (guarded, arms), attributes_of(combat));
+        let target_holder = if hero_hit {
+            base.map_or_else(
+                || self.hero_arts.as_deref().map_or(0, |arts| arts.kind),
+                |base| base.id,
+            )
+        } else {
+            arms.map_or(0, |arms| arms.creature_id())
+        };
+        let ward = magic_defence(
+            hero_hit,
+            target_holder,
+            (guarded, arms),
+            attributes_of(combat),
+        );
         let lore = self.rules.as_deref().map_or(0.0, |rules| {
             caster_lore((hero, caster_arms, level), self.hero_arts.as_deref(), rules)
         });
@@ -4122,18 +4477,33 @@ impl Plugin for FightPlugin {
                     die_suddenly,
                     level_up,
                     keep_health,
-                    age,
-                    rise.before(crate::lines::lay_out),
                 )
-                    .chain(),
+                    .chain()
+                    .after(crate::frame::Step::HeroMove)
+                    .before(crate::frame::Step::Sectors)
+                    .in_set(crate::frame::Playing)
+                    .in_set(crate::frame::Unpaused),
             )
-            .add_systems(Update, vanish.in_set(crate::frame::Unpaused))
+            .add_systems(
+                Update,
+                (age, rise.before(crate::lines::lay_out))
+                    .chain()
+                    .after(keep_health)
+                    .in_set(crate::frame::Playing),
+            )
+            .add_systems(
+                Update,
+                vanish
+                    .after(crate::frame::Step::HeroMove)
+                    .before(crate::frame::Step::Sectors)
+                    .in_set(crate::frame::Unpaused),
+            )
             .add_systems(Update, calm.in_set(crate::frame::Unpaused))
             .add_systems(
                 Update,
                 terrify
                     .in_set(crate::frame::Unpaused)
-                    .after(crate::frame::Step::Crowd)
+                    .after(crate::frame::Step::HeroMove)
                     .before(resolve),
             )
             .add_systems(

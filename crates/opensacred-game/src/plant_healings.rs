@@ -5,7 +5,7 @@
 //! of the minute it starts (`daynight::Clock::wind`, #3154); untinted by the night
 //! (`opensacred_rules::particles::NatureHealing`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     NATURE_HEALING_GLOW, NATURE_HEALING_GRID, NATURE_HEALING_TEXTURES, NatureHealing,
@@ -237,8 +237,14 @@ impl Plugin for PlantHealingsPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

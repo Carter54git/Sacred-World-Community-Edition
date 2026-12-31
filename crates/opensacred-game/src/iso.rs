@@ -333,16 +333,28 @@ pub fn zoom(
 }
 
 /// The keypad's zoom (`cEngine_handleZoomInput`, `0x60DD20`, and `cEngine_receiveEvent`,
-/// `0x618090`): its `+` held without Shift brings the world closer and its `-` takes it farther,
-/// by 1.5 a second of the game's time, which stands still in a pause; its `*` the zoom back to 1.
-/// The original's zoom then settles on 0.5, 1 or 2, which the game's does not, as its wheel's
-/// does not (docs/decisions/interface.md, "Zoom kept between its steps").
+/// `0x618090`; docs/re/window.md): its `+` held without Shift brings the world closer and its `-`
+/// takes it farther, by 1.5 a second of the game's time, which stands still in a pause; its `*`
+/// returns the zoom to 1 unless Control is held or a covering modal blocks. Both ignore the
+/// pointer's place over the HUD or windows, while an open console or active cinema blocks all
+/// three. The original's zoom then settles on 0.5, 1 or 2, which the game's does not, as its
+/// wheel's does not (docs/decisions/interface.md, "Zoom kept between its steps").
 pub fn zoom_keys(
     keys: crate::controls::Keys,
     time: Res<Time<Virtual>>,
+    (console, cinema): (
+        Option<Res<crate::console::Console>>,
+        Option<Res<crate::cinema::Look>>,
+    ),
+    modals: crate::inventory::Modals,
     mut projections: Query<&mut Projection, (With<Camera>, Without<Apart>)>,
 ) {
-    let back = keys.just_pressed(crate::controls::Action::ZoomBack);
+    if console.is_some_and(|console| console.is_open()) || !crate::cinema::free(cinema) {
+        return;
+    }
+    let back = !keys.modifiers().control
+        && !modals.blocks()
+        && keys.just_pressed(crate::controls::Action::ZoomBack);
     let shift = keys.modifiers().shift;
     let step = if shift {
         0.0
@@ -364,6 +376,20 @@ pub fn zoom_keys(
                 (ortho.scale + step).clamp(*ZOOM.start(), *ZOOM.end())
             };
         }
+    }
+}
+
+/// Registers the camera's wheel and keypad zoom (`zoom`, `zoom_keys`) in `frame::Step::Zoom`.
+pub struct IsoPlugin;
+
+impl Plugin for IsoPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            Update,
+            (zoom.in_set(crate::frame::Control), zoom_keys)
+                .in_set(crate::frame::Step::Zoom)
+                .in_set(crate::frame::Unpaused),
+        );
     }
 }
 
@@ -544,5 +570,155 @@ mod tests {
         // A small turn takes the frame's `x`, the screen's right, away from the viewer.
         let x = model_turn(0.1) * Vec3::X;
         assert!(x.dot(across) > 0.99 && x.dot(down) < -0.09, "{x}");
+    }
+
+    #[test]
+    fn zoom_keys_ignore_held_clicks_and_respect_shift_console_cinema_control_and_modals() {
+        use std::time::Duration;
+
+        use crate::frame::{FramePlugin, HoldsControl};
+        use crate::game::AppState;
+        use crate::pause::PausePlugin;
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+            FramePlugin,
+            PausePlugin,
+            IsoPlugin,
+        ))
+        .insert_state(AppState::InGame)
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_millis(100),
+        ))
+        .hold_clicks(|| false);
+        let cam = app.world_mut().spawn(camera(Vec3::ZERO, 1.0)).id();
+        app.update();
+
+        let scale = |app: &App| {
+            let Some(Projection::Orthographic(ortho)) = app.world().get::<Projection>(cam) else {
+                panic!("camera is not orthographic");
+            };
+            ortho.scale
+        };
+
+        // Holding NumpadAdd zooms in at -1.5/s even while clicks are held back over HUD/windows.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::NumpadAdd);
+        app.update();
+        assert!((scale(&app) - 0.85).abs() < 1e-4, "scale={}", scale(&app));
+
+        // Shift blocks NumpadAdd.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ShiftLeft);
+        app.update();
+        assert!((scale(&app) - 0.85).abs() < 1e-4);
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::ShiftLeft);
+            keys.release(KeyCode::NumpadAdd);
+            keys.clear();
+        }
+
+        // Holding NumpadSubtract zooms out at +1.5/s (0.85 + 0.15 = 1.0, then +0.15 = 1.15).
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::NumpadSubtract);
+        app.update();
+        app.update();
+        assert!((scale(&app) - 1.15).abs() < 1e-4, "scale={}", scale(&app));
+
+        // Open console blocks +/- and *.
+        let mut console = crate::console::Console::default();
+        console.set_open(true);
+        app.insert_resource(console);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::NumpadMultiply);
+        app.update();
+        assert!((scale(&app) - 1.15).abs() < 1e-4);
+        app.world_mut().remove_resource::<crate::console::Console>();
+
+        // Active cinema blocks +/- and *.
+        app.insert_resource(crate::cinema::Look::for_test_shown());
+        app.update();
+        assert!((scale(&app) - 1.15).abs() < 1e-4);
+        app.world_mut().remove_resource::<crate::cinema::Look>();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::NumpadSubtract);
+            keys.release(KeyCode::NumpadMultiply);
+            keys.clear();
+        }
+
+        // Control+NumpadMultiply does not reset zoom.
+        let key_event = |app: &mut App, key_code: KeyCode, state: bevy::input::ButtonState| {
+            app.world_mut()
+                .write_message(bevy::input::keyboard::KeyboardInput {
+                    key_code,
+                    logical_key: bevy::input::keyboard::Key::Unidentified(
+                        bevy::input::keyboard::NativeKey::Unidentified,
+                    ),
+                    state,
+                    text: None,
+                    repeat: false,
+                    window: Entity::PLACEHOLDER,
+                });
+        };
+        key_event(
+            &mut app,
+            KeyCode::ControlLeft,
+            bevy::input::ButtonState::Pressed,
+        );
+        key_event(
+            &mut app,
+            KeyCode::NumpadMultiply,
+            bevy::input::ButtonState::Pressed,
+        );
+        app.update();
+        assert!((scale(&app) - 1.15).abs() < 1e-4);
+        key_event(
+            &mut app,
+            KeyCode::ControlLeft,
+            bevy::input::ButtonState::Released,
+        );
+        key_event(
+            &mut app,
+            KeyCode::NumpadMultiply,
+            bevy::input::ButtonState::Released,
+        );
+        app.update();
+
+        // Covering modal blocks NumpadMultiply.
+        app.insert_resource(crate::portals::Menu(Some(
+            opensacred_rules::portals::Mode::Ancaria,
+        )));
+        key_event(
+            &mut app,
+            KeyCode::NumpadMultiply,
+            bevy::input::ButtonState::Pressed,
+        );
+        app.update();
+        assert!((scale(&app) - 1.15).abs() < 1e-4);
+        app.world_mut().remove_resource::<crate::portals::Menu>();
+        key_event(
+            &mut app,
+            KeyCode::NumpadMultiply,
+            bevy::input::ButtonState::Released,
+        );
+        app.update();
+
+        // Plain NumpadMultiply resets zoom to 1.0 even while clicks are held back.
+        key_event(
+            &mut app,
+            KeyCode::NumpadMultiply,
+            bevy::input::ButtonState::Pressed,
+        );
+        app.update();
+        assert!((scale(&app) - 1.0).abs() < 1e-4);
     }
 }

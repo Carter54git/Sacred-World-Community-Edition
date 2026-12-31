@@ -645,13 +645,23 @@ pub enum Turned {
     Nearest,
 }
 
+/// The faces of the die rolled when a hold targets a bearer of set 52 at 6 (`rand() % 3 == 0`
+/// at `0x4D540A`, `0x4D61B1`, `0x4D7BE6`, `0x4DA6C4`).
+const TURNED_HOLD_FACES: u32 = 3;
+
+/// The whole per cent of enemy holds that set 52 at 6 turns away (`100 / 3 = 33`, `0x571710`'s
+/// `33% {K:NOROOT}`).
+pub const fn turned_hold_chance() -> u32 {
+    100 / TURNED_HOLD_FACES
+}
+
 /// Whether a hold, the stone or the plant cage, ordered at a target that answers the query `0x4F`
 /// (`uncaged`, set 52's six pieces) is turned, and onto whom: a roll `rand() % 3` of 0, then a
 /// coin `rand() % 2`, odd for the caster (`0x4D540A`, `0x4D61B1`, `0x4D7BE6`, `0x4DA6C4`;
 /// docs/re/sets.md, "The holds turned by set 52", #3437); a target without it costs no roll.
 /// The order's point stays its first target's.
 pub fn turned_hold(uncaged: bool, rng: &mut impl Dice) -> Option<Turned> {
-    if !uncaged || rng.below(3) != 0 {
+    if !uncaged || rng.below(TURNED_HOLD_FACES) != 0 {
         return None;
     }
     Some(if rng.below(2) == 1 {

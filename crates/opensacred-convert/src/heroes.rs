@@ -170,6 +170,21 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<usize> {
         let data = read_game_file(&game_dir.join(&source))?;
         heroes.push(convert_one(&dir, source, &data)?.0);
     }
+    let sector_coords: std::collections::HashMap<u32, (u16, u16)> =
+        fs::read(game_dir.join("World/sectors.keyx"))
+            .ok()
+            .and_then(|bytes| opensacred_formats::world::Keyx::parse(&bytes).ok())
+            .map(|keyx| {
+                keyx.sectors
+                    .into_iter()
+                    .filter_map(|sector| {
+                        let x = u16::try_from(sector.x).ok()?;
+                        let y = u16::try_from(sector.y).ok()?;
+                        Some((sector.id, (x, y)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     let mut saved = Vec::new();
     for (slot, source, sha) in SHIPPED {
         let Ok(data) = fs::read(game_dir.join(source)) else {
@@ -181,7 +196,13 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<usize> {
         if found != sha {
             continue;
         }
-        let (hero, summary, statistics) = convert_one(&dir, source.to_owned(), &data)?;
+        let (hero, summary, statistics, raw_explored) =
+            convert_one(&dir, source.to_owned(), &data)?;
+        let mut explored: Vec<((u16, u16), Vec<u8>)> = raw_explored
+            .into_iter()
+            .filter_map(|(id, bits)| Some((*sector_coords.get(&id)?, bits.to_vec())))
+            .collect();
+        explored.sort_by_key(|&(sector, _)| sector);
         saved.push(SavedHero {
             slot,
             name: summary.name,
@@ -192,6 +213,7 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<usize> {
                 .collect(),
             won: summary.won.to_vec(),
             statistics: saved_statistics(statistics),
+            explored,
         });
     }
     let count = heroes.len() + saved.len();
@@ -220,16 +242,26 @@ fn saved_statistics(statistics: Statistics) -> SavedStatistics {
 }
 
 /// Converts the hero file `source` of the bytes `data` into its hero file under `dir`; returns
-/// its index's entry, its summary and its statistics.
+/// its index's entry, its summary, its statistics, and its non-zero explored sector bitmaps.
+#[expect(
+    clippy::type_complexity,
+    reason = "internal tuple returning the parsed AMH parts for one hero file"
+)]
 fn convert_one(
     dir: &Path,
     source: String,
     data: &[u8],
-) -> Result<(HeroEntry, Summary, Statistics)> {
+) -> Result<(
+    HeroEntry,
+    Summary,
+    Statistics,
+    Vec<(u32, [u8; opensacred_formats::amh::EXPLORED_BYTES])>,
+)> {
     {
         let amh = Amh::parse(data).with_context(|| source.clone())?;
         let info = amh.summary().with_context(|| source.clone())?;
         let statistics = amh.statistics().with_context(|| source.clone())?;
+        let explored = amh.explored().with_context(|| source.clone())?;
         let worn = worn(&amh).with_context(|| source.clone())?;
         let backpack = backpack(&amh).with_context(|| source.clone())?;
         let arts = arts(&amh).with_context(|| source.clone())?;
@@ -293,6 +325,7 @@ fn convert_one(
             },
             info,
             statistics,
+            explored,
         ))
     }
 }
@@ -331,13 +364,15 @@ mod tests {
         assert_eq!((files.len(), unread), (11, 10), "{files:?}");
         let index: Heroes = ron::from_str(&fs::read_to_string(dir.join(INDEX)).unwrap()).unwrap();
         // The installation's Underworld heroes: the Dwarf in the slot 6 and the Daemon in the
-        // slot 7, of level 29, each with its name and its whole file.
+        // slot 7, of level 29, each with its name, explored sectors and its whole file.
         let saved: Vec<_> = index
             .saved
             .iter()
             .map(|s| (s.slot, s.hero.class, s.hero.level, s.name.is_empty()))
             .collect();
         assert_eq!(saved, [(6, 8, 29, false), (7, 9, 29, false)]);
+        let explored_counts: Vec<usize> = index.saved.iter().map(|s| s.explored.len()).collect();
+        assert_eq!(explored_counts, [5, 8]);
         // Their statistics (docs/02 §9, "The statistics"): the Dwarf's survival counter
         // of 2 s and 46 minutes 37 seconds played, the Daemon's 1 hour 20 minutes 38 seconds.
         let statistics: Vec<_> = index.saved.iter().map(|s| s.statistics).collect();

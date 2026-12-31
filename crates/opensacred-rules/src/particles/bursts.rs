@@ -38,6 +38,7 @@ pub struct Burst {
 pub struct Stream {
     pub block: Block,
     pub until: f32,
+    #[serde(with = "crate::fixed::index")]
     pub count: usize,
 }
 

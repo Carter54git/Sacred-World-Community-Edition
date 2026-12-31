@@ -7,13 +7,15 @@
 //! likewise (#2089, `opensacred_rules::arrows::weapon_element`), while its model is in the hand
 //! and drawn (a dead creature's goes as its body vanishes, #3922).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::arrows::{self, Element};
 use opensacred_rules::particles::{self, ArrowSparks};
 
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Quads, empty, particle_material, particle_texture,
+};
 use crate::game::{AppState, Data};
 use crate::spawning::Rng;
 use crate::{bolt_looks, daynight, iso};
@@ -100,7 +102,9 @@ fn wield(
         if let Some((element, share)) =
             values.and_then(|v| rules.0.weapon_element(v.damage.map(|[_, most]| most)))
         {
-            commands.entity(weapon).insert(Elemental { element, share });
+            commands
+                .entity(weapon)
+                .try_insert(Elemental { element, share });
         }
     }
 }
@@ -169,6 +173,7 @@ fn show(
                         Transform::IDENTITY,
                         NoFrustumCulling,
                         RenderLayers::layer(iso::UNTINTED),
+                        BoneMesh,
                     ));
                 }
             });
@@ -194,25 +199,36 @@ fn show(
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(
-        Entity,
-        &mut Shown,
-        &mut Transform,
-        &mut Visibility,
-        Has<daynight::Light>,
-    )>,
-    (places, drawn): (Query<&GlobalTransform>, Query<&InheritedVisibility>),
+    mut shown: Query<
+        (
+            Entity,
+            &mut Shown,
+            (&mut Transform, &mut GlobalTransform),
+            &mut Visibility,
+            Has<daynight::Light>,
+        ),
+        LaidApart,
+    >,
+    (places, drawn): (
+        Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
+        Query<&InheritedVisibility>,
+    ),
     (children, bones, worn, holders): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
         Query<&crate::models::OrderedWith>,
     ),
-    (mut dice, mut meshes, orders): (ResMut<Dice>, ResMut<Assets<Mesh>>, crate::fx::Orders),
+    (mut dice, mut meshes, orders, mut laid): (
+        ResMut<Dice>,
+        ResMut<Assets<Mesh>>,
+        crate::fx::Orders,
+        BoneMeshes,
+    ),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
-    for (entity, mut look, mut transform, mut visibility, lit) in &mut shown {
+    for (entity, mut look, (mut transform, mut global), mut visibility, lit) in &mut shown {
         let Ok(arrow) = places.get(look.arrow) else {
             commands.entity(entity).despawn();
             continue;
@@ -244,7 +260,12 @@ fn run(
             continue;
         }
         let origin = arrow.translation();
-        transform.translation = origin;
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         if look.shaft.is_none() {
             let found: Vec<Entity> = SHAFT
                 .iter()
@@ -327,8 +348,16 @@ impl Plugin for ArrowElementsPlugin {
             .init_resource::<Material>()
             .add_systems(
                 Update,
-                (wield, show, run)
+                (wield, show)
                     .chain()
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

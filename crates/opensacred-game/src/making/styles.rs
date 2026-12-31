@@ -186,6 +186,8 @@ pub(super) struct Around<'w, 's> {
     /// The hero's creature kind and trampling horses for `0x4F7E10`/`0x54A6D0` step checks.
     pub(super) hero: Option<Res<'w, crate::hero::Hero>>,
     pub(super) tramplers: Query<'w, 's, (), With<crate::trample::Trampling>>,
+    /// The loaded game tables (`tables/items.ron` for [`arts::RING_ITEM`]'s reach).
+    pub(super) data: Option<Res<'w, crate::game::Data>>,
 }
 
 impl Around<'_, '_> {
@@ -220,6 +222,8 @@ pub(super) struct Parts<'a, 'w> {
     pub(super) on_the_way: bool,
     /// Whether it rides: from the saddle its spells take the rider's clips and its `Hardhit` the rider's 194 (#2302), and its orders turn the horse with it (#4045).
     pub(super) riding: bool,
+    /// Whether a child's shoo holds the hero's fight stance (`ai::Shoos`).
+    pub(super) shooed: bool,
     /// The hero's step passability (`0x4F7E10`, `0x4EBCA0`, `0x54A6D0`).
     pub(super) pass: crate::hero::HeroPass,
     /// The type of the horse it rides, which a shot's turn of it reads, else 0.
@@ -355,6 +359,7 @@ pub(super) fn make(
                 Has<crate::attack::Striking>,
                 Option<&crate::attack::Attack>,
                 Option<&crate::talk::Talking>,
+                Has<crate::ai::Shoos>,
             ),
         ),
         (
@@ -386,7 +391,7 @@ pub(super) fn make(
         base,
         effects,
         on_the_way,
-        (unseen, striking, attack, talking),
+        (unseen, striking, attack, talking, shooed),
     ) in &mut heroes
     {
         let Some((player, transitions)) =
@@ -407,7 +412,12 @@ pub(super) fn make(
         let pass = crate::hero::HeroPass::of(
             hero,
             around.hero.as_deref().map(|hero| hero.creature),
-            (seat, charging, effects),
+            (
+                seat,
+                charging,
+                mount == opensacred_rules::horses::BOAT,
+                effects,
+            ),
             (unseen, holding, activity, popup_stamped),
         );
         let mut parts = Parts {
@@ -424,6 +434,7 @@ pub(super) fn make(
             effects,
             on_the_way,
             riding: pass.riding,
+            shooed,
             pass,
             mount,
             flight_times: holding.map_or(1.0, |holding| holding.0.sets.flight_times()),
@@ -540,6 +551,8 @@ pub(super) fn advance<'a>(
         speed,
         rules,
         animations,
+        factors,
+        graphs,
         leaps,
         heights,
         nearest,
@@ -553,6 +566,7 @@ pub(super) fn advance<'a>(
         frenzy,
         effects,
         riding,
+        shooed,
         clips,
         ref mut transform,
         ref mut body,
@@ -593,7 +607,7 @@ pub(super) fn advance<'a>(
     }
     // The clip the hero stands in after the art, of what it holds now
     // (docs/decisions/arts.md, "Stance after an art of what the hero holds then").
-    let standing = clips.standing(nearest, holding, (riding, effects));
+    let standing = clips.standing(nearest, holding, (riding, effects, shooed));
     // A loaded save's art plays its clip again from its start at its own rate
     // (docs/decisions/fight.md, "Clips at their own rate after a load").
     if std::mem::take(&mut playing.resume) {
@@ -605,10 +619,11 @@ pub(super) fn advance<'a>(
     } else if playing.graph != clips.graph_id() && playing.stance.is_some() {
         // The hero's clips made anew while its stance blends in: the new graph's stance at
         // once.
+        let factor = factors.of_node(Some(&**graphs), clips.graph(), standing);
         transitions
             .play(player, standing, Duration::ZERO)
             .repeat()
-            .set_speed(speed.0);
+            .set_speed(speed.0 * factor);
         playing.graph = clips.graph_id();
     } else if playing.graph != clips.graph_id() {
         // The hero's clips made anew under it, its model kept, as the BFG comes into the
@@ -658,10 +673,11 @@ pub(super) fn advance<'a>(
                 fight::attack_speed(combat, frenzy, (arts.kind, effects, Some(&*rules)));
             let blend = arts::stance_blend(arts.kind, playing.style, quickened);
             if playing.stance.is_none() && arts::stance_starts(left, blend) {
+                let factor = factors.of_node(Some(&**graphs), clips.graph(), standing);
                 transitions
                     .play(player, standing, Duration::from_secs_f32(blend))
                     .repeat()
-                    .set_speed(speed.0);
+                    .set_speed(speed.0 * factor);
                 playing.stance = Some(0);
             }
             seek / playing.length

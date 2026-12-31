@@ -3,8 +3,9 @@
 //! clip's loop, in the lava's frames, lit and again added over itself; a dull orange glow pulses
 //! about it and a trail of orange glows runs behind it, both added and untinted by the night
 //! (`opensacred_rules::particles::HellDisk`). Stopped past its seconds, it stays where it is until
-//! its trail is gone. Its model casts its shadow on the ground under it as it flies, shifted by
-//! half its height (`shadows::Plane`, `0x7ADC84`, #3162). Its model shows from the frame its
+//! its trail is gone. Its model casts its shadow on the ground under it as it flies at every
+//! detail, shifted by half its height (`shadows::Plane`, `shadows::AtEveryDetail`, `0x7ADC84`,
+//! #3162). Its model shows from the frame its
 //! meshes are dressed in the lava and its clip plays, never white in its rest pose (#4090).
 
 use bevy::camera::visibility::{DynamicSkinnedMeshBounds, NoFrustumCulling, RenderLayers};
@@ -152,8 +153,10 @@ fn show(
                     model_looks::Ordered::default(),
                     // Hidden until `dress` has dressed it and started its clip (#4090).
                     Visibility::Hidden,
-                    // Its shadow on the ground under it (`0x406FF0`).
+                    // Its shadow on the ground under it at every detail (`0x7ADC84` -> `0x406FF0`;
+                    // docs/re/effects.md, "The effects' models' shadows").
                     crate::shadows::Casts,
+                    crate::shadows::AtEveryDetail,
                     crate::shadows::Plane(ground_of(&heights, place.translation)),
                     DespawnOnExit(AppState::InGame),
                 ))
@@ -423,5 +426,52 @@ impl Plugin for HellDisksPlugin {
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_marks_hell_disk_shadow_at_every_detail() {
+        use bevy::asset::AssetApp;
+
+        // docs/re/effects.md, "The effects' models' shadows" (`0x7ADBC0`, `0x7ADC84`): hell
+        // disk's model casts its shadow at every detail (`AtEveryDetail`).
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .init_asset::<Effect>()
+            .init_asset::<Mesh>()
+            .init_resource::<crate::terrain::Heights>()
+            .insert_resource(Looks {
+                made: true,
+                model: Some("models/helldisk.glb".into()),
+                frames: Vec::new(),
+                glow: None,
+                trail: None,
+            })
+            .add_systems(Update, show);
+
+        app.world_mut().spawn((
+            crate::spells::HellDisk,
+            Transform::from_xyz(10.0, 2.0, 30.0),
+        ));
+        app.update();
+
+        let shown = app
+            .world_mut()
+            .query::<&Shown>()
+            .single(app.world())
+            .expect("Shown");
+        let model = shown.model.expect("hell disk model");
+        assert!(app.world().get::<crate::shadows::Casts>(model).is_some());
+        assert!(
+            app.world()
+                .get::<crate::shadows::AtEveryDetail>(model)
+                .is_some()
+        );
     }
 }

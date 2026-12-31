@@ -379,7 +379,7 @@ fn read_placements_skips_sector_init_reuse_and_keeps_non_unique_and_objects() {
         &records,
         (&Places::default(), &HashMap::new()),
         &npcs.makers,
-        &mut npcs.slots,
+        (&mut npcs.slots, &mut npcs.headings),
     )
     .unwrap();
 
@@ -432,7 +432,7 @@ fn create_npc_clears_hostility_on_creature_86_at_3275_4108_layer_2() {
                 ops,
                 Origin::default(),
                 (&Places::default(), &HashMap::new()),
-                &mut npcs.slots,
+                (&mut npcs.slots, &mut npcs.headings),
             )
             .unwrap()
             .unwrap()
@@ -472,6 +472,7 @@ fn enter_unnamed_non_hostile_creature_skipped_at_detail_zero() {
             ..Placement::default()
         });
         npcs.pending = vec![0, 1, 2];
+        npcs.mark_spawned((0, 0));
         npcs
     };
 
@@ -495,8 +496,8 @@ fn enter_unnamed_non_hostile_creature_skipped_at_detail_zero() {
             settings.graphics.detail = detail;
             settings
         })
-        .insert_resource(Streamer::empty(std::sync::Arc::new(
-            crate::sectors::Shared {
+        .insert_resource({
+            let mut streamer = Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
                 assets: std::path::PathBuf::new(),
                 world: opensacred_data::world::World {
                     sectors: Vec::new(),
@@ -509,8 +510,10 @@ fn enter_unnamed_non_hostile_creature_skipped_at_detail_zero() {
                 },
                 tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
                 shadows: None,
-            },
-        )))
+            }));
+            streamer.mark_loaded((0, 0));
+            streamer
+        })
         .insert_resource(make_npcs())
         .add_systems(Update, place);
         app.update();
@@ -776,7 +779,12 @@ fn entities_spawn_lifts_non_fx_objects_and_skips_fx_range_and_bit3_cells() {
             &heights,
             &buildings::Buildings::default(),
             &assets,
-            (1, &rules, &templates, &[]),
+            (
+                1,
+                &rules,
+                (&templates, &opensacred_rules::drops::Sockets::default()),
+                &[],
+            ),
         );
         state.apply(world);
         made
@@ -881,6 +889,7 @@ fn pre_opened_trigger_on_nibble_two_cell_becomes_walkable_on_sector_entry() {
         shadows: None,
     });
     let mut streamer = crate::sectors::Streamer::empty(shared);
+    streamer.mark_loaded((0, 0));
     let mut app = App::new();
     app.add_plugins(bevy::asset::AssetPlugin::default());
     let dummy = app.world_mut().spawn_empty().id();
@@ -935,6 +944,7 @@ fn non_fx_objects_on_a_buildings_mass_lift_onto_floor_1_and_hide_outside() {
         flags: 0,
         casts: true,
         woman: false,
+        still: false,
     };
     let make_placement = |cell: (u32, u32), object: bool, type_id: u32, door: bool| {
         let mut placement = template(type_id, &base_kind, &motions::Slots::default());
@@ -955,7 +965,12 @@ fn non_fx_objects_on_a_buildings_mass_lift_onto_floor_1_and_hide_outside() {
                 &heights,
                 states,
                 &assets,
-                (1, &rules, &templates, &[]),
+                (
+                    1,
+                    &rules,
+                    (&templates, &opensacred_rules::drops::Sockets::default()),
+                    &[],
+                ),
             );
             queue.apply(world);
             entity
@@ -1036,4 +1051,55 @@ fn non_fx_objects_on_a_buildings_mass_lift_onto_floor_1_and_hide_outside() {
             Some(&Visibility::Inherited)
         );
     }
+}
+
+#[test]
+fn a_models_heading_is_read_back_from_its_rotation() {
+    // Each heading as the turned model faces it, within (−180, 180].
+    for turned in [0.0_f32, 20.0, 45.0, 135.0, 200.0, 330.0] {
+        let rotation = hero::facing(heading(turned));
+        let back = heading_of(rotation);
+        let apart = (back - turned).rem_euclid(360.0);
+        assert!(apart.min(360.0 - apart) < 1e-3, "{turned}: {back}");
+        assert!(back > -180.0 && back <= 180.0, "{turned}: {back}");
+    }
+}
+
+#[test]
+fn a_creature_comes_back_facing_as_it_faced() {
+    let centre = paths::centre((5617, 2258));
+    let at =
+        Transform::from_xyz(centre.x, 0.0, centre.y).with_rotation(hero::facing(heading(200.0)));
+    let health = fight::Health {
+        current: 40,
+        most: 72,
+        level: 3,
+    };
+    let stood = stood_of((&at, None), Some(&health), (false, false), None).unwrap();
+    assert!((stood.heading - -160.0).abs() < 1e-3, "{}", stood.heading);
+}
+
+#[test]
+fn an_object_without_a_heading_faces_its_items_angle() {
+    let mut rng = spawning::Rng::of(0, 0, 0x48_2510);
+    // `chest.grn`'s −30: without a heading, or with 0, which `CreateObj` leaves alone.
+    assert_eq!(facing_degrees(true, None, -30.0, &mut rng), -30.0);
+    assert_eq!(facing_degrees(true, Some(0.0), -30.0, &mut rng), -30.0);
+    assert_eq!(facing_degrees(true, Some(20.0), -30.0, &mut rng), 20.0);
+    // An NPC keeps its explicit heading, and without one draws a random heading in [0, 360)
+    // (`0x482510`; docs/re/drawing.md, "The models' turn").
+    assert_eq!(facing_degrees(false, Some(45.0), 90.0, &mut rng), 45.0);
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        let drawn = facing_degrees(false, None, 90.0, &mut rng);
+        assert!(
+            (0.0..360.0).contains(&drawn),
+            "expected random heading in [0, 360), got {drawn}"
+        );
+        seen.push(drawn);
+    }
+    assert!(
+        seen.iter().any(|&h| (h - seen[0]).abs() > 1e-3),
+        "random headings should vary: {seen:?}"
+    );
 }

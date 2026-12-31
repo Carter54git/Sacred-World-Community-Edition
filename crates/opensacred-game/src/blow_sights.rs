@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     BLEED_TEXTURE, Bleed, PARADE_COLOURS, Parade, bleed_splashes, blood_colour, blow_bleeds,
@@ -26,7 +26,8 @@ use crate::bolt_looks::world;
 use crate::fight::Struck;
 use crate::frame::{Playing, Unpaused};
 use crate::fx::{
-    Effect, Orders, Quads, empty, particle_material, particle_texture, plain_blend_material,
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture, plain_blend_material,
 };
 use crate::game::{AppState, Data};
 use crate::iso;
@@ -207,6 +208,7 @@ fn spawn_sight(
         Transform::IDENTITY,
         NoFrustumCulling,
         RenderLayers::layer(iso::UNTINTED),
+        BoneMesh,
     ));
     match kept {
         Kept::Parade { target, look, .. } => {
@@ -400,20 +402,26 @@ fn bleed(
 fn parry(
     mut commands: Commands,
     time: Res<Time>,
-    mut sights: Query<(Entity, &mut Parrying, &mut Transform)>,
+    mut sights: Query<
+        (
+            Entity,
+            &mut Parrying,
+            (&mut Transform, &mut GlobalTransform),
+        ),
+        LaidApart,
+    >,
     (places, children, bones, worn): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, (Without<Parrying>, Without<BoneMesh>)>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
     let (right, up) = (iso::right(), iso::up());
     let s = iso::MODEL_SCALE;
-    for (entity, mut sight, mut transform) in &mut sights {
+    for (entity, mut sight, (mut transform, mut global)) in &mut sights {
         let sight = &mut *sight;
         sight.look.update(dt);
         if sight.look.done() {
@@ -421,9 +429,14 @@ fn parry(
             continue;
         }
         if let Ok(root) = places.get(sight.target).map(GlobalTransform::translation) {
-            transform.translation =
-                crate::making::bone(sight.target, &NECK, &children, (&bones, &worn))
-                    .unwrap_or(root);
+            let origin = crate::making::bone(sight.target, &NECK, &children, (&bones, &worn))
+                .unwrap_or(root);
+            crate::fx::lay(
+                origin,
+                (&mut transform, &mut global),
+                children.get(entity).ok(),
+                &mut laid,
+            );
         }
         let on_screen = |[x, y, _]: [f32; 3]| (right * x + up * y) * s;
         let mut quads = Quads::default();
@@ -456,8 +469,15 @@ impl Plugin for BlowSightsPlugin {
             .add_systems(OnEnter(AppState::InGame), read)
             .add_systems(
                 Update,
-                (make, bleed, parry)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                (bleed, parry)
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

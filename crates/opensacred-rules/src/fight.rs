@@ -224,10 +224,11 @@ pub struct Rules {
     rare: Vec<(u32, [f32; 3])>,
     tollwut: f32,
     /// The share of the effect 842's raise that the strike keeps (`Painkiller`, the balance's
-    /// `0x12B8`), and the life leech's factor of the distance (`Leechfactor`, `0x12BC`) and
-    /// whether the distance counts (`LeechWithDist`, `0x12C8`).
+    /// `0x12B8`), the life leech's 3-float row (`Leechfactor`, `0x12BC`..`0x12C4`: numerator,
+    /// distance offset, minimum factor), and whether the distance counts (`LeechWithDist`,
+    /// `0x12C8`).
     painkiller: f32,
-    leech_factor: f32,
+    leech_factor: [f32; 3],
     leech_with_distance: bool,
     /// The combat master's exchange's prices of two, three and four runes (`lotto2` to `lotto4`,
     /// the words from `0xAD4B34`; [`Rules::exchange_price`]).
@@ -242,6 +243,12 @@ pub struct Rules {
     /// `0xAD579C`) and the muskets' (`RifleRange`, `RifleFalloff`, `0xAD57A0`, `0xAD57A4`), in
     /// that order ([`Rules::gun_falloff`]).
     guns: [(f32, f32); 2],
+    /// `Balance.bin`'s `MinLevelFactor` (`0xAD55AC`, default `0.8`), which converts an item's own
+    /// level to the level it asks ([`crate::equipment::asked_level`]).
+    min_level_factor: f32,
+    /// `Balance.bin`'s `LongivityCombatFactor` (`0xAD56B0`, default `0.5`), the share of the
+    /// survival curve applied to the hero's combat damage ([`survival_raise`]).
+    longevity_combat: f32,
 }
 
 impl Default for Rules {
@@ -285,12 +292,14 @@ impl Default for Rules {
             rare: Vec::new(),
             tollwut: 1.0,
             painkiller: 100.0,
-            leech_factor: 1_300.0,
+            leech_factor: [LEECH_DISTANCE, LEECH_DISTANCE, LEECH_LEAST],
             leech_with_distance: true,
             exchange: [100, 500, 2_000],
             riding: [67.0, 30.0, 100.0],
             stands_off: 20,
             guns: [(300.0, 2.0), (450.0, 1.5)],
+            min_level_factor: crate::equipment::MIN_LEVEL_FACTOR,
+            longevity_combat: LONGEVITY,
             hardened: Hardened::No,
             of: Difficulty::Bronze,
         }
@@ -317,11 +326,6 @@ mod slots;
 /// A float truncated toward zero, as the client's `__ftol` stores a skill's per cent.
 fn ftol(value: f32) -> i64 {
     truncated(f64::from(value))
-}
-
-/// A small whole number as a float.
-fn to_f32_i64(value: i64) -> f32 {
-    i16::try_from(value).map_or(0.0, f32::from)
 }
 
 mod adder;

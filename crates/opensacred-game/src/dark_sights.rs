@@ -7,7 +7,7 @@
 //! (`spells`); all of them lighting the night about them (`opensacred_rules::particles::
 //! DarkSight`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     DARK_GLOW, DARK_LIGHTNING, DARK_LIGHTNING_GRID, DARK_SIGHT_HALF, DARK_SIGHT_LIGHT, DarkSight,
@@ -17,7 +17,10 @@ use opensacred_rules::spawning::Rng;
 
 use crate::bolt_looks::world;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Quads, empty, particle_material, particle_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Quads, empty, particle_material, particle_texture,
+    whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::terror_sprinters::flat;
@@ -131,6 +134,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -148,21 +152,38 @@ fn make(
 
 /// Runs and draws each sight a frame on at its bearer's bone, or where it was placed
 /// (`0x7946A0`, `0x794820`); it goes as it ends or with its bearer.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments, grouped"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(Entity, &Sight, &mut Shown, &mut Transform)>,
-    places: Query<&GlobalTransform>,
+    mut shown: Query<
+        (
+            Entity,
+            &Sight,
+            &mut Shown,
+            (&mut Transform, &mut GlobalTransform),
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    (mut dice, mut meshes, orders): (ResMut<Dice>, ResMut<Assets<Mesh>>, crate::fx::Orders),
+    (mut dice, mut meshes, orders, mut laid): (
+        ResMut<Dice>,
+        ResMut<Assets<Mesh>>,
+        crate::fx::Orders,
+        BoneMeshes,
+    ),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
-    for (entity, ask, mut look, mut transform) in &mut shown {
+    for (entity, ask, mut look, (mut transform, mut global)) in &mut shown {
         let look = &mut *look;
         let Ok(bearer) = places.get(ask.bearer) else {
             commands.entity(entity).despawn();
@@ -181,7 +202,12 @@ fn run(
             _ => here,
         };
         look.placed = Some(origin);
-        transform.translation = origin;
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         let order = if ask.follows {
             orders.borne_by(ask.bearer)
         } else {
@@ -242,8 +268,14 @@ impl Plugin for DarkSightsPlugin {
             .init_resource::<Materials>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

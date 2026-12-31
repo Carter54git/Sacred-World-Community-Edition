@@ -12,13 +12,13 @@
 
 use std::collections::HashMap;
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{DWARF_SMOKE_TEXTURE, DwarfFire, DwarfFireSight, Particle, Ramp};
 
 use crate::bolt_looks::{models, world};
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_material, particle_texture};
+use crate::fx::{Effect, LaidApart, Orders, Quads, empty, particle_material, particle_texture};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::spawning::Rng;
@@ -234,7 +234,10 @@ fn run(
     mut commands: Commands,
     time: Res<Time>,
     mut sights: Query<(Entity, &mut Firing)>,
-    mut lights: Query<&mut Transform, With<crate::fx_lights::FxLight>>,
+    mut lights: Query<
+        (&mut Transform, &mut GlobalTransform),
+        (With<crate::fx_lights::FxLight>, LaidApart),
+    >,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
@@ -275,8 +278,10 @@ fn run(
                 firing.light = Some(light);
             }
             (true, Some(light)) => {
-                if let Ok(mut at) = lights.get_mut(light) {
-                    at.translation = world(point);
+                if let Ok((mut at, mut global)) = lights.get_mut(light) {
+                    let origin = world(point);
+                    at.translation = origin;
+                    *global = GlobalTransform::from_translation(origin);
                 }
             }
             (false, Some(light)) => {
@@ -321,11 +326,17 @@ impl Plugin for DwarfFiresPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
-                    .in_set(Playing)
+                make.in_set(Playing)
                     .in_set(Unpaused)
                     .after(crate::frame::Step::Npcs)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
             );
     }

@@ -153,7 +153,8 @@ impl Defending {
     }
 }
 
-/// Orders, starts and ends the hero's defence.
+/// Orders, starts and ends the hero's defence (docs/decisions/fight.md, "Hero Shift defence
+/// requires a defending slot (53–65)").
 #[expect(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -165,12 +166,13 @@ fn defend(
     keys: crate::controls::Keys,
     buttons: Res<ButtonInput<MouseButton>>,
     nearest: Res<crate::crowd::Nearest>,
-    (clips, speed, animations, the_hero, rules): (
+    (clips, speed, animations, the_hero, rules, factors): (
         Option<Res<Clips>>,
         Res<GameSpeed>,
         Res<Assets<AnimationClip>>,
         Option<Res<crate::hero::Hero>>,
         Option<Res<crate::fight::Rules>>,
+        Option<Res<crate::motions::Factors>>,
     ),
     mut heroes: Query<
         (
@@ -190,7 +192,7 @@ fn defend(
                 Has<crate::npcs::Dies>,
                 Has<crate::fight::Downed>,
             ),
-            Has<crate::ai::Shoos>,
+            (Has<crate::ai::Shoos>, Option<&crate::riding::Seat>),
         ),
         With<Body>,
     >,
@@ -218,11 +220,14 @@ fn defend(
         defending,
         (holding, combat, frenzy, effects),
         (attack, striking, making, dies, downed),
-        shooed,
+        (shooed, seat),
     ) in &mut heroes
     {
-        // An order, a walk or a fall ends it at once.
-        let busy = attack || striking || making || dies || downed || body.moving().is_some();
+        // An order, a walk, mounting/riding or a fall ends it at once (`0x5467A0(5)` returns
+        // 169/166 rather than 53..=65 while mounted).
+        let mounted = seat.is_some_and(|seat| seat.ridden().is_some() || seat.busy());
+        let busy =
+            attack || striking || making || dies || downed || mounted || body.moving().is_some();
         let stance = hero::in_stance(&nearest, holding, shooed);
         let ordered =
             !busy && stance && !button && keys.pressed(crate::controls::Action::Walk) && ticked;
@@ -256,9 +261,10 @@ fn defend(
                     crate::fight::attack_speed(combat, frenzy, (kind, effects, rules.as_deref()))
                         / 100.0;
                 let blend = opensacred_rules::arts::clip_blend(BLEND, rate);
+                let factor = factors.as_deref().map_or(1.0, |factors| factors.of(&clip));
                 transitions
                     .play(&mut player, node, Duration::from_secs_f32(blend))
-                    .set_speed(speed.0 * rate);
+                    .set_speed(speed.0 * rate * factor);
                 defending.start(blend);
             }
             Next::Ends => {
@@ -340,8 +346,11 @@ mod tests {
                     spells: [1.0; 4],
                     cast: opensacred_rules::fight::CAST_SPEED,
                     attributes: [0.0; 6],
+                    attribute_blue: 0,
                     attack_factor: 1.0,
                     defence_factor: 1.0,
+                    attack_base: 100.0,
+                    defence_base: 100.0,
                 }),
             ))
             .id();
@@ -670,5 +679,85 @@ mod tests {
         // Another clip in its place ends it.
         let mut defending = Defending::playing(true);
         assert_eq!(defending.step((0.1, false), None, (true, true)), Next::Ends);
+    }
+
+    #[test]
+    fn hero_shift_defence_is_blocked_while_mounted_or_mounting_and_allowed_while_approaching() {
+        let horse = Entity::from_raw_u32(99).unwrap();
+        let blocked = [
+            crate::riding::Seat::Riding {
+                horse,
+                speeds: [100.0, 200.0],
+                offset: Vec3::ZERO,
+            },
+            crate::riding::Seat::Mounting { horse, left: 0.5 },
+            crate::riding::Seat::Dismounting { left: 0.5 },
+        ];
+        for seat in blocked {
+            let (mut app, hero, player) = standing(154.0);
+            app.world_mut().entity_mut(hero).insert(seat);
+            frame(&mut app, true);
+            frame(&mut app, true);
+            assert!(app.world().get::<Defending>(hero).is_none());
+            assert!(
+                app.world()
+                    .get::<AnimationTransitions>(player)
+                    .unwrap()
+                    .get_main_animation()
+                    .is_none()
+            );
+        }
+        // Still on foot while approaching a horse: Shift defence remains allowed.
+        let (mut app, hero, player) = standing(154.0);
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(crate::riding::Seat::Approaching {
+                horse,
+                point: Vec3::X * 50.0,
+                heading: Vec3::X,
+                tries: 0,
+            });
+        frame(&mut app, true);
+        frame(&mut app, true);
+        assert!(app.world().get::<Defending>(hero).unwrap().plays());
+        assert_eq!(
+            app.world()
+                .get::<AnimationTransitions>(player)
+                .unwrap()
+                .get_main_animation(),
+            Some(AnimationNodeIndex::new(5))
+        );
+    }
+
+    #[test]
+    fn defend_scales_clip_speed_by_motions_factors() {
+        // `0x413610` (#6764): defending clip speed is `GameSpeed * rate * factor`.
+        let node = AnimationNodeIndex::new(5);
+        let (mut app, _hero, player) = standing(154.0);
+        let clip_id = app
+            .world()
+            .resource::<Clips>()
+            .defend
+            .as_ref()
+            .unwrap()
+            .1
+            .id();
+        let mut factors = crate::motions::Factors::default();
+        factors.insert_for_test(clip_id, 1.5);
+        app.insert_resource(factors);
+        frame(&mut app, true);
+        frame(&mut app, true);
+        let speed = app
+            .world()
+            .get::<AnimationPlayer>(player)
+            .unwrap()
+            .animation(node)
+            .unwrap()
+            .speed();
+        assert!(
+            (speed - 1.25 * 1.54 * 1.5).abs() < 1e-4,
+            "expected {}, got {speed}",
+            1.25 * 1.54 * 1.5
+        );
     }
 }

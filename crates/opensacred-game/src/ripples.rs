@@ -496,18 +496,9 @@ fn shape(surface: Res<Surface>, waters: Query<&Water>, mut meshes: ResMut<Assets
                     (x + BED * bend.x) / SPAN + 0.5,
                     (z + BED * bend.z) / SPAN + 0.5,
                 ]);
-                // The reflection, moved along its ray to the sphere.
-                let ray = SCALE * (BEND * normal + Vec3::Y);
-                let flat = Vec3::new(x, 0.0, z);
-                let off = flat - SPHERE;
-                let along_ray = ray.dot(off);
-                let reach = along_ray * along_ray - (off.length_squared() - SPHERE_RADIUS_SQUARED);
-                let t = if reach >= 0.0 {
-                    reach.sqrt() - along_ray
-                } else {
-                    0.0
-                };
-                moved.push(Vec2::new(x + ray.x * t, z + ray.z * t));
+                // The reflection, moved along its ray to the sphere (`0x75F010` at
+                // `0x75F5A2`–`0x75F6F5`).
+                moved.push(reflect_offset(point, normal));
                 uvs.push([
                     f32::from(u16::try_from(column).unwrap_or(0)) / (SPAN - 1.0),
                     f32::from(u16::try_from(row).unwrap_or(0)) / (SPAN - 1.0),
@@ -539,6 +530,23 @@ fn shape(surface: Res<Surface>, waters: Query<&Water>, mut meshes: ResMut<Assets
             );
         }
     }
+}
+
+/// Moves a reflection vertex along its ray to the reflection sphere (`cConsoleFX::0x75F010` at
+/// `0x75F5A2`–`0x75F6F5`): starts from the displaced vertex `point` (`P' = point - SPHERE`),
+/// leaves vertices on or outside the sphere (`c >= 0`) unmoved (`t = 0`), and solves
+/// `t = (sqrt(b^2 - 4c) - b) / 2` (omitting `|R|^2`) inside (`c < 0`).
+fn reflect_offset(point: Vec3, normal: Vec3) -> Vec2 {
+    let ray = SCALE * (BEND * normal + Vec3::Y);
+    let off = point - SPHERE;
+    let c = off.length_squared() - SPHERE_RADIUS_SQUARED;
+    let t = if c < 0.0 {
+        let along_ray = ray.dot(off);
+        (along_ray * along_ray - c).sqrt() - along_ray
+    } else {
+        0.0
+    };
+    Vec2::new(point.x + ray.x * t, point.z + ray.z * t)
 }
 
 /// The highlights' greys, of 1, of the reflection's points moved to `moved` (x, z): each point's
@@ -633,5 +641,26 @@ mod tests {
         };
         assert!((row(20.0) - 761.0).abs() < 1.0, "{}", row(20.0));
         assert!((row(-32.0) - 499.0).abs() < 1.0, "{}", row(-32.0));
+    }
+
+    #[test]
+    fn reflect_offset_fixes_outer_rim_and_uses_displaced_wave_height() {
+        let tilted = Vec3::new(0.25, 0.95, -0.15).normalize();
+        // Outside the sphere (`x^2 + z^2 = 900 >= 825`, `c = +75 >= 0`): t must be 0.
+        assert_eq!(
+            reflect_offset(Vec3::new(30.0, 0.0, 0.0), tilted),
+            Vec2::new(30.0, 0.0)
+        );
+        // Inside the sphere: displaced wave height shifts `off = point - SPHERE` and `t`.
+        let flat = reflect_offset(Vec3::ZERO, tilted);
+        let raised = reflect_offset(Vec3::new(0.0, 2.0, 0.0), tilted);
+        assert_ne!(raised, flat);
+        let ray = SCALE * (BEND * tilted + Vec3::Y);
+        let off = Vec3::new(0.0, 2.0, 0.0) - SPHERE;
+        let b = 2.0 * ray.dot(off);
+        let c = off.length_squared() - SPHERE_RADIUS_SQUARED;
+        let expected_t = ((b * b - 4.0 * c).sqrt() - b) * 0.5;
+        assert!((raised.x - ray.x * expected_t).abs() < 1e-4);
+        assert!((raised.y - ray.z * expected_t).abs() < 1e-4);
     }
 }

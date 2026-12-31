@@ -32,8 +32,6 @@
 //! button's picture 1606 and its upgrades; his check of the levels refuses an item above his
 //! level and a quarter of his skill (`opensacred_rules::smith::Smith::allows`), so that nothing
 //! waits for its work, and the grid's refused item's tooltip shows its level red.
-//!
-//! A network game's events wait for the multiplayer (M9, ADR-09).
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
@@ -59,7 +57,8 @@ pub(crate) const WINDOW: Rect = Rect {
     min: Vec2::ZERO,
     max: Vec2::new(640.0, 352.0),
 };
-/// The panel (`UI_STATIC_BG`, from 16 to 28 above the window's bottom) and its tint.
+/// The panel (`UI_STATIC_BG`: `(0, 16)`, width `640`, height `352 − 28 = 324`, `y = 16..340`)
+/// and its tint (`0x6A4F30`).
 const PANEL: Rect = Rect {
     min: Vec2::new(0.0, 16.0),
     max: Vec2::new(640.0, 340.0),
@@ -67,9 +66,10 @@ const PANEL: Rect = Rect {
 const PANEL_TINT: Color = Color::srgba(0.0, 0.0, 0.0, 159.0 / 255.0);
 /// The frame (`0x6A4F30`): ten pieces of the image 34 down the divider, each at its third anchor
 /// right of 502, from 22; twenty along the top at 32 apart, the first 54, the last 55 and the rest
-/// 21, each at its second anchor above 18; twenty of the image 14 along the bottom at 340; and ten
-/// down each side from 20, the image 34 and the last 56 on the left at its third anchor less one,
-/// 34 and the last 57 on the right at its third anchor from the window's right edge.
+/// 21, each at its second anchor above 18; twenty of the image 14 along the bottom at 340 minus
+/// its second anchor (0 in the stock table, so 340); and ten down each side from 20, the image 34
+/// and the last 56 on the left at its third anchor less one, 34 and the last 57 on the right at
+/// its third anchor from the window's right edge.
 const EDGE: u32 = 34;
 const DIVIDER_AT: f32 = 502.0;
 const DIVIDER_FROM: f32 = 22.0;
@@ -82,8 +82,8 @@ const SIDES_FROM: f32 = 20.0;
 const PIECES: u8 = 10;
 const ALONG: u8 = 20;
 const ALONG_APART: f32 = 32.0;
-/// The title (`UI_BLACKSMITH_MAKE` in the font 1), in its rectangle (**seen**: its letters from
-/// 37 to 53 down).
+/// The title (`UI_BLACKSMITH_MAKE` in the font 1), in its rectangle (docs/decisions/interface.md,
+/// "Texts placed by Bevy's layout").
 const MAKE: &str = "UI_BLACKSMITH_MAKE";
 const TITLE: Rect = Rect {
     min: Vec2::new(16.0, 32.0),
@@ -92,7 +92,7 @@ const TITLE: Rect = Rect {
 const FONT_SIZE: f32 = 20.0;
 const WHITE: u32 = 0xFFFF_FFFF;
 /// The grid (the inventory entry `0x5DEC90`): its corner, its columns and rows, and its picture.
-const GRID: Vec2 = Vec2::new(16.0, 64.0);
+pub(crate) const GRID: Vec2 = Vec2::new(16.0, 64.0);
 const COLUMNS: u8 = 3;
 const ROWS: u8 = 5;
 const GRID_IMAGE: u32 = 169;
@@ -158,6 +158,9 @@ pub struct Blacksmith {
     tier: u8,
     /// Whether the Dwarf's button hides the window (the UI event `0x12`), the inventory staying.
     pub(crate) closing: bool,
+    /// Pending open sounds (`[ITEMS_PAGE, SMITH_SOUND]`), emitted after `inventory::Opened` so
+    /// opening from closed plays them after `SHEET_SHOWS` (`0x6A41F0`, `0x6A42FC`).
+    announce: bool,
     items: Vec<(u32, Dropped)>,
     grid: Grid,
     waiting: [Option<Wait>; SOCKETS],
@@ -177,23 +180,80 @@ impl Blacksmith {
         self.smith
     }
 
+    /// Whether the smith works an item of `level` (`0x5C8E90`, `0x6A2DF0`).
+    pub(crate) fn allows_level(&self, level: u32) -> bool {
+        self.smith.allows(level, self.level)
+    }
+
     /// Whether the smith works the grid's item (`0x6A2DF0`): the Dwarf's check of its level, each
     /// item's by `level_of` (`drops::Tables::item_level`).
     pub(crate) fn allows_item(&self, level_of: impl Fn(&Dropped) -> u32) -> bool {
         self.item()
-            .is_none_or(|item| self.smith.allows(level_of(item), self.level))
+            .is_none_or(|item| self.allows_level(level_of(item)))
     }
 
     /// Whether anything waits for the sockets (`0x6A2DF0`), the Dwarf's check allowing the grid's
-    /// item and every item that waits (an upgrade passes, **hypothesis**: the object made of its
-    /// type has the level 0).
+    /// item and every waiting item or upgrade (`0x5C8E90`).
     fn waits(&self, level_of: impl Fn(&Dropped) -> u32) -> bool {
         let allowed = self.allows_item(&level_of)
             && self.waiting.iter().flatten().all(|wait| match wait {
                 Wait::Item(held) => self.smith.allows(level_of(&held.dropped), self.level),
-                Wait::Upgrade(_) => true,
+                Wait::Upgrade(kind) => self
+                    .smith
+                    .allows(level_of(&upgrade_item(*kind)), self.level),
             });
         allowed && self.waiting.iter().any(Option::is_some)
+    }
+
+    /// Builds a smith with a single grid item and a waiting item in socket 0 for unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test_waiting(grid_item: Dropped, waiting_item: Dropped) -> Self {
+        Self::for_test_smith_waiting(Smith::Creature { kind: 688 }, 1, grid_item, waiting_item)
+    }
+
+    /// Builds a Dwarf smith at `skill` and `level` with a grid item and a waiting item in socket 0
+    /// for unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test_dwarf_waiting(
+        skill: u8,
+        level: u32,
+        grid_item: Dropped,
+        waiting_item: Dropped,
+    ) -> Self {
+        Self::for_test_smith_waiting(Smith::Dwarf { skill }, level, grid_item, waiting_item)
+    }
+
+    #[cfg(test)]
+    fn for_test_smith_waiting(
+        smith: Smith,
+        level: u32,
+        grid_item: Dropped,
+        waiting_item: Dropped,
+    ) -> Self {
+        let mut grid = Grid::new(COLUMNS, ROWS);
+        grid.put(1, (0, 0), (1, 1));
+        Self {
+            creature: Entity::PLACEHOLDER,
+            kind: 688,
+            smith,
+            level,
+            tier: 0,
+            closing: false,
+            announce: false,
+            items: vec![(1, grid_item)],
+            grid,
+            waiting: [
+                Some(Wait::Item(Box::new(Held {
+                    key: 2,
+                    dropped: waiting_item,
+                    size: (1, 1),
+                }))),
+                None,
+                None,
+                None,
+            ],
+            fallen: Vec::new(),
+        }
     }
 
     /// The three buttons with their pictures, the Dwarf's third his own (`0xA0DDA8`, the event
@@ -313,16 +373,10 @@ fn show_window(world: &mut World, creature: Entity, kind: u32, (smith, level): (
         .unwrap_or_default();
     let tier = smith.tier(u8::try_from(difficulty.index()).unwrap_or(0));
     info!("blacksmith: {creature}, a {kind}, shows its window as {smith:?}, of the tier {tier}");
-    // The window's show (`0x6A41F0`) selects the items page of the inventory's tab sheet (its
-    // event `0x32`), whose show plays its own sound, then plays the smith's (the event (14, 2,
-    // `0x1E`), #1722); seen so after the inventory's own four (#1821).
-    for sound in [crate::inventory::ITEMS_PAGE, SMITH_SOUND] {
-        world.write_message(crate::sfx::Play {
-            sound: crate::sfx::Of::Id(sound),
-            at: None,
-            rate: (0.5, crate::sfx::Roll::None),
-        });
-    }
+    // The window's show (`0x6A41F0`, `0x6A42FC`) selects the items page (0) of the inventory's tab
+    // sheet and plays `[ITEMS_PAGE, SMITH_SOUND]` after the inventory's own `SHEET_SHOWS` (via
+    // [`announce`] after `inventory::Opened`), suppressing `inventory::page_sounds` so `7112` is
+    // not played twice when switching from Spells or Combos.
     world.insert_resource(Blacksmith {
         creature,
         kind,
@@ -330,15 +384,74 @@ fn show_window(world: &mut World, creature: Entity, kind: u32, (smith, level): (
         level,
         tier,
         closing: false,
+        announce: true,
         items: Vec::new(),
         grid: Grid::new(COLUMNS, ROWS),
         waiting: [const { None }; SOCKETS],
         fallen: Vec::new(),
     });
+    if let Some(mut opening) = world.get_resource_mut::<crate::inventory::Opening>() {
+        opening.0 = None;
+    }
+    if let Some(mut page) = world.get_resource_mut::<crate::inventory::Page>() {
+        page.0 = 0;
+    }
+    if let Some(mut suppress) = world.get_resource_mut::<crate::inventory::SuppressPageSound>() {
+        suppress.0 = true;
+    } else {
+        world.insert_resource(crate::inventory::SuppressPageSound(true));
+    }
     if let Some(mut shown) = world.get_resource_mut::<Shown>()
         && !shown.0
     {
         shown.0 = true;
+    }
+}
+
+/// Keeps an open Dwarf smith's live effective skill 33 (`HeroArts::skills`, defaulting to `0` and
+/// clamped to `255`) and hero level (`Experience.level`) current while keeping the cached `tier`
+/// fixed (`0x6A2B20`, `0x6A2DF0`, `0x6A33A0`; docs/re/blacksmith.md, "The Dwarf's smithing").
+fn sync_dwarf(
+    smith: Option<ResMut<Blacksmith>>,
+    arts: Option<Res<crate::arts::HeroArts>>,
+    experience: Option<Res<crate::fight::Experience>>,
+) {
+    let Some(mut smith) = smith else {
+        return;
+    };
+    let Smith::Dwarf { skill } = smith.smith else {
+        return;
+    };
+    let live_skill = arts.map_or(skill, |arts| {
+        let value = arts
+            .skills
+            .iter()
+            .find(|&&(id, _)| id == crate::forge::FORGE_LORE)
+            .map_or(0, |&(_, value)| value);
+        u8::try_from(value.min(255)).unwrap_or(255)
+    });
+    let live_level = experience.map_or(smith.level, |exp| exp.level);
+    if skill != live_skill || smith.level != live_level {
+        smith.smith = Smith::Dwarf { skill: live_skill };
+        smith.level = live_level;
+    }
+}
+
+/// Emits the blacksmith window's open sounds (`[ITEMS_PAGE, SMITH_SOUND]`) after
+/// `inventory::Opened` so they follow `SHEET_SHOWS` when opening from closed (`0x6A41F0`).
+fn announce(smith: Option<ResMut<Blacksmith>>, mut sounds: MessageWriter<crate::sfx::Play>) {
+    let Some(mut smith) = smith else {
+        return;
+    };
+    if !std::mem::take(&mut smith.announce) {
+        return;
+    }
+    for sound in [crate::inventory::ITEMS_PAGE, SMITH_SOUND] {
+        sounds.write(crate::sfx::Play {
+            sound: crate::sfx::Of::Id(sound),
+            at: None,
+            rate: (0.5, crate::sfx::Roll::None),
+        });
     }
 }
 
@@ -366,6 +479,7 @@ fn follow(
         Res<AssetServer>,
         ResMut<crate::drops::Dice>,
     ),
+    heights: Option<Res<crate::terrain::Heights>>,
     (creatures, heroes): (
         Query<&Transform>,
         Query<&crate::hero::Body, Without<crate::npcs::Dies>>,
@@ -403,7 +517,7 @@ fn follow(
         info!("blacksmith: no room for {}, dropped", dropped.item);
         crate::drops::drop_at(
             &mut commands,
-            (&assets, &tables, &mut dice),
+            (&assets, &tables, heights.as_deref(), &mut dice),
             (cell, body.level()),
             dropped,
         );
@@ -411,7 +525,7 @@ fn follow(
 }
 
 /// The corner of the socket `k`.
-fn socket_at(k: usize) -> Vec2 {
+pub(crate) fn socket_at(k: usize) -> Vec2 {
     SOCKETS_FROM + Vec2::new(SOCKET_APART * f32::from(u8::try_from(k).unwrap_or(0)), 0.0)
 }
 
@@ -516,10 +630,7 @@ fn press(
         Option<Res<Tables>>,
         Res<UiImages>,
     ),
-    (asking, rules): (
-        Option<Res<crate::purchase::Asking>>,
-        Res<crate::fight::Rules>,
-    ),
+    (modals, rules): (crate::inventory::Modals, Res<crate::fight::Rules>),
     mut sounds: MessageWriter<crate::sfx::Play>,
 ) {
     let (Some(mut smith), Some(tables)) = (smith, tables) else {
@@ -529,7 +640,7 @@ fn press(
         buttons.just_pressed(MouseButton::Left),
         buttons.just_pressed(MouseButton::Right),
     );
-    if asking.is_some() || !(left || right) {
+    if modals.blocks() || !(left || right) {
         return;
     }
     let Some(at) = screen_point(&pointer, &ui_scale, &windows).filter(|&at| WINDOW.contains(at))
@@ -538,7 +649,8 @@ fn press(
     };
     let smith = &mut *smith;
     if !left {
-        if control(&images, WORK_DARK, WORK).contains(at)
+        if smith.item().is_some()
+            && control(&images, WORK_DARK, WORK).contains(at)
             && smith
                 .price((&tables, &rules.0))
                 .is_some_and(|price| price <= i64::from(pack.gold))
@@ -570,7 +682,7 @@ fn press(
         }
         return;
     }
-    if control(&images, WORK_DARK, WORK).contains(at) {
+    if smith.item().is_some() && control(&images, WORK_DARK, WORK).contains(at) {
         if smith
             .price((&tables, &rules.0))
             .is_some_and(|price| price <= i64::from(pack.gold))
@@ -712,6 +824,7 @@ fn work(
     };
     pack.add_gold(-price);
     for socket in waiting {
+        // Not followed (#6969): in a network game, filling a socket sends event 0x16C (0x5C0810).
         if let Some(refused) = tables.fill(item, socket, tier) {
             info!("blacksmith: {} refused by the sockets", refused.item);
         }
@@ -1000,8 +1113,8 @@ fn show(
             (colour, SMALL, JustifyContent::Center),
         );
     }
-    // The lines of what waits, each in a row as high as the title's rectangle, so that its text
-    // stands in it as the title's does.
+    // The lines of what waits, each in a row as high as the title's rectangle
+    // (docs/decisions/interface.md, "Texts placed by Bevy's layout").
     let (places, size) = waiting_places(look.waiting.len());
     let high = TITLE.height();
     for (line, at) in look.waiting.iter().zip(places) {
@@ -1121,6 +1234,7 @@ fn show(
         let mut entity = commands.spawn((
             Scene,
             backpack::Matte,
+            crate::model_effects::ItemType(kind),
             crate::models::scene(&assets, model),
             at,
             RenderLayers::layer(ITEMS),
@@ -1149,23 +1263,25 @@ fn tint(
     let Some(smith) = smith else {
         return;
     };
-    let held = pack.held.as_ref().and_then(|held| {
-        let at = screen_point(&pointer, &ui_scale, &windows)? - GRID;
-        backpack::cell_in(at, (COLUMNS, ROWS))?;
-        let cell = held_at((at.x, at.y), held.size);
-        let worked = tables.as_deref().is_some_and(|tables| {
-            smith::worked(
-                tables.category(held.dropped.item),
-                tables.sockets(&held.dropped),
-            )
+    let held = pack
+        .held
+        .as_ref()
+        .filter(|_| {
+            tables
+                .as_deref()
+                .is_none_or(|tables| !holds_upgrade(&pack, tables))
+        })
+        .and_then(|held| {
+            let at = screen_point(&pointer, &ui_scale, &windows)? - GRID;
+            let worked = tables.as_deref().is_some_and(|tables| {
+                smith::worked(
+                    tables.category(held.dropped.item),
+                    tables.sockets(&held.dropped),
+                )
+            });
+            let (cell, highlight) = smith.grid.held_highlight((at.x, at.y), held.size, worked)?;
+            Some((cell, held.size, highlight))
         });
-        let highlight = if worked {
-            smith.grid.highlight(cell, held.size)
-        } else {
-            opensacred_rules::inventory::Highlight::Refused
-        };
-        Some((cell, held.size, highlight))
-    });
     let wearer = wearing.wearer();
     let refused = |key: u32| {
         smith
@@ -1177,7 +1293,7 @@ fn tint(
             })
     };
     for (tint, mut colour) in &mut tints {
-        let wanted = backpack::cell_tint(&smith.grid, held, tint.0, refused);
+        let wanted = backpack::cell_tint(&smith.grid, held, tint.0, refused, |_| false);
         colour.set_if_neq(BackgroundColor(wanted));
     }
 }
@@ -1204,7 +1320,7 @@ fn tooltip(
         .and_then(|((smith, tables), at)| {
             if smith.item().is_none() && backpack::cell_in(at - GRID, (COLUMNS, ROWS)).is_some() {
                 Some(0)
-            } else if control(&images, WORK_DARK, WORK).contains(at) {
+            } else if smith.item().is_some() && control(&images, WORK_DARK, WORK).contains(at) {
                 Some(1)
             } else {
                 let filled = smith.item().map_or(0, |item| item.socketed.len());
@@ -1308,7 +1424,16 @@ impl Plugin for BlacksmithPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            (follow, press, show, tint, tooltip, cursor_picture)
+            (
+                follow,
+                sync_dwarf,
+                announce,
+                press.in_set(crate::frame::Unpaused),
+                show,
+                tint,
+                tooltip,
+                cursor_picture,
+            )
                 .chain()
                 .after(crate::inventory::Opened)
                 .run_if(in_state(AppState::InGame)),
@@ -1337,6 +1462,7 @@ mod tests {
             level: 1,
             tier: 0,
             closing: false,
+            announce: false,
             items: vec![(0, item(grid))],
             grid: Grid::new(COLUMNS, ROWS),
             waiting: [
@@ -1406,22 +1532,465 @@ mod tests {
 
     #[test]
     fn the_window_selects_the_items_page_then_sounds_the_smith() {
-        let mut world = World::new();
-        world.init_resource::<bevy::ecs::message::Messages<crate::sfx::Play>>();
-        world.init_resource::<Shown>();
-        let creature = world.spawn_empty().id();
-        open(&mut world, creature);
-        let played: Vec<u32> = world
-            .resource::<bevy::ecs::message::Messages<crate::sfx::Play>>()
-            .iter_current_update_messages()
-            .filter_map(|play| match play.sound {
-                crate::sfx::Of::Id(id) => Some(id),
-                _ => None,
+        let collect_sounds = |app: &mut App| -> Vec<u32> {
+            app.world_mut()
+                .resource_mut::<bevy::ecs::message::Messages<crate::sfx::Play>>()
+                .drain()
+                .filter_map(|play| match play.sound {
+                    crate::sfx::Of::Id(id) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Opening from closed plays `[7112, 7000, 7000, 7112]` then `[7112, 7108]`.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .init_asset::<Image>()
+            .add_message::<crate::sfx::Play>()
+            .init_resource::<Shown>()
+            .init_resource::<crate::inventory::Page>()
+            .init_resource::<crate::inventory::Opening>()
+            .init_resource::<crate::inventory::PendingPageSound>()
+            .init_resource::<crate::inventory::SuppressPageSound>()
+            .init_resource::<crate::inventory::SortByRows>()
+            .init_resource::<UiImages>()
+            .add_systems(
+                Update,
+                (
+                    crate::inventory::show.in_set(crate::inventory::Opened),
+                    crate::inventory::page_sounds.after(crate::inventory::Opened),
+                    announce.after(crate::inventory::Opened),
+                ),
+            );
+        let creature = app.world_mut().spawn_empty().id();
+        open(app.world_mut(), creature);
+        app.update();
+        assert_eq!(
+            collect_sounds(&mut app),
+            [7112, 7000, 7000, 7112, 7112, 7108]
+        );
+        assert!(app.world().resource::<Shown>().0);
+        assert_eq!(app.world().resource::<crate::inventory::Page>().0, 0);
+        assert!(app.world().contains_resource::<Blacksmith>());
+
+        // 2. Opening while Shown(true) on Spells page (1) switches to Page(0) and plays `[7112, 7108]`
+        //    without double-playing `7112` via `inventory::page_sounds`.
+        app.world_mut().resource_mut::<crate::inventory::Page>().0 = 1;
+        app.update();
+        let _ = collect_sounds(&mut app);
+        open_own(app.world_mut(), creature, 8, (10, 1));
+        app.update();
+        assert_eq!(app.world().resource::<crate::inventory::Page>().0, 0);
+        assert_eq!(collect_sounds(&mut app), [7112, 7108]);
+
+        // 3. Opening while already on Items page (0) still plays `[7112, 7108]`.
+        app.update();
+        let _ = collect_sounds(&mut app);
+        open_own(app.world_mut(), creature, 8, (10, 1));
+        app.update();
+        assert_eq!(app.world().resource::<crate::inventory::Page>().0, 0);
+        assert_eq!(collect_sounds(&mut app), [7112, 7108]);
+    }
+
+    #[test]
+    fn blacksmith_tint_leaves_overhanging_unworked_item_untinted_and_tints_in_bounds_red() {
+        let run_at = |offset: Vec2| {
+            let mut pack = Pack::default();
+            // Unworked 2x2 item (potion category 9, 0 sockets).
+            pack.hold(
+                Dropped {
+                    kind: opensacred_rules::drops::Kind::Other,
+                    item: 5171,
+                    level: 1,
+                    key: 16,
+                    quality: 0,
+                    amount: 1,
+                    values: None,
+                    named: None,
+                    socketed: Vec::new(),
+                    name_key: 0,
+                    script: None,
+                },
+                (2, 2),
+            );
+            let mut app = App::new();
+            app.insert_resource(Blacksmith {
+                creature: Entity::PLACEHOLDER,
+                kind: 0,
+                smith: Smith::Creature { kind: 0 },
+                level: 1,
+                tier: 0,
+                closing: false,
+                announce: false,
+                items: Vec::new(),
+                grid: Grid::new(COLUMNS, ROWS),
+                waiting: [const { None }; SOCKETS],
+                fallen: Vec::new(),
             })
-            .collect();
-        // Seen after the inventory's own four, which its show plays as the windows show.
-        assert_eq!(played, [7112, 7108]);
-        assert!(world.resource::<Shown>().0);
-        assert!(world.contains_resource::<Blacksmith>());
+            .insert_resource(pack)
+            .insert_resource(Pointer(Some(GRID + offset)))
+            .insert_resource(UiScale(1.0))
+            .insert_resource(crate::fight::Rules::default())
+            .insert_resource(crate::fight::Experience::default())
+            .insert_resource(Tables::of_items(&[(5171, 9, 0)]))
+            .add_systems(Update, tint);
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            let c0 = app
+                .world_mut()
+                .spawn((Tint((0, 0)), BackgroundColor(Color::NONE)))
+                .id();
+            let c_edge = app
+                .world_mut()
+                .spawn((Tint((COLUMNS - 1, 0)), BackgroundColor(Color::NONE)))
+                .id();
+            app.update();
+            (
+                app.world().get::<BackgroundColor>(c0).unwrap().0,
+                app.world().get::<BackgroundColor>(c_edge).unwrap().0,
+            )
+        };
+
+        // In-bounds 2x2 at (0, 0) (offset (16, 16) -> cursor at (24, 24)): tints footprint red.
+        let (in_c0, in_edge) = run_at(Vec2::new(24.0, 24.0));
+        assert_ne!(in_c0, Color::NONE);
+        assert_eq!(in_edge, Color::NONE);
+
+        // Overhanging right edge (col = COLUMNS - 1, width 2): stays completely untinted.
+        let edge_x = f32::from(COLUMNS - 1) * crate::backpack::CELL + 24.0;
+        let (over_c0, over_edge) = run_at(Vec2::new(edge_x, 24.0));
+        assert_eq!(over_c0, Color::NONE);
+        assert_eq!(over_edge, Color::NONE);
+    }
+
+    #[test]
+    fn held_upgrade_does_not_tint_smith_grid_cells_red() {
+        let mut pack = Pack::default();
+        pack.hold(upgrade_item(8000), (1, 1));
+        let mut app = App::new();
+        app.insert_resource(Blacksmith {
+            creature: Entity::PLACEHOLDER,
+            kind: 0,
+            smith: Smith::Creature { kind: 0 },
+            level: 1,
+            tier: 0,
+            closing: false,
+            announce: false,
+            items: Vec::new(),
+            grid: Grid::new(COLUMNS, ROWS),
+            waiting: [const { None }; SOCKETS],
+            fallen: Vec::new(),
+        })
+        .insert_resource(pack)
+        .insert_resource(Pointer(Some(GRID + Vec2::splat(16.0))))
+        .insert_resource(UiScale(1.0))
+        .insert_resource(crate::fight::Rules::default())
+        .insert_resource(crate::fight::Experience::default())
+        .insert_resource(Tables::of_items(&[(8000, smith::UPGRADES, 0)]))
+        .add_systems(Update, tint);
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        let c0 = app
+            .world_mut()
+            .spawn((Tint((0, 0)), BackgroundColor(Color::NONE)))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().get::<BackgroundColor>(c0).unwrap().0,
+            Color::NONE
+        );
+    }
+
+    #[test]
+    fn press_is_blocked_under_modals_and_pause_and_works_when_clear() {
+        let run = |paused: bool, busy: bool, halt: bool, esc: bool| {
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Left);
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+                .insert_state(AppState::InGame)
+                .add_sub_state::<crate::pause::Play>()
+                .add_message::<crate::sfx::Play>()
+                .insert_resource(Blacksmith {
+                    creature: Entity::PLACEHOLDER,
+                    kind: 688,
+                    smith: Smith::Creature { kind: 688 },
+                    level: 1,
+                    tier: 0,
+                    closing: false,
+                    announce: false,
+                    items: Vec::new(),
+                    grid: Grid::new(COLUMNS, ROWS),
+                    waiting: [const { None }; SOCKETS],
+                    fallen: Vec::new(),
+                })
+                .insert_resource(Pack::default())
+                .insert_resource(buttons)
+                .insert_resource(Pointer(Some(Vec2::new(512.0, 192.0))))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(crate::fight::Rules::default())
+                .insert_resource(Tables::of_items(&[(8000, smith::UPGRADES, 0)]))
+                .insert_resource(UiImages::for_test_entries(&[(
+                    usize::try_from(BUTTONS[0].2).unwrap(),
+                    [0, 0, 64, 64],
+                    [false, false],
+                )]))
+                .add_systems(Update, press);
+            if paused {
+                app.world_mut()
+                    .resource_mut::<NextState<crate::pause::Play>>()
+                    .set(crate::pause::Play::Paused);
+                app.update();
+                // Re-press after the state transition frame.
+                app.world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .clear();
+                app.world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .press(MouseButton::Left);
+            }
+            if busy {
+                app.insert_resource(crate::pause::Busy(true));
+            }
+            if halt {
+                app.insert_resource(crate::pause::Halt::for_test_held());
+            }
+            if esc {
+                app.world_mut().spawn(crate::esc_menu::Window);
+            }
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            app.update();
+            app.world().resource::<Pack>().held.is_some()
+        };
+
+        assert!(!run(true, false, false, false));
+        assert!(!run(false, true, false, false));
+        assert!(!run(false, false, true, false));
+        assert!(!run(false, false, false, true));
+        assert!(run(false, false, false, false));
+    }
+
+    #[test]
+    fn hidden_work_button_shows_no_tooltip_and_drops_held_upgrade_on_empty_grid() {
+        use opensacred_data::text::message;
+        // 1. Tooltip hidden when grid is empty, shown when an item is in the grid.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs(1),
+            ))
+            .insert_resource(Blacksmith {
+                creature: Entity::PLACEHOLDER,
+                kind: 688,
+                smith: Smith::Creature { kind: 688 },
+                level: 1,
+                tier: 0,
+                closing: false,
+                announce: false,
+                items: Vec::new(),
+                grid: Grid::new(COLUMNS, ROWS),
+                waiting: [const { None }; SOCKETS],
+                fallen: Vec::new(),
+            })
+            .insert_resource(Tables::of_items(&[(8000, smith::UPGRADES, 0)]))
+            .insert_resource(UiImages::for_test_entries(&[(
+                usize::try_from(WORK_DARK).unwrap(),
+                [0, 0, 64, 64],
+                [false, false],
+            )]))
+            .insert_resource(Texts::of(&format!("{} = Forge\n", message(TIP_WORK.0))))
+            .insert_resource(Pointer(Some(WORK + Vec2::splat(10.0))))
+            .insert_resource(UiScale(1.0))
+            .add_systems(Update, tooltip);
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        app.update();
+        app.update();
+        let count = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query_filtered::<Entity, With<TipRoot>>()
+                .iter(world)
+                .count()
+        };
+        assert_eq!(count(&mut app), 0);
+
+        app.world_mut()
+            .resource_mut::<Blacksmith>()
+            .items
+            .push((1, upgrade_item(100)));
+        app.update();
+        app.update();
+        assert_eq!(count(&mut app), 1);
+
+        // 2. Left-clicking the hidden work button area with an empty grid drops a held upgrade.
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(MouseButton::Left);
+        let mut pack = Pack::default();
+        pack.hold(upgrade_item(8000), (1, 1));
+        let mut press_app = App::new();
+        press_app
+            .add_message::<crate::sfx::Play>()
+            .insert_resource(Blacksmith {
+                creature: Entity::PLACEHOLDER,
+                kind: 688,
+                smith: Smith::Creature { kind: 688 },
+                level: 1,
+                tier: 0,
+                closing: false,
+                announce: false,
+                items: Vec::new(),
+                grid: Grid::new(COLUMNS, ROWS),
+                waiting: [const { None }; SOCKETS],
+                fallen: Vec::new(),
+            })
+            .insert_resource(pack)
+            .insert_resource(buttons)
+            .insert_resource(Pointer(Some(WORK + Vec2::splat(10.0))))
+            .insert_resource(UiScale(1.0))
+            .insert_resource(crate::fight::Rules::default())
+            .insert_resource(Tables::of_items(&[(8000, smith::UPGRADES, 0)]))
+            .insert_resource(UiImages::for_test_entries(&[(
+                usize::try_from(WORK_DARK).unwrap(),
+                [0, 0, 64, 64],
+                [false, false],
+            )]))
+            .add_systems(Update, press);
+        press_app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        press_app.update();
+        assert!(press_app.world().resource::<Pack>().held.is_none());
+    }
+
+    #[test]
+    fn dwarf_syncs_live_skill_33_and_level_while_keeping_cached_tier() {
+        let mut item = upgrade_item(100);
+        // `damage = [20, 22]` at `scale = 40` computes `item_level == 11`.
+        let mut values = opensacred_rules::fight::ItemValues {
+            damage: [[20.0, 22.0], [0.0; 2], [0.0; 2], [0.0; 2]],
+            scale: 40,
+            ..opensacred_rules::fight::ItemValues::default()
+        };
+        values.sockets[0] = 1;
+        item.values = Some(values);
+        let mut app = App::new();
+        let mut arts = crate::arts::HeroArts {
+            arts: opensacred_rules::arts::Arts::default(),
+            kind: 8,
+            tables: std::sync::Arc::new(opensacred_data::tables::Arts::default()),
+            skills: vec![(crate::forge::FORGE_LORE, 25)],
+            shortening: opensacred_rules::arts::Shortening::default(),
+            combo_uses: None,
+            speeds: opensacred_rules::arts::Speeds::default(),
+        };
+        let tables = Tables::of_items(&[(100, 5, 0), (8000, smith::UPGRADES, 0)])
+            .with_prices(&[(100, 1000), (8000, 500)]);
+        let rules = crate::fight::Rules::default();
+        assert_eq!(tables.item_level(&item, &rules.0), 11);
+        let exp = crate::fight::Experience::default();
+        assert_eq!(exp.level, 1);
+        app.insert_resource(Blacksmith {
+            creature: Entity::PLACEHOLDER,
+            kind: 8,
+            smith: Smith::Dwarf { skill: 25 },
+            level: 1,
+            tier: 1,
+            closing: false,
+            announce: false,
+            items: vec![(1, item.clone())],
+            grid: Grid::new(COLUMNS, ROWS),
+            waiting: [Some(Wait::Upgrade(8000)), None, None, None],
+            fallen: Vec::new(),
+        })
+        .insert_resource(arts.clone())
+        .insert_resource(exp)
+        .add_systems(Update, sync_dwarf);
+
+        let level_of = |d: &Dropped| tables.item_level(d, &rules.0);
+
+        // 1. Level 1, skill 25 -> cap 7 < item level 10.
+        app.update();
+        let smith = app.world().resource::<Blacksmith>();
+        assert!(!smith.allows_item(level_of));
+        assert!(smith.price((&tables, &rules.0)).is_none());
+        assert_eq!(smith.tier, 1);
+
+        // 2. Raise live skill 33 to 65 (cap 17 >= 10): allowed, price computed at 65, tier still 1.
+        arts.skills = vec![(crate::forge::FORGE_LORE, 65)];
+        app.insert_resource(arts.clone());
+        app.update();
+        let p65 = {
+            let smith = app.world().resource::<Blacksmith>();
+            assert!(smith.allows_item(level_of));
+            assert_eq!(smith.tier, 1);
+            assert_eq!(smith.smith, Smith::Dwarf { skill: 65 });
+            smith.price((&tables, &rules.0)).expect("price at 65")
+        };
+
+        // Raise to 105: price strictly drops while cached tier stays 1.
+        arts.skills = vec![(crate::forge::FORGE_LORE, 105)];
+        app.insert_resource(arts.clone());
+        app.update();
+        {
+            let smith = app.world().resource::<Blacksmith>();
+            assert_eq!(smith.tier, 1);
+            assert_eq!(smith.smith, Smith::Dwarf { skill: 105 });
+            assert!(smith.price((&tables, &rules.0)).expect("price at 105") < p65);
+        }
+
+        // 3. Drop skill 33 to 0 while open: window stays open with skill = 0, tier still 1.
+        arts.skills.clear();
+        app.insert_resource(arts);
+        app.update();
+        {
+            let smith = app.world().resource::<Blacksmith>();
+            assert_eq!(smith.tier, 1);
+            assert_eq!(smith.smith, Smith::Dwarf { skill: 0 });
+            assert!(!smith.allows_item(level_of));
+        }
+
+        // 4. Raise hero level to 11 at skill 0: allows_item flips to true.
+        app.world_mut()
+            .resource_mut::<crate::fight::Experience>()
+            .level = 11;
+        app.update();
+        let smith = app.world().resource::<Blacksmith>();
+        assert!(smith.allows_item(level_of));
+        assert_eq!(smith.tier, 1);
+    }
+
+    #[test]
+    fn dwarf_waits_checks_level_of_waiting_upgrades() {
+        let mut grid_item = upgrade_item(100);
+        grid_item.level = 1;
+        let smith = Blacksmith {
+            creature: Entity::PLACEHOLDER,
+            kind: 8,
+            smith: Smith::Dwarf { skill: 0 },
+            level: 1,
+            tier: 0,
+            closing: false,
+            announce: false,
+            items: vec![(1, grid_item)],
+            grid: Grid::new(COLUMNS, ROWS),
+            waiting: [Some(Wait::Upgrade(8000)), None, None, None],
+            fallen: Vec::new(),
+        };
+        assert!(!smith.waits(|d| if d.item == 8000 { 5 } else { d.level }));
+        assert!(smith.waits(|d| if d.item == 8000 { 1 } else { d.level }));
     }
 }

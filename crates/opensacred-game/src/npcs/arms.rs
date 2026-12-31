@@ -22,21 +22,26 @@ pub struct Arms {
     /// Whether it rides a horse, a fill's rider seated as it is made (`npcs::seat_rider`), whose
     /// riding skill weighs its `A` multiplier (`0x552660`, #2385).
     pub(super) mounted: bool,
-    /// For a horse whose `Balance.bin` horse-class row specifies a non-zero pace (`0x5796A0`,
-    /// #6143), that class's pace factor (`Row::pace_factor`), preserved across [`refit`] and
-    /// [`rearm`].
-    pub(super) horse_pace: Option<f32>,
 }
 
 impl Arms {
-    /// Its movement pace factor: for a horse with a `Balance.bin` horse-class pace, that pace
-    /// factor (unless stilled to 0); otherwise `values.0.pace_factor()` (#6143).
-    pub(super) fn pace_of(&self, values: &fight::Combat) -> f32 {
-        if values.0.pace <= f32::EPSILON {
-            return 0.0;
-        }
-        self.horse_pace.unwrap_or_else(|| values.0.pace_factor())
+    /// Its `Creature.pak` type id (`base.id`).
+    pub(crate) fn creature_id(&self) -> u32 {
+        self.base.id
     }
+
+    /// Its `Creature.pak` base record, for opponent-class bonuses (`0x568D70`).
+    pub(crate) fn base(&self) -> &opensacred_rules::fight::Base {
+        &self.base.0
+    }
+
+    /// Whether it wears any item whose category fits equipment slot `slot`.
+    pub(crate) fn wears_in_slot(&self, slot: u8) -> bool {
+        self.worn
+            .iter()
+            .any(|&(_, category, _)| opensacred_rules::equipment::takes(slot, category))
+    }
+
     /// The class of what it holds (`motions::class`, `0x546F80`).
     pub fn class(&self) -> u8 {
         let in_hands: Vec<InHand> = self.holding.iter().map(|&(held, _)| held).collect();
@@ -125,7 +130,6 @@ impl Arms {
             holding: Vec::new(),
             worn: vec![(0, 0, Some(values))],
             mounted: false,
-            horse_pace: None,
         }
     }
 
@@ -143,7 +147,51 @@ impl Arms {
                 .collect(),
             worn: Vec::new(),
             mounted: false,
-            horse_pace: None,
+        }
+    }
+
+    /// The arms of a creature with custom `base`, `held` `(item, category, kind)` items, and
+    /// `worn` `(item, category)` items, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        base: opensacred_rules::fight::Base,
+        held: &[(u32, u8, Option<u8>)],
+        worn: &[(u32, u8)],
+    ) -> Self {
+        Self {
+            base: fight::Base(base),
+            plain: false,
+            model: String::new(),
+            holding: InHand::of(held.iter().copied())
+                .into_iter()
+                .map(|in_hand| (in_hand, None))
+                .collect(),
+            worn: worn
+                .iter()
+                .map(|&(item, category)| (item, category, None))
+                .collect(),
+            mounted: false,
+        }
+    }
+
+    /// [`Self::for_test`] with per-item [`fight::ItemValues`] attached to each held and worn item.
+    #[cfg(test)]
+    pub(crate) fn for_test_valued(
+        base: opensacred_rules::fight::Base,
+        held: &[(u32, u8, Option<u8>, Option<fight::ItemValues>)],
+        worn: &[(u32, u8, Option<fight::ItemValues>)],
+    ) -> Self {
+        let slots = InHand::of(held.iter().map(|&(item, cat, kind, _)| (item, cat, kind)));
+        Self {
+            base: fight::Base(base),
+            plain: false,
+            model: String::new(),
+            holding: slots
+                .into_iter()
+                .zip(held.iter().map(|&(_, _, _, values)| values))
+                .collect(),
+            worn: worn.to_vec(),
+            mounted: false,
         }
     }
 
@@ -161,7 +209,6 @@ impl Arms {
                 .collect(),
             worn: Vec::new(),
             mounted: false,
-            horse_pace: None,
         }
     }
 
@@ -237,7 +284,7 @@ impl Arms {
     /// What it holds as its values take it: unarmed when what it holds is of class 0 and its
     /// right hand empty (`0x546F80`), its items' values, the class of what it holds and whether it
     /// strikes with two weapons ([`two_weapons_of`]).
-    pub(super) fn holds(&self) -> fight::Holds {
+    pub(crate) fn holds(&self) -> fight::Holds {
         let in_hands: Vec<InHand> = self.holding.iter().map(|&(held, _)| held).collect();
         let class = class_of(&in_hands);
         let holds = |hand, shield: Option<bool>| {
@@ -281,7 +328,7 @@ impl Arms {
 /// An NPC that changes its weapons (#396; docs/re/fight.md, "The archers"): it puts away what
 /// its hands `away` hold, and takes the items `takes`, each in its hand, with its values where
 /// they are given, else made at its level.
-#[derive(Component, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Component, Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rearms {
     pub(super) away: Vec<Hand>,
     pub(super) takes: Vec<(u32, Hand, Option<fight::ItemValues>)>,
@@ -292,6 +339,10 @@ pub struct Rearms {
     /// has one (an `EquipNPC`'s, #2756) and its values where they are given, else made at its
     /// level.
     pub(super) wears: Vec<(u32, u8, Option<Held>, Option<fight::ItemValues>)>,
+    /// `0x5D5080`'s ninth argument (`1..=4`, 0 for none) when making a minimummy's thrown dagger
+    /// 1712 (`0x4D9444`, `0x4FEEC8`), collapsing all four most damages into one damage kind.
+    #[serde(default)]
+    pub(super) damage_kind: u8,
 }
 
 impl MapEntities for Rearms {
@@ -325,6 +376,7 @@ impl Rearms {
                 .collect(),
             disarmed: false,
             wears: Vec::new(),
+            damage_kind: 0,
         }
     }
 
@@ -334,8 +386,7 @@ impl Rearms {
         Self {
             away: vec![Hand::Right],
             takes: vec![(item, Hand::Right, None)],
-            disarmed: false,
-            wears: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -344,9 +395,7 @@ impl Rearms {
     pub fn empty_right() -> Self {
         Self {
             away: vec![Hand::Right],
-            takes: Vec::new(),
-            disarmed: false,
-            wears: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -355,9 +404,7 @@ impl Rearms {
     pub fn empty_hands() -> Self {
         Self {
             away: vec![Hand::Left, Hand::Right],
-            takes: Vec::new(),
-            disarmed: false,
-            wears: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -367,8 +414,7 @@ impl Rearms {
         Self {
             away: vec![Hand::Right, Hand::Left],
             takes: vec![(bow, Hand::Left, None)],
-            disarmed: false,
-            wears: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -383,20 +429,31 @@ impl Rearms {
                 }
                 opensacred_rules::minds::Torch::PutsAway => Vec::new(),
             },
-            disarmed: false,
-            wears: Vec::new(),
+            ..Self::default()
         }
     }
 
-    /// A minimummy's dagger taken into its empty right hand (slot 13, `0x4D93C1`, #2575), its
-    /// values made at its level.
-    pub fn dagger() -> Self {
+    /// A minimummy's dagger taken into its empty right hand (slot 13, `0x4D93C1`, `0x4D9444`,
+    /// `0x4FEEC8`), its values made at its level with `0x5D5080`'s ninth argument `damage_kind`
+    /// (`1..=4`, collapsing all four most damages into one kind).
+    pub fn dagger(damage_kind: u8) -> Self {
         Self {
-            away: Vec::new(),
             takes: vec![(opensacred_rules::casts::DAGGER, Hand::Right, None)],
-            disarmed: false,
-            wears: Vec::new(),
+            damage_kind,
+            ..Self::default()
         }
+    }
+
+    /// The `0x5D5080` ninth-argument elemental collapse kind carried by this rearm (`0` for none).
+    #[cfg(test)]
+    pub(crate) fn damage_kind(&self) -> u8 {
+        self.damage_kind
+    }
+
+    /// Whether this rearm applies `fight::disarmed`'s `-1` slot stat multipliers.
+    #[cfg(test)]
+    pub(crate) fn is_disarmed_penalty(&self) -> bool {
+        self.disarmed
     }
 
     /// The items that `arms` holds and wears, each into its hand or put on with its values, a split
@@ -404,18 +461,17 @@ impl Rearms {
     /// worn ones of no model.
     pub(crate) fn copying(arms: &Arms) -> Self {
         Self {
-            away: Vec::new(),
             takes: arms
                 .holding
                 .iter()
                 .map(|&(held, values)| (held.item, held.hand, values))
                 .collect(),
-            disarmed: false,
             wears: arms
                 .worn
                 .iter()
                 .map(|&(item, category, values)| (item, category, None, values))
                 .collect(),
+            ..Self::default()
         }
     }
 
@@ -423,10 +479,8 @@ impl Rearms {
     /// model (a restocked horse's bridle, `0x538199`, #2907).
     pub(crate) fn wearing(item: u32, category: u8) -> Self {
         Self {
-            away: Vec::new(),
-            takes: Vec::new(),
-            disarmed: false,
             wears: vec![(item, category, None, None)],
+            ..Self::default()
         }
     }
 
@@ -441,7 +495,6 @@ impl Rearms {
                 .iter()
                 .map(|held| (held.item, held.hand, None))
                 .collect(),
-            disarmed: false,
             wears: arming
                 .worn
                 .iter()
@@ -450,11 +503,12 @@ impl Rearms {
                     let model = arming
                         .equipment
                         .iter()
-                        .find(|held| held.item == item && held.mount == Mount::Worn)
+                        .find(|held| held.item == item && !held.mount.handed())
                         .cloned();
                     (item, category, model, None)
                 })
                 .collect(),
+            ..Self::default()
         }
     }
 
@@ -462,22 +516,120 @@ impl Rearms {
     pub fn throws() -> Self {
         Self {
             away: vec![Hand::Right],
-            takes: Vec::new(),
-            disarmed: false,
-            wears: Vec::new(),
+            ..Self::default()
         }
     }
 
-    /// A disarming (`0x4E9900`, #2298): what `hand` holds thrown away, else nothing more where
-    /// it took a worn item off ([`disarm`]), its values made anew of what it holds then, of which
-    /// it keeps a share alone.
+    /// A disarming (`0x4E9900`, slot `-1`, #2298): what `hand` holds thrown away, else nothing
+    /// more where it took a worn item off ([`disarm`]), its values made anew of what it holds
+    /// then, of which it keeps a share alone.
     pub(super) fn disarm(hand: Option<Hand>) -> Self {
         Self {
             away: hand.into_iter().collect(),
-            takes: Vec::new(),
             disarmed: true,
-            wears: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    /// Empties `hand` without applying the `-1` slot `fight::disarmed` stat multipliers
+    /// (`0x4E9900(slot)` for explicit hand slots 12/13: melee disarming at `0x4EA7D0` and
+    /// limb-severing at `0x550610`/`0x550655`).
+    pub(super) fn empty_hand(hand: Hand) -> Self {
+        Self {
+            away: vec![hand],
+            disarmed: false,
+            ..Self::default()
+        }
+    }
+
+    /// Moves the right-hand weapon (slot 13) into the empty left hand (slot 12) for AI state 13
+    /// sub-state 4 weapon recovery (`0x531D23`; docs/re/ai.md, "The writers of bit 0").
+    pub(crate) fn move_right_to_left(item: u32, values: Option<fight::ItemValues>) -> Self {
+        Self {
+            away: vec![Hand::Right],
+            takes: vec![(item, Hand::Left, values)],
+            disarmed: false,
+            ..Self::default()
+        }
+    }
+
+    /// A non-hero creature equipping a picked-up ground item directly (`0x54ACC0`, `sdk_EQUIP`;
+    /// docs/re/items.md, "The take"): shields, torches, bows, and crossbows into the left hand,
+    /// other weapons into the right hand (or left when right is occupied and left is empty), and
+    /// armour/jewels into worn equipment; `None` for non-equippable categories.
+    pub(crate) fn equip_picked(
+        item: u32,
+        category: u8,
+        kind: Option<u8>,
+        values: Option<fight::ItemValues>,
+        (left_occupied, right_occupied): (bool, bool),
+    ) -> Option<Self> {
+        let hand = match category {
+            SHIELD => Some(Hand::Left),
+            WEAPON => {
+                let prefers_left = opensacred_rules::equipment::TORCHES.contains(&item)
+                    || matches!(kind, Some(BOW | CROSSBOW));
+                if prefers_left {
+                    Some(Hand::Left)
+                } else if !right_occupied {
+                    Some(Hand::Right)
+                } else if !left_occupied {
+                    Some(Hand::Left)
+                } else {
+                    Some(Hand::Right)
+                }
+            }
+            _ => None,
+        };
+        if let Some(hand) = hand {
+            let occupied = match hand {
+                Hand::Left => left_occupied,
+                Hand::Right => right_occupied,
+            };
+            return Some(Self {
+                away: if occupied { vec![hand] } else { Vec::new() },
+                takes: vec![(item, hand, values)],
+                ..Self::default()
+            });
+        }
+        opensacred_rules::equipment::slot_for(category, |_| false)?;
+        Some(Self {
+            wears: vec![(item, category, None, values)],
+            ..Self::default()
+        })
+    }
+
+    /// Puts a picked-up weapon into the empty hand (`left` for slot 12, else right slot 13), for
+    /// an inventoryless creature (`id >= 32`) in `0x558080`.
+    pub(crate) fn equip_hand(item: u32, left: bool, values: Option<fight::ItemValues>) -> Self {
+        let hand = if left { Hand::Left } else { Hand::Right };
+        Self {
+            takes: vec![(item, hand, values)],
+            ..Self::default()
+        }
+    }
+
+    /// Puts a picked-up non-weapon equipment item onto a creature's worn list, for an
+    /// inventoryless creature (`id >= 32`) in `0x558080`.
+    pub(crate) fn equip_worn(item: u32, category: u8, values: Option<fight::ItemValues>) -> Self {
+        Self {
+            wears: vec![(item, category, None, values)],
+            ..Self::default()
+        }
+    }
+
+    /// Combines another [`Rearms`] into this one so multiple picked-up items in one tick apply
+    /// together without overwriting each other.
+    pub(crate) fn merge(&mut self, other: Self) {
+        for hand in other.away {
+            if !self.away.contains(&hand) {
+                self.away.push(hand);
+            }
+            self.takes.retain(|&(_, taken, _)| taken != hand);
+        }
+        self.takes.extend(other.takes);
+        self.wears.extend(other.wears);
+        self.disarmed |= other.disarmed;
     }
 
     /// A hireling's hands changed through its portrait or by a put-back (`0x6D6760`, `0x5563D0`,
@@ -501,8 +653,7 @@ impl Rearms {
                 .iter()
                 .filter_map(|&(item, slot, values)| Some((item, Hand::of_slot(slot)?, values)))
                 .collect(),
-            disarmed: false,
-            wears: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -516,7 +667,8 @@ impl Rearms {
 /// takes off what it wears of the slot 1, else the slot 0 (the armour, the helmet; #2816), from
 /// its neck's bone ([`disarm_worn`]).
 pub(crate) fn disarm(world: &mut bevy::prelude::World, entity: Entity) {
-    if world.get::<crate::followers::Follower>(entity).is_some()
+    if world.get::<crate::hero::Body>(entity).is_some()
+        || world.get::<crate::followers::Follower>(entity).is_some()
         || world.get::<RisesAgain>(entity).is_some()
     {
         return;
@@ -534,26 +686,33 @@ pub(crate) fn disarm(world: &mut bevy::prelude::World, entity: Entity) {
         disarm_worn(world, entity);
         return;
     };
-    throw_held(world, entity, (held, values));
+    let _ = throw_held(world, entity, (held, values), true);
 }
 
-/// Throws down what `entity`'s hand of the equipment's slot `slot` holds, as its disarming does
-/// ([`disarm`]): a skeleton warrior's item of the arm it loses as it changes its type (`0x550580`
-/// calling `0x4E9900` with the slot, `undead::change`, #3402); nothing where that hand holds
-/// none.
-pub(crate) fn throw_hand(world: &mut bevy::prelude::World, entity: Entity, slot: u8) {
-    let Some(hand) = Hand::of_slot(slot) else {
-        return;
-    };
+/// Throws down what `entity`'s hand of the equipment's slot `slot` holds (`0x4E9900(slot)` for
+/// melee disarming at `0x4EA7D0` and limb-severing at `0x550580`; docs/re/fight.md, "The
+/// disarming"): refuses heroes, player followers, and [`RisesAgain`] creatures, skips the `-1`
+/// branch's `fight::disarmed` stat multipliers, and returns the spawned ground item entity when an
+/// item was thrown.
+pub(crate) fn throw_hand(
+    world: &mut bevy::prelude::World,
+    entity: Entity,
+    slot: u8,
+) -> Option<Entity> {
+    if world.get::<crate::hero::Body>(entity).is_some()
+        || world.get::<crate::followers::Follower>(entity).is_some()
+        || world.get::<RisesAgain>(entity).is_some()
+    {
+        return None;
+    }
+    let hand = Hand::of_slot(slot)?;
     let held = world.get::<Arms>(entity).and_then(|arms| {
         arms.holding
             .iter()
             .find(|(held, _)| held.hand == hand)
             .map(|&(held, values)| (held, values))
-    });
-    if let Some(held) = held {
-        throw_held(world, entity, held);
-    }
+    })?;
+    throw_held(world, entity, held, false)
 }
 
 /// What a creature holds in its hands and wears, each item with its values, those it is to take
@@ -576,6 +735,13 @@ impl KeptItems {
             .filter(|(by, piece)| by.0 == entity && !piece.mount.handed())
             .map(|(_, piece)| piece.clone())
             .collect();
+        let mut shouldered = world.query::<(&Shouldered, &models::OrderedWith, &Piece)>();
+        models.extend(
+            shouldered
+                .iter(world)
+                .filter(|(_, by, piece)| by.0 == entity && !piece.mount.handed())
+                .map(|(_, _, piece)| piece.clone()),
+        );
         if let Some(equipment) = world.get::<Equipment>(entity) {
             models.extend(
                 equipment
@@ -631,19 +797,21 @@ impl KeptItems {
             taker.insert(Rearms {
                 away: vec![Hand::Left, Hand::Right],
                 takes: self.held.clone(),
-                disarmed: false,
                 wears: self.worn.clone(),
+                ..Rearms::default()
             });
         }
     }
 }
 
-/// Throws down the item `held` with its values from `entity`'s hand ([`disarm`]).
+/// Throws down the item `held` with its values from `entity`'s hand ([`disarm`], [`throw_hand`]).
+/// Applies `fight::disarmed`'s `-1` stat multipliers only when `apply_penalty` is true.
 pub(super) fn throw_held(
     world: &mut bevy::prelude::World,
     entity: Entity,
     (held, values): (InHand, Option<fight::ItemValues>),
-) {
+    apply_penalty: bool,
+) -> Option<Entity> {
     let level = world.get::<ai::Mind>(entity).map_or(1, |mind| mind.level);
     let floor = world
         .get::<crowd::InTheWay>(entity)
@@ -657,23 +825,28 @@ pub(super) fn throw_held(
         world
             .get::<GlobalTransform>(entity)
             .map(GlobalTransform::translation)
-    });
-    let Some(at) = at else {
-        return;
-    };
+    })?;
     bevy::log::debug!("npcs: {entity} is disarmed of {}", held.item);
     if world.get::<Dies>(entity).is_some() {
         unwield_hand(world, entity, held.hand);
-    } else {
+    } else if apply_penalty {
         world
             .entity_mut(entity)
             .insert(Rearms::disarm(Some(held.hand)));
+    } else {
+        world
+            .entity_mut(entity)
+            .insert(Rearms::empty_hand(held.hand));
     }
-    if let Err(error) = world.run_system_cached_with(
+    match world.run_system_cached_with(
         crate::drops::throw_disarmed,
         ((held.item, level, values), (at, floor)),
     ) {
-        bevy::log::warn!("npcs: {entity}'s weapon is not thrown down: {error}");
+        Ok(item) => item,
+        Err(error) => {
+            bevy::log::warn!("npcs: {entity}'s weapon is not thrown down: {error}");
+            None
+        }
     }
 }
 
@@ -709,7 +882,8 @@ fn unwield_hand(world: &mut bevy::prelude::World, entity: Entity, hand: Hand) {
 pub(crate) fn strip(world: &mut bevy::prelude::World, entity: Entity) {
     let mut wielded = world.query::<(Entity, &Wielded, &models::OrderedWith)>();
     let mut pieces = world.query::<(Entity, &WornBy, &Piece)>();
-    let models: Vec<Entity> = wielded
+    let mut shouldered = world.query::<(Entity, &Shouldered, &models::OrderedWith)>();
+    let mut models: Vec<Entity> = wielded
         .iter(world)
         .filter(|(_, _, by)| by.0 == entity)
         .map(|(model, ..)| model)
@@ -719,7 +893,15 @@ pub(crate) fn strip(world: &mut bevy::prelude::World, entity: Entity) {
                 .filter(|(_, by, _)| by.0 == entity)
                 .map(|(model, ..)| model),
         )
+        .chain(
+            shouldered
+                .iter(world)
+                .filter(|(_, _, by)| by.0 == entity)
+                .map(|(model, ..)| model),
+        )
         .collect();
+    models.sort_unstable();
+    models.dedup();
     for model in models {
         world.despawn(model);
     }
@@ -740,9 +922,7 @@ pub(crate) fn strip(world: &mut bevy::prelude::World, entity: Entity) {
     }
     world.entity_mut(entity).insert(Rearms {
         away: vec![Hand::Left, Hand::Right],
-        takes: Vec::new(),
-        disarmed: false,
-        wears: Vec::new(),
+        ..Rearms::default()
     });
 }
 
@@ -786,7 +966,7 @@ pub(super) fn disarm_worn(world: &mut bevy::prelude::World, entity: Entity) {
     let mut pieces = world.query::<(Entity, &WornBy, &Piece)>();
     let models: Vec<Entity> = pieces
         .iter(world)
-        .filter(|(_, by, piece)| by.0 == entity && piece.item == item)
+        .filter(|(_, by, piece)| by.0 == entity && !piece.mount.handed() && piece.item == item)
         .map(|(model, ..)| model)
         .collect();
     for model in models {
@@ -905,11 +1085,17 @@ pub(super) fn rearm(
             let Some(gear) = npcs.gear.get(&item) else {
                 continue;
             };
-            // An item it held before keeps its values (an `EquipNPC`'s, #2756).
-            let kept = before
-                .iter()
-                .find(|(held, _)| held.item == item)
-                .and_then(|&(_, values)| values);
+            // An item it held before keeps its values (an `EquipNPC`'s, #2756), unless a fresh
+            // elemental collapse (`damage_kind != 0`, e.g. a minimummy's thrown dagger) asks to
+            // make it anew.
+            let kept = (rearms.damage_kind == 0)
+                .then(|| {
+                    before
+                        .iter()
+                        .find(|(held, _)| held.item == item)
+                        .and_then(|&(_, values)| values)
+                })
+                .flatten();
             let values = given.or(kept).or_else(|| {
                 let (x, y) = paths::cell_of(transform.translation.x, transform.translation.z);
                 let mut dice = spawning::Rng::of(
@@ -917,8 +1103,13 @@ pub(super) fn rearm(
                     u32::try_from(y).unwrap_or(0),
                     usize::try_from(item).unwrap_or(0),
                 );
-                npcs.items
-                    .make_or_kept(item, grade, (rules.difficulty(), 0), &mut dice)
+                npcs.items.make_or_kept_with_kind(
+                    item,
+                    grade,
+                    (rules.difficulty(), 0),
+                    rearms.damage_kind,
+                    &mut dice,
+                )
             });
             let held = InHand {
                 item,
@@ -933,7 +1124,7 @@ pub(super) fn rearm(
                     model: model.clone(),
                     texture: gear.texture.clone(),
                     hand,
-                    mount: Mount::held(gear.category),
+                    mount: Mount::held(item, gear.parent, gear.category),
                 };
                 equips.push(Equip::taken(piece, &assets, settled));
             }
@@ -968,7 +1159,7 @@ pub(super) fn rearm(
             .unwrap_or_default();
         let (values, hits) = arms.fight_with(grade, &npcs.fight, &list);
         // Its pace by what it holds now and its active effects (`0x5796A0`, `0x537160`, #6151).
-        let pace = arms.pace_of(&values);
+        let pace = values.0.pace_factor();
         let time = opensacred_rules::fight::time_factor(&list);
         repace(&mut mind, &mut npc, pace, time);
         *combat = values;
@@ -990,6 +1181,22 @@ pub(super) fn rearm(
                 ClipNames::of(slots, class)
             }
             .of_creature(mind.creature);
+            if !mind.rides {
+                let speeds = npc
+                    .names
+                    .speeds(npcs.speeds_of(mind.creature).map(f32::from));
+                let scale = npc.pace * npc.time;
+                if scale <= f32::EPSILON {
+                    mind.speed = 0.0;
+                    mind.run = 0.0;
+                    if let Some((before, ref mut stilled)) = npc.stilled {
+                        *stilled = [speeds[0] * before, speeds[1] * before, stilled[2]];
+                    }
+                } else {
+                    mind.speed = speeds[0] * scale;
+                    mind.run = speeds[1] * scale;
+                }
+            }
             npc.graph = None;
             if let Some(player) = npc.player.take() {
                 commands

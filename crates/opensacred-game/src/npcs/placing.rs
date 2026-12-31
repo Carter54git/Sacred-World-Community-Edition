@@ -22,6 +22,8 @@ pub(super) struct Kind {
     pub(super) casts: bool,
     /// Whether its `items.pak` name holds `_FEM` as written (`minds::Mind::woman`).
     pub(super) woman: bool,
+    /// Whether its `items.pak` category is `minds::STILL_CATEGORY` (`0x20`).
+    pub(super) still: bool,
 }
 
 /// What a fill's creature of type `creature`, of `kind`, whose model has the clips `slots`, is
@@ -35,6 +37,8 @@ pub(super) fn template(creature: u32, kind: &Kind, slots: &motions::Slots) -> Pl
         stock: None,
         rides: false,
         bronze_arms: false,
+        fill_items_level: None,
+        keep_items: false,
         cell: (0, 0),
         drawn: None,
         home: None,
@@ -85,6 +89,7 @@ pub(super) fn template(creature: u32, kind: &Kind, slots: &motions::Slots) -> Pl
         called: None,
         texture: kind.texture.clone(),
         woman: kind.woman,
+        still: kind.still,
         layer: 0,
         spread: 0,
         by_rules: None,
@@ -116,7 +121,8 @@ pub(super) fn template(creature: u32, kind: &Kind, slots: &motions::Slots) -> Pl
 }
 
 /// The generator of the roll of the level of a `CreateNPC`'s creature on the global cell `cell`
-/// in the game of the seed `game` (`rand() % 2`, docs/re/spawning.md, "`CreateNPC`'s level"):
+/// in the game of the seed `game` (`rand() % 2`, docs/re/spawning.md, "`CreateNPC`'s level";
+/// docs/decisions/spawning.md, "Sectors' creatures kept and seeded"):
 /// its cell's, the game's seed mixed in, so that the game rolls it the same each time it makes a
 /// creature there, a load of its save too, whose start runs on the saved game's seed, and a new
 /// game anew, as the original's `rand()` seeded by the time (#3875).
@@ -250,14 +256,48 @@ impl Npcs {
             return level;
         }
         let raise = if horse {
-            // A start's horse by a first-level hero's riding, which no class's template holds.
-            let riding = if placement.started { 0 } else { self.riding };
+            // A start's horse by the hero's starting riding skill (0 for a new game, or the
+            // imported hero's riding skill after `0x6058A0`).
+            let riding = if placement.started {
+                self.start_hero.2
+            } else {
+                self.riding
+            };
             fight::Raise::Horse { riding }
         } else {
             fight::Raise::Played(played)
         };
         let mut dice = level_dice(placement.cell, self.game);
         fight::scripted_level(values, hero, raise, creature, &self.fight, &mut dice)
+    }
+
+    /// Whether sector `at` has been populated by [`place`] and has not unloaded since.
+    pub(crate) fn is_spawned(&self, at: (u32, u32)) -> bool {
+        self.spawned.contains(&at)
+    }
+
+    /// Marks sector `at` as populated in tests without running [`place`].
+    #[cfg(test)]
+    pub(crate) fn mark_spawned(&mut self, at: (u32, u32)) {
+        self.spawned.insert(at);
+    }
+
+    /// Sets the hero's starting `(level, played, riding)` from an imported hero (`0x60DB60` →
+    /// `0x6058A0` before `0x46F9B0`; docs/re/underworld.md, "The engine's start") and updates
+    /// pre-seeded `default_view_near` regions before the first sector spawns.
+    pub(crate) fn set_start_hero(&mut self, level: u32, played: fight::Played, riding: u32) {
+        self.start_hero = (level, played, riding);
+        self.riding = riding;
+        for value in self.near.values_mut() {
+            *value = (level, played);
+        }
+    }
+
+    /// Records an imported hero's starting stats on `Npcs` and flags the first `place` pass to
+    /// refresh them once `equipment::refit` has recomputed worn set and skill bonuses.
+    pub(crate) fn mark_imported_start(&mut self, level: u32, played: fight::Played, riding: u32) {
+        self.set_start_hero(level, played, riding);
+        self.pending_start_hero = true;
     }
 }
 
@@ -275,8 +315,9 @@ pub(super) fn hero_riding(arts: Option<Res<crate::arts::HeroArts>>, mut npcs: Re
     }
 }
 
-/// The riding's skill, whose level raises a script's horse (`0x4266F0`).
-pub(super) const RIDING: u8 = 22;
+/// The riding's skill, whose level raises a script's horse (`0x582450`;
+/// docs/re/spawning.md, "`CreateNPC`'s level").
+pub(crate) const RIDING: u8 = 22;
 
 /// Spawns the creatures of `request`, as `CreateNPC` makes its own (awake when hostile),
 /// holding its items ([`Spawn::items`]), kept by their sectors as a fill's are; the creatures.
@@ -322,7 +363,12 @@ pub fn spawn_creatures(
             &heights,
             &states,
             &assets,
-            (level, &npcs.fight, &npcs.items, &npcs.horses),
+            (
+                level,
+                &npcs.fight,
+                (&npcs.items, &npcs.sockets),
+                &npcs.horses,
+            ),
         );
         if request.immortal {
             commands.entity(entity).insert(fight::Immortal);
@@ -386,7 +432,7 @@ pub(super) fn laid_item(
         &fight::Rules,
     ),
     (index, placement): (usize, &Placement),
-    (hero, made): (u32, Option<Laying>),
+    (hero, start_hero, made): (u32, u32, Option<Laying>),
 ) -> opensacred_rules::drops::Dropped {
     let item = placement.creature.0;
     let Some((tables, difficulty)) = made else {
@@ -401,11 +447,7 @@ pub(super) fn laid_item(
             ..plain_item(item)
         };
     }
-    let hero = if placement.started {
-        fight::HERO_LEVEL
-    } else {
-        hero
-    };
+    let hero = if placement.started { start_hero } else { hero };
     let level = if placement.made.0 {
         rules.script_level(hero, values)
     } else {
@@ -460,6 +502,8 @@ pub(super) fn place_index(
             .get(&sector)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        // Deterministic cell-seeded roll (docs/decisions/spawning.md, "Sectors' creatures kept and
+        // seeded").
         let mut rng = spawning::Rng::of(placement.cell.0, placement.cell.1, index);
         let items = spawning::CREATE_NPC_ITEMS_LEVEL;
         let weapon = |kind, rng: &mut spawning::Rng| {
@@ -470,7 +514,13 @@ pub(super) fn place_index(
         let held = arm_by_rules(
             &mut placement,
             (rules, creature),
-            (&npcs.pools, &npcs.gear, &npcs.makers.switches, &npcs.slots),
+            (
+                &npcs.pools,
+                &npcs.gear,
+                &npcs.makers.switches,
+                &npcs.slots,
+                &npcs.type_names,
+            ),
             (armoury.is_some(), weapon, shield),
             (items, hero),
             &mut rng,
@@ -502,7 +552,7 @@ pub(super) fn place_index(
         None => None,
     };
     // The creature maker's variant of its type (`0x480D68`, #1370), the same each time the same
-    // record makes it.
+    // record makes it (docs/decisions/spawning.md, "Sectors' creatures kept and seeded").
     let base = turned.as_ref().unwrap_or(&npcs.placements[index]);
     let made_as = (!base.object).then(|| {
         let mut dice = spawning::Rng::of(base.cell.1, base.cell.0, index);
@@ -548,20 +598,21 @@ pub(super) fn place_index(
     } else {
         Again::Anew
     };
-    // Made anew, the level its record makes it at: the start's creature's as the game starts,
-    // with the hero of its first level and its survival counter at 0; a sector's function's as
-    // its sector comes in, and a region's `Init`'s as its region first came near (above), the
-    // function having run at the load (docs/decisions/netscript.md, "Sectors' and regions'
-    // functions run at the load").
+    // Made anew, the level its record makes it at: the start's creature's as the game starts
+    // (with the starting hero's level, survival, and riding — level 1 / 0 / 0 for a new game,
+    // or the imported hero's values after `0x6058A0`); a sector's function's as its sector comes
+    // in, and a region's `Init`'s as its region first came near (above), the function having run
+    // at the load (docs/decisions/netscript.md, "Sectors' and regions' functions run at the load").
     let made_at = matches!(again, Again::Anew).then(|| {
         if placement.started {
-            npcs.scripted_level(placement, fight::HERO_LEVEL, fight::Played::default())
+            npcs.scripted_level(placement, npcs.start_hero.0, npcs.start_hero.1)
         } else {
             npcs.scripted_level(placement, hero, time)
         }
     });
     // A weapon that its model cannot shoot chosen anew at that level (`sdk_CREATENPC` at
-    // `0x484C44`, #1217), the same each time the same record makes it.
+    // `0x484C44`, #1217), the same each time the same record makes it (docs/decisions/spawning.md,
+    // "Sectors' creatures kept and seeded").
     let rearmed = made_at.zip(armoury).and_then(|(level, armoury)| {
         let mut dice = spawning::Rng::of(placement.cell.0, placement.cell.1, index);
         npcs.makers
@@ -598,7 +649,12 @@ pub(super) fn place_index(
                 heights,
                 states,
                 assets,
-                (level, &npcs.fight, &npcs.items, &npcs.horses),
+                (
+                    level,
+                    &npcs.fight,
+                    (&npcs.items, &npcs.sockets),
+                    &npcs.horses,
+                ),
             )
         }
         Again::AtStood(stood) => respawn(
@@ -606,7 +662,7 @@ pub(super) fn place_index(
             placement,
             stood,
             (heights, states, assets),
-            (&npcs.fight, &npcs.items, &npcs.horses),
+            (&npcs.fight, (&npcs.items, &npcs.sockets), &npcs.horses),
         ),
     };
     // A slave of Shaddar's lives while its sector is in the world, made again only by a load of
@@ -631,11 +687,12 @@ pub(super) fn place_index(
         laid_item(
             (&mut npcs.laid, npcs.values.get(&at), &npcs.fight),
             (index, placement),
-            (hero, made),
+            (hero, npcs.start_hero.0, made),
         )
     } else {
         plain_item(placement.creature.0)
     };
+    let item_level = super::entities::placement_level(placement, heights);
     // A quest's item lies to be picked up as a drop, its taking's function with it (#1256).
     if let Some(take) = &placement.quest {
         commands.entity(entity).insert((
@@ -647,6 +704,7 @@ pub(super) fn place_index(
             drops::Lying {
                 dropped: laid.clone(),
                 resting: true,
+                level: item_level,
             },
         ));
     }
@@ -666,14 +724,17 @@ pub(super) fn place_index(
                     ..laid.clone()
                 },
                 resting: true,
+                level: item_level,
             },
         ));
     }
-    // A special, which takes a label under Alt by its name or its type's (#1425).
+    // A special, which takes a label under Alt by its name or its type's (#1425) and, for
+    // signposts, runs its `Take:` function when clicked (`signposts`).
     if placement.special {
-        commands
-            .entity(entity)
-            .insert(Special(placement.creature.0));
+        commands.entity(entity).insert(Special {
+            kind: placement.creature.0,
+            take: placement.taking.clone(),
+        });
     }
     // A lying item of a `res:` name goes by its text (#1360), and so does a creature, whose click
     // names it so (#1674), and a special, whose label shows it (#1425).
@@ -711,7 +772,8 @@ pub(super) fn place_index(
     {
         commands.entity(entity).insert(Swing::placed_open());
     }
-    // A container, emptied for good once opened (#1380).
+    // A container, emptied for good once opened (#1380; docs/decisions/items.md, "Containers
+    // emptied by their placements").
     if let Some(function) = &placement.container {
         commands
             .entity(entity)
@@ -765,13 +827,7 @@ pub(super) fn spread_cell(
         level: placement.layer,
     };
     let floor = usize::try_from(placement.layer).ok().filter(|&f| f > 0);
-    let level_of = |cell| {
-        floor.and_then(|floor| {
-            heights
-                .building_on_floor(cell, floor)
-                .and_then(|building| heights.floor_level(building, floor))
-        })
-    };
+    let level_of = |cell| floor.and_then(|floor| heights.on_floor(cell, floor));
     let mut dice = spawning::Rng::of(x, y, index);
     Some(place.drawn(&mut dice, |cell| {
         let level = level_of(cell);
@@ -783,9 +839,17 @@ pub(super) fn spread_cell(
     }))
 }
 
-/// One `FillSector` or `FillRegion` (`0x47C610`) run's sector, cell box and fill parameters.
+/// One `FillSector` or `FillRegion` (`0x47C610`) run's reference sector, `MakeGroup` rules
+/// sector, persistence mode, cell box and fill parameters.
 struct FillRun<'a> {
+    /// Sector for RNG seeding, pack group IDs, and corner dungeon check (`0x63D1C0`).
     at: (u32, u32),
+    /// Sector whose `MakeGroup` rules apply (`Some(at)` for `FillSector`, `npcs.last_enter` for
+    /// `FillRegion` outside an `Enter`).
+    rules_at: Option<(u32, u32)>,
+    /// True for `FillRegion` (outside an `Enter`: creatures lack `+0x2B8` bit `0x80` and persist
+    /// across sector exits and area changes via `Source::RegionFilled` / `Kept::region_kept`).
+    persistent: bool,
     origin: (i32, i32),
     size: (u32, u32),
     fill: &'a spawning::Fill,
@@ -794,13 +858,39 @@ struct FillRun<'a> {
     group_index: usize,
 }
 
-/// Spawns one `FillSector` or `FillRegion` (`0x47C610`) run into its sector over its cell box.
+/// Margin in cells around a fill box loaded into [`Heights`] so [`spawning::is_open`] sees
+/// neighbouring sectors' terrain (docs/decisions/spawning.md, "Fills skip isolated walkable
+/// pockets").
+const POCKET_MARGIN: i32 = 24;
+
+/// Ensures `heights` holds the terrain cells of every sector overlapped by `(origin, size)` plus
+/// [`POCKET_MARGIN`] cells so `FillSector` and `FillRegion` (`0x47C610`) test walkability,
+/// cell flags, and [`spawning::is_open`] connectivity deterministically across sector borders.
+fn ensure_box_heights(
+    origin: (i32, i32),
+    size: (u32, u32),
+    npcs: &Npcs,
+    streamer: &mut Streamer,
+    heights: &mut Heights,
+) {
+    for sector in box_sectors(origin, size, POCKET_MARGIN) {
+        if streamer.ensure_cells(sector, heights) {
+            apply_trigger_patches(npcs, heights, sector);
+        }
+    }
+}
+
+/// Runs one `FillSector` or `FillRegion` (`0x47C610`) over its whole cell box: `FillSector`
+/// spawns immediately into `at` as `Source::Filled`; `FillRegion` (`persistent`) ensures terrain
+/// cells for the full box, spawns creatures in already-spawned sectors immediately as
+/// `Source::RegionFilled`, and parks those in unloaded sectors in `Kept::region_kept` to spawn
+/// on first sector entry.
 fn spawn_fill_run(
     commands: &mut Commands,
     npcs: &mut Npcs,
     streamer: &mut Streamer,
     (heights, states, assets, dungeons): (
-        &Heights,
+        &mut Heights,
         &buildings::Buildings,
         &AssetServer,
         &daynight::Dungeons,
@@ -810,6 +900,8 @@ fn spawn_fill_run(
 ) {
     let FillRun {
         at,
+        rules_at,
+        persistent,
         origin,
         size,
         fill,
@@ -817,8 +909,11 @@ fn spawn_fill_run(
         seed_index,
         group_index,
     } = run;
+    ensure_box_heights(origin, size, npcs, streamer, heights);
     let side = u32::try_from(SIDE).unwrap_or(64);
     let fill = &*spawning::at_detail(fill, detail);
+    // Deterministic sector-seeded roll (docs/decisions/spawning.md, "Sectors' creatures kept and
+    // seeded").
     let mut rng = spawning::Rng::of(at.0, at.1, seed_index);
     let first = fill
         .entries
@@ -830,7 +925,8 @@ fn spawn_fill_run(
         npcs.factors.enemies
     };
     let cells = size.0.saturating_mul(size.1);
-    let count = spawning::count_in(fill, cells, values, hero, factor, &mut rng);
+    let raised = npcs.fight.raised(&values);
+    let count = spawning::count_in(fill, cells, raised, hero, factor, &mut rng);
     // One level for all the creatures of the run, before they are made (`0x47D187`, #582).
     let shared = fight::fill_level(&values, hero, time, &npcs.fight, &mut rng);
     let made_list = {
@@ -857,51 +953,74 @@ fn spawn_fill_run(
         };
         let mut placement = template.clone();
         placement.cell = (cx, cy);
-        // Its items by the sector's rules, in its hands, and its clips by what it holds; a
-        // crossbow its model cannot shoot another weapon of the run's level (#1217).
-        let rules = npcs.rules.get(&at).map(Vec::as_slice).unwrap_or_default();
-        let weapon = |kind, rng: &mut spawning::Rng| {
-            armoury.and_then(|armoury| armoury.weapon(kind, shared, rng))
-        };
-        let shield =
-            |rng: &mut spawning::Rng| armoury.and_then(|armoury| armoury.shield(shared, rng));
-        let held = arm_by_rules(
-            &mut placement,
-            (rules, made.creature),
-            (&npcs.pools, &npcs.gear, &npcs.makers.switches, &npcs.slots),
-            (armoury.is_some(), weapon, shield),
-            (shared, hero),
-            &mut rng,
-        );
-        if !held.is_empty() {
-            bevy::log::debug!(
-                "npcs: a {} of {at:?}'s fills on {:?} takes {held:?}",
-                made.creature,
-                placement.cell,
+        placement.made = (!persistent, false);
+        // A black rider's horse (`0x47E863`–`0x47EFA5`, #2288) takes no `MakeGroup` items,
+        // spells or names, clears its `+0x1F4` flags word to `0` (not `HOSTILE`), and takes
+        // the undead's side before bringing its rider (`black_rider`).
+        let black = made.creature == minds::BLACK_HORSE;
+        if !black {
+            // Its items by the active `Enter`'s rules, in its hands, and its clips by what it
+            // holds; a crossbow its model cannot shoot another weapon of the run's level (#1217).
+            let rules = rules_at
+                .and_then(|sector| npcs.rules.get(&sector))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let weapon = |kind, rng: &mut spawning::Rng| {
+                armoury.and_then(|armoury| armoury.weapon(kind, shared, rng))
+            };
+            let shield =
+                |rng: &mut spawning::Rng| armoury.and_then(|armoury| armoury.shield(shared, rng));
+            let held = arm_by_rules(
+                &mut placement,
+                (rules, made.creature),
+                (
+                    &npcs.pools,
+                    &npcs.gear,
+                    &npcs.makers.switches,
+                    &npcs.slots,
+                    &npcs.type_names,
+                ),
+                (armoury.is_some(), weapon, shield),
+                (shared, hero),
+                &mut rng,
             );
+            if !held.is_empty() {
+                bevy::log::debug!(
+                    "npcs: a {} of {at:?}'s fills on {:?} takes {held:?}",
+                    made.creature,
+                    placement.cell,
+                );
+            }
+            // A magician's spell of the rules (`0x47EFE7`–`0x47F0E2`, #2949), and its mark clear.
+            let (spell, unmarked) = spell_of(rules, made.creature, &mut rng);
+            if let Some(spell) = spell {
+                placement.spell = spell;
+            }
+            if unmarked {
+                placement.unmarked = true;
+            }
+            // The name its rules call it by (#3071).
+            placement.called = called_of(rules, made.creature);
         }
-        // A magician's spell of the rule (#2949), or its mark cleared.
-        match spell_of(rules, made.creature, &mut rng) {
-            Some(Given::Spell(spell)) => placement.spell = spell,
-            Some(Given::Unmarked) => placement.unmarked = true,
-            None => {}
-        }
-        // The name its rules call it by (#3071).
-        placement.called = called_of(rules, made.creature);
         // A random heading, as the creature maker gives one (`rand() % 361`).
         placement.heading = f32::from(u16::try_from(rng.below(361)).unwrap_or(0));
-        // A hostile one bit 0, a peaceful one its type's behaviour (`0x480D40`), and a critter
-        // its constructor's bit (`0x52DE40`), which no `CreateNPC` writes over; the run's flags
-        // word that a `ReplaceSpawn` or `FillRegion` gave it OR'd in, bit 0 by its hostility, a
-        // peaceful one of a word taking no behaviour of its type (`0x480FBE`, `0x481048`; #3073).
-        placement.creature.2 |= crowd::constructed(made.creature, placement.creature.1)
-            | match (made.hostile, fill.word) {
-                (true, word) => word | crowd::HOSTILE,
-                (false, 0) => ai::of_type(made.creature),
-                (false, word) => word & !crowd::HOSTILE,
-            };
-        // Its side as the creature maker leaves it for the entry's hostility (#580).
-        placement.side = minds::made_side(placement.class, made.creature, made.hostile);
+        if black {
+            placement.creature.2 = 0;
+            placement.side = UNDEAD_SIDE;
+        } else {
+            // A hostile one bit 0, a peaceful one its type's behaviour (`0x480D40`), and a critter
+            // its constructor's bit (`0x52DE40`), which no `CreateNPC` writes over; the run's flags
+            // word that a `ReplaceSpawn` or `FillRegion` gave it OR'd in, bit 0 by its hostility, a
+            // peaceful one of a word taking no behaviour of its type (`0x480FBE`, `0x481048`; #3073).
+            placement.creature.2 |= crowd::constructed(made.creature, placement.creature.1)
+                | match (made.hostile, fill.word) {
+                    (true, word) => word | crowd::HOSTILE,
+                    (false, 0) => ai::of_type(made.creature),
+                    (false, word) => word & !crowd::HOSTILE,
+                };
+            // Its side as the creature maker leaves it for the entry's hostility (#580).
+            placement.side = minds::made_side(placement.class, made.creature, made.hostile);
+        }
         // A pack's group, by its sector, its record and its leader (docs/decisions/ai.md,
         // "A fill's group numbered by its sector, record and leader").
         placement.group = made.pack.and_then(|leader| {
@@ -910,49 +1029,150 @@ fn spawn_fill_run(
         });
         // A boss or a champion, at the hero's level and more where it is hostile to the hero
         // (`0x47E6B7`, `0x550E50`); any other at the run's level, one or two more on a dungeon's
-        // sector (#570), held at its sector's highest as the creature maker sets it (#562), a
-        // horse's not.
+        // sector (#570), held at its own sector's highest as `FillSector` sets it (`0x63D0C0`,
+        // `0x564D60`), a horse's not.
+        let cell_sector = (cx / side, cy / side);
+        let cell_values = npcs.values.get(&cell_sector).copied();
         placement.rank = fight::Rank::of_fill(made.creature, made.hostile, &mut rng, &npcs.fight);
         let level = if placement.rank == fight::Rank::Common {
             let horse = placement.class == HORSES_CLASS;
-            let dungeon = dungeons.sector((cx / side, cy / side));
+            let dungeon = dungeons.sector(cell_sector);
             let creature = (made.creature, horse);
-            fight::filled_level(shared, dungeon, &values, creature, &npcs.fight, &mut rng)
+            fight::filled_level(
+                shared,
+                dungeon,
+                cell_values.as_ref(),
+                creature,
+                &npcs.fight,
+                &mut rng,
+            )
         } else {
-            placement.made_level(1, (hero, time), &values, &npcs.fight)
+            let rank_values = cell_values.unwrap_or_default();
+            placement.made_level(1, (hero, time), &rank_values, &npcs.fight)
         };
-        // A black rider's horse, of the undead's side, brings its rider (`0x47E863`, #2288).
-        let black = made.creature == minds::BLACK_HORSE;
-        if black {
-            placement.side = UNDEAD_SIDE;
+        // `FillSector` (`0x47D34B`, `0x47F8E0`) makes all its creatures' items at the fill run's
+        // shared level (at most 300), before per-creature dungeon/sector/rank levelling.
+        placement.fill_items_level = Some(shared.min(300));
+        let cell = placement.cell;
+        let heading = placement.heading;
+        if persistent && !npcs.spawned.contains(&cell_sector) {
+            npcs.kept
+                .region_kept
+                .entry(cell_sector)
+                .or_default()
+                .push(RegionCreature {
+                    placement,
+                    level,
+                    stood: None,
+                });
+            if black
+                && let Some((rider, rider_level)) = build_black_rider(
+                    npcs,
+                    (cell, heading, (false, false)),
+                    (shared, cell_values.as_ref(), &mut rng),
+                )
+            {
+                npcs.kept
+                    .region_kept
+                    .entry(cell_sector)
+                    .or_default()
+                    .push(RegionCreature {
+                        placement: rider,
+                        level: rider_level,
+                        stood: None,
+                    });
+            }
+            continue;
         }
+        let target_sector = if persistent { cell_sector } else { at };
         let entity = spawn(
             commands,
             &placement,
             heights,
             states,
             assets,
-            (level, &npcs.fight, &npcs.items, &npcs.horses),
+            (
+                level,
+                &npcs.fight,
+                (&npcs.items, &npcs.sockets),
+                &npcs.horses,
+            ),
         );
-        let cell = placement.cell;
-        let heading = placement.heading;
+        let source = if persistent {
+            Source::RegionFilled(Box::new(placement))
+        } else {
+            Source::Filled(Box::new(placement))
+        };
         let placed = Placed {
-            at,
-            source: Source::Filled(Box::new(placement)),
+            at: target_sector,
+            source,
         };
         npcs.kept.spawned(&placed);
         commands.entity(entity).insert(placed);
-        streamer.adopt(commands, at, entity);
+        streamer.adopt(commands, target_sector, entity);
         if black {
             black_rider(
                 commands,
                 (npcs, streamer),
-                (at, cell, heading, entity),
-                (shared, &values, &mut rng),
+                (target_sector, cell, heading, entity, persistent),
+                (shared, cell_values.as_ref(), &mut rng),
                 (heights, states, assets),
             );
         }
     }
+}
+
+/// Runs one whole-box `FillRegion` (`0x47C610`) persistently over its full rectangle, using its
+/// origin corner sector for `SpawnValues` (falling back to `0x33` levels), dungeon check
+/// (`0x63D1C0`), RNG seed, and pack group IDs.
+fn run_region_fill(
+    commands: &mut Commands,
+    npcs: &mut Npcs,
+    streamer: &mut Streamer,
+    (heights, states, assets, dungeons): (
+        &mut Heights,
+        &buildings::Buildings,
+        &AssetServer,
+        &daynight::Dungeons,
+    ),
+    region_fill: &RegionFill,
+    (seed_index, group_index): (usize, usize),
+    (hero, time, detail, armoury): (u32, fight::Played, u8, Option<Armoury>),
+) {
+    let side = i32::try_from(SIDE).unwrap_or(64);
+    let (Ok(sx), Ok(sy)) = (
+        u32::try_from(region_fill.origin.0 / side),
+        u32::try_from(region_fill.origin.1 / side),
+    ) else {
+        return;
+    };
+    let corner = (sx, sy);
+    let mut values = npcs.values.get(&corner).copied().unwrap_or_default();
+    if values.highest == u32::MAX
+        && let Some((lowest, highest)) = region_fill.levels
+    {
+        values.lowest = lowest;
+        values.highest = highest;
+    }
+    let rules_at = npcs.last_enter;
+    spawn_fill_run(
+        commands,
+        npcs,
+        streamer,
+        (heights, states, assets, dungeons),
+        FillRun {
+            at: corner,
+            rules_at,
+            persistent: true,
+            origin: region_fill.origin,
+            size: region_fill.size,
+            fill: &region_fill.fill,
+            values,
+            seed_index,
+            group_index,
+        },
+        (hero, time, detail, armoury),
+    );
 }
 
 impl Npcs {
@@ -985,6 +1205,7 @@ impl Npcs {
 /// that its objects take.
 #[expect(
     clippy::too_many_arguments,
+    clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments"
 )]
 pub fn place(
@@ -996,17 +1217,19 @@ pub fn place(
     dungeons: Res<daynight::Dungeons>,
     assets: Res<AssetServer>,
     (experience, difficulty): (Res<fight::Experience>, Option<Res<crate::game::Difficulty>>),
-    (played, replacements, area_types): (
+    (played, scripts): (
         Res<drops::Survival>,
-        Option<Res<crate::scripts::ScriptReplacements>>,
-        Option<Res<crate::scripts::ScriptAreaTypes>>,
+        Option<Res<crate::scripts::ScriptState>>,
     ),
     (items, settings): (
         Option<Res<drops::Tables>>,
         Option<Res<crate::settings::Settings>>,
     ),
     crowd: Option<Res<crowd::Crowd>>,
-    bodies: Query<(&fight::Base, Option<&fight::Holding>), With<hero::Body>>,
+    (bodies, hero_start): (
+        Query<(&Transform, &fight::Base, Option<&fight::Holding>), With<hero::Body>>,
+        Option<Res<hero::Hero>>,
+    ),
 ) {
     let npcs = &mut *npcs;
     npcs.drawn.clear();
@@ -1016,8 +1239,29 @@ pub fn place(
     let detail = settings
         .as_deref()
         .map_or(2, |settings| settings.graphics.detail);
-    let time = played.time(bodies.iter().next().and_then(|(_, holding)| holding));
-    let area_types = area_types.as_ref().map(|lists| &lists.0);
+    let time = played.time(bodies.iter().next().and_then(|(.., holding)| holding));
+    if npcs.pending_start_hero {
+        let riding = bodies
+            .iter()
+            .next()
+            .map(|(_, base, holding)| {
+                let empty = fight::Holds::default();
+                let holds = holding.map_or(&empty, |holding| &holding.0);
+                fight::hero_skills(base, hero, holds)
+                    .into_iter()
+                    .find(|&(skill, _)| skill == RIDING)
+                    .map_or(0, |(_, level)| level)
+            })
+            .unwrap_or(npcs.riding);
+        npcs.set_start_hero(hero, time, riding);
+        npcs.pending_start_hero = false;
+    }
+    let area_types = scripts
+        .as_deref()
+        .map(crate::scripts::ScriptState::area_types);
+    let replacements = scripts
+        .as_deref()
+        .map(crate::scripts::ScriptState::replacements);
     let side = u32::try_from(SIDE).unwrap_or(64);
     // The weapons' choice, once the drops' tables are read, for the hero, or one of no class
     // before it stands in the world (#1217).
@@ -1027,7 +1271,11 @@ pub fn place(
             level: hero,
             ..opensacred_rules::drops::Hero::default()
         },
-        |(base, _)| drops::hero(base, hero),
+        |(_, base, holding)| drops::hero(base, hero, holding),
+    );
+    let hero_at = crate::sectors::hero_point(
+        bodies.iter().map(|(at, ..)| at.translation),
+        hero_start.as_deref(),
     );
     let armoury = items.as_ref().map(|items| Armoury {
         catalogue: items.catalogue(),
@@ -1035,56 +1283,95 @@ pub fn place(
     });
     let difficulty = difficulty.map(|d| d.0).unwrap_or_default();
     let made = items.as_deref().map(|items| (items, difficulty));
+    let loaded: Vec<(u32, u32)> = streamer.sectors().collect();
+    // Sectors that went out place their NPCs again when they come back, as [`Kept`] has it;
+    // prune before draining `pending` and `FillRegion` queues so sectors unloaded this frame do
+    // not spawn into unloaded ground.
+    npcs.spawned.retain(|at| loaded.contains(at));
     // The placements that the play's scripts made in the sectors in the world (#1014).
     for index in std::mem::take(&mut npcs.pending) {
         let (x, y) = npcs.placements[index].cell;
+        let at = (x / side, y / side);
+        if !npcs.spawned.contains(&at) {
+            continue;
+        }
         place_index(
             &mut commands,
             npcs,
-            (index, (x / side, y / side)),
+            (index, at),
             (&heights, &states, &assets, crowd),
             (hero, time, area_types, detail),
             (armoury, made),
             &mut streamer,
         );
     }
-    // Runtime `FillRegion` records targeting already-loaded sectors (`0x47C610`).
-    for (index, (at, region_fill)) in std::mem::take(&mut npcs.pending_fills)
-        .into_iter()
-        .enumerate()
-    {
-        let mut values = npcs.values.get(&at).copied().unwrap_or_default();
-        if values.highest == u32::MAX
-            && let Some((lowest, highest)) = region_fill.levels
-        {
-            values.lowest = lowest;
-            values.highest = highest;
-        }
-        spawn_fill_run(
-            &mut commands,
-            npcs,
-            &mut streamer,
-            (&heights, &states, &assets, &dungeons),
-            FillRun {
-                at,
-                origin: region_fill.origin,
-                size: region_fill.size,
-                fill: &region_fill.fill,
-                values,
-                seed_index: 20_000 + index,
-                group_index: 80 + index,
-            },
-            (hero, time, detail, armoury),
-        );
-    }
-    let loaded: Vec<(u32, u32)> = streamer.sectors().collect();
-    let coming: Vec<u8> = loaded
+    // Only sectors inside the active 3 × 3 about the hero enter and populate (`0x6263B0`,
+    // `0x492880`, `0x47CCEC`–`0x47CDEF`); sectors pre-warmed in the outer 5 × 5 ring at wide
+    // zoom stay unpopulated until the hero nears them, so they neither evict the current area's
+    // kept fills nor stamp regions early.
+    let active: Vec<(u32, u32)> = match hero_at {
+        Some(point) => loaded
+            .iter()
+            .copied()
+            .filter(|&at| crate::sectors::sector_brought_in(point, at))
+            .collect(),
+        None => loaded.clone(),
+    };
+    let coming: Vec<u8> = active
         .iter()
         .filter(|at| !npcs.spawned.contains(at))
         .map(|&at| streamer.area(at).unwrap_or(0))
         .collect();
     npcs.come_near(coming, (hero, time));
-    for &at in &loaded {
+    // Whole-box start/init `FillRegion` records (`0x47C610`, e.g. `Region20Init`): each runs once
+    // when its trigger fires, placing creatures into `Kept::region_kept` (or spawning immediately
+    // into already-spawned sectors) so they persist across sector exits and area changes.
+    let due_region_fills: Vec<(usize, RegionFill, (u32, fight::Played))> = npcs
+        .region_fills
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !npcs.region_fills_done.contains(idx))
+        .filter_map(|(idx, (trigger, fill))| {
+            let when = match *trigger {
+                FillTrigger::Start if !active.is_empty() => (npcs.start_hero.0, npcs.start_hero.1),
+                FillTrigger::Region(region) => npcs.near.get(&region).copied()?,
+                FillTrigger::Sector(sector)
+                    if npcs.spawned.contains(&sector) || active.contains(&sector) =>
+                {
+                    (hero, time)
+                }
+                _ => return None,
+            };
+            Some((idx, fill.clone(), when))
+        })
+        .collect();
+    for (idx, region_fill, (fill_hero, fill_time)) in due_region_fills {
+        npcs.region_fills_done.insert(idx);
+        run_region_fill(
+            &mut commands,
+            npcs,
+            &mut streamer,
+            (&mut heights, &states, &assets, &dungeons),
+            &region_fill,
+            (10_000 + idx, 50 + idx),
+            (fill_hero, fill_time, detail, armoury),
+        );
+    }
+    // Runtime `FillRegion` records run once over their whole box (`0x47C610`).
+    for region_fill in std::mem::take(&mut npcs.pending_fills) {
+        let serial = npcs.region_fill_runs;
+        npcs.region_fill_runs = npcs.region_fill_runs.saturating_add(1);
+        run_region_fill(
+            &mut commands,
+            npcs,
+            &mut streamer,
+            (&mut heights, &states, &assets, &dungeons),
+            &region_fill,
+            (20_000 + serial, 80 + serial),
+            (hero, time, detail, armoury),
+        );
+    }
+    for &at in &active {
         if npcs.spawned.contains(&at) {
             continue;
         }
@@ -1106,6 +1393,72 @@ pub fn place(
                 (armoury, made),
                 &mut streamer,
             );
+        }
+        // Persistent `FillRegion` creatures waiting in this sector (`0x47C610`, `0x4811B7`):
+        // spawned on first arrival or respawned where they stood, unaffected by `FillSector`
+        // area eviction or the respawn gate.
+        if let Some(region_kept) = npcs.kept.region_kept.remove(&at) {
+            let horses: Vec<(u32, u32)> = region_kept
+                .iter()
+                .filter(|c| c.placement.creature.0 == minds::BLACK_HORSE)
+                .map(|c| c.stood.map_or(c.placement.cell, |stood| stood.cell))
+                .collect();
+            let mut horses_back = Vec::new();
+            let mut riders_back = Vec::new();
+            for RegionCreature {
+                mut placement,
+                level,
+                stood,
+            } in region_kept
+            {
+                let cell = stood.map_or(placement.cell, |stood| stood.cell);
+                if placement.rides && !horses.contains(&cell) {
+                    on_foot(&mut placement, &npcs.slots);
+                }
+                let (horse, rider) = (placement.creature.0 == minds::BLACK_HORSE, placement.rides);
+                let entity = match stood {
+                    Some(stood) => respawn(
+                        &mut commands,
+                        &placement,
+                        stood,
+                        (&heights, &states, &assets),
+                        (&npcs.fight, (&npcs.items, &npcs.sockets), &npcs.horses),
+                    ),
+                    None => spawn(
+                        &mut commands,
+                        &placement,
+                        &heights,
+                        &states,
+                        &assets,
+                        (
+                            level,
+                            &npcs.fight,
+                            (&npcs.items, &npcs.sockets),
+                            &npcs.horses,
+                        ),
+                    ),
+                };
+                let placed = Placed {
+                    at,
+                    source: Source::RegionFilled(Box::new(placement)),
+                };
+                npcs.kept.spawned(&placed);
+                commands.entity(entity).insert(placed);
+                streamer.adopt(&mut commands, at, entity);
+                if horse {
+                    horses_back.push((cell, entity));
+                } else if rider {
+                    riders_back.push((cell, entity));
+                }
+            }
+            for (cell, rider) in riders_back {
+                if let Some(i) = horses_back.iter().position(|&(pos, _)| pos == cell) {
+                    let (_, horse) = horses_back.swap_remove(i);
+                    commands.queue(move |world: &mut bevy::prelude::World| {
+                        seat_rider(world, rider, horse);
+                    });
+                }
+            }
         }
         // The fills' creatures that went with the sector come back where they stood, or it fills
         // anew, by the area that filled last (#1107).
@@ -1154,7 +1507,7 @@ pub fn place(
                 &placement,
                 stood,
                 (&heights, &states, &assets),
-                (&npcs.fight, &npcs.items, &npcs.horses),
+                (&npcs.fight, (&npcs.items, &npcs.sockets), &npcs.horses),
             );
             let placed = Placed {
                 at,
@@ -1176,39 +1529,6 @@ pub fn place(
                     .queue(move |world: &mut bevy::prelude::World| seat_rider(world, rider, horse));
             }
         }
-        // One-shot `FillRegion` slices clipped to this sector (`0x47C610`; e.g. `Region20Init`):
-        // run once on first entry when no kept creatures returned.
-        if !had_back
-            && !npcs.region_filled.contains(&at)
-            && let Some(region_fills) = npcs.region_fills.get(&at).cloned()
-        {
-            npcs.region_filled.insert(at);
-            for (index, region_fill) in region_fills.iter().enumerate() {
-                let mut values = npcs.values.get(&at).copied().unwrap_or_default();
-                if values.highest == u32::MAX
-                    && let Some((lowest, highest)) = region_fill.levels
-                {
-                    values.lowest = lowest;
-                    values.highest = highest;
-                }
-                spawn_fill_run(
-                    &mut commands,
-                    npcs,
-                    &mut streamer,
-                    (&heights, &states, &assets, &dungeons),
-                    FillRun {
-                        at,
-                        origin: region_fill.origin,
-                        size: region_fill.size,
-                        fill: &region_fill.fill,
-                        values,
-                        seed_index: 10_000 + index,
-                        group_index: 50 + index,
-                    },
-                    (hero, time, detail, armoury),
-                );
-            }
-        }
         if !entered.fill {
             continue;
         }
@@ -1219,10 +1539,10 @@ pub fn place(
         };
         // As the scripts' `ReplaceSpawn`s of its area change them (#55).
         let area = streamer.area(at).unwrap_or(0);
-        let fills: Vec<spawning::Fill> = match &replacements {
-            Some(replacements) if !replacements.0.is_empty() => fills
+        let fills: Vec<spawning::Fill> = match replacements {
+            Some(replacements) if !replacements.is_empty() => fills
                 .iter()
-                .map(|fill| replacements.0.fill(area, fill))
+                .map(|fill| replacements.fill(area, fill))
                 .collect(),
             _ => fills.clone(),
         };
@@ -1235,9 +1555,11 @@ pub fn place(
                 &mut commands,
                 npcs,
                 &mut streamer,
-                (&heights, &states, &assets, &dungeons),
+                (&mut heights, &states, &assets, &dungeons),
                 FillRun {
                     at,
+                    rules_at: Some(at),
+                    persistent: false,
                     origin: (x0, y0),
                     size: (64, 64),
                     fill,
@@ -1265,12 +1587,11 @@ pub fn place(
             }
         }
     }
-    // Sectors that went out place their NPCs again when they come back, as [`Kept`] has it.
-    npcs.spawned.retain(|at| loaded.contains(at));
 }
 
 /// Spawns the crabs and fish of the waters of sector `at`, come in with no creatures kept
-/// (`0x4939F0`, `spawning::swimmers`): of its liquid materials, its area and whether it is a
+/// (`0x4939F0`, `spawning::swimmers`; docs/decisions/spawning.md, "Crabs and fish by the loaded
+/// sectors"): of its liquid materials, its area and whether it is a
 /// dungeon, the cells of the loaded sectors alone, each at level 1, peaceful, facing its way. A
 /// crab, which no `Creature.pak` record describes, is made of the record that [`Npcs::read`] makes
 /// its type (`opensacred_rules::fight::recordless`, #664); a type that the game has no template
@@ -1299,7 +1620,8 @@ pub(super) fn swimmers(
         dungeon: dungeons.sector(at),
         bed: |cell| heights.liquid_bed(cell),
     };
-    // A generator of its own, apart from the fills' records'.
+    // A generator of its own, apart from the fills' records' (docs/decisions/spawning.md,
+    // "Sectors' creatures kept and seeded").
     let mut rng = spawning::Rng::of(at.0, at.1, usize::MAX);
     for swimmer in spawning::swimmers(&waters, &mut rng) {
         let (Some(template), Ok(cx), Ok(cy)) = (
@@ -1329,7 +1651,12 @@ pub(super) fn swimmers(
             heights,
             states,
             assets,
-            (PLAIN_LEVEL, &npcs.fight, &npcs.items, &npcs.horses),
+            (
+                PLAIN_LEVEL,
+                &npcs.fight,
+                (&npcs.items, &npcs.sockets),
+                &npcs.horses,
+            ),
         );
         // Not kept as it goes, lacking the fills' mark (`+0x2B8` bit `0x80`): made again at the
         // next coming in where none comes back.
@@ -1465,6 +1792,7 @@ mod tests {
                 shadows: None,
             });
             let mut streamer = crate::sectors::Streamer::empty(shared);
+            streamer.mark_loaded((0, 0));
             let mut app = App::new();
             app.add_plugins(bevy::asset::AssetPlugin::default());
             let dummy = app.world_mut().spawn_empty().id();
@@ -1497,6 +1825,1404 @@ mod tests {
             run_case(false),
             0,
             "non-standing sector returning kept fills must skip swimmers (0x4939F0)"
+        );
+    }
+
+    #[test]
+    fn spawn_fill_run_raises_density_bounds_caps_followers_by_own_sector_and_handles_missing_values()
+     {
+        use opensacred_data::world::{Cell, Sector};
+
+        type SectorWalkable<'a> = ((u32, u32), &'a dyn Fn(usize, usize) -> bool);
+        let make_heights = |sectors: &[SectorWalkable<'_>]| {
+            let mut heights = Heights::default();
+            for &((sx, sy), walkable) in sectors {
+                let mut cells = Vec::with_capacity(SIDE * SIDE);
+                for r in 0..SIDE {
+                    for c in 0..SIDE {
+                        cells.push(Cell {
+                            tile: 0,
+                            overlays: Vec::new(),
+                            heights: [0; 4],
+                            light: [255; 4],
+                            heights2: [0; 4],
+                            offsets: [0; 2],
+                            flags: if walkable(c, r) { 0 } else { 1 },
+                            ground: 0x40,
+                        });
+                    }
+                }
+                heights.add(&Sector {
+                    x: sx,
+                    y: sy,
+                    id: 0,
+                    liquids: [0, 0],
+                    cells,
+                    statics: Vec::new(),
+                    layers: Vec::new(),
+                    buildings: Vec::new(),
+                });
+            }
+            heights
+        };
+        let empty_streamer = || {
+            Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
+                assets: std::path::PathBuf::new(),
+                world: opensacred_data::world::World {
+                    sectors: Vec::new(),
+                    sheets: Vec::new(),
+                    atlases: Vec::new(),
+                    assembled_from: Vec::new(),
+                },
+                sprites: opensacred_data::world::Sprites {
+                    sprites: Vec::new(),
+                },
+                tables: crate::tables::Tables::new(std::path::Path::new("")),
+                shadows: None,
+            }))
+        };
+
+        // 1. Gold (`OffLevel = 35, LevelKap = 120`): hero level 36 is at raised lowest (1 + 35),
+        // so `count_in` must pick `raised_a` (6), not `raised_b` (18).
+        {
+            let mut app = App::new();
+            app.add_plugins(bevy::asset::AssetPlugin::default());
+            let mut npcs = super::super::tests::bare_npcs();
+            let row = |name: &str, values: &[i32]| opensacred_data::tables::BalanceVariable {
+                name: name.to_owned(),
+                offset: 0,
+                value: opensacred_data::tables::BalanceValue::I32s(values.to_vec()),
+            };
+            let balance = opensacred_data::tables::Balance {
+                variables: vec![
+                    row("BaseOffLevel", &[1, 3, 5, 8, 0, 0]),
+                    row("OffLevelProz", &[9, 14, 19, 25, 0, 0]),
+                    row("LevelKap", &[50, 120, 190, 250, 0, 0]),
+                    row("OffLevel", &[0, 35, 70, 128, 0, 0]),
+                ],
+                ..opensacred_data::tables::Balance::default()
+            };
+            npcs.fight = fight::Rules(opensacred_rules::fight::Rules::at(
+                Some(&balance),
+                opensacred_rules::drops::Difficulty::Gold,
+            ));
+            npcs.factors = spawning::Factors {
+                animals: 1.0,
+                enemies: 1.0,
+            };
+            // Non-pack class 1 creature so every rolled count spawns without dropping extra leaders.
+            npcs.classes.insert(200, 1);
+            npcs.templates.insert(
+                200,
+                Placement {
+                    creature: (200, 0, 0),
+                    class: 1,
+                    ..Placement::default()
+                },
+            );
+            let values = spawning::SpawnValues {
+                density: 50,
+                lowest: 1,
+                highest: 4,
+            };
+            npcs.values.insert((0, 0), values);
+            let fill = spawning::Fill {
+                per_area: (4, 12, 4096),
+                entries: vec![spawning::Entry {
+                    creature: 200,
+                    weight: 100,
+                    hostile: true,
+                }],
+                hostile: true,
+                word: 0,
+            };
+            let mut heights = make_heights(&[((0, 0), &|_, _| true)]);
+            let states = buildings::Buildings::default();
+            let dungeons = daynight::Dungeons::default();
+            let assets = app.world().resource::<AssetServer>().clone();
+            let mut streamer = empty_streamer();
+            {
+                let mut commands = app.world_mut().commands();
+                spawn_fill_run(
+                    &mut commands,
+                    &mut npcs,
+                    &mut streamer,
+                    (&mut heights, &states, &assets, &dungeons),
+                    FillRun {
+                        at: (0, 0),
+                        rules_at: Some((0, 0)),
+                        persistent: false,
+                        origin: (0, 0),
+                        size: (64, 64),
+                        fill: &fill,
+                        values,
+                        seed_index: 0,
+                        group_index: 0,
+                    },
+                    (36, fight::Played::default(), 2, None),
+                );
+            }
+            app.world_mut().flush();
+            let count = app.world_mut().query::<&Placed>().iter(app.world()).count();
+            assert_eq!(
+                count, 6,
+                "Gold level-36 hero must use raised lowest (36) -> raised_a = 6, not raised_b = 18"
+            );
+        }
+
+        // 2. Pack followers landing in neighbour sector `(2, 0)` (highest 4) from a fill in
+        // `(1, 0)` (highest 38) must be capped at 4, not 38.
+        {
+            let mut app = App::new();
+            app.add_plugins(bevy::asset::AssetPlugin::default());
+            let mut npcs = super::super::tests::bare_npcs();
+            npcs.factors = spawning::Factors {
+                animals: 1.0,
+                enemies: 1.0,
+            };
+            for id in [567_u32, 568] {
+                npcs.classes.insert(id, 3);
+                npcs.templates.insert(
+                    id,
+                    Placement {
+                        creature: (id, 0, 0),
+                        class: 3,
+                        ..Placement::default()
+                    },
+                );
+            }
+            let values_a = spawning::SpawnValues {
+                density: 0,
+                lowest: 25,
+                highest: 38,
+            };
+            let values_b = spawning::SpawnValues {
+                density: 0,
+                lowest: 1,
+                highest: 4,
+            };
+            npcs.values.insert((1, 0), values_a);
+            npcs.values.insert((2, 0), values_b);
+            // Border strip: box `(126..128, 10..20)` in `(1, 0)` has `c >= 60` walkable in `(1, 0)`
+            // (so 3-in-a-row along `-x` succeeds) and `c <= 2` walkable in `(2, 0)`, so followers
+            // placed within `±2` cells of the leader cross into `(2, 0)`.
+            let mut heights = make_heights(&[
+                ((1, 0), &|c, r| (10..20).contains(&r) && c >= 60),
+                ((2, 0), &|c, r| (8..22).contains(&r) && c <= 2),
+            ]);
+            let fill = spawning::Fill {
+                per_area: (10, 10, 20),
+                entries: vec![
+                    spawning::Entry {
+                        creature: 567,
+                        weight: 100,
+                        hostile: false,
+                    },
+                    spawning::Entry {
+                        creature: 568,
+                        weight: 200,
+                        hostile: false,
+                    },
+                ],
+                hostile: false,
+                word: 0,
+            };
+            let states = buildings::Buildings::default();
+            let dungeons = daynight::Dungeons::default();
+            let assets = app.world().resource::<AssetServer>().clone();
+            let mut streamer = empty_streamer();
+            {
+                let mut commands = app.world_mut().commands();
+                spawn_fill_run(
+                    &mut commands,
+                    &mut npcs,
+                    &mut streamer,
+                    (&mut heights, &states, &assets, &dungeons),
+                    FillRun {
+                        at: (1, 0),
+                        rules_at: Some((1, 0)),
+                        persistent: false,
+                        origin: (126, 10),
+                        size: (2, 10),
+                        fill: &fill,
+                        values: values_a,
+                        seed_index: 0,
+                        group_index: 0,
+                    },
+                    (35, fight::Played::default(), 2, None),
+                );
+            }
+            app.world_mut().flush();
+            let cross: Vec<u32> = app
+                .world_mut()
+                .query::<(&Transform, &fight::Health)>()
+                .iter(app.world())
+                .filter_map(|(t, h)| {
+                    let (cx, _) = paths::cell_of(t.translation.x, t.translation.z);
+                    (cx >= 128).then_some(h.level)
+                })
+                .collect();
+            assert!(
+                !cross.is_empty(),
+                "expected at least one cross-border follower in (2, 0)"
+            );
+            assert!(
+                cross.iter().all(|&lvl| lvl == 4),
+                "cross-border followers in (2, 0) must cap at 4, got {cross:?}"
+            );
+        }
+
+        // 3. Sector absent from `npcs.values`: fill of black horse `261` with rider `256` on
+        // Bronze must not overflow `Rank::Boss.held`, capping the rider at `0 + LevelUpBoss` (2).
+        {
+            let mut app = App::new();
+            app.add_plugins(bevy::asset::AssetPlugin::default());
+            let mut npcs = super::super::tests::bare_npcs();
+            npcs.factors = spawning::Factors {
+                animals: 1.0,
+                enemies: 1.0,
+            };
+            npcs.classes.insert(minds::BLACK_HORSE, HORSES_CLASS);
+            npcs.templates.insert(
+                minds::BLACK_HORSE,
+                Placement {
+                    creature: (minds::BLACK_HORSE, 0, 0),
+                    class: HORSES_CLASS,
+                    ..Placement::default()
+                },
+            );
+            npcs.templates.insert(
+                minds::BLACK_RIDER,
+                Placement {
+                    creature: (minds::BLACK_RIDER, 0, 0),
+                    class: 9,
+                    ..Placement::default()
+                },
+            );
+            let fill = spawning::Fill {
+                per_area: (1, 1, 4096),
+                entries: vec![spawning::Entry {
+                    creature: minds::BLACK_HORSE,
+                    weight: 100,
+                    hostile: true,
+                }],
+                hostile: true,
+                word: 0,
+            };
+            let mut heights = make_heights(&[((3, 0), &|_, _| true)]);
+            let states = buildings::Buildings::default();
+            let dungeons = daynight::Dungeons::default();
+            let assets = app.world().resource::<AssetServer>().clone();
+            let mut streamer = empty_streamer();
+            {
+                let mut commands = app.world_mut().commands();
+                spawn_fill_run(
+                    &mut commands,
+                    &mut npcs,
+                    &mut streamer,
+                    (&mut heights, &states, &assets, &dungeons),
+                    FillRun {
+                        at: (3, 0),
+                        rules_at: Some((3, 0)),
+                        persistent: false,
+                        origin: (192, 0),
+                        size: (64, 64),
+                        fill: &fill,
+                        values: spawning::SpawnValues::default(),
+                        seed_index: 0,
+                        group_index: 0,
+                    },
+                    (30, fight::Played::default(), 2, None),
+                );
+            }
+            app.world_mut().flush();
+            let riders: Vec<(Entity, u32, bool)> = app
+                .world_mut()
+                .query::<(Entity, &ai::Mind, &fight::Health)>()
+                .iter(app.world())
+                .filter(|(_, m, _)| m.creature == minds::BLACK_RIDER)
+                .map(|(e, m, h)| (e, h.level, m.thinks.fled()))
+                .collect();
+            assert_eq!(riders.len(), 1);
+            assert_eq!(riders[0].1, 2);
+            assert!(
+                !riders[0].2,
+                "fill black rider must not get mind.levelled()"
+            );
+
+            // Throwing the black rider onto foot preserves `!mind.fled()`, so a bow-armed black
+            // rider on foot can still emit `Pursues::BacksOff` within 300.
+            let rider_entity = riders[0].0;
+            let rider_at = *app.world().get::<Transform>(rider_entity).unwrap();
+            let placed = app.world().get::<Placed>(rider_entity).unwrap().clone();
+            let health = *app.world().get::<fight::Health>(rider_entity).unwrap();
+            let way = *app.world().get::<crowd::InTheWay>(rider_entity).unwrap();
+            let horse = app
+                .world_mut()
+                .query::<(Entity, &ai::Mind)>()
+                .iter(app.world())
+                .find_map(|(e, m)| (m.creature == minds::BLACK_HORSE).then_some(e))
+                .expect("black horse");
+            {
+                let mut commands = app.world_mut().commands();
+                riders::throw_rider(
+                    &mut commands,
+                    (&npcs, &mut streamer),
+                    (rider_entity, &rider_at, &placed, Some(&health), &way),
+                    (horse, None, None),
+                    (&heights, &states, &assets),
+                );
+            }
+            app.world_mut().flush();
+            let mut thrown_mind = app
+                .world_mut()
+                .query::<&ai::Mind>()
+                .iter(app.world())
+                .find(|m| m.creature == minds::BLACK_RIDER)
+                .expect("thrown black rider")
+                .clone();
+            assert!(
+                !thrown_mind.thinks.fled(),
+                "thrown black rider must keep !mind.fled() on foot"
+            );
+            thrown_mind.ranged = true;
+            assert!(thrown_mind.send_at_hero());
+            let sight = minds::Pursuit {
+                here: minds::Spot::new(0.0, 0.0),
+                hero: minds::Spot::new(150.0, 0.0),
+                walk: None,
+                striking: false,
+                health: Some((100, 100)),
+                target_makes: false,
+                listed: None,
+                targeted: false,
+                hero_size: 20,
+                outdoors: true,
+                fly_slot: false,
+                ghost: false,
+                ground: true,
+                strikes_down: false,
+                levels_meet: true,
+                way: true,
+                held: None,
+                hired: false,
+                boss: true,
+                target_level: 1,
+                time: 1.0,
+            };
+            let mut rng = spawning::Rng::of(0, 0, 1);
+            let backed_off = (0..10).any(|_| {
+                matches!(
+                    thrown_mind.thinks.pursue(&sight, || true, &mut rng),
+                    Some(minds::Pursues::BacksOff { .. })
+                )
+            });
+            assert!(
+                backed_off,
+                "thrown bow black rider must back off within 300"
+            );
+        }
+    }
+
+    #[test]
+    fn place_skips_prewarmed_outer_5_by_5_sectors_until_hero_nears() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        // With hero in (50, 39) (area 1) and (52, 39) (area 4, pre-warmed 2 sectors away in
+        // `streamer.loaded`), `place` must enter only the active 3 × 3: `(52, 39)` is neither
+        // spawned nor flips `kept.last`, nor evicts area 1's kept state, nor stamps area 4's
+        // region in `npcs.near` until the hero moves within 1 sector (`#6495`).
+        let size = iso::CELL * SIDE as f32;
+        let sector_centre = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
+        let entry = |x, y, area| opensacred_data::world::SectorEntry {
+            x,
+            y,
+            id: x + 100 * y,
+            file: String::new(),
+            music: 0,
+            area,
+            dungeon: false,
+            weather: Vec::new(),
+            nature: 0,
+            reach: None,
+        };
+        let mut app = App::new();
+        app.add_plugins((bevy::MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_resource::<Heights>()
+            .init_resource::<buildings::Buildings>()
+            .init_resource::<daynight::Dungeons>()
+            .init_resource::<fight::Experience>()
+            .init_resource::<drops::Survival>();
+        let mut streamer = Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
+            assets: std::path::PathBuf::new(),
+            world: opensacred_data::world::World {
+                sectors: vec![entry(49, 39, 1), entry(50, 39, 1), entry(52, 39, 4)],
+                sheets: Vec::new(),
+                atlases: Vec::new(),
+                assembled_from: Vec::new(),
+            },
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
+            shadows: None,
+        }));
+        let g1 = app.world_mut().spawn_empty().id();
+        let g2 = app.world_mut().spawn_empty().id();
+        streamer.mark_loaded((50, 39));
+        streamer.mark_loaded((52, 39));
+        {
+            let mut commands = app.world_mut().commands();
+            streamer.adopt(&mut commands, (50, 39), g1);
+            streamer.adopt(&mut commands, (52, 39), g2);
+        }
+        app.insert_resource(streamer);
+        app.world_mut().flush();
+
+        let mut npcs = super::super::tests::bare_npcs();
+        npcs.kept.last = Some(1);
+        npcs.kept.times.insert((49, 39));
+        npcs.kept.passed.insert((49, 39), 10.0);
+        npcs.kept.clock = 500.0;
+        npcs.fills.insert(
+            (52, 39),
+            vec![spawning::Fill {
+                per_area: (1, 1, 4096),
+                entries: vec![spawning::Entry {
+                    creature: 200,
+                    weight: 100,
+                    hostile: true,
+                }],
+                hostile: true,
+                word: 0,
+            }],
+        );
+        app.insert_resource(npcs);
+
+        let hero = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(sector_centre(50.0, 39.0)),
+                fight::Base::default(),
+                hero::Body::standing(),
+            ))
+            .id();
+
+        app.world_mut().run_system_once(place).unwrap();
+        let npcs = app.world().resource::<Npcs>();
+        assert!(npcs.spawned.contains(&(50, 39)));
+        assert!(!npcs.spawned.contains(&(52, 39)));
+        assert_eq!(npcs.kept.last, Some(1));
+        assert!(npcs.kept.times.contains(&(49, 39)));
+        assert!(npcs.kept.passed.contains_key(&(49, 39)));
+        let r1 = quests::region(1);
+        let r4 = quests::region(4);
+        assert_ne!(r1, r4);
+        assert!(npcs.near.contains_key(&r1));
+        assert!(!npcs.near.contains_key(&r4));
+
+        // Moving hero to (51, 39) brings (52, 39) into the active 3 × 3 and enters it.
+        app.world_mut()
+            .get_mut::<Transform>(hero)
+            .unwrap()
+            .translation = sector_centre(51.0, 39.0);
+        app.world_mut().run_system_once(place).unwrap();
+        let npcs = app.world().resource::<Npcs>();
+        assert!(npcs.spawned.contains(&(52, 39)));
+        assert_eq!(npcs.kept.last, Some(4));
+        assert!(npcs.near.contains_key(&r4));
+    }
+
+    #[test]
+    fn fill_black_horse_skips_rules_and_hostile_and_lazily_loads_rider_template() {
+        use bevy::asset::AssetApp;
+        use opensacred_data::world::{Cell, Sector};
+
+        let mut app = App::new();
+        app.add_plugins((bevy::MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<WorldAsset>()
+            .init_asset::<Gltf>();
+        let mut npcs = super::super::tests::bare_npcs();
+        npcs.factors = spawning::Factors {
+            animals: 1.0,
+            enemies: 1.0,
+        };
+        npcs.classes.insert(minds::BLACK_HORSE, HORSES_CLASS);
+        npcs.templates.insert(
+            minds::BLACK_HORSE,
+            Placement {
+                creature: (minds::BLACK_HORSE, 0, 0),
+                class: HORSES_CLASS,
+                ..Placement::default()
+            },
+        );
+        // Deliberately omit `BLACK_RIDER` from `npcs.templates`, supplying only `npcs.types` and
+        // `npcs.slots` so `black_rider` must load the template lazily (`#6505`).
+        npcs.types.insert(
+            minds::BLACK_RIDER,
+            Kind {
+                model: "rider.glb".into(),
+                texture: None,
+                size: 30.0,
+                speed: [100.0, 200.0],
+                class: 9,
+                base: fight::Base::default(),
+                flags: 0,
+                casts: true,
+                woman: false,
+                still: false,
+            },
+        );
+        npcs.slots
+            .insert("rider.glb".into(), motions::Slots::default());
+        // Add a `MakeGroup` rule naming `BLACK_HORSE` with a weapon, spell, and name; none of
+        // them may be applied to the horse (`0x47E863`).
+        npcs.pools.insert(1, vec![1811]);
+        npcs.gear.insert(
+            1811,
+            Gear {
+                category: 1,
+                kind: Some(7),
+                parent: 0,
+                model: None,
+                texture: None,
+                counts: true,
+                sound: 0,
+                size: 50.0,
+                group: 0,
+                ogre: false,
+            },
+        );
+        npcs.rules.insert(
+            (4, 0),
+            vec![Rule {
+                types: vec![minds::BLACK_HORSE],
+                items: [(1, 100), (-1, 0), (-1, 0)],
+                spells: vec![26],
+                name: Some(12345),
+            }],
+        );
+        let fill = spawning::Fill {
+            per_area: (1, 1, 4096),
+            entries: vec![spawning::Entry {
+                creature: minds::BLACK_HORSE,
+                weight: 100,
+                hostile: true,
+            }],
+            hostile: true,
+            word: crowd::HOSTILE,
+        };
+        let mut heights = Heights::default();
+        heights.add(&Sector {
+            x: 4,
+            y: 0,
+            id: 0,
+            liquids: [0, 0],
+            cells: vec![
+                Cell {
+                    tile: 0,
+                    overlays: Vec::new(),
+                    heights: [0; 4],
+                    light: [255; 4],
+                    heights2: [0; 4],
+                    offsets: [0; 2],
+                    flags: 0,
+                    ground: 0x40,
+                };
+                SIDE * SIDE
+            ],
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        });
+        let states = buildings::Buildings::default();
+        let dungeons = daynight::Dungeons::default();
+        let assets = app.world().resource::<AssetServer>().clone();
+        let mut streamer = Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
+            assets: std::path::PathBuf::new(),
+            world: opensacred_data::world::World {
+                sectors: Vec::new(),
+                sheets: Vec::new(),
+                atlases: Vec::new(),
+                assembled_from: Vec::new(),
+            },
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(std::path::Path::new("")),
+            shadows: None,
+        }));
+        {
+            let mut commands = app.world_mut().commands();
+            spawn_fill_run(
+                &mut commands,
+                &mut npcs,
+                &mut streamer,
+                (&mut heights, &states, &assets, &dungeons),
+                FillRun {
+                    at: (4, 0),
+                    rules_at: Some((4, 0)),
+                    persistent: false,
+                    origin: (256, 0),
+                    size: (64, 64),
+                    fill: &fill,
+                    values: spawning::SpawnValues {
+                        density: 50,
+                        lowest: 1,
+                        highest: 10,
+                    },
+                    seed_index: 0,
+                    group_index: 0,
+                },
+                (10, fight::Played::default(), 2, None),
+            );
+        }
+        assert!(npcs.templates.contains_key(&minds::BLACK_RIDER));
+        app.insert_resource(npcs);
+        app.world_mut().flush();
+
+        let mut horses = app.world_mut().query::<(
+            &ai::Mind,
+            &Arms,
+            Option<&Called>,
+            Option<&crate::riding::Ridden>,
+        )>();
+        let horse_rows: Vec<_> = horses
+            .iter(app.world())
+            .filter(|(m, ..)| m.creature == minds::BLACK_HORSE)
+            .collect();
+        assert_eq!(horse_rows.len(), 1);
+        let (horse_mind, horse_arms, horse_called, ridden) = horse_rows[0];
+        assert_eq!(horse_mind.flags, 0);
+        assert_eq!(horse_mind.side, UNDEAD_SIDE);
+        assert_eq!(horse_mind.spell, 0);
+        assert!(horse_arms.holding.is_empty());
+        assert!(horse_arms.worn.is_empty());
+        assert!(horse_called.is_none());
+        assert!(ridden.is_some(), "black rider must be seated on the horse");
+
+        let mut riders = app
+            .world_mut()
+            .query::<(&ai::Mind, Option<&crate::riding::Seat>)>();
+        let rider_rows: Vec<_> = riders
+            .iter(app.world())
+            .filter(|(m, _)| m.creature == minds::BLACK_RIDER)
+            .collect();
+        assert_eq!(rider_rows.len(), 1);
+        let (rider_mind, seat) = rider_rows[0];
+        assert!(rider_mind.hostile());
+        assert_eq!(rider_mind.side, UNDEAD_SIDE);
+        assert!(matches!(seat, Some(crate::riding::Seat::Riding { .. })));
+    }
+
+    #[test]
+    fn fill_region_runs_once_over_whole_box_and_persists_across_area_changes() {
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_data::world::{Cell, Sector, SectorEntry};
+
+        let entry = |x, y, area| SectorEntry {
+            x,
+            y,
+            id: x + 100 * y,
+            file: String::new(),
+            music: 0,
+            area,
+            dungeon: false,
+            weather: Vec::new(),
+            nature: 0,
+            reach: None,
+        };
+        let walkable_sector = |x, y| Sector {
+            x,
+            y,
+            id: 0,
+            liquids: [0, 0],
+            cells: vec![
+                Cell {
+                    tile: 0,
+                    overlays: Vec::new(),
+                    heights: [0; 4],
+                    light: [255; 4],
+                    heights2: [0; 4],
+                    offsets: [0; 2],
+                    flags: 0,
+                    ground: 0x40,
+                };
+                SIDE * SIDE
+            ],
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        };
+
+        // 1. A 2 × 2 multi-sector `RegionFill` (`128 × 128 = 16384` cells) with
+        // `per_area = (1, 1, 16384)` must spawn exactly 1 creature across all four sectors (not 4
+        // per-sector clipped slices), and a 12-creature leader-class run over the same box shares
+        // one run level and one leader cap of 1 (at most one pack group across all four sectors).
+        let region_id = quests::region(10);
+        let mut app = App::new();
+        app.add_plugins((bevy::MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_resource::<buildings::Buildings>()
+            .init_resource::<daynight::Dungeons>()
+            .init_resource::<fight::Experience>()
+            .init_resource::<drops::Survival>();
+
+        let mut heights = Heights::default();
+        for sy in 10..=11 {
+            for sx in 10..=11 {
+                heights.add(&walkable_sector(sx, sy));
+            }
+        }
+        heights.add(&walkable_sector(20, 20));
+        app.insert_resource(heights);
+
+        let mut streamer = Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
+            assets: std::path::PathBuf::new(),
+            world: opensacred_data::world::World {
+                sectors: vec![
+                    entry(10, 10, 10),
+                    entry(11, 10, 10),
+                    entry(10, 11, 10),
+                    entry(11, 11, 10),
+                    entry(20, 20, 20),
+                ],
+                sheets: Vec::new(),
+                atlases: Vec::new(),
+                assembled_from: Vec::new(),
+            },
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(std::path::Path::new("")),
+            shadows: None,
+        }));
+        let anchor = app.world_mut().spawn_empty().id();
+        streamer.mark_loaded((10, 10));
+        {
+            let mut commands = app.world_mut().commands();
+            streamer.adopt(&mut commands, (10, 10), anchor);
+        }
+        app.insert_resource(streamer);
+        app.world_mut().flush();
+
+        let mut npcs = super::super::tests::bare_npcs();
+        npcs.factors = spawning::Factors {
+            animals: 1.0,
+            enemies: 1.0,
+        };
+        // Non-pack creature 200 (class 1) for exact single-creature box count test, and pack
+        // creature 300 (class 14, leader every 3–4) for shared leader cap test.
+        for (id, class) in [(200_u32, 1_u8), (300_u32, 14_u8)] {
+            npcs.classes.insert(id, class);
+            npcs.templates.insert(
+                id,
+                Placement {
+                    creature: (id, 0, 0),
+                    class,
+                    ..Placement::default()
+                },
+            );
+        }
+        let values = spawning::SpawnValues {
+            density: 0,
+            lowest: 5,
+            highest: 15,
+        };
+        for sy in 10..=11 {
+            for sx in 10..=11 {
+                npcs.values.insert((sx, sy), values);
+            }
+        }
+        npcs.values.insert((20, 20), values);
+        npcs.region_fills.push((
+            FillTrigger::Region(region_id),
+            RegionFill {
+                origin: (640, 640),
+                size: (128, 128),
+                levels: None,
+                fill: spawning::Fill {
+                    per_area: (1, 1, 16_384),
+                    entries: vec![spawning::Entry {
+                        creature: 200,
+                        weight: 100,
+                        hostile: true,
+                    }],
+                    hostile: true,
+                    word: 1,
+                },
+            },
+        ));
+        npcs.region_fills.push((
+            FillTrigger::Region(region_id),
+            RegionFill {
+                origin: (640, 640),
+                size: (128, 128),
+                levels: None,
+                fill: spawning::Fill {
+                    per_area: (12, 12, 16_384),
+                    entries: vec![spawning::Entry {
+                        creature: 300,
+                        weight: 100,
+                        hostile: true,
+                    }],
+                    hostile: true,
+                    word: 1,
+                },
+            },
+        ));
+        // Also put a regular `FillSector` on (20, 20) in area 20 to trigger an area change.
+        npcs.fills.insert(
+            (20, 20),
+            vec![spawning::Fill {
+                per_area: (1, 1, 4096),
+                entries: vec![spawning::Entry {
+                    creature: 200,
+                    weight: 100,
+                    hostile: true,
+                }],
+                hostile: true,
+                word: 0,
+            }],
+        );
+        app.insert_resource(npcs);
+
+        // Entering sector (10, 10) brings `region_id` near: both whole-box `FillRegion`s run once.
+        app.world_mut().run_system_once(place).unwrap();
+
+        let spawned_200 = app
+            .world_mut()
+            .query::<(&Placed, &ai::Mind)>()
+            .iter(app.world())
+            .filter(|(_, m)| m.creature == 200)
+            .count();
+        let kept_200: usize = app
+            .world()
+            .resource::<Npcs>()
+            .kept
+            .region_kept
+            .values()
+            .flatten()
+            .filter(|c| c.placement.creature.0 == 200)
+            .count();
+        assert_eq!(
+            spawned_200 + kept_200,
+            1,
+            "1-creature FillRegion over 4 sectors must make 1 total creature, not 4"
+        );
+
+        let mut groups_300: HashSet<u32> = app
+            .world_mut()
+            .query::<&ai::Mind>()
+            .iter(app.world())
+            .filter(|m| m.creature == 300)
+            .filter_map(|m| m.group)
+            .collect();
+        for c in app
+            .world()
+            .resource::<Npcs>()
+            .kept
+            .region_kept
+            .values()
+            .flatten()
+            .filter(|c| c.placement.creature.0 == 300)
+        {
+            if let Some(group) = c.placement.group {
+                groups_300.insert(group);
+            }
+        }
+        assert_eq!(
+            groups_300.len(),
+            1,
+            "whole-box FillRegion must share a single leader cap (one pack group), got {groups_300:?}"
+        );
+        assert_eq!(app.world().resource::<Npcs>().region_fills_done.len(), 2);
+
+        // 2. Simulate sector (10, 10) leaving with a wounded FillRegion creature and a FillSector
+        // creature, then entering area 20's FillSector (evicting area 10 from `kept.filled`), and
+        // returning to (10, 10): the FillRegion creature must persist wounded while the FillSector
+        // creature is evicted.
+        {
+            let mut npcs = app.world_mut().resource_mut::<Npcs>();
+            let region_p = Placed {
+                at: (10, 10),
+                source: Source::RegionFilled(Box::new(Placement {
+                    creature: (200, 0, 1),
+                    class: 1,
+                    cell: (645, 645),
+                    ..Placement::default()
+                })),
+            };
+            let fill_p = Placed {
+                at: (10, 10),
+                source: Source::Filled(Box::new(Placement {
+                    creature: (200, 0, 1),
+                    class: 1,
+                    cell: (646, 646),
+                    ..Placement::default()
+                })),
+            };
+            let wounded = Stood {
+                cell: (645, 645),
+                layer: 0,
+                heading: 90.0,
+                health: fight::Health {
+                    current: 5,
+                    most: 40,
+                    level: 7,
+                },
+                marked: false,
+            };
+            npcs.kept.gone(&region_p, Some(wounded));
+            npcs.kept.gone(
+                &fill_p,
+                Some(Stood {
+                    cell: (646, 646),
+                    ..wounded
+                }),
+            );
+            // A killed FillRegion creature (`stood == None`) is dropped permanently.
+            npcs.kept.gone(&region_p, None);
+            assert!(npcs.kept.filled.contains_key(&(10, 10)));
+            assert!(npcs.kept.region_kept.contains_key(&(10, 10)));
+            // Area 20 enters and fills, evicting area 10 from `kept.filled` but not `region_kept`.
+            let entered = npcs.kept.enter((20, 20), Some(20), 300.0, |s| {
+                if s == (20, 20) { 20 } else { 10 }
+            });
+            assert!(entered.fill);
+            assert!(!npcs.kept.filled.contains_key(&(10, 10)));
+            let survived: Vec<&RegionCreature> = npcs
+                .kept
+                .region_kept
+                .get(&(10, 10))
+                .into_iter()
+                .flatten()
+                .filter(|c| c.stood == Some(wounded))
+                .collect();
+            assert_eq!(
+                survived.len(),
+                1,
+                "living FillRegion creature must survive area change; killed one must not"
+            );
+        }
+
+        // 3. `Saved` + `resume` preserves `region_fills_done` and clears `pending_fills` so
+        // play-time `FillRegion` records in `saved.records` do not double-spawn on load.
+        {
+            let mut npcs = app.world_mut().resource_mut::<Npcs>();
+            npcs.records.push(vec![opensacred_data::netscript::Record {
+                kind: FILL_REGION,
+                body: opensacred_data::netscript::Body::Operands(vec![
+                    opensacred_data::netscript::Operand {
+                        tag: 0x04,
+                        value: opensacred_data::netscript::Value::I32x3([640, 640, 0]),
+                    },
+                    opensacred_data::netscript::Operand {
+                        tag: 0x0D,
+                        value: opensacred_data::netscript::Value::I32x3([767, 767, 0]),
+                    },
+                    opensacred_data::netscript::Operand {
+                        tag: 0x35,
+                        value: opensacred_data::netscript::Value::I32x3([1, 1, 16_384]),
+                    },
+                    opensacred_data::netscript::Operand {
+                        tag: 0x19,
+                        value: opensacred_data::netscript::Value::I32x3([200, 100, 1]),
+                    },
+                ]),
+            }]);
+            let saved = npcs.saved();
+            let mut loaded = super::super::tests::bare_npcs();
+            loaded.resume(saved, |_| None);
+            assert_eq!(loaded.region_fills_done.len(), 2);
+            assert!(
+                loaded.pending_fills.is_empty(),
+                "resume must not re-queue already-run play-time FillRegion records"
+            );
+        }
+    }
+
+    #[test]
+    fn imported_hero_defers_placing_and_levels_start_placements_regions_and_fills() {
+        use bevy::prelude::{IntoScheduleConfigs, Update, not, resource_exists};
+        use opensacred_data::world::{Cell, Sector, SectorEntry};
+
+        let entry = |x, y, area| SectorEntry {
+            x,
+            y,
+            id: x + 100 * y,
+            file: String::new(),
+            music: 0,
+            area,
+            dungeon: false,
+            weather: Vec::new(),
+            nature: 0,
+            reach: None,
+        };
+        let walkable_sector = |x, y| Sector {
+            x,
+            y,
+            id: 0,
+            liquids: [0, 0],
+            cells: vec![
+                Cell {
+                    tile: 0,
+                    overlays: Vec::new(),
+                    heights: [0; 4],
+                    light: [255; 4],
+                    heights2: [0; 4],
+                    offsets: [0; 2],
+                    flags: 0,
+                    ground: 0x40,
+                };
+                SIDE * SIDE
+            ],
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        };
+
+        let mut app = App::new();
+        app.add_plugins((bevy::MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_resource::<buildings::Buildings>()
+            .init_resource::<daynight::Dungeons>()
+            .init_resource::<fight::Experience>()
+            .init_resource::<drops::Survival>();
+
+        let mut heights = Heights::default();
+        heights.add(&walkable_sector(10, 10));
+        app.insert_resource(heights);
+
+        let mut streamer = Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
+            assets: std::path::PathBuf::new(),
+            world: opensacred_data::world::World {
+                sectors: vec![entry(10, 10, 10)],
+                sheets: Vec::new(),
+                atlases: Vec::new(),
+                assembled_from: Vec::new(),
+            },
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(std::path::Path::new("")),
+            shadows: None,
+        }));
+        let anchor = app.world_mut().spawn_empty().id();
+        streamer.mark_loaded((10, 10));
+        {
+            let mut commands = app.world_mut().commands();
+            streamer.adopt(&mut commands, (10, 10), anchor);
+        }
+        app.insert_resource(streamer);
+        app.world_mut().flush();
+
+        let mut npcs = super::super::tests::bare_npcs();
+        // Pre-seed default-view regions (10 and 110) as `default_view_near` does at `game::load`.
+        npcs.near
+            .insert(10, (fight::HERO_LEVEL, fight::Played::default()));
+        npcs.near
+            .insert(110, (fight::HERO_LEVEL, fight::Played::default()));
+        npcs.factors = spawning::Factors {
+            animals: 1.0,
+            enemies: 1.0,
+        };
+        npcs.classes.insert(200, 1);
+        npcs.templates.insert(
+            200,
+            Placement {
+                creature: (200, 0, 0),
+                class: 1,
+                ..Placement::default()
+            },
+        );
+        // Sector (10, 10) spans levels 1..=60 so level 29 + survival 121 min (+5%) and riding 16
+        // (+2 horse levels) are clearly distinguished from hardcoded level 1 / 0 / 0.
+        npcs.values.insert(
+            (10, 10),
+            spawning::SpawnValues {
+                density: 0,
+                lowest: 1,
+                highest: 60,
+            },
+        );
+        // Start-script NPC and horse placements (`placement.started == true`), plus `FillTrigger::Start`.
+        let start_npc = Placement {
+            creature: (200, 0, 1),
+            class: 1,
+            cell: (645, 645),
+            started: true,
+            ..Placement::default()
+        };
+        let start_horse = Placement {
+            creature: (116, 0, 1),
+            class: HORSES_CLASS,
+            cell: (646, 646),
+            started: true,
+            ..Placement::default()
+        };
+        npcs.placements.push(start_npc.clone());
+        npcs.placements.push(start_horse.clone());
+        npcs.by_sector.insert((10, 10), vec![0, 1]);
+        npcs.region_fills.push((
+            FillTrigger::Start,
+            RegionFill {
+                origin: (640, 640),
+                size: (64, 64),
+                levels: None,
+                fill: spawning::Fill {
+                    per_area: (1, 1, 4096),
+                    entries: vec![spawning::Entry {
+                        creature: 200,
+                        weight: 100,
+                        hostile: true,
+                    }],
+                    hostile: true,
+                    word: 1,
+                },
+            },
+        ));
+        app.insert_resource(npcs);
+        app.insert_resource(crate::saves::Chosen(6));
+        app.add_systems(
+            Update,
+            place.run_if(not(resource_exists::<crate::saves::Chosen>)),
+        );
+
+        // Frame 1: `saves::Chosen` is still pending (`hero::Ready` not yet true) — `place` must
+        // not stamp `near` or spawn the starting sector / `FillTrigger::Start` at level 1.
+        app.update();
+        {
+            let npcs = app.world().resource::<Npcs>();
+            assert!(
+                npcs.spawned.is_empty(),
+                "place must defer sector spawning while saves::Chosen is pending"
+            );
+            assert!(
+                npcs.region_fills_done.is_empty(),
+                "place must defer FillTrigger::Start while saves::Chosen is pending"
+            );
+        }
+
+        // Frame 2: imported level-29 hero with survival 7_260 s (121 min, +5%) and riding 16 (+2).
+        let imported_level = 29;
+        let imported_survival = drops::Survival::of(7_260.0);
+        let imported_played = imported_survival.time(None);
+        assert_eq!(imported_played.minutes, 121);
+        assert!(imported_played.per_cent() > 0);
+        let imported_riding: u32 = 16;
+        let mut base = opensacred_rules::fight::Base::default();
+        base.skills[0] = RIDING;
+        base.levels[0] = 16;
+        app.world_mut().spawn((
+            hero::Body::standing(),
+            Transform::from_translation(crate::iso::ground(645.5, 645.5)),
+            crate::fight::Base(base),
+        ));
+        app.insert_resource(fight::Experience(
+            opensacred_rules::fight::Experience::of_creature(0, imported_level),
+        ));
+        app.insert_resource(imported_survival);
+        app.world_mut().resource_mut::<Npcs>().mark_imported_start(
+            imported_level,
+            imported_played,
+            imported_riding,
+        );
+        app.world_mut().remove_resource::<crate::saves::Chosen>();
+
+        app.update();
+
+        let npcs = app.world().resource::<Npcs>();
+        assert!(npcs.spawned.contains(&(10, 10)));
+        assert_eq!(npcs.region_fills_done.len(), 1);
+        // Both pre-seeded default-view regions (10 and 110) must hold the imported hero's stats.
+        assert_eq!(npcs.near.get(&10), Some(&(imported_level, imported_played)));
+        assert_eq!(
+            npcs.near.get(&110),
+            Some(&(imported_level, imported_played))
+        );
+        // Start-script NPC and horse levels must reflect imported level/survival/riding (not 1/0/0).
+        let npc_level = npcs.scripted_level(&start_npc, imported_level, imported_played);
+        let baseline_npc =
+            npcs.scripted_level(&start_npc, fight::HERO_LEVEL, fight::Played::default());
+        assert!(
+            npc_level > imported_level && npc_level > baseline_npc,
+            "start NPC level {npc_level} should include imported level {imported_level} + survival bonus (baseline {baseline_npc})"
+        );
+        let horse_level = npcs.scripted_level(&start_horse, imported_level, imported_played);
+        let mut riding_zero = super::super::tests::bare_npcs();
+        riding_zero.values = npcs.values.clone();
+        riding_zero.set_start_hero(imported_level, imported_played, 0);
+        let horse_no_riding =
+            riding_zero.scripted_level(&start_horse, imported_level, imported_played);
+        assert_eq!(
+            horse_level,
+            horse_no_riding + imported_riding / 8,
+            "start horse must gain riding/8 (+2) levels from imported riding skill"
+        );
+        // `FillTrigger::Start` spawned creature must have level >= imported_level (not level 1).
+        let spawned_levels: Vec<u32> = app
+            .world_mut()
+            .query::<(&Placed, &fight::Health)>()
+            .iter(app.world())
+            .filter(|(placed, _)| matches!(placed.source, Source::RegionFilled(_)))
+            .map(|(_, health)| health.level)
+            .collect();
+        assert_eq!(spawned_levels.len(), 1);
+        assert!(
+            spawned_levels[0] >= imported_level,
+            "FillTrigger::Start creature spawned at level {} instead of imported >= {imported_level}",
+            spawned_levels[0]
+        );
+        // `Saved` + `resume` round-trips `start_hero`.
+        let saved = app.world().resource::<Npcs>().saved();
+        assert_eq!(
+            saved.start_hero,
+            Some((imported_level, imported_played, imported_riding))
+        );
+        let mut reloaded = super::super::tests::bare_npcs();
+        reloaded.resume(saved, |_| None);
+        assert_eq!(
+            reloaded.start_hero,
+            (imported_level, imported_played, imported_riding)
+        );
+    }
+
+    #[test]
+    fn place_skips_pending_and_parks_region_fills_when_sector_unloaded_same_frame() {
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_data::world::{Cell, Sector, SectorEntry};
+
+        let entry = |x, y, area| SectorEntry {
+            x,
+            y,
+            id: 0,
+            file: String::new(),
+            music: 0,
+            area,
+            dungeon: false,
+            weather: Vec::new(),
+            nature: 0,
+            reach: None,
+        };
+        let walkable_sector = |x, y| Sector {
+            x,
+            y,
+            id: 0,
+            liquids: [0; 2],
+            cells: vec![
+                Cell {
+                    tile: 0,
+                    overlays: Vec::new(),
+                    heights: [0; 4],
+                    light: [255; 4],
+                    heights2: [0; 4],
+                    offsets: [0; 2],
+                    flags: 0,
+                    ground: 0x40,
+                };
+                SIDE * SIDE
+            ],
+            statics: Vec::new(),
+            layers: Vec::new(),
+            buildings: Vec::new(),
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::prelude::MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+        ));
+        let mut heights = Heights::default();
+        heights.add(&walkable_sector(10, 10));
+        heights.add(&walkable_sector(11, 10));
+        app.insert_resource(heights);
+
+        // Sector `(10, 10)` just unloaded in `Step::Sectors`, leaving only `(11, 10)` loaded,
+        // while `npcs.spawned` still contains stale `(10, 10)` from the previous frame.
+        let mut streamer = Streamer::empty(std::sync::Arc::new(crate::sectors::Shared {
+            assets: std::path::PathBuf::new(),
+            world: opensacred_data::world::World {
+                sectors: vec![entry(10, 10, 10), entry(11, 10, 10)],
+                sheets: Vec::new(),
+                atlases: Vec::new(),
+                assembled_from: Vec::new(),
+            },
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(std::path::Path::new("")),
+            shadows: None,
+        }));
+        streamer.mark_loaded((11, 10));
+        app.insert_resource(streamer);
+
+        let mut npcs = super::super::tests::bare_npcs();
+        npcs.spawned.insert((10, 10));
+        npcs.spawned.insert((11, 10));
+        npcs.factors = spawning::Factors {
+            animals: 1.0,
+            enemies: 1.0,
+        };
+        npcs.classes.insert(200, 1);
+        npcs.templates.insert(
+            200,
+            Placement {
+                creature: (200, 0, 0),
+                class: 1,
+                ..Placement::default()
+            },
+        );
+        // Pending scripted placement targeting unloaded sector `(10, 10)`.
+        npcs.placements.push(Placement {
+            creature: (200, 0, 0),
+            class: 1,
+            cell: (10 * 64 + 10, 10 * 64 + 10),
+            ..Placement::default()
+        });
+        npcs.by_sector.entry((10, 10)).or_default().push(0);
+        npcs.pending.push(0);
+        // Runtime `FillRegion` targeting unloaded sector `(10, 10)`.
+        npcs.pending_fills.push(RegionFill {
+            origin: (10 * 64, 10 * 64),
+            size: (64, 64),
+            fill: spawning::Fill {
+                per_area: (1, 1, 4096),
+                entries: vec![spawning::Entry {
+                    creature: 200,
+                    weight: 100,
+                    hostile: true,
+                }],
+                hostile: true,
+                word: 1,
+            },
+            levels: Some((5, 10)),
+        });
+
+        app.insert_resource(npcs)
+            .init_resource::<buildings::Buildings>()
+            .init_resource::<daynight::Dungeons>()
+            .init_resource::<fight::Experience>()
+            .init_resource::<drops::Survival>();
+        app.world_mut().run_system_once(place).unwrap();
+
+        let streamer = app.world().resource::<Streamer>();
+        assert!(
+            !streamer.is_loaded((10, 10)),
+            "place must not mark unloaded sector (10, 10) as loaded"
+        );
+        assert_eq!(
+            app.world_mut().query::<&Placed>().iter(app.world()).count(),
+            0,
+            "neither pending placement nor FillRegion should spawn into unloaded sector (10, 10)"
+        );
+        let npcs = app.world().resource::<Npcs>();
+        assert!(!npcs.is_spawned((10, 10)));
+        assert!(
+            !npcs
+                .kept
+                .region_kept
+                .get(&(10, 10))
+                .is_none_or(Vec::is_empty),
+            "FillRegion creatures for just-unloaded (10, 10) must be parked in region_kept"
         );
     }
 }

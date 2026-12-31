@@ -56,9 +56,14 @@ pub fn anchor(sector: &Sector, index: usize) -> Option<Anchor> {
     Some((x, y))
 }
 
-/// The layer of a building's world objects that a state shows: the index of its lowest bit.
+/// The layer of a building's world objects that a state shows: the index of its lowest set bit,
+/// or 0 if no bit is set (`0x416570`; docs/re/drawing.md, "Buildings: masks and layers").
 pub fn layer(state: u8) -> i32 {
-    i32::try_from(state.trailing_zeros()).unwrap_or(0)
+    if state == 0 {
+        0
+    } else {
+        i32::try_from(state.trailing_zeros()).unwrap_or(0)
+    }
 }
 
 /// Statics of a building's parts that its state chooses: shown while the state is `mask`.
@@ -301,9 +306,16 @@ impl Buildings {
         buildings
     }
 
-    /// A building's state.
+    /// A building's state, including a script's pending state waiting for an unloaded sector
+    /// (`0x634340`, `0x62B4A1`–`0x62B550`).
     pub fn state(&self, building: Anchor) -> u8 {
-        self.states.get(&building).copied().unwrap_or(OUTSIDE)
+        i32::try_from(building.0)
+            .ok()
+            .zip(i32::try_from(building.1).ok())
+            .and_then(|cell| self.waiting.get(&cell))
+            .or_else(|| self.states.get(&building))
+            .copied()
+            .unwrap_or(OUTSIDE)
     }
 
     /// Gives a building a state.
@@ -662,7 +674,10 @@ mod tests {
             Some((50 * side + 19, 39 * side + 15))
         );
         assert_eq!(anchor(&sector, 17 * SIDE + 25), None);
-        assert_eq!((layer(1), layer(2), layer(4), layer(16)), (0, 1, 2, 4));
+        assert_eq!(
+            (layer(0), layer(1), layer(2), layer(4), layer(16)),
+            (0, 0, 1, 2, 4)
+        );
     }
 
     #[test]

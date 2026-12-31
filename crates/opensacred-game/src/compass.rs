@@ -231,11 +231,11 @@ impl Seek<'_, '_> {
     /// Where a marker points at the place `target` from the hero standing at `hero` (`x`, `z`),
     /// the marker of the quest `quest` where it is a quest's: the place, or across a dungeon's
     /// mouth between them the corner of the way's cell, where the original's resolve puts a
-    /// way's point (`0x4A6079`; `scripts::Live::toward`, #3419). Every marker goes through it,
-    /// the needle, the three pins and the overview's arrows (`0x6E3FE7`, `0x6CFB49`).
+    /// way's point (`0x4A6079`; `scripts::ScriptState::toward`, #3419). Every marker goes through
+    /// it, the needle, the three pins and the overview's arrows (`0x6E3FE7`, `0x6CFB49`).
     pub(crate) fn aim_at(
         &self,
-        live: Option<&scripts::Live>,
+        live: Option<&scripts::ScriptState>,
         (hero, target): (Vec2, Vec2),
         quest: Option<u32>,
     ) -> Vec2 {
@@ -253,19 +253,33 @@ impl Seek<'_, '_> {
     }
 
     /// Where the quest marker `marker` points from the hero standing at `hero` ([`Self::aim_at`]).
-    pub(crate) fn aim(&self, live: &scripts::Live, hero: Vec2, marker: Marker) -> Option<Vec2> {
+    pub(crate) fn aim(
+        &self,
+        live: &scripts::ScriptState,
+        hero: Vec2,
+        marker: Marker,
+    ) -> Option<Vec2> {
         let (quest, compass) = live.quests().marked(marker)?;
         let target = self.target_of(compass)?;
         Some(self.aim_at(Some(live), (hero, target), Some(quest)))
     }
 
+    /// Whether `sector` is a hidden dungeon sector according to the loaded
+    /// [`crate::daynight::Dungeons`]
+    /// (`0x6238C0`).
+    pub(crate) fn hides(&self, sector: (i32, i32)) -> bool {
+        self.dungeons
+            .as_deref()
+            .is_some_and(|dungeons| dungeons.hides(sector))
+    }
+
     /// Where the world map's icons and the quest book's picture show the quest `quest`'s target
     /// `compass`: its place, or in a hidden sector the centre of the way into it, the entry's
-    /// cell that they read (`scripts::Live::shown_at`; docs/decisions/interface.md, "Every quest
-    /// in a dungeon shown at its way in").
+    /// cell that they read (`scripts::ScriptState::shown_at`; docs/decisions/interface.md, "Every
+    /// quest in a dungeon shown at its way in").
     pub(crate) fn shown_at(
         &self,
-        live: &scripts::Live,
+        live: &scripts::ScriptState,
         quest: u32,
         compass: &Compass,
     ) -> Option<Vec2> {
@@ -301,7 +315,12 @@ pub struct Aim {
 impl Aim {
     /// The marker of the quest `quest` toward `compass`, the hero's cell `hero` and the scripts
     /// `live` giving its way ([`Seek::aim`]).
-    fn of(quest: u32, compass: &Compass, seek: &Seek, way: Option<(&scripts::Live, Vec2)>) -> Self {
+    fn of(
+        quest: u32,
+        compass: &Compass,
+        seek: &Seek,
+        way: Option<(&scripts::ScriptState, Vec2)>,
+    ) -> Self {
         let (cell, name, away) = match &compass.target {
             Target::Cell(0, 0) => (None, None, false),
             Target::Cell(x, y) => (Some((*x, *y)), None, false),
@@ -361,7 +380,7 @@ pub struct Targets {
 
 /// Keeps [`Targets`] to the markers' quests, their targets' places and their ways.
 fn aim(
-    scripts: Option<NonSend<scripts::Live>>,
+    scripts: Option<Res<scripts::ScriptState>>,
     heroes: Query<&GlobalTransform, With<Body>>,
     seek: Seek,
     mut targets: ResMut<Targets>,
@@ -385,7 +404,7 @@ fn aim(
 
 /// Turns the needle and the pin toward their markers' targets.
 fn point(
-    scripts: Option<NonSend<scripts::Live>>,
+    scripts: Option<Res<scripts::ScriptState>>,
     heroes: Query<&GlobalTransform, With<Body>>,
     seek: Seek,
     images: Res<UiImages>,
@@ -498,7 +517,7 @@ fn point_group(
         Without<crate::npcs::Dies>,
     >,
     npcs: Option<Res<crate::npcs::Npcs>>,
-    (live, seek): (Option<NonSend<scripts::Live>>, Seek),
+    (live, seek): (Option<Res<scripts::ScriptState>>, Seek),
     images: Res<UiImages>,
     mut pins: Query<(&GroupPin, &mut Node, &mut UiTransform, &mut Visibility)>,
 ) {
@@ -552,7 +571,7 @@ fn point_group(
 fn point_outer(
     map: Res<crate::world_map::Map>,
     heroes: Query<&GlobalTransform, With<Body>>,
-    (live, seek): (Option<NonSend<scripts::Live>>, Seek),
+    (live, seek): (Option<Res<scripts::ScriptState>>, Seek),
     images: Res<UiImages>,
     mut pins: Query<(&mut Node, &mut UiTransform, &mut Visibility), With<OuterPin>>,
 ) {
@@ -579,7 +598,7 @@ fn point_outer(
 /// A marker set anew starts a sonar, with the compass's sound; the rings spread.
 fn sonar(
     time: Res<Time>,
-    scripts: Option<NonSendMut<scripts::Live>>,
+    scripts: Option<ResMut<scripts::ScriptState>>,
     mut rings: Query<(
         &mut Ring,
         &bevy::ui_render::prelude::MaterialNode<Sonar>,
@@ -677,30 +696,31 @@ mod tests {
 
     #[test]
     fn sonar_plays_compass_sound_at_unity_rate_factor() {
+        let (scripts, _vm) = scripts::scripts_of(&[
+            (
+                "start.luau",
+                "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                   quest_compass_obj { _01 = \"TARGET\", _0B = 1 }\n\
+                   set_up_quest { _0B = 1 }\n\
+                   trigger_quest { _0B = 1 }\n\
+                   return true\n\
+                 end\n\
+                 return F",
+            ),
+            (
+                "quests/1.luau",
+                "local F = {}\n\
+                 F[\"QIS_Trigger1\"] = function() return true end\n\
+                 F[\"QIS_OnEnter1\"] = function() return true end\n\
+                 return F",
+            ),
+        ]);
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<Sonar>>()
             .add_message::<crate::sfx::Play>()
-            .insert_non_send(scripts::live_of(&[
-                (
-                    "start.luau",
-                    "local F = {}\n\
-                     F[\"StartCode\"] = function()\n\
-                       quest_compass_obj { _01 = \"TARGET\", _0B = 1 }\n\
-                       set_up_quest { _0B = 1 }\n\
-                       trigger_quest { _0B = 1 }\n\
-                       return true\n\
-                     end\n\
-                     return F",
-                ),
-                (
-                    "quests/1.luau",
-                    "local F = {}\n\
-                     F[\"QIS_Trigger1\"] = function() return true end\n\
-                     F[\"QIS_OnEnter1\"] = function() return true end\n\
-                     return F",
-                ),
-            ]))
+            .insert_resource(scripts)
             .add_systems(Update, sonar);
         app.update();
         let plays: Vec<_> = app
@@ -773,28 +793,29 @@ mod tests {
     #[test]
     fn quest_compass_cell_zero_zero_hides_target_shown_at_and_aim() {
         let mut app = App::new();
+        let (scripts, _vm) = scripts::scripts_of(&[
+            (
+                "start.luau",
+                "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                   set_up_quest { _0B = 1 }\n\
+                   trigger_quest { _0B = 1 }\n\
+                   quest_compass_pos { _0B = 1, _0D = { 0, 0 } }\n\
+                   return true\n\
+                 end\n\
+                 return F",
+            ),
+            (
+                "quests/1.luau",
+                "local F = {}\n\
+                 F[\"QIS_Trigger1\"] = function() return true end\n\
+                 F[\"QIS_OnEnter1\"] = function() return true end\n\
+                 return F",
+            ),
+        ]);
         app.add_plugins(MinimalPlugins)
             .init_resource::<Targets>()
-            .insert_non_send(scripts::live_of(&[
-                (
-                    "start.luau",
-                    "local F = {}\n\
-                     F[\"StartCode\"] = function()\n\
-                       set_up_quest { _0B = 1 }\n\
-                       trigger_quest { _0B = 1 }\n\
-                       quest_compass_pos { _0B = 1, _0D = { 0, 0 } }\n\
-                       return true\n\
-                     end\n\
-                     return F",
-                ),
-                (
-                    "quests/1.luau",
-                    "local F = {}\n\
-                     F[\"QIS_Trigger1\"] = function() return true end\n\
-                     F[\"QIS_OnEnter1\"] = function() return true end\n\
-                     return F",
-                ),
-            ]))
+            .insert_resource(scripts)
             .add_systems(Update, aim);
         app.update();
         assert_eq!(app.world().resource::<Targets>().main, None);
@@ -802,7 +823,7 @@ mod tests {
         use bevy::ecs::system::RunSystemOnce as _;
         let (zero_target, zero_shown, nonzero_target) = app
             .world_mut()
-            .run_system_once(|seek: Seek, live: NonSend<scripts::Live>| {
+            .run_system_once(|seek: Seek, live: Res<scripts::ScriptState>| {
                 let zero = Compass {
                     target: Target::Cell(0, 0),
                     radius: opensacred_rules::quests::COMPASS_RADIUS,

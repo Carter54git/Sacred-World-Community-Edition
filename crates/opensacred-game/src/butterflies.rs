@@ -408,6 +408,7 @@ mod tests {
         let mut world = World::new();
         // Its sector and the one beside it, of no weather, in.
         let grounds = [(0, 0), (1, 0)].map(|at| {
+            streamer.mark_loaded(at);
             let ground = world.spawn_empty().id();
             streamer.adopt(&mut world.commands(), at, ground);
             ground

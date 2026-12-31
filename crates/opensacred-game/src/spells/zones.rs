@@ -30,7 +30,7 @@ pub(super) struct Frosting {
 
 /// A creature that a banishing circle about `from` sends away (`0x539F60`).
 #[derive(Component, Clone, Copy, Debug)]
-pub(super) struct Banished {
+pub(crate) struct Banished {
     pub(super) from: Vec3,
 }
 

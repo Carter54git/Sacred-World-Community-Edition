@@ -77,9 +77,10 @@ pub(crate) fn owed(record: &Record) -> bool {
     [ADD_EXP, ADD_GOLD, PRIZE].contains(&record.kind)
 }
 
-/// A game left leaves no reward owed to the next.
-fn forget(mut owed: ResMut<Owed>) {
+/// A game left leaves no reward owed or unearned marker to the next.
+fn forget(mut owed: ResMut<Owed>, mut unearned: ResMut<Unearned>) {
     owed.0.clear();
+    unearned.0 = false;
 }
 
 /// A new game's counts of the runes given (#2799) and of the quests (#2886), from nothing.
@@ -89,7 +90,9 @@ fn start(mut given: ResMut<RunesGiven>, mut counts: ResMut<QuestCounts>) {
 }
 
 impl RunesGiven {
-    fn one_more(&mut self) {
+    /// Increments the player's runes-given counter (`+0x5710`, `0x424690`), saturating at
+    /// [`MOST_GIVEN`].
+    pub(crate) fn one_more(&mut self) {
         self.0 = (self.0 + 1).min(MOST_GIVEN);
     }
 }
@@ -110,6 +113,7 @@ struct Laying<'w> {
     assets: Res<'w, AssetServer>,
     arts: Option<Res<'w, crate::arts::HeroArts>>,
     chest: Option<Res<'w, crate::town_stash::Chest>>,
+    sets: Option<Res<'w, crate::sets::WeaponSets>>,
     given: ResMut<'w, RunesGiven>,
     difficulty: Option<Res<'w, crate::game::Difficulty>>,
 }
@@ -151,7 +155,12 @@ impl Laying<'_> {
         &mut self,
         commands: &mut Commands,
         (at, floor): (Vec3, Level),
-        (base, level, pack): (&crate::fight::Base, u32, &Pack),
+        (base, level, holding, pack): (
+            &crate::fight::Base,
+            u32,
+            Option<&crate::fight::Holding>,
+            &Pack,
+        ),
     ) {
         let Some(tables) = self.tables.as_deref() else {
             return;
@@ -160,10 +169,10 @@ impl Laying<'_> {
             debug!("rewards: no set's piece of a least level up to {level}");
             return;
         };
-        let mut hero = crate::drops::hero(base, level);
+        let mut hero = crate::drops::hero(base, level, holding);
         crate::drops::carrying(
             &mut hero,
-            (pack, self.chest.as_deref()),
+            (pack, self.chest.as_deref(), self.sets.as_deref()),
             self.arts.as_deref(),
             tables,
         );
@@ -236,12 +245,18 @@ fn reward(
     npcs: Option<Res<Npcs>>,
     texts: Option<Res<Texts>>,
     mut laying: Laying,
-    heroes: Query<(Entity, &Transform, &crate::fight::Base, &Body)>,
+    heroes: Query<(
+        Entity,
+        &Transform,
+        &crate::fight::Base,
+        Option<&crate::fight::Holding>,
+        &Body,
+    )>,
 ) {
     if owed.0.is_empty() {
         return;
     }
-    let Some((hero, at, base, body)) = heroes.iter().next() else {
+    let Some((hero, at, base, holding, body)) = heroes.iter().next() else {
         return;
     };
     let records = std::mem::take(&mut owed.0);
@@ -281,7 +296,7 @@ fn reward(
                     laying.drop_piece(
                         &mut commands,
                         (at.translation, body.level()),
-                        (base, level, &pack),
+                        (base, level, holding, &pack),
                     );
                 }
                 let prize = Prize::of(&numbers);
@@ -305,10 +320,10 @@ fn reward(
                 let Some(tables) = laying.tables.as_deref() else {
                     continue;
                 };
-                let mut drops_hero = crate::drops::hero(base, level);
+                let mut drops_hero = crate::drops::hero(base, level, holding);
                 crate::drops::carrying(
                     &mut drops_hero,
-                    (&pack, laying.chest.as_deref()),
+                    (&pack, laying.chest.as_deref(), laying.sets.as_deref()),
                     laying.arts.as_deref(),
                     tables,
                 );
@@ -348,18 +363,23 @@ fn quest_runes(
     experience: Res<Experience>,
     pack: Res<Pack>,
     mut laying: Laying,
-    heroes: Query<(&Transform, &crate::fight::Base, &Body)>,
+    heroes: Query<(
+        &Transform,
+        &crate::fight::Base,
+        Option<&crate::fight::Holding>,
+        &Body,
+    )>,
 ) {
     for &QuestWon(quest) in won.read() {
-        let (Some(tables), Some((at, base, body))) =
+        let (Some(tables), Some((at, base, holding, body))) =
             (laying.tables.as_deref(), heroes.iter().next())
         else {
             continue;
         };
-        let mut hero = crate::drops::hero(base, experience.0.level);
+        let mut hero = crate::drops::hero(base, experience.0.level, holding);
         crate::drops::carrying(
             &mut hero,
-            (&pack, laying.chest.as_deref()),
+            (&pack, laying.chest.as_deref(), laying.sets.as_deref()),
             laying.arts.as_deref(),
             tables,
         );

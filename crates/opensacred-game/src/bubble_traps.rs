@@ -7,7 +7,8 @@
 //! (`opensacred_rules::particles::{BubbleTrap, SonarRing}`).
 //! The bubble lights the world on the ground under it by 100, by 150 once burst, and its ring by
 //! 200 (`daynight::Light`, #3153; docs/re/effects.md, "Lights"). Its bush casts its shadow on the
-//! ground under it as it flies, shifted by half its height (`shadows::Plane`, `0x79817A`, #3162).
+//! ground under it as it flies at every detail, shifted by half its height (`shadows::Plane`,
+//! `shadows::AtEveryDetail`, `0x79817A`, #3162).
 
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
 use bevy::gltf::Gltf;
@@ -260,8 +261,10 @@ fn show(
                 model_looks::scene(&assets, model),
                 bush_transform(at, along, 0.0),
                 model_looks::Ordered::default(),
-                // Its shadow on the ground under it (`0x406FF0`).
+                // Its shadow on the ground under it at every detail (`0x79817A` -> `0x406FF0`;
+                // docs/re/effects.md, "The effects' models' shadows").
                 crate::shadows::Casts,
+                crate::shadows::AtEveryDetail,
                 crate::shadows::Plane(ground_of(&heights, at)),
                 crate::buildings::OnLayer::of(bolt),
                 DespawnOnExit(AppState::InGame),
@@ -585,5 +588,72 @@ impl Plugin for BubbleTrapsPlugin {
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_marks_bubble_and_alone_shadows_at_every_detail() {
+        use bevy::asset::AssetApp;
+
+        // docs/re/effects.md, "The effects' models' shadows" (`0x798030`, `0x79817A`): bubble
+        // trap's bush casts its shadow at every detail (`AtEveryDetail`) for both live `Bubble`
+        // bolts and reloaded `Alone` looks.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .init_asset::<Effect>()
+            .init_asset::<Mesh>()
+            .init_resource::<Heights>()
+            .insert_resource(Looks {
+                made: true,
+                model: Some("models/bubble.glb".into()),
+                textures: [None, None],
+                glows: None,
+                sonar: None,
+            })
+            .add_systems(Update, show);
+
+        app.world_mut().spawn((
+            Bubble {
+                hero: true,
+                direction: Vec2::X,
+                seconds: 5.0,
+                stand: None,
+            },
+            Transform::from_xyz(10.0, 2.0, 30.0),
+        ));
+        app.world_mut().spawn((
+            Alone,
+            Transform::from_xyz(20.0, 2.0, 30.0),
+            crate::fx::Resumes(SavedLook {
+                look: BubbleTrap::new(5.0),
+                place: Vec3::new(20.0, 2.0, 30.0),
+                along: Vec3::X,
+                popped: false,
+                hero: true,
+            }),
+        ));
+        app.update();
+
+        let models: Vec<Entity> = app
+            .world_mut()
+            .query::<&Shown>()
+            .iter(app.world())
+            .filter_map(|shown| shown.model)
+            .collect();
+        assert_eq!(models.len(), 2);
+        for model in models {
+            assert!(app.world().get::<crate::shadows::Casts>(model).is_some());
+            assert!(
+                app.world()
+                    .get::<crate::shadows::AtEveryDetail>(model)
+                    .is_some()
+            );
+        }
     }
 }

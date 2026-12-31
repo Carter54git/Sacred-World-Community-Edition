@@ -11,7 +11,7 @@
 //! exported, or one of the installation's two that the game wrote there as it made the folder.
 //! The Ancaria campaign's Import shows the same choice of the saved heroes, of any level, for a
 //! game of the Ancaria campaign (#2552), and the menu over a game's Export shows it over the
-//! game, which runs on under it and takes none of the player's keys or clicks, where any pedestal
+//! paused game (docs/decisions/interface.md, "Export screen pauses the game"), where any pedestal
 //! takes the game's hero (#2554). A chosen saved hero shows an
 //! erase button with its tooltip (#2556), which asks in the busy dialog before it erases the
 //! hero. A choice's screen stays under a black veil until all that it draws has loaded (#2490),
@@ -26,11 +26,12 @@
 //! brightens alone; the cursor lights it in its table's window (docs/re/equipment.md, "The
 //! choice of the hero's figures"; #1130).
 //!
-//! The mouse chooses a figure by pointing and clicking and starts its game by a double click,
-//! the arrows choose the next or the one before, a key types the name, Enter starts the game and
-//! Esc goes back (`menu`); its text is set by Bevy unhinted (docs/decisions/interface.md, "The
-//! choice of the hero's text"). The cursor resting on a figure makes it speak its class's
-//! introduction (#1128).
+//! The mouse chooses a figure by pointing and clicking and starts its game by a double click;
+//! on Ancaria's class choice (`Screen::Heroes`) the arrows choose the next or the one before, a
+//! key types the name, and Enter starts the game (docs/decisions/interface.md, "Menus' scale and
+//! keys"), while Esc goes back on every choice screen (`menu`); its text is set by Bevy unhinted
+//! (docs/decisions/interface.md, "The choice of the hero's text"). The cursor resting on a figure
+//! makes it speak its class's introduction (#1128).
 //!
 //! Both choices stand their figures on the same eight pedestals, the table's places: the Ancaria
 //! campaign's classes in the table's order, the Underworld campaign's heroes each on the pedestal
@@ -56,10 +57,11 @@ use bevy::text::{FontSize, LetterSpacing, LineBreak, LineHeight};
 use bevy::ui_render::prelude::{MaterialNode, UiMaterial};
 use bevy::window::PrimaryWindow;
 
-use opensacred_data::tables::{FIGURES as FIGURES_TABLE, Figure as Showcase};
+use clap::ValueEnum as _;
 
 use bevy_kira_audio::prelude::{AudioChannel, AudioControl};
 
+use opensacred_data::tables::Figure as Showcase;
 use opensacred_rules::drops::Difficulty;
 
 use crate::bar::{self, UiImages};
@@ -73,24 +75,12 @@ use crate::pause::Exporting;
 use crate::ripples::{self, Pond, Ripples};
 use crate::sfx::Sfx;
 use crate::ui_tree::UiName;
-use crate::{files, hud, model_effects, motions, npcs};
+use crate::{hud, model_effects, motions, npcs};
 
 /// The figures' scene, which the main camera does not see.
 const FIGURES: usize = 1;
 /// The shader that lays the figures on the interface, embedded in the binary.
 const SHADER: &str = "embedded://opensacred_game/figures.wesl";
-
-/// The figures in the screen's order, left to right, as the client's table stands them.
-const ORDER: [Class; 8] = [
-    Class::Gladiator,
-    Class::Seraphim,
-    Class::Daemon,
-    Class::Dwarf,
-    Class::WoodElf,
-    Class::Mage,
-    Class::DarkElf,
-    Class::Vampiress,
-];
 
 /// The slots of a hero's that the table's eight items go into (`0x70C710`): the right hand, the
 /// left hand, the body, none (the boots, never shown), the head, the hands, the belt and the
@@ -134,7 +124,7 @@ fn texts(class: Class) -> (&'static str, &'static str) {
 
 /// The names of the texts this screen shows (`menu::Words`).
 pub fn names() -> impl Iterator<Item = &'static str> {
-    ORDER
+    Class::value_variants()
         .iter()
         .flat_map(|&class| {
             let (name, description) = texts(class);
@@ -175,19 +165,12 @@ const BACK: &str = "UI_NET_BACK";
 /// The word of a free pedestal of the Underworld campaign (the saves' `<empty>`, the same text).
 const EMPTY: &str = "UI_SAVE_EMPTY";
 
-/// The centres of the Underworld campaign's labels, a pedestal's each, measured on the original's
-/// frames: six free pedestals', then the places of the two heroes that the installation ships.
-const PEDESTALS: [Vec2; 8] = [
-    Vec2::new(94.0, 496.0),
-    Vec2::new(220.0, 382.0),
-    Vec2::new(360.0, 391.0),
-    Vec2::new(527.0, 447.0),
-    Vec2::new(637.0, 372.0),
-    Vec2::new(716.0, 427.0),
-    Vec2::new(807.0, 455.0),
-    Vec2::new(905.0, 637.0),
-];
-/// The aliases the original's driver gives the pedestals' windows, in the order of [`PEDESTALS`]
+/// Vertical offset from a pedestal window's middle (`window_y + window_h / 2`) to the visible
+/// midline of a free pedestal's `<empty>` label (`0x6F15A0`; docs/re/underworld.md, "The
+/// pedestals"): font 3 (27 px glyph cell) is drawn with `flags = 1` (horizontally centred,
+/// top-aligned without bit `0x80`), placing the visible ink midline ~17 px below `window.center().y`.
+const FREE_LABEL_OFFSET: f32 = 17.0;
+/// The aliases the original's driver gives the pedestals' windows, in pedestal order
 /// (docs/re/menus.md, "The choice's controls").
 const PEDESTAL_NAMES: [&str; 8] = [
     "pedestal0",
@@ -231,10 +214,10 @@ const EXPORT_COLOUR: u32 = 0xFFFF_FF80;
 /// the middle of the panel's framed box and 5 over its top.
 const ERASE: u32 = 129;
 const ERASE_AT: Vec2 = Vec2::new(680.0, 578.0);
-/// Half the side of its image, 16 by 16, from its corner to its middle, and how far over its top
-/// its tooltip's middle stands.
+/// Half the side of its image, 16 by 16, and the offset from the erase button's top-left corner
+/// to its tooltip's top-left corner (`0x70FD95`: `button.x + 32, button.y - 32` -> `(712, 546)`).
 const ERASE_HALF: f32 = 8.0;
-const TIP_ABOVE: f32 = 20.0;
+const ERASE_TIP_OFFSET: Vec2 = Vec2::new(32.0, -32.0);
 /// The difficulties' texts, bronze's first (`0x710190`).
 const DIFFICULTIES: [&str; 5] = [
     "UI_DIFFICULTY_BRONZE",
@@ -244,9 +227,9 @@ const DIFFICULTIES: [&str; 5] = [
     "UI_DIFFICULTY_NIOB",
 ];
 
-/// The longest name the field takes (**hypothesis**: the driver clears the original's with 24
-/// backspaces).
-const NAME_LENGTH: usize = 24;
+/// The longest hero name `UI_EDIT_NAME` accepts (`cUI_Character::0x710270` at `0x710D78` sets
+/// `+0x484 = 63`, `0x3F`; docs/re/menus.md, "The choice's controls").
+const NAME_LENGTH: usize = 63;
 
 /// What the screen holds: what stands on each pedestal, the pedestal chosen and the one under
 /// the cursor, the name typed, the difficulty chosen and those offered, and whether the
@@ -363,7 +346,8 @@ struct Introduction {
     spoken: bool,
 }
 
-/// How long the cursor rests on a figure before it speaks, in seconds (`0x70C710`).
+/// How long the cursor rests on a figure before it speaks, in seconds (`0x70F9CA` inside
+/// `0x70F760`; docs/re/menus.md, "The sound"; docs/re/sound.md, "The hero's comments").
 const RESTS: f32 = 0.5;
 
 /// Each class's introduction, a sound id: `SOUND_FX_1060` to `1065`, `SOUND_FX_STARTUP_DEMON`
@@ -634,6 +618,7 @@ const DIFFICULTY_ROW: f32 = 627.0;
 /// the next.
 const LIST_SIDES: [f32; 2] = [440.0, 584.0];
 const LIST_TOP: f32 = 634.0;
+const LIST_ROW_HEIGHT: f32 = 21.0;
 const LIST_BOX: f32 = 8.0;
 const LIST_BOX_PITCH: f32 = 20.0;
 const LIST_FIRST: f32 = 652.0;
@@ -642,12 +627,14 @@ const LIST_SHADE: Color =
     Color::linear_rgba(31.0 / 255.0, 31.0 / 255.0, 31.0 / 255.0, 175.0 / 255.0);
 /// A difficulty of the list under the cursor: pure yellow, in the frame's values.
 const LIST_LIT: Color = Color::linear_rgb(1.0, 1.0, 0.0);
-/// Where a description stands: its lines from the column 317 to 706, its first line's letters'
-/// foot on the row 580, in the panel's box of 150 rows from the row 562.
+/// Where a description's Bevy node stands inside the original's `390 × 150` box at `(316, 562)`:
+/// columns 317 to 706, top shifted to `580 − FOOT_ROW` so the first line's baseline aligns with
+/// row 580 (docs/decisions/interface.md, "Texts placed by Bevy's layout").
 const DESCRIPTION: Rect = Rect::from_corners(Vec2::new(317.0, 565.0), Vec2::new(706.0, 712.0));
-/// The panel's font, as the original makes it: 17 pixels to the em, a line every 20 pixels, a
-/// letter's foot 15 rows under its line's top, and its letters a pixel further apart than the
-/// font's advances (docs/re/menus.md).
+/// The panel's font in Bevy's layout: 17 pixels to the em, a line every 20 pixels, baseline 15
+/// rows under Bevy's line top (where the original's font 1 stands 18 rows below the rectangle top
+/// at `0x64E1D0`; docs/re/menus.md, "The buttons' words (`cUI_Button2`)";
+/// docs/decisions/interface.md, "Texts placed by Bevy's layout"), and 1 px extra letter spacing.
 const TEXT_SIZE: f32 = 17.0;
 const LINE: f32 = 20.0;
 const FOOT_ROW: f32 = 15.0;
@@ -662,10 +649,12 @@ const MARKED: Color = LIT;
 /// How long the name's caret shows, and then hides, in milliseconds of real time.
 const BLINK: u128 = 300;
 
-/// The pedestal of the arrows' next choice from `chosen`, `step` figures on in the screen's
-/// order.
-fn step(chosen: Option<usize>, step: isize) -> usize {
-    let count = ORDER.len();
+/// The pedestal of the arrows' next choice from `chosen`, `step` figures on among `count`
+/// pedestals in the screen's order.
+fn step(chosen: Option<usize>, count: usize, step: isize) -> usize {
+    if count == 0 {
+        return 0;
+    }
     match chosen {
         Some(at) => {
             let signed = isize::try_from(at).unwrap_or(0) + step;
@@ -676,10 +665,28 @@ fn step(chosen: Option<usize>, step: isize) -> usize {
     }
 }
 
+/// Builds the eight pedestal stands of `Screen::Heroes` from `lineup.classes` (`tables/figures.ron`).
+fn stands_of_classes(looks: &[Look]) -> [Option<Stand>; 8] {
+    let mut stands = [const { None }; 8];
+    for look in looks {
+        if let Some(slot) = stands.get_mut(look.pedestal) {
+            *slot = Some(look.stand.clone());
+        }
+    }
+    stands
+}
+
+/// The centre of a free pedestal's `<empty>` label box for its pedestal `window` (`0x6F15A0`;
+/// docs/re/underworld.md, "The pedestals").
+fn free_label_center(window: Rect) -> Vec2 {
+    Vec2::new(window.center().x, window.center().y + FREE_LABEL_OFFSET)
+}
+
 /// Chooses the figure on `pedestal`, lit: a class's, its name the class's own; a saved hero of
 /// the Underworld's level, or of any level for the import, its name its own and the difficulties
-/// offered by those it won (`0x70CA30`). A free pedestal, or a hero below that level in the
-/// Underworld campaign's choice, is not chosen; the export takes any pedestal.
+/// offered by those it won (`0x70CA30`; docs/decisions/interface.md, "Choice keeps difficulty
+/// across class clicks"). A free pedestal, or a hero below that level in the Underworld
+/// campaign's choice, is not chosen; the export takes any pedestal.
 fn choose(choice: &mut Choice, words: &Words, pedestal: usize) {
     let Some(stand) = choice.stand(pedestal).cloned() else {
         // The export takes a free pedestal too (seen).
@@ -735,12 +742,7 @@ fn read_figures(
     };
     let shared = &data.0;
     let assets = &shared.assets;
-    let path = assets.join("tables").join(FIGURES_TABLE);
-    let table: Vec<Showcase> = match files::read_to_string(&path)
-        .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))
-        .and_then(|text| {
-            ron::from_str(&text).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))
-        }) {
+    let table = match shared.tables.figures() {
         Ok(table) => table,
         Err(e) => {
             warn!("choice: no figures: {e:#}");
@@ -976,7 +978,9 @@ fn stage(
                 gltf: Some(assets.load_tracked(model.clone())),
                 idle: look.idle.clone(),
             },
+            crate::model_effects::ItemType(look.stand.class.creature()),
             Shades::default(),
+            npcs::Showcase,
             npcs::equipment(assets, &look.held),
             look.place,
             Visibility::default(),
@@ -1029,13 +1033,17 @@ fn screen(
     mut choice: ResMut<Choice>,
     mut ripples: Ripples,
 ) {
+    let looks = figures
+        .0
+        .as_ref()
+        .map_or(&[][..], |lineup| lineup.classes.as_slice());
     // A choice made anew, after the import's Back too (docs/decisions/interface.md, "The choice
     // cleared after the import's Back").
     *choice = Choice {
         scope: Some(Scope::Menu(Screen::Heroes)),
+        stands: stands_of_classes(looks),
         ..default()
     };
-    choice.stands = ORDER.map(|class| Some(Stand { class, saved: None }));
     // The difficulty that the command line named, not a loaded game's (#2712).
     let named = launch.0.difficulty;
     choice.difficulty = named.unwrap_or_default();
@@ -1046,10 +1054,6 @@ fn screen(
         (&mut targets, &assets),
         (Screen::Heroes, &pond(&images, true)),
     );
-    let looks = figures
-        .0
-        .as_ref()
-        .map_or(&[][..], |lineup| lineup.classes.as_slice());
     let layer = stage(
         &mut commands,
         (Scope::Menu(Screen::Heroes), looks, height),
@@ -1168,13 +1172,16 @@ fn saved_screen(
         ));
         for (pedestal, &window) in windows.iter().enumerate() {
             spotted(picture, pedestal, window);
-        }
-        for (pedestal, &at) in PEDESTALS.iter().enumerate() {
             match looks.iter().find(|look| look.pedestal == pedestal) {
                 Some(look) => {
                     hero_label(picture, (look, &words, &label_font), (&ui_images, &assets))
                 }
-                None => free_label(picture, pedestal, at, (&words, &font)),
+                None => free_label(
+                    picture,
+                    pedestal,
+                    free_label_center(window),
+                    (&words, &font),
+                ),
             }
         }
         panel(picture, &atlases, &words, &font, kind);
@@ -1204,7 +1211,13 @@ fn saved_screen(
 fn erase_button(picture: &mut ChildSpawnerCommands, (images, assets): (&UiImages, &AssetServer)) {
     let (image, node) = bar::piece(images, assets, ERASE, ERASE_AT, Vec2::ZERO);
     picture
-        .spawn((Part::Erase, Visibility::Hidden, image, node))
+        .spawn((
+            Part::Erase,
+            UiName::new("UI_CHAR_ERASE_TOOLTIP"),
+            Visibility::Hidden,
+            image,
+            node,
+        ))
         .observe(|click: On<PointerClick>, mut commands: Commands| {
             if click.button == PointerButton::Primary {
                 commands.run_system_cached(ask_erase);
@@ -1212,11 +1225,10 @@ fn erase_button(picture: &mut ChildSpawnerCommands, (images, assets): (&UiImages
         });
 }
 
-/// The erase button's tooltip (#2556): `UI_CHAR_ERASE_TOOLTIP` once the cursor has rested on the
-/// shown button for the controls' rest (`tooltip::TIP_AFTER`, `0x7327B0`), centred 20 over the
-/// middle of its top as the bar's controls' are (**hypothesis**, docs/re/interface.md), gone as
-/// the cursor leaves it; the cursor's place is tested, as the tooltip over the button
-/// would take the button's hover.
+/// The erase button's tooltip (modes 4 and 7 alone, `0x70FD95`, `0x75B430`, `0x7327B0`;
+/// docs/re/underworld.md, "Import and Delete"): `UI_CHAR_ERASE_TOOLTIP` once the cursor has
+/// rested on the shown button for `tooltip::TIP_AFTER`, top-left at `(712, 546)` (`+32, -32`) in
+/// style `0x0B` (bordered, clamped 16 px inside `1024 × 768`), gone as the cursor leaves it.
 fn erase_tip(
     mut commands: Commands,
     (time, choice): (Res<Time<Real>>, Res<Choice>),
@@ -1225,12 +1237,15 @@ fn erase_tip(
         Res<UiScale>,
         Query<&bevy::window::Window>,
     ),
-    (assets, words): (Res<AssetServer>, Res<Words>),
+    (assets, words, ui_images): (Res<AssetServer>, Res<Words>, Option<Res<UiImages>>),
+    questions: Query<(), With<Question>>,
     tips: Query<Entity, With<crate::tooltip::TipRoot>>,
     mut rest: Local<crate::tooltip::Rest>,
 ) {
     let button = Rect::from_corners(ERASE_AT, ERASE_AT + Vec2::splat(2.0 * ERASE_HALF));
-    let on = chosen_slot(&choice).is_some()
+    let on = !choice.exporting
+        && questions.is_empty()
+        && chosen_slot(&choice).is_some()
         && crate::inventory::screen_point(&pointer, &ui_scale, &windows)
             .is_some_and(|at| button.contains(at));
     let (gone, due) = rest.step(on.then_some(0), time.elapsed_secs());
@@ -1241,12 +1256,15 @@ fn erase_tip(
     }
     if due.is_some() {
         let text = words.get(ERASE_TIP).unwrap_or("Delete");
-        crate::tooltip::spawn_tip(
+        let panel = crate::tooltip::spawn_tip_left_in(
             &mut commands,
             &assets,
-            text,
-            ERASE_AT + Vec2::new(ERASE_HALF, -TIP_ABOVE),
+            (text, ERASE_AT + ERASE_TIP_OFFSET),
+            crate::tooltip::Frame::Screen,
         );
+        if let Some(images) = ui_images.as_deref() {
+            crate::tooltip::add_border(&mut commands, (images, &assets), panel);
+        }
     }
 }
 
@@ -1282,7 +1300,7 @@ fn title(
 /// A question of the choice's in the busy dialog, OK and Cancel, and its answers: erase the hero
 /// of a slot, export the hero over the slot's, or nothing.
 #[derive(Component)]
-struct Question;
+pub(crate) struct Question;
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
     Erase(u8),
@@ -1299,11 +1317,15 @@ fn ask(
     (line, yes): ((&str, &str), Answer),
 ) {
     let buttons = [
-        (yes, crate::busy_dialog::OK_BESIDE, crate::busy_dialog::OK),
+        (
+            yes,
+            crate::busy_dialog::ok_beside(ui),
+            crate::busy_dialog::OK,
+        ),
         (
             Answer::Cancel,
-            crate::busy_dialog::CANCEL,
-            ("1025", "Cancel"),
+            crate::busy_dialog::cancel(ui),
+            crate::busy_dialog::CANCEL_TEXT,
         ),
     ];
     let spawned = match scope {
@@ -1515,6 +1537,8 @@ fn hero_label(
     let Some(saved) = &look.stand.saved else {
         return;
     };
+    // Not followed (#6845): draw a red UI_DIFFICULTY_HARDCORE third line on hardcore heroes'
+    // pedestals (0x6F15A0, 0xC3 byte 0xF3).
     let colour = crate::tooltip::argb(look.stand.class.colour());
     let foot = look.window.max.y;
     let top = foot - 2.0 * LABEL_LINE;
@@ -1830,7 +1854,8 @@ fn lettering(font: &Handle<Font>) -> (TextFont, LineHeight, LetterSpacing) {
 }
 
 /// A button: its pieces about its middle `rect`, its word centred over the middle with its foot
-/// on the row `foot`, greyed out where `greyed`, and what a click on it does.
+/// on the row `foot` (docs/decisions/interface.md, "Texts placed by Bevy's layout", "Text buttons
+/// light over their own rectangle"), greyed out where `greyed`, and what a click on it does.
 fn button(
     parent: &mut ChildSpawnerCommands,
     atlases: &Atlases,
@@ -1957,17 +1982,38 @@ fn field(parent: &mut ChildSpawnerCommands, atlases: &Atlases, editable: bool) {
     }
 }
 
-/// The name's field and the name in it.
+/// The name's field and the name in it, clipped horizontally inside `NAME_FIELD`'s width so
+/// names up to [`NAME_LENGTH`] (63) characters scroll without overflowing (`cUI_EditControl`,
+/// `0x737AC0`, `0x7382F0`).
 fn name(parent: &mut ChildSpawnerCommands, atlases: &Atlases, font: &Handle<Font>, editable: bool) {
     field(parent, atlases, editable);
-    parent.spawn((
-        Part::Name,
-        Pickable::IGNORE,
-        line(NAME_AT.x, NAME_FIELD.max.x, NAME_AT.y),
-        Text::new(""),
-        lettering(font),
-        TextColor(TEXT),
-    ));
+    parent
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(NAME_AT.x),
+                top: Val::Px(NAME_AT.y - FOOT_ROW),
+                width: Val::Px(NAME_FIELD.max.x - NAME_AT.x),
+                height: Val::Px(LINE),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .with_child((
+            Part::Name,
+            Pickable::IGNORE,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                ..default()
+            },
+            Text::new(""),
+            TextLayout::no_wrap(),
+            lettering(font),
+            TextColor(TEXT),
+        ));
 }
 
 /// Which choice a panel is under: the Ancaria campaign's classes, whose Import is enabled where
@@ -2040,10 +2086,20 @@ fn list(picture: &mut ChildSpawnerCommands, words: &Words, font: &Handle<Font>) 
                 BackgroundColor(LIST_SHADE),
             ));
             for (row, difficulty) in Difficulty::ALL.into_iter().enumerate() {
-                let foot = LIST_FIRST + LIST_PITCH * f32::from(u8::try_from(row).unwrap_or(0));
+                let top = LIST_TOP + LIST_PITCH * f32::from(u8::try_from(row).unwrap_or(0));
+                let row_rect = Rect::new(
+                    DIFFICULTY_BAR.min.x,
+                    top,
+                    DIFFICULTY_BAR.max.x,
+                    top + LIST_ROW_HEIGHT,
+                );
+                let text_top = LIST_FIRST - FOOT_ROW - LIST_TOP;
                 list.spawn((
                     Listed::Row(row),
-                    line(left, right, foot),
+                    Node {
+                        padding: UiRect::top(Val::Px(text_top)),
+                        ..place(row_rect)
+                    },
                     Text::new(difficulty_name(words, difficulty)),
                     lettering(font),
                     TextLayout::justify(Justify::Center),
@@ -2184,6 +2240,8 @@ fn controls(
         export_controls(picture, atlases, (words, font));
         return;
     }
+    // Not followed (#6888): network choice modes 2–4 (`UI_BTN_HARDCORE`, `UI_CHAR_RENAME`,
+    // `0x70D2A9`–`0x70D391`) wait for M9.
     let ancaria = matches!(kind, Kind::Classes { .. });
     if !ancaria {
         name(picture, atlases, font, false);
@@ -2336,46 +2394,96 @@ fn export_controls(
         .insert((Part::Start, UiName::new("UI_BTN_ACCEPT")));
 }
 
-/// Back to the main menu, from the import back to the classes (seen), from the export back to
-/// the game, which ran on under it (seen).
+/// Back to the main menu, from the import back to the classes (seen), or from the export back to
+/// the game, resuming from the pause (`0x70D6E0`'s action 0, `0x7325C0`;
+/// docs/decisions/interface.md, "Export screen pauses the game").
 fn back(
     choice: Res<Choice>,
     screen: Option<ResMut<NextState<Screen>>>,
-    export: Option<ResMut<NextState<Exporting>>>,
+    play: Option<ResMut<NextState<crate::pause::Play>>>,
 ) {
-    match (choice.scope, screen, export) {
+    match (choice.scope, screen, play) {
         (Some(Scope::Menu(Screen::Import)), Some(mut screen), _) => screen.set(Screen::Heroes),
         (Some(Scope::Menu(_)), Some(mut screen), _) => screen.set(Screen::Main),
-        (Some(Scope::Export), _, Some(mut export)) => leave_export(&mut export),
+        (Some(Scope::Export), _, Some(mut play)) => play.set(crate::pause::Play::Running),
         _ => {}
     }
 }
 
-/// The export left for the game, which runs on (`0x70D6E0`'s action 0, `0x7325C0`).
-fn leave_export(export: &mut NextState<Exporting>) {
-    export.set(Exporting::Hidden);
+/// Esc on Underworld or Import choice dismisses an open confirmation dialog ([`Question`])
+/// instead of leaving the screen (docs/decisions/interface.md, "Esc dismisses confirmation
+/// dialogs").
+fn question_keys(
+    mut commands: Commands,
+    mut keys: crate::controls::KeysMut,
+    questions: Query<Entity, With<Question>>,
+) {
+    if questions.is_empty() || !keys.take(crate::controls::Action::Back) {
+        return;
+    }
+    for question in &questions {
+        commands.entity(question).despawn();
+    }
 }
 
-/// Esc in the export closes its question as Cancel does, else leaves the export for the menu
-/// over the game, which pauses it (`pause::Play`; seen), before the pause takes the key.
+/// Esc in the export closes its question as Cancel does (docs/decisions/interface.md, "Esc
+/// dismisses confirmation dialogs"), else leaves the export for the menu over the still-paused
+/// game (`esc_menu::reopen`; docs/decisions/interface.md, "Export screen pauses the game"), before
+/// the pause takes the key.
 fn export_keys(
     mut commands: Commands,
     mut keys: crate::controls::KeysMut,
     questions: Query<Entity, With<Question>>,
-    (mut export, mut play): (
-        ResMut<NextState<Exporting>>,
-        ResMut<NextState<crate::pause::Play>>,
-    ),
+    mut export: ResMut<NextState<Exporting>>,
 ) {
     if !keys.take(crate::controls::Action::Back) {
         return;
     }
     if questions.is_empty() {
-        leave_export(&mut export);
-        play.set(crate::pause::Play::Paused);
+        export.set(Exporting::Hidden);
+        commands.run_system_cached(crate::esc_menu::reopen);
     }
     for question in &questions {
         commands.entity(question).despawn();
+    }
+}
+
+/// While the game's time stands under the export, the pedestal figures keep idling by real time
+/// (docs/decisions/interface.md, "Export screen pauses the game"): their clips are sought on by
+/// real-clock steps, standing only while OS focus loss holds the window paused.
+fn idle_paused(
+    (real, game): (Res<Time<Real>>, Res<Time<Virtual>>),
+    focus: Option<Res<crate::pause::FocusPause>>,
+    (clips, graphs): (Res<Assets<AnimationClip>>, Res<Assets<AnimationGraph>>),
+    figures: Query<Entity, With<Figure>>,
+    children: Query<&Children>,
+    mut players: Query<(&mut AnimationPlayer, &AnimationGraphHandle)>,
+) {
+    if !game.is_paused() || focus.is_some_and(|focus| focus.paused()) {
+        return;
+    }
+    let delta = real.delta_secs();
+    for figure in &figures {
+        for entity in children.iter_descendants(figure) {
+            let Ok((mut player, graph)) = players.get_mut(entity) else {
+                continue;
+            };
+            let Some(graph) = graphs.get(graph) else {
+                continue;
+            };
+            for (&node, active) in player.playing_animations_mut() {
+                let duration = match graph.get(node).map(|node| &node.node_type) {
+                    Some(bevy::animation::graph::AnimationNodeType::Clip(clip)) => {
+                        clips.get(clip).map_or(0.0, AnimationClip::duration)
+                    }
+                    _ => 0.0,
+                };
+                if duration > 0.0 {
+                    let time = (active.seek_time() + delta * active.speed()).rem_euclid(duration);
+                    active.seek_to(time);
+                }
+            }
+        }
     }
 }
 
@@ -2492,11 +2600,12 @@ fn launch_chosen(
     state.set(AppState::Loading);
 }
 
-/// The arrows choose the next figure or the one before, a key types the chosen hero's name and
-/// Backspace takes its last character back, and Enter starts the game. Held back with
-/// [`crate::frame::Control`], by the open console among others, its keys read and dropped so that
-/// none typed into the console reaches the name once it closes; the tools' keys type nothing, the
-/// console's among them (#2666).
+/// On `Screen::Heroes`, the arrows choose the next figure or the one before, a key types the
+/// chosen hero's name and Backspace takes its last character back, and Enter starts the game
+/// (docs/decisions/interface.md, "Menus' scale and keys", "Choice name field keeps focus after
+/// picking difficulty"). Held back with [`crate::frame::Control`], by the open console among
+/// others, its keys read and dropped so that none typed into the console reaches the name once it
+/// closes; the tools' keys type nothing, the console's among them (#2666).
 fn keys(
     mut commands: Commands,
     (mut input, keys, held): (
@@ -2521,11 +2630,11 @@ fn keys(
         }
         match &input.logical_key {
             Key::ArrowRight | Key::ArrowDown => {
-                let pedestal = step(choice.chosen, 1);
+                let pedestal = step(choice.chosen, choice.stands.len(), 1);
                 choose(&mut choice, &words, pedestal);
             }
             Key::ArrowLeft | Key::ArrowUp => {
-                let pedestal = step(choice.chosen, -1);
+                let pedestal = step(choice.chosen, choice.stands.len(), -1);
                 choose(&mut choice, &words, pedestal);
             }
             Key::Enter => commands.run_system_cached(start),
@@ -2654,26 +2763,38 @@ fn show(
 }
 
 /// The name with its caret after it, the caret shown and hidden in turns of `BLINK` of real time,
-/// as the original's edit control's; the Underworld campaign's plain field shows none (seen).
+/// as the original's edit control's (docs/decisions/interface.md, "Choice name field keeps focus
+/// after picking difficulty"), scrolled left when the text exceeds `NAME_FIELD`'s clip width; the
+/// Underworld campaign's plain field shows none (seen).
 fn caret(
     time: Res<Time<Real>>,
     (choice, screen): (Res<Choice>, Option<Res<State<Screen>>>),
     mut shown: Local<Option<bool>>,
-    mut parts: Query<(&Part, &mut Text)>,
+    mut parts: Query<(&Part, &mut Text, &mut Node, Option<&ComputedNode>)>,
 ) {
     let editable = screen.is_some_and(|screen| *screen.get() == Screen::Heroes);
     let on = editable && (time.elapsed().as_millis() / BLINK).is_multiple_of(2);
-    if *shown == Some(on) && !choice.is_changed() {
-        return;
+    let text_changed = *shown != Some(on) || choice.is_changed();
+    if text_changed {
+        *shown = Some(on);
     }
-    *shown = Some(on);
-    for (part, mut text) in &mut parts {
+    let clip_width = NAME_FIELD.max.x - NAME_AT.x;
+    for (part, mut text, mut node, computed) in &mut parts {
         if *part == Part::Name {
-            text.0 = if on {
-                format!("{}_", choice.name)
-            } else {
-                choice.name.clone()
-            };
+            if text_changed {
+                text.0 = if on {
+                    format!("{}_", choice.name)
+                } else {
+                    choice.name.clone()
+                };
+            }
+            if let Some(computed) = computed {
+                let width = computed.size().x * computed.inverse_scale_factor();
+                let left = Val::Px(-(width - clip_width).max(0.0));
+                if node.left != left {
+                    node.left = left;
+                }
+            }
         }
     }
 }
@@ -2798,8 +2919,15 @@ fn settle(
         Res<Assets<StandardMaterial>>,
         ResMut<Assets<model_effects::FigureMaterial>>,
     ),
-    (mut graphs, mut making): (ResMut<Assets<AnimationGraph>>, model_effects::Making),
+    (images, server): (Res<Assets<Image>>, Option<Res<AssetServer>>),
+    (mut graphs, mut making, mut effect_materials): (
+        ResMut<Assets<AnimationGraph>>,
+        model_effects::Making,
+        Option<ResMut<model_effects::Materials>>,
+    ),
 ) {
+    // Not followed (#6476): cUI_NetGranny's third orthographic draw (0x40FDA0) and network lobby
+    // figure makers (0x6FCDA0, 0x705920; docs/re/drawing.md, "The models' light").
     for (figure, idle, mut shades) in &mut figures {
         for entity in children.iter_descendants(figure) {
             if !layered.contains(entity) {
@@ -2816,7 +2944,7 @@ fn settle(
                 continue;
             };
             let material = bands.map_or(&material.0, |bands| &bands.0);
-            let Some(own) = materials.get(material).cloned() else {
+            let Some(mut own) = materials.get(material).cloned() else {
                 continue;
             };
             // A mesh over an effect waits for its textures, drawn as it is meanwhile.
@@ -2830,10 +2958,34 @@ fn settle(
                     .remove::<MeshMaterial3d<StandardMaterial>>()
                     .insert((MeshMaterial3d(own), Owned));
             } else {
+                // Plain glTF figure materials inherit `AlphaMode::Opaque`, whereas `cGranny::render`
+                // (`0x405C90`; docs/re/drawing.md, "The models") alpha-tests at `models::CUTOFF`
+                // and blends translucent texels with depth write; kind-9 `Bands` keeps `AlphaMode::Add`.
+                let extension = if bands.is_some() {
+                    model_effects::TwoLights::default()
+                } else {
+                    let Some(blended) =
+                        crate::models::semi_transparent(&own, &images, server.as_deref())
+                    else {
+                        continue;
+                    };
+                    if blended {
+                        own.alpha_mode = AlphaMode::Blend;
+                        model_effects::TwoLights::blended()
+                    } else {
+                        own.alpha_mode = AlphaMode::Mask(crate::models::CUTOFF);
+                        model_effects::TwoLights::default()
+                    }
+                };
                 let own = figure_materials.add(model_effects::FigureMaterial {
                     base: own,
-                    extension: model_effects::TwoLights::default(),
+                    extension,
                 });
+                if bands.is_some()
+                    && let Some(effects) = effect_materials.as_deref_mut()
+                {
+                    effects.track_figure_band(own.id());
+                }
                 shades.materials.push(Shaded::Plain(own.clone()));
                 commands
                     .entity(entity)
@@ -3073,6 +3225,16 @@ impl Plugin for ChoicePlugin {
         .add_systems(Update, checked)
         .add_systems(OnExit(Screen::Underworld), drop_tips)
         .add_systems(OnExit(Screen::Import), drop_tips)
+        .add_systems(OnExit(Exporting::Shown), drop_tips)
+        .add_systems(
+            Update,
+            question_keys
+                .in_set(crate::frame::Menus)
+                .before(crate::menu::MenuKeys)
+                .run_if(|screen: Option<Res<State<Screen>>>| {
+                    screen.is_some_and(|s| matches!(s.get(), Screen::Underworld | Screen::Import))
+                }),
+        )
         .add_systems(
             OnEnter(Exporting::Shown),
             (read_figures, saved_screen).chain(),
@@ -3108,10 +3270,16 @@ impl Plugin for ChoicePlugin {
         // Before the cameras' targets are measured, its change told with the frame's assets'.
         .add_systems(
             PostUpdate,
-            follow_window
-                .before(bevy::asset::AssetEventSystems)
-                .before(bevy::camera::CameraUpdateSystems)
-                .run_if(choosing),
+            (
+                follow_window
+                    .before(bevy::asset::AssetEventSystems)
+                    .before(bevy::camera::CameraUpdateSystems)
+                    .run_if(choosing),
+                idle_paused
+                    .after(bevy::animation::advance_animations)
+                    .before(bevy::animation::animate_targets)
+                    .run_if(in_state(Exporting::Shown)),
+            ),
         )
         .add_systems(
             Update,

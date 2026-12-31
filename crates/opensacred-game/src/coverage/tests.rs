@@ -89,6 +89,9 @@ fn the_report_counts_the_run_of_all_less_the_excluded() {
             "clips: 0 / 0 run, 0 excluded",
             "quests: 0 / 0 run, 0 excluded",
             "sounds: 0 / 0 run, 0 excluded",
+            "skills: 0 / 0 run, 0 excluded",
+            "sets: 0 / 0 run, 0 excluded",
+            "items: 0 / 0 run, 0 excluded",
         ]
     );
     let mut json = report.json();
@@ -177,6 +180,8 @@ fn the_arts_the_items_the_windows_and_the_functions_are_read_from_their_events()
     );
     // A sample of no file, made by the game, is no file's.
     events.push(Kind::Sound, "played", 1.0, played(Value::Null));
+    events.push(Kind::Skill, "held", 1.0, json!({ "skill": 2, "level": 5 }));
+    events.push(Kind::Item, "set", 1.0, json!({ "set": 1, "pieces": 2 }));
     coverage.read(&events);
     let set = |ids: &[&str]| ids.iter().map(|&id| id.to_owned()).collect::<BTreeSet<_>>();
     assert_eq!(coverage.run[&Category::Windows], set(&["UI_WND_INVENTORY"]));
@@ -197,6 +202,9 @@ fn the_arts_the_items_the_windows_and_the_functions_are_read_from_their_events()
         coverage.run[&Category::Sounds],
         set(&["sound/samples/00100.opus"])
     );
+    assert_eq!(coverage.run[&Category::Skills], set(&["2"]));
+    assert_eq!(coverage.run[&Category::Sets], set(&["1"]));
+    assert_eq!(coverage.run[&Category::Items], set(&["5", "6", "7"]));
 }
 
 #[test]
@@ -419,5 +427,32 @@ fn the_file_counts_from_the_start_and_takes_the_runs_ids_as_the_game_ends() {
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         r#"{"creatures": []}"#
+    );
+}
+
+#[test]
+fn skills_sets_and_items_persist_through_coverage_file_round_trip() {
+    let path = scratch("expanded").join("coverage.ron");
+    let run = BTreeMap::from([
+        (
+            Category::Skills,
+            BTreeSet::from(["2".to_owned(), "7".to_owned()]),
+        ),
+        (Category::Sets, BTreeSet::from(["1".to_owned()])),
+        (
+            Category::Items,
+            BTreeSet::from(["925".to_owned(), "4053".to_owned()]),
+        ),
+    ]);
+    merge_into(&path, &run).unwrap();
+    let kept = Kept::read(path).unwrap();
+    assert_eq!(
+        kept.held["skills"],
+        BTreeSet::from(["2", "7"].map(String::from))
+    );
+    assert_eq!(kept.held["sets"], BTreeSet::from(["1".to_owned()]));
+    assert_eq!(
+        kept.held["items"],
+        BTreeSet::from(["925", "4053"].map(String::from))
     );
 }

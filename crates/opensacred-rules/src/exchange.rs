@@ -39,18 +39,16 @@ pub fn made(count: usize) -> Made {
 }
 
 /// The runes of the list of the class of the creature type `kind`, or of every class for `None`
-/// (`0x6D4160`): each type of [`FIRST_RUNE`] to [`LAST_RUNE`] in its order whose art (`art_of`,
-/// `0x43AF10`) is not 0, and for a class one of its spells (`0x4D1B20`) or else of its weapon
-/// arts (`0x4D24C0`).
+/// (`0x6D4160`; docs/decisions/items.md, "Non-working runes removed"): each type of [`FIRST_RUNE`]
+/// to [`LAST_RUNE`] in its order whose art (`art_of`, `0x43AF10`) is not 0 and belongs to a spell
+/// (`0x4D24C0`) or a weapon art (`0x4D1B20`) of the class's mask, or of any hero class
+/// (`crate::equipment::CLASSES`) for `None`.
 pub fn list(kind: Option<u32>, tables: &Tables, art_of: impl Fn(u32) -> Option<u16>) -> Vec<u32> {
-    let mask = kind.map(class_mask);
+    let mask = kind.map_or(crate::equipment::CLASSES, class_mask);
     (FIRST_RUNE..=LAST_RUNE)
         .filter(|&rune| {
             let Some(art) = art_of(rune).filter(|&art| art != 0) else {
                 return false;
-            };
-            let Some(mask) = mask else {
-                return true;
             };
             tables
                 .spells
@@ -132,22 +130,40 @@ mod tests {
     #[test]
     fn a_class_list_takes_the_runes_of_its_arts() {
         let tables = Tables {
-            spells: vec![Spell {
-                id: 7,
-                name: 0,
-                description: 0,
-                short_description: 0,
-                icon: String::new(),
-                sprites: [0; 3],
-                launch: 1,
-                regeneration: [0; 2],
-                effects: [[0; 2]; 13],
-                values: [[0; 2]; 3],
-                caps: [0; 3],
-                element: 0,
-                classes: 0x1,
-                flags: 0,
-            }],
+            spells: vec![
+                Spell {
+                    id: 7,
+                    name: 0,
+                    description: 0,
+                    short_description: 0,
+                    icon: String::new(),
+                    sprites: [0; 3],
+                    launch: 1,
+                    regeneration: [0; 2],
+                    effects: [[0; 2]; 13],
+                    values: [[0; 2]; 3],
+                    caps: [0; 3],
+                    element: 0,
+                    classes: 0x1,
+                    flags: 0,
+                },
+                Spell {
+                    id: 69,
+                    name: 0,
+                    description: 0,
+                    short_description: 0,
+                    icon: String::new(),
+                    sprites: [0; 3],
+                    launch: 1,
+                    regeneration: [0; 2],
+                    effects: [[0; 2]; 13],
+                    values: [[0; 2]; 3],
+                    caps: [0; 3],
+                    element: 0,
+                    classes: 0,
+                    flags: 0,
+                },
+            ],
             weapon_arts: vec![WeaponArt {
                 id: 1020,
                 name: 0,
@@ -172,9 +188,13 @@ mod tests {
             5553 => Some(1020),
             5554 => Some(1020),
             5600 => Some(0),
+            5620 => Some(1011), // missing from both tables
+            5635 => Some(68),   // missing from both tables
+            5636 => Some(69),   // art with no hero class bit
             _ => None,
         };
-        // The Gladiator's (2) by his weapon art, the Seraphim's (1) by her spell, every class's.
+        // The Gladiator's (2) by his weapon art, the Seraphim's (1) by her spell, and every
+        // class's (excluding runes whose art is missing or belongs to no hero class).
         assert_eq!(list(Some(2), &tables, art_of), [5553, 5554]);
         assert_eq!(list(Some(1), &tables, art_of), [5375]);
         assert_eq!(list(None, &tables, art_of), [5375, 5553, 5554]);

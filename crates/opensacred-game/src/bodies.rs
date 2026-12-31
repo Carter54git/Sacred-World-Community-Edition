@@ -484,6 +484,11 @@ fn burst(
     }
 }
 
+/// The bodies' chained lying and vanishing systems, ordered after [`crate::followers::Updated`]
+/// and before [`crate::undead`] and [`Step::Models`].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Updated;
+
 /// The bodies' lying and vanishing.
 pub struct BodiesPlugin;
 
@@ -493,7 +498,10 @@ impl Plugin for BodiesPlugin {
             Update,
             (lie, release, vanish, puddle, burst)
                 .chain()
+                .in_set(Updated)
+                .after(crate::followers::Updated)
                 .after(Step::Npcs)
+                .before(Step::Models)
                 .in_set(Playing),
         );
     }

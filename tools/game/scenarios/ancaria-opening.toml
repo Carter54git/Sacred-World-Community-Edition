@@ -1,0 +1,44 @@
+# Ancaria campaign opening smoke scenario (#7218): Seraphim start, initial quest setup,
+# dialogue state, and mid-quest save/load consistency with zero unsaved creatures.
+
+[scenario]
+name = "ancaria-opening"
+about = "Seraphim Ancaria opening: starting quests, vars, and save/load hygiene"
+
+[run]
+game = "--class seraphim"
+seed = 7218
+step = 16
+size = [1280, 720]
+events = ["quest"]
+
+[script]
+steps = [
+  "god on",
+  { run = "quests", as = "start_quests" },
+  { run = "vars", as = "start_vars" },
+  { run = "unsaved 30", as = "unsaved_before" },
+  "save opening-ckpt",
+  "wait frames 10",
+  "load opening-ckpt",
+  "wait ready",
+  { run = "quests", as = "after_quests" },
+]
+
+[select.unsaved_rows]
+rows = "unsaved_before.creatures"
+
+[[expect]]
+name = "no unsaved components at opening"
+of = "unsaved_rows"
+each = { components = [] }
+
+[[expect]]
+name = "active tree is seraphim"
+json = "start_quests.tree"
+equals = "type_npc_seraphim"
+
+[[expect]]
+name = "tree preserved across save/load"
+json = "after_quests.tree"
+equals = "type_npc_seraphim"

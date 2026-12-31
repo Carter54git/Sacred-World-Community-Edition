@@ -14,7 +14,7 @@
 //!
 //! The ice druid that makes her arts shows them as she does (`creature_arts`, #2899).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     MULTI_SHOT_TEXTURES, MultiShot, SERA_BOLTS_BONES, SERA_CHARGE_BONE, SERA_CHARGE_GLOW,
@@ -22,7 +22,9 @@ use opensacred_rules::particles::{
 };
 
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_texture, whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::spawning::Rng;
@@ -99,6 +101,7 @@ pub(crate) fn bolts(commands: &mut Commands, bearer: Entity, seconds: f32) {
 pub struct SavedSight {
     #[serde(with = "crate::names::required")]
     bearer: Entity,
+    #[serde(with = "crate::saves::fixed::opt_f32_index")]
     bolts: Option<(f32, usize)>,
     look: Look,
     lit: bool,
@@ -273,6 +276,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -289,30 +293,39 @@ fn make(
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut sights: Query<(Entity, &mut Shown, &mut Transform)>,
+    mut sights: Query<(Entity, &mut Shown, (&mut Transform, &mut GlobalTransform)), LaidApart>,
     (places, children, bones, worn): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    (mut meshes, mut dice): (ResMut<Assets<Mesh>>, ResMut<Dice>),
-    orders: Orders,
+    (mut meshes, mut dice, orders, mut laid): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Dice>,
+        Orders,
+        BoneMeshes,
+    ),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
     let (across, depth) = iso::fx_axes();
     let frame = |[x, y, z]: [f32; 3]| (across * x + depth * y + Vec3::Y * z) * s;
     let whole = (Vec2::ZERO, 1.0);
-    for (entity, mut shown, mut transform) in &mut sights {
+    for (entity, mut shown, (mut transform, mut global)) in &mut sights {
         let shown = &mut *shown;
         let Ok(place) = places.get(shown.bearer).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
             continue;
         };
-        transform.translation =
-            crate::making::bone(shown.bearer, &[shown.bone], &children, (&bones, &worn))
-                .unwrap_or(place);
+        let origin = crate::making::bone(shown.bearer, &[shown.bone], &children, (&bones, &worn))
+            .unwrap_or(place);
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         let mut quads: [Quads; 2] = std::array::from_fn(|_| Quads::default());
         match &mut shown.look {
             Look::Charge(charge) => {
@@ -327,11 +340,16 @@ fn run(
                 }
                 if charge.lit() && !shown.lit {
                     shown.lit = true;
-                    commands.spawn(crate::fx_lights::child(
-                        crate::fx_lights::ICE_BLUE,
-                        crate::fx_lights::LOW,
-                        entity,
-                    ));
+                    commands
+                        .spawn((
+                            crate::fx_lights::child(
+                                crate::fx_lights::ICE_BLUE,
+                                crate::fx_lights::LOW,
+                                entity,
+                            ),
+                            BoneMesh,
+                        ))
+                        .insert(GlobalTransform::from_translation(origin));
                 }
                 for (place, spark) in charge.sparks_at_hand() {
                     quads[1].push(
@@ -394,8 +412,16 @@ impl Plugin for SeraSightsPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (charge, make, run)
+                (charge, make)
                     .chain()
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

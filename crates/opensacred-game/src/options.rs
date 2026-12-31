@@ -8,7 +8,8 @@
 //! Options and the key O show the game's ([`Mode::Game`]), the game paused under it. Each show
 //! sets the controls from the settings (`0x718660`); OK writes the window's keys into
 //! `settings.toml` (`0x717C20`), while Cancel, Esc and the key O again write nothing; each goes
-//! back to the main menu, or on with the game.
+//! back to the main menu, or on with the game (docs/decisions/interface.md, "Action buttons fire
+//! on pointer release").
 
 use bevy::picking::events::{PointerClick, PointerOut, PointerOver, PointerPress, PointerScroll};
 use bevy::prelude::*;
@@ -73,10 +74,12 @@ const TITLES: [(Vec2, (&str, &str)); 6] = [
     (Vec2::new(152.0, 480.0), ("UI_CFG_VARIOUS", "Other")),
     (Vec2::new(632.0, 480.0), ("UI_CFG_WAN", "Multiplayer")),
 ];
-/// The font 7's size, as the saves' window's labels.
+/// The font 7's size, as the saves' window's labels (docs/decisions/interface.md, "Texts placed
+/// by Bevy's layout").
 const TITLE_SIZE: f32 = 13.0;
 /// The font 3, AntiquaSSK 16, at the size the overview writes it, and how much lower than Bevy
-/// sets them the original sets its letters (`overview`).
+/// sets them the original sets its letters (`overview`; docs/decisions/interface.md, "Texts
+/// placed by Bevy's layout").
 const LABEL_SIZE: f32 = 24.0;
 const LABEL_DROP: f32 = 2.0;
 
@@ -90,7 +93,8 @@ enum Align {
 /// The labels: their rectangles' corners, their widths, how they stand and their texts. The 3D
 /// sound's row, (752, 408), stays empty: the original's line there, `UI_LABEL_SNDQ_NO3D`, tells
 /// of a 3D sound card it finds none of, and the game looks for none (docs/decisions/interface.md,
-/// "Options' 3D sound never offered").
+/// "Options' 3D sound never offered"). The violence label and toggle always show
+/// (docs/decisions/interface.md, "Options' violence toggle always shown").
 const LABELS: [(Vec2, f32, Align, (&str, &str)); 25] = [
     (
         Vec2::new(64.0, 116.0),
@@ -261,7 +265,8 @@ enum Tick {
 }
 
 impl Tick {
-    /// The ticks and their corners.
+    /// The ticks and their corners (docs/decisions/interface.md, "Options' violence toggle always
+    /// shown").
     const ALL: [(Self, Vec2); 7] = [
         (Self::Animation, Vec2::new(416.0, 276.0)),
         (Self::Sound, Vec2::new(896.0, 276.0)),
@@ -352,17 +357,50 @@ enum Slider {
 }
 
 /// A slider's pieces (`0x752670`): its "−" button at its left edge, its "+" against its right
-/// edge, its bar between them and its knob, and how far in from its left edge its knob's middle
-/// runs from and how much narrower than it that run is (the bar less the knob's width).
+/// edge, its bar between them and its knob, with fallback dimensions for headless tests without
+/// `ui_images.ron`.
 const MINUS: u32 = 263;
 const PLUS: u32 = 265;
 const BAR: u32 = 264;
 const KNOB: u32 = 262;
-const MINUS_WIDTH: f32 = 37.0;
-const PLUS_WIDTH: f32 = 40.0;
-const RUN_FROM: f32 = 52.0;
-const RUN_NARROWER: f32 = 107.0;
-const KNOB_HALF: Vec2 = Vec2::new(15.0, 18.0);
+const DEFAULT_MINUS_WIDTH: f32 = 37.0;
+const DEFAULT_PLUS_WIDTH: f32 = 40.0;
+const DEFAULT_KNOB_SIZE: Vec2 = Vec2::new(30.0, 37.0);
+
+/// Slider piece geometry derived from `UiImages` (`262`, `263`, `265`; `0x752670`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SliderMetrics {
+    minus_width: f32,
+    plus_width: f32,
+    run_from: f32,
+    run_narrower: f32,
+    knob_half: Vec2,
+}
+
+impl SliderMetrics {
+    fn from_ui(ui: Option<&UiImages>) -> Self {
+        let minus_width = ui
+            .map(|ui| ui.size(MINUS).x)
+            .filter(|&w| w > 0.0)
+            .unwrap_or(DEFAULT_MINUS_WIDTH);
+        let plus_width = ui
+            .map(|ui| ui.size(PLUS).x)
+            .filter(|&w| w > 0.0)
+            .unwrap_or(DEFAULT_PLUS_WIDTH);
+        let knob = ui
+            .map(|ui| ui.size(KNOB))
+            .filter(|s| s.x > 0.0 && s.y > 0.0)
+            .unwrap_or(DEFAULT_KNOB_SIZE);
+        let knob_half = Vec2::new((knob.x / 2.0).floor(), (knob.y / 2.0).floor());
+        Self {
+            minus_width,
+            plus_width,
+            run_from: minus_width + knob_half.x,
+            run_narrower: minus_width + plus_width + knob.x,
+            knob_half,
+        }
+    }
+}
 
 impl Slider {
     /// The sliders and their rectangles.
@@ -410,6 +448,9 @@ impl Slider {
     }
 }
 
+/// Page step of `cUI_Scrollbar` on Page Up / Page Down (`0x752A60`).
+const PAGE_STEP: u8 = 5;
+
 /// One position along or back, within `0 .. positions`.
 fn step(position: u8, positions: u8, up: bool) -> u8 {
     if up {
@@ -419,17 +460,30 @@ fn step(position: u8, positions: u8, up: bool) -> u8 {
     }
 }
 
+/// Key movement on a `cUI_Scrollbar` (`0x752A60`): Page Up moves −5, Page Down +5, Home to 0, and
+/// End to the last position (`positions - 1`).
+fn scroll_key(position: u8, positions: u8, action: crate::controls::Action) -> Option<u8> {
+    let last = positions.saturating_sub(1);
+    match action {
+        crate::controls::Action::PageUp => Some(position.saturating_sub(PAGE_STEP)),
+        crate::controls::Action::PageDown => Some(position.saturating_add(PAGE_STEP).min(last)),
+        crate::controls::Action::ScrollStart => Some(0),
+        crate::controls::Action::ScrollEnd => Some(last),
+        _ => None,
+    }
+}
+
 /// A press at `point` on the slider of `rect`: "−" a position back, "+" one along, else the knob
 /// at the point, its share of the run held below 1 (`0x752A60`, `0x7530C0`, `0x753430`).
-fn pressed_at(position: u8, positions: u8, rect: Rect, point: Vec2) -> u8 {
-    if point.x < rect.min.x + MINUS_WIDTH {
+fn pressed_at(position: u8, positions: u8, rect: Rect, point: Vec2, metrics: SliderMetrics) -> u8 {
+    if point.x < rect.min.x + metrics.minus_width {
         return step(position, positions, false);
     }
-    if point.x >= rect.max.x - PLUS_WIDTH {
+    if point.x >= rect.max.x - metrics.plus_width {
         return step(position, positions, true);
     }
-    let run = (rect.width() - RUN_NARROWER).max(1.0);
-    let share = ((point.x - rect.min.x - RUN_FROM) / run).clamp(0.0, 0.9999);
+    let run = (rect.width() - metrics.run_narrower).max(1.0);
+    let share = ((point.x - rect.min.x - metrics.run_from) / run).clamp(0.0, 0.9999);
     whole(share * f32::from(positions)).min(positions.saturating_sub(1))
 }
 
@@ -444,9 +498,10 @@ fn whole(value: f32) -> u8 {
 }
 
 /// The knob's left edge for `position` (**estimate**: its middle at the run's share, docs/re).
-fn knob_x(position: u8, positions: u8, rect: Rect) -> f32 {
+fn knob_x(position: u8, positions: u8, rect: Rect, metrics: SliderMetrics) -> f32 {
     let share = f32::from(position) / f32::from(positions.max(1));
-    rect.min.x + RUN_FROM + share * (rect.width() - RUN_NARROWER) - KNOB_HALF.x
+    rect.min.x + metrics.run_from + share * (rect.width() - metrics.run_narrower)
+        - metrics.knob_half.x
 }
 
 /// A slider's knob, which moves as its setting does.
@@ -472,10 +527,9 @@ impl Foot {
     ];
 }
 
-/// The buttons' size (image 281's width times 2.5, its height), their pieces (the middle
-/// stretched over it, the ends outside it), the font 1's size, as the saves' window's, and how
-/// far up their words' rectangle is raised (`0x72B4B0(0, −3)`; `saves_window::word_node`).
-const BUTTON_SIZE: Vec2 = Vec2::new(95.0, 37.0);
+/// The buttons' pieces (image 281's width times 2.5 by its height, the ends outside it), the font
+/// 1's size, as the saves' window's, and how far up their words' rectangle is raised
+/// (`0x72B4B0(0, −3)`; `saves_window::word_node`).
 const BUTTON: [u32; 3] = [280, 281, 282];
 const WORDS: f32 = 20.0;
 const BUTTON_RISE: f32 = 3.0;
@@ -526,7 +580,8 @@ impl Draft {
 
 /// The settings that the window holds, from `draft` into `settings`.
 fn confirm(draft: &Settings, settings: &mut Settings) {
-    settings.graphics = draft.graphics.clone();
+    settings.graphics.detail = draft.graphics.detail;
+    settings.graphics.fsaa_filter = draft.graphics.fsaa_filter;
     settings.interface.map_alpha = draft.interface.map_alpha;
     settings.interface.explore_map = draft.interface.explore_map;
     settings.interface.follow_foe = draft.interface.follow_foe;
@@ -744,13 +799,14 @@ fn slider_pieces(
     rect: Rect,
     settings: &Settings,
 ) {
+    let metrics = SliderMetrics::from_ui(Some(ui));
     screen.spawn((
         stretched(
             (ui, assets),
             BAR,
-            Vec2::new(rect.min.x + MINUS_WIDTH, rect.min.y),
+            Vec2::new(rect.min.x + metrics.minus_width, rect.min.y),
             Vec2::new(
-                rect.width() - MINUS_WIDTH - PLUS_WIDTH,
+                rect.width() - metrics.minus_width - metrics.plus_width,
                 ui.size(BAR).y.max(1.0),
             ),
         ),
@@ -765,13 +821,13 @@ fn slider_pieces(
             ui,
             assets,
             PLUS,
-            Vec2::new(rect.max.x - PLUS_WIDTH, rect.min.y),
+            Vec2::new(rect.max.x - metrics.plus_width, rect.min.y),
             Vec2::ZERO,
         ),
         Pickable::IGNORE,
     ));
-    let x = knob_x(slider.get(settings), slider.positions(), rect);
-    let y = rect.center().y - KNOB_HALF.y;
+    let x = knob_x(slider.get(settings), slider.positions(), rect, metrics);
+    let y = rect.center().y - metrics.knob_half.y;
     screen.spawn((
         Knob(slider),
         bar::piece(ui, assets, KNOB, Vec2::new(x, y), Vec2::ZERO),
@@ -809,6 +865,7 @@ fn button(
     text: String,
 ) {
     let [left, middle, right] = BUTTON;
+    let button_size = crate::busy_dialog::button_size(ui, 2.5);
     screen.spawn((
         bar::piece(
             ui,
@@ -820,7 +877,7 @@ fn button(
         Pickable::IGNORE,
     ));
     screen.spawn((
-        stretched((ui, assets), middle, at, BUTTON_SIZE),
+        stretched((ui, assets), middle, at, button_size),
         Pickable::IGNORE,
     ));
     screen.spawn((
@@ -828,7 +885,7 @@ fn button(
             ui,
             assets,
             right,
-            at + Vec2::new(BUTTON_SIZE.x, 0.0),
+            at + Vec2::new(button_size.x, 0.0),
             Vec2::ZERO,
         ),
         Pickable::IGNORE,
@@ -836,10 +893,7 @@ fn button(
     screen
         .spawn((
             foot,
-            word_node(Rect::from_corners(
-                at - Vec2::new(0.0, BUTTON_RISE),
-                at + BUTTON_SIZE - Vec2::new(0.0, BUTTON_RISE),
-            )),
+            word_node(Rect::from_corners(at, at + button_size), BUTTON_RISE),
             Pickable::default(),
             children![(
                 Text::new(text),
@@ -910,6 +964,7 @@ const HELD_STEP: f32 = 1.0 / 60.0;
 fn drag(
     buttons: Res<ButtonInput<MouseButton>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
+    ui: Option<Res<UiImages>>,
     (time, mut held): (Res<Time<Real>>, Local<f32>),
     mut draft: ResMut<Draft>,
     mut levels: Option<ResMut<crate::volumes::Levels>>,
@@ -931,13 +986,14 @@ fn drag(
     let Some(at) = crate::inventory::screen_point(&pointer, &ui_scale, &windows) else {
         return;
     };
+    let metrics = SliderMetrics::from_ui(ui.as_deref());
     for (slider, rect) in Slider::ALL {
         if !rect.contains(at) {
             continue;
         }
         let position = slider.get(&draft.settings);
         let moved = (0..presses).fold(position, |position, _| {
-            pressed_at(position, slider.positions(), rect, at)
+            pressed_at(position, slider.positions(), rect, at, metrics)
         });
         if moved != position {
             *slider.slot(&mut draft.settings) = moved;
@@ -947,6 +1003,43 @@ fn drag(
         {
             levels.moved(kind, moved);
         }
+    }
+}
+
+/// Page Up / Page Down (±5), Home (0), and End (last) on the slider under the pointer
+/// (`cUI_Scrollbar`, `0x752A60`).
+fn scroll_keys(
+    keys: crate::controls::Keys,
+    (pointer, ui_scale, windows): (Option<Res<Pointer>>, Res<UiScale>, Query<&Window>),
+    mut draft: ResMut<Draft>,
+    mut levels: Option<ResMut<crate::volumes::Levels>>,
+) {
+    let action = [
+        crate::controls::Action::PageUp,
+        crate::controls::Action::PageDown,
+        crate::controls::Action::ScrollStart,
+        crate::controls::Action::ScrollEnd,
+    ]
+    .into_iter()
+    .find(|&action| keys.just_pressed(action));
+    let (Some(action), Some(pointer)) = (action, pointer.as_deref()) else {
+        return;
+    };
+    let Some(at) = crate::inventory::screen_point(pointer, &ui_scale, &windows) else {
+        return;
+    };
+    let Some(&(slider, _)) = Slider::ALL.iter().find(|(_, rect)| rect.contains(at)) else {
+        return;
+    };
+    let position = slider.get(&draft.settings);
+    let Some(moved) = scroll_key(position, slider.positions(), action) else {
+        return;
+    };
+    if moved != position {
+        *slider.slot(&mut draft.settings) = moved;
+    }
+    if let (Some(kind), Some(levels)) = (slider.kind(), levels.as_deref_mut()) {
+        levels.moved(kind, moved);
     }
 }
 
@@ -977,6 +1070,7 @@ fn redraw(
             *image = wanted;
         }
     }
+    let metrics = SliderMetrics::from_ui(Some(&ui));
     for (knob, mut node) in &mut knobs {
         let slider = knob.0;
         let rect = Slider::ALL
@@ -987,6 +1081,7 @@ fn redraw(
             slider.get(&draft.settings),
             slider.positions(),
             rect,
+            metrics,
         ));
         if node.left != x {
             node.left = x;
@@ -1088,12 +1183,16 @@ impl Plugin for OptionsPlugin {
             .add_systems(OnEnter(Play::Paused), open_game)
             .add_systems(OnExit(Play::Paused), close_game)
             .add_systems(
+                OnExit(crate::game::AppState::InGame),
+                |mut asked: ResMut<Asked>| asked.0 = false,
+            )
+            .add_systems(
                 Update,
                 (
                     o_key
                         .in_set(crate::frame::Menus)
                         .run_if(in_state(Play::Running)),
-                    (o_again, drag, redraw)
+                    (o_again, drag, scroll_keys, redraw)
                         .chain()
                         .run_if(resource_exists::<Draft>),
                 ),
@@ -1107,32 +1206,76 @@ mod tests {
 
     #[test]
     fn a_slider_steps_by_its_buttons_and_puts_its_knob_at_a_press() {
+        let metrics = SliderMetrics::from_ui(None);
         let (_, rect) = Slider::ALL[1];
         let n = Slider::Effects.positions();
         // "−" and "+" a position each, within 0 and 125.
-        assert_eq!(pressed_at(64, n, rect, Vec2::new(650.0, 80.0)), 63);
-        assert_eq!(pressed_at(0, n, rect, Vec2::new(650.0, 80.0)), 0);
-        assert_eq!(pressed_at(64, n, rect, Vec2::new(930.0, 80.0)), 65);
-        assert_eq!(pressed_at(125, n, rect, Vec2::new(930.0, 80.0)), 125);
+        assert_eq!(pressed_at(64, n, rect, Vec2::new(650.0, 80.0), metrics), 63);
+        assert_eq!(pressed_at(0, n, rect, Vec2::new(650.0, 80.0), metrics), 0);
+        assert_eq!(pressed_at(64, n, rect, Vec2::new(930.0, 80.0), metrics), 65);
+        assert_eq!(
+            pressed_at(125, n, rect, Vec2::new(930.0, 80.0), metrics),
+            125
+        );
         // The bar: the run from x 700, 181 wide; its ends held to 0 and the last.
-        assert_eq!(pressed_at(64, n, rect, Vec2::new(690.0, 80.0)), 0);
-        assert_eq!(pressed_at(64, n, rect, Vec2::new(700.0 + 90.5, 80.0)), 63);
-        assert_eq!(pressed_at(0, n, rect, Vec2::new(894.0, 80.0)), 125);
+        assert_eq!(pressed_at(64, n, rect, Vec2::new(690.0, 80.0), metrics), 0);
+        assert_eq!(
+            pressed_at(64, n, rect, Vec2::new(700.0 + 90.5, 80.0), metrics),
+            63
+        );
+        assert_eq!(pressed_at(0, n, rect, Vec2::new(894.0, 80.0), metrics), 125);
         // The transparency's 255 positions, 0 to 254.
         let (_, rect) = Slider::ALL[0];
-        assert_eq!(pressed_at(0, 255, rect, Vec2::new(440.0, 180.0)), 1);
-        assert_eq!(pressed_at(254, 255, rect, Vec2::new(440.0, 180.0)), 254);
-        assert_eq!(pressed_at(0, 255, rect, Vec2::new(405.0, 180.0)), 254);
+        assert_eq!(
+            pressed_at(0, 255, rect, Vec2::new(440.0, 180.0), metrics),
+            1
+        );
+        assert_eq!(
+            pressed_at(254, 255, rect, Vec2::new(440.0, 180.0), metrics),
+            254
+        );
+        assert_eq!(
+            pressed_at(0, 255, rect, Vec2::new(405.0, 180.0), metrics),
+            254
+        );
     }
 
     #[test]
     fn a_knob_runs_over_the_bar_less_its_width() {
+        let metrics = SliderMetrics::from_ui(None);
         let (_, rect) = Slider::ALL[1];
         // The frame's knob at the volume 0: its left edge at 685.
-        assert_eq!(knob_x(0, 126, rect), 685.0);
+        assert_eq!(knob_x(0, 126, rect, metrics), 685.0);
         let (_, rect) = Slider::ALL[0];
         assert!(
-            (knob_x(127, 255, rect) - (260.0 + 52.0 + 127.0 / 255.0 * 85.0 - 15.0)).abs() < 1e-4
+            (knob_x(127, 255, rect, metrics) - (260.0 + 52.0 + 127.0 / 255.0 * 85.0 - 15.0)).abs()
+                < 1e-4
+        );
+
+        // Custom `UiImages` dimensions scale slider metrics and button sizes cleanly.
+        let custom = UiImages::for_test_entries(&[
+            (262, [0, 0, 24, 33], [false; 2]),
+            (263, [0, 0, 30, 33], [false; 2]),
+            (265, [0, 0, 34, 33], [false; 2]),
+            (281, [0, 0, 44, 41], [false; 2]),
+        ]);
+        let custom_metrics = SliderMetrics::from_ui(Some(&custom));
+        assert_eq!(custom_metrics.minus_width, 30.0);
+        assert_eq!(custom_metrics.plus_width, 34.0);
+        assert_eq!(custom_metrics.knob_half, Vec2::new(12.0, 16.0));
+        assert_eq!(custom_metrics.run_from, 42.0);
+        assert_eq!(custom_metrics.run_narrower, 88.0);
+        assert_eq!(
+            knob_x(0, 126, Slider::ALL[1].1, custom_metrics),
+            Slider::ALL[1].1.min.x + 30.0
+        );
+        assert_eq!(
+            crate::busy_dialog::button_size(&custom, 2.5),
+            Vec2::new(110.0, 41.0)
+        );
+        assert_eq!(
+            crate::busy_dialog::button_size(&UiImages::default(), 2.5),
+            Vec2::new(95.0, 37.0)
         );
     }
 
@@ -1151,16 +1294,24 @@ mod tests {
         *Slider::Music.slot(&mut draft) = 3;
         draft.display.width = 640;
         draft.interface.warning_level = 90;
+        draft.graphics.screen_quake = false;
+        draft.graphics.gpu = "Test GPU".into();
         let mut settings = Settings::default();
         confirm(&draft, &mut settings);
         assert_eq!(settings.gameplay, draft.gameplay);
         assert_eq!(settings.sound, draft.sound);
-        assert_eq!(settings.graphics, draft.graphics);
+        assert_eq!(settings.graphics.detail, draft.graphics.detail);
+        assert_eq!(settings.graphics.fsaa_filter, draft.graphics.fsaa_filter);
         assert_eq!(settings.network, draft.network);
         assert_eq!(settings.interface.map_alpha, draft.interface.map_alpha);
         // What the window does not hold stays.
         assert_eq!(settings.display, Settings::default().display);
         assert_eq!(settings.interface.warning_level, 25);
+        assert_eq!(
+            settings.graphics.screen_quake,
+            Settings::default().graphics.screen_quake
+        );
+        assert_eq!(settings.graphics.gpu, Settings::default().graphics.gpu);
     }
 
     #[test]
@@ -1242,5 +1393,50 @@ mod tests {
         press_o(&mut app);
         assert!(app.world().resource::<Asked>().0);
         assert_eq!(*app.world().resource::<State<Play>>().get(), Play::Paused);
+    }
+
+    #[test]
+    fn slider_scroll_keys_step_by_five_and_jump_to_ends() {
+        use crate::controls::Action;
+        let (slider, rect) = Slider::ALL[1];
+        let n = slider.positions();
+        assert_eq!(scroll_key(64, n, Action::PageUp), Some(59));
+        assert_eq!(scroll_key(2, n, Action::PageUp), Some(0));
+        assert_eq!(scroll_key(64, n, Action::PageDown), Some(69));
+        assert_eq!(scroll_key(123, n, Action::PageDown), Some(125));
+        assert_eq!(scroll_key(64, n, Action::ScrollStart), Some(0));
+        assert_eq!(scroll_key(64, n, Action::ScrollEnd), Some(125));
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::controls::Controls>()
+            .insert_resource(Pointer(Some(rect.center())))
+            .insert_resource(UiScale(1.0))
+            .insert_resource(Draft::of(Settings::default()))
+            .add_systems(Update, scroll_keys);
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+
+        for (key, expected) in [
+            (KeyCode::PageDown, 69),
+            (KeyCode::PageUp, 64),
+            (KeyCode::End, 125),
+            (KeyCode::Home, 0),
+        ] {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            assert_eq!(
+                slider.get(&app.world().resource::<Draft>().settings),
+                expected
+            );
+        }
     }
 }

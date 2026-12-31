@@ -295,7 +295,8 @@ pub(super) fn behave(
         // A follower keeps by its master instead (`followers`), one whose script's queue runs by
         // its queue (`0x544890` at `0x545B1B`, #1220), and one playing a non-standing clip
         // (`!is_standing`) stands out of the standing action 0.
-        if followers.contains(entity)
+        if mind.still
+            || followers.contains(entity)
             || queued.contains(entity)
             || script_clips
                 .get(entity)

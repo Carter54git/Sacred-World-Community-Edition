@@ -4,22 +4,34 @@
 //! takes the points its slots give, whether it learns or not.
 
 use opensacred_data::tables::Creature;
-use opensacred_rules::fight::{Base, Experience, Rules, SLOTS, level_end, recordless};
+use opensacred_rules::fight::{
+    Base, Experience, Rules, SKILL_LEVELS, SLOTS, level_end, recordless,
+};
 use opensacred_rules::hero::{Hero, LISTED, RECORD_SKILLS, Skills};
 use proptest::prelude::*;
 
 /// The top level (`0x57F6E0`'s table).
 const TOP: u32 = 216;
 
-/// A table within every field's range, its slots within [`SLOTS`].
+/// A table within every field's range, its slots within [`SLOTS`] (including the default
+/// `SKILL_LEVELS.len()` slots when `opens_at` is `None`).
 fn table() -> impl Strategy<Value = Hero> {
     let slots = u32::try_from(SLOTS).unwrap_or(u32::MAX);
-    (0..=RECORD_SKILLS, 0..=4_u32)
+    let default_opened = u32::try_from(SKILL_LEVELS.len()).unwrap_or(u32::MAX);
+    (0..=RECORD_SKILLS)
+        .prop_flat_map(move |held| (Just(held), 0..=(slots - held)))
         .prop_flat_map(move |(held, to_learn)| {
             let room = usize::try_from(slots - held - to_learn).unwrap_or(0);
+            let some_levels = proptest::collection::vec(2..=TOP, 0..=room).prop_map(Some);
+            let opens_at: BoxedStrategy<Option<Vec<u32>>> =
+                if held + to_learn + default_opened <= slots {
+                    prop_oneof![Just(None), some_levels].boxed()
+                } else {
+                    some_levels.boxed()
+                };
             (
                 Just((held, to_learn)),
-                proptest::option::of(proptest::collection::vec(2..=TOP, 0..=room)),
+                opens_at,
                 1..=slots,
                 proptest::option::of(0..=10_u32),
                 0..=LISTED,
@@ -59,6 +71,24 @@ proptest! {
     #[test]
     fn every_table_in_range_passes_its_check(hero in table()) {
         prop_assert_eq!(hero.check(), Ok(()));
+    }
+
+    #[test]
+    fn opens_at_none_over_slot_budget_is_rejected(
+        held in 0..=RECORD_SKILLS,
+        extra in 1..=6_u32,
+    ) {
+        let slots = u32::try_from(SLOTS).unwrap();
+        let default_opened = u32::try_from(SKILL_LEVELS.len()).unwrap();
+        let hero = Hero {
+            skills: Skills {
+                held,
+                to_learn: slots - held - default_opened + extra,
+                opens_at: None,
+                ..Skills::default()
+            },
+        };
+        prop_assert!(hero.check().is_err());
     }
 
     #[test]

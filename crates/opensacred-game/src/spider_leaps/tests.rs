@@ -72,6 +72,10 @@ fn a_spider_leaps_from_the_height_15_strikes_above_30_its_target_and_itself_and_
     world.flush();
     // 15 then 30 over the ground: it waits; then 42, above 30: its target, then itself.
     assert!(tick(&mut world).is_empty());
+    assert_eq!(
+        world.get::<crate::shadows::Plane>(spider).map(|p| p.0),
+        Some(from.y)
+    );
     let hops = *world.get::<Hops>(spider).unwrap();
     assert!(
         (hops.flight.height - 30.0).abs() < 1e-3,
@@ -88,10 +92,15 @@ fn a_spider_leaps_from_the_height_15_strikes_above_30_its_target_and_itself_and_
         let rotation = world.get::<Transform>(spider).unwrap().rotation;
         if world.get::<Hops>(spider).is_some() {
             assert!(rotation.angle_between(heading) > 0.1);
+            assert_eq!(
+                world.get::<crate::shadows::Plane>(spider).map(|p| p.0),
+                Some(from.y)
+            );
         }
         ticks += 1;
         assert!(ticks < 20, "it never landed");
     }
+    assert!(world.get::<crate::shadows::Plane>(spider).is_none());
     let landed = world.get::<Transform>(spider).unwrap();
     assert!(
         landed.rotation.abs_diff_eq(heading, 1e-5),

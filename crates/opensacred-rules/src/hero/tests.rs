@@ -119,6 +119,47 @@ fn each_field_is_checked_against_its_range() {
         }),
         "skills: 19 slots",
     );
+    // `opens_at: None` uses the balance's 6 default skill levels (`SKILL_LEVELS.len()`).
+    assert_eq!(
+        with(|s| {
+            s.held = 2;
+            s.to_learn = 10;
+            s.opens_at = None;
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        with(|s| {
+            s.held = 0;
+            s.to_learn = 12;
+            s.opens_at = None;
+        }),
+        Ok(())
+    );
+    refused(
+        with(|s| {
+            s.held = 2;
+            s.to_learn = 11;
+            s.opens_at = None;
+        }),
+        "skills: 19 slots",
+    );
+    refused(
+        with(|s| {
+            s.held = 2;
+            s.to_learn = 13;
+            s.opens_at = None;
+        }),
+        "skills: 21 slots",
+    );
+    refused(
+        with(|s| {
+            s.held = 0;
+            s.to_learn = 13;
+            s.opens_at = None;
+        }),
+        "skills: 19 slots",
+    );
     refused(with(|s| s.to_learn = u32::MAX), "skills: ");
 }
 
@@ -175,6 +216,44 @@ fn a_slot_every_fifth_level_and_thirteen_offered_learn_the_whole_list() {
     assert_eq!(held, listed);
     assert!(base.learnable_now(rules.offered()).is_empty());
     // Fifteen slots, eight points at the level 65 that opens the last.
+    assert_eq!(points.last(), Some(&8));
+}
+
+#[test]
+fn a_new_hero_with_fifteen_offered_sees_and_learns_the_whole_list() {
+    let hero = Hero {
+        skills: Skills {
+            opens_at: Some((5..=65).step_by(5).collect()),
+            offered: 15,
+            ..Skills::default()
+        },
+    };
+    assert_eq!(hero.check(), Ok(()));
+    let rules = Rules::default().with_hero(&hero);
+    let mut record = recordless(1);
+    record.class = crate::minds::HEROES;
+    record.skills = [12, 25];
+    record.skills_extra = seraphim().learnable;
+    let mut base = Base::hero(&record, rules.skills());
+    let mut experience = Experience::starting(rules.skills());
+    // With `held = 0` and `offered = 15`, all 15 class skills appear at level 1.
+    assert_eq!(base.learnable_now(rules.offered()).len(), 15);
+    assert_eq!(experience.to_learn(), 2);
+    while experience.to_learn() > 0 {
+        let skill = base.learnable_now(rules.offered())[0];
+        assert!(base.learn(skill, &mut experience));
+    }
+    let points = grown(&mut base, &mut experience, 65, &rules);
+    let mut held: Vec<u8> = base.skills.iter().copied().filter(|&s| s != 0).collect();
+    held.sort_unstable();
+    let mut listed: Vec<u8> = record
+        .skills_extra
+        .into_iter()
+        .filter(|&s| s != 0)
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(held, listed);
+    assert!(base.learnable_now(rules.offered()).is_empty());
     assert_eq!(points.last(), Some(&8));
 }
 

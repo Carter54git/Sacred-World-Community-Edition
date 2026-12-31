@@ -8,7 +8,7 @@
 //! converted creature's head, forty small blue-violet glows on a ring that swells away as the
 //! conversion ends (`particles::HolyConversion`). Both are added and untinted by the night.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     BURNING_KNOCKED, BURNING_TEXTURE, BurningLight, CONVERSION_TEXTURE, HolyConversion,
@@ -17,7 +17,8 @@ use opensacred_rules::particles::{
 use crate::bolt_looks::{models, world};
 use crate::frame::{Playing, Unpaused};
 use crate::fx::{
-    Effect, Orders, Quads, empty, particle_material, particle_texture, whole_material,
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture, whole_material,
 };
 use crate::game::{AppState, Data};
 use crate::iso;
@@ -285,6 +286,7 @@ fn make(
                 Transform::IDENTITY,
                 NoFrustumCulling,
                 RenderLayers::layer(iso::UNTINTED),
+                BoneMesh,
             ));
         }
     }
@@ -354,17 +356,16 @@ fn burn_on(
 fn glow_on(
     mut commands: Commands,
     time: Res<Time>,
-    mut halos: Query<(Entity, &mut Halo, &mut Transform)>,
+    mut halos: Query<(Entity, &mut Halo, (&mut Transform, &mut GlobalTransform)), LaidApart>,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs();
-    for (entity, mut halo, mut transform) in &mut halos {
+    for (entity, mut halo, (mut transform, mut global)) in &mut halos {
         let halo = &mut *halo;
         halo.look.update(dt);
         if halo.look.done() {
@@ -378,7 +379,12 @@ fn glow_on(
             commands.entity(entity).despawn();
             continue;
         };
-        transform.translation = head.translation();
+        crate::fx::lay(
+            head.translation(),
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         let mut quads = Quads::default();
         for glow in halo.look.glows() {
             let [x, y, z] = glow.place;
@@ -408,8 +414,15 @@ impl Plugin for HoldingSightsPlugin {
             .add_observer(knocked)
             .add_systems(
                 Update,
-                (make, burn_on, glow_on)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                (burn_on, glow_on)
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

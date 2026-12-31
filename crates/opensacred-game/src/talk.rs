@@ -18,7 +18,7 @@
 //! a `Popup`, and one with the creature of an `NPC_TalkTo`), show their `InfoPlayer`s' texts as
 //! lines ([`notices`], #1033) and play their `PlaySound`s outside a window ([`lines()`], #1826).
 //! The module also reads the creatures' portraits ([`Portraits`], #1032) and carries out the
-//! commands `talk` and `answer` ([`talk_to`], [`answer()`]).
+//! commands `talk` and `answer` ([`talk_to`], [`answer_json()`]).
 
 use bevy::picking::Pickable;
 use bevy::picking::events::{PointerClick, PointerOut, PointerOver};
@@ -26,7 +26,6 @@ use bevy::picking::pointer::PointerButton;
 use bevy::prelude::*;
 use bevy::text::{FontSize, LineHeight};
 use bevy_kira_audio::prelude::{Audio, AudioChannel};
-use opensacred_data::tables::PORTRAITS;
 use opensacred_rules::minds;
 
 use crate::ai::Mind;
@@ -34,7 +33,6 @@ use crate::attack::{self, Aim};
 use crate::bar::UiImages;
 use crate::events::{PlayNoted, Played};
 use crate::fight::Health;
-use crate::files;
 use crate::fixed_step::LoadTracked as _;
 use crate::frame::{Control, HoldsControl, Playing, Step, Unpaused};
 use crate::game::{AppState, FONT};
@@ -289,10 +287,10 @@ pub struct Portraits {
 impl Portraits {
     /// Reads `tables/portraits.ron` through `tables` and finds its textures under `assets`.
     pub fn read(tables: &crate::tables::Tables, assets: &std::path::Path) -> anyhow::Result<Self> {
-        if !files::exists(tables.path(PORTRAITS)) {
+        let Some(table) = tables.portraits()? else {
             return Ok(Self::default());
-        }
-        let table = tables.portraits()?.clone();
+        };
+        let table = table.clone();
         let mut names: Vec<&str> = table
             .creatures
             .iter()
@@ -349,6 +347,15 @@ pub struct Shown {
     labels: Vec<String>,
 }
 
+impl Shown {
+    /// Whether this dialogue window has at least one clickable button (`0x6E7870`, `0x17EA2E4`:
+    /// blocks `M` from opening the world map, while buttonless tooltips do not; docs/re/maps.md,
+    /// "The window").
+    pub(crate) fn has_buttons(&self) -> bool {
+        !self.functions.is_empty()
+    }
+}
+
 #[cfg(test)]
 impl Shown {
     /// A window of no buttons and no text with the creature `creature`, for the tests of what
@@ -361,6 +368,39 @@ impl Shown {
             functions: Vec::new(),
             text: String::new(),
             labels: Vec::new(),
+        }
+    }
+
+    /// A window with root entity `root`, for tests checking `veil` visibility toggling.
+    pub(crate) fn with_root(root: Entity) -> Self {
+        Shown {
+            root,
+            ..Self::of(Entity::PLACEHOLDER)
+        }
+    }
+
+    /// A window with one button and the creature `creature`, for tests of buttoned-dialogue
+    /// guards such as `M` on the world map.
+    pub(crate) fn with_buttons(creature: Entity) -> Self {
+        Shown {
+            functions: vec![String::from("Button")],
+            ..Self::of(creature)
+        }
+    }
+
+    /// A window with explicit `text` and `(label, function)` button pairs, for command tests.
+    pub(crate) fn for_test(text: &str, buttons: &[(&str, &str)]) -> Self {
+        Shown {
+            text: text.to_owned(),
+            labels: buttons
+                .iter()
+                .map(|(label, _)| (*label).to_owned())
+                .collect(),
+            functions: buttons
+                .iter()
+                .map(|(_, function)| (*function).to_owned())
+                .collect(),
+            ..Self::of(Entity::PLACEHOLDER)
         }
     }
 }
@@ -417,7 +457,7 @@ impl Atmospheres {
 }
 
 /// Copies the regions' atmospheres from the scripts' variables.
-fn atmospheres(live: Option<NonSend<scripts::Live>>, mut atmospheres: ResMut<Atmospheres>) {
+fn atmospheres(live: Option<Res<scripts::ScriptState>>, mut atmospheres: ResMut<Atmospheres>) {
     let Some(live) = live else {
         return;
     };
@@ -512,6 +552,7 @@ pub(crate) fn pick(
             (
                 Option<&crate::crowd::InTheWay>,
                 Has<crate::stables::Stabled>,
+                Has<crate::riding::Ridden>,
             ),
         ),
         Without<Dies>,
@@ -524,6 +565,7 @@ pub(crate) fn pick(
             &mut Body,
             Option<&Talking>,
             Option<&Size>,
+            Option<&crate::riding::Seat>,
         ),
         Without<crate::hero::Deaf>,
     >,
@@ -531,7 +573,7 @@ pub(crate) fn pick(
     if !buttons.just_pressed(MouseButton::Left) {
         return;
     }
-    for (hero, _, _, talking, _) in &heroes {
+    for (hero, _, _, talking, _, _) in &heroes {
         if talking.is_some_and(|talking| !talking.open) {
             commands.entity(hero).remove::<Talking>();
         }
@@ -541,17 +583,26 @@ pub(crate) fn pick(
     }
     let under = under.0;
     let living = under.and_then(|entity| {
-        let (_, at, mind, health, talk, trades, (way, stabled)) = creatures.get(entity).ok()?;
+        let (_, at, mind, health, talk, trades, (way, stabled, ridden)) =
+            creatures.get(entity).ok()?;
         if health.current == 0 {
             return None;
         }
-        // A stable's horse's talk stamp opens the horse window (#2300).
+        // A stable's horse's talk stamp opens the horse window (#2300), except while ridden
+        // (`0x529930`).
         let dialogue = if stabled {
+            if ridden {
+                return None;
+            }
             Speech::Horses
         } else {
-            speech_of((talk, mind, trades), npcs.as_deref(), || {
+            let speech = speech_of((talk, mind, trades), npcs.as_deref(), || {
                 lines.line(entity, mind)
-            })?
+            })?;
+            if ridden && matches!(speech, Speech::Horses) {
+                return None;
+            }
+            speech
         };
         Some((
             entity,
@@ -571,7 +622,11 @@ pub(crate) fn pick(
         return;
     };
     aim.0 = true;
-    for (hero, hero_at, mut body, _, size) in &mut heroes {
+    for (hero, hero_at, mut body, _, size, seat) in &mut heroes {
+        // `0x529930` refuses opening the horse window while the hero is mounted.
+        if matches!(dialogue, Speech::Horses) && seat.is_some_and(|seat| seat.ridden().is_some()) {
+            continue;
+        }
         let hero_size = size.map_or(minds::SIZE, |size| size.0);
         let threatened = creatures.iter().any(|(_, hostile_at, mind, health, ..)| {
             health.current > 0
@@ -640,40 +695,55 @@ fn approach(
         &mut Body,
         &mut Talking,
         Option<&Size>,
+        Option<&crate::riding::Seat>,
     )>,
     mut creatures: Query<
-        (&mut Transform, &mut Mind, &Health, &crate::crowd::InTheWay),
+        (
+            &mut Transform,
+            &mut Mind,
+            &Health,
+            &crate::crowd::InTheWay,
+            Has<crate::riding::Ridden>,
+        ),
         (Without<Body>, Without<Dies>),
     >,
     corpses: Query<(&Transform, &Corpse), (With<Talk>, With<Dies>, Without<Body>)>,
 ) {
-    for (hero, mut transform, mut body, mut talking, size) in &mut heroes {
+    for (hero, mut transform, mut body, mut talking, size, seat) in &mut heroes {
         if talking.open {
             continue;
         }
         let size = size.map_or(minds::SIZE, |size| size.0);
-        let (mut theirs, mut their_mind, reach, level) = match creatures.get_mut(talking.creature) {
-            Ok((theirs, mind, health, way)) if health.current > 0 => {
-                let reach = minds::reach_f32(size, mind.size());
-                (Some(theirs), Some(mind), reach, way.level)
-            }
-            Ok(_) => {
-                commands.entity(hero).remove::<Talking>();
-                continue;
-            }
-            Err(_) => match corpses.get(talking.creature) {
-                Ok((_, corpse)) => (
-                    None,
-                    None,
-                    minds::reach_f32(size, minds::size(corpse.creature, false)),
-                    corpse.level,
-                ),
-                Err(_) => {
+        let (mut theirs, mut their_mind, reach, level, ridden) =
+            match creatures.get_mut(talking.creature) {
+                Ok((theirs, mind, health, way, ridden)) if health.current > 0 => {
+                    let reach = minds::reach_f32(size, mind.size());
+                    (Some(theirs), Some(mind), reach, way.level, ridden)
+                }
+                Ok(_) => {
                     commands.entity(hero).remove::<Talking>();
                     continue;
                 }
-            },
-        };
+                Err(_) => match corpses.get(talking.creature) {
+                    Ok((_, corpse)) => (
+                        None,
+                        None,
+                        minds::reach_f32(size, minds::size(corpse.creature, false)),
+                        corpse.level,
+                        false,
+                    ),
+                    Err(_) => {
+                        commands.entity(hero).remove::<Talking>();
+                        continue;
+                    }
+                },
+            };
+        if matches!(talking.dialogue, Speech::Horses)
+            && (ridden || seat.is_some_and(|seat| seat.ridden().is_some()))
+        {
+            commands.entity(hero).remove::<Talking>();
+            continue;
+        }
         let Some(there) = theirs
             .as_ref()
             .map(|theirs| theirs.translation)
@@ -1002,10 +1072,7 @@ pub(crate) fn painted(text: &str) -> Vec<(String, Color)> {
 /// The key of a name of the scripts' resources, `res:<key>` (case aside), as the window looks
 /// its string up: `res:17095` the string of `17095`.
 pub(crate) fn resource(name: &str) -> &str {
-    match name.get(..4) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("res:") => &name[4..],
-        _ => name,
-    }
+    opensacred_rules::quests::eval::resource(name)
 }
 
 /// Plays the dialogue's sounds of the creature `speaker`, its voice-overs under their texts' keys
@@ -1321,6 +1388,9 @@ fn spawn_window(
                 align_items: AlignItems::Center,
                 ..default()
             },
+            // Above `world_map` (`GlobalZIndex(3)`) and below higher modals (`10..=21`)
+            // (`0x757840`, `0x75893C`–`0x758A9D`; docs/re/window.md).
+            GlobalZIndex(4),
             Pickable::IGNORE,
         ))
         .with_children(|screen| {
@@ -1457,9 +1527,78 @@ fn spawn_button(
         });
 }
 
+/// Whether a higher modal or non-world-map pause blocks dialogue input (`0x757840`,
+/// `0x75893C`–`0x758A9D`; docs/re/window.md): dialogues sit above `world_map` (`+0x94`) and below
+/// busy/portal dialogs, Esc/saves/options, purchase, stables, and hero export.
+fn higher_modal_blocks_world(world: &mut World) -> bool {
+    if world
+        .query_filtered::<Entity, With<crate::esc_menu::Window>>()
+        .iter(world)
+        .next()
+        .is_some()
+        || world
+            .get_resource::<crate::pause::Busy>()
+            .is_some_and(|busy| busy.0)
+        || world.contains_resource::<crate::saves_window::Listing>()
+        || world.contains_resource::<crate::options::Draft>()
+        || world
+            .get_resource::<crate::portals::Menu>()
+            .is_some_and(|menu| menu.0.is_some())
+        || world.contains_resource::<crate::purchase::Asking>()
+        || world.contains_resource::<crate::stables::Opened>()
+        || world
+            .get_resource::<State<crate::pause::Exporting>>()
+            .is_some_and(|state| *state.get() == crate::pause::Exporting::Shown)
+    {
+        return true;
+    }
+    let paused = world
+        .get_resource::<State<crate::pause::Play>>()
+        .is_some_and(|play| *play.get() == crate::pause::Play::Paused);
+    paused
+        && !world
+            .get_resource::<crate::world_map::Map>()
+            .is_some_and(|map| map.shown)
+}
+
+/// Higher modals and non-world-map pauses that sit above `+0x124` dialogues (`0x757840`,
+/// `0x75893C`–`0x758A9D`; docs/re/window.md).
+#[derive(bevy::ecs::system::SystemParam)]
+struct TalkModals<'w, 's> {
+    modals: crate::inventory::Modals<'w, 's>,
+    asking: Option<Res<'w, crate::purchase::Asking>>,
+    stables: Option<Res<'w, crate::stables::Opened>>,
+    exporting: Option<Res<'w, State<crate::pause::Exporting>>>,
+    play: Option<Res<'w, State<crate::pause::Play>>>,
+    map: Option<Res<'w, crate::world_map::Map>>,
+}
+
+impl TalkModals<'_, '_> {
+    fn blocks(&self) -> bool {
+        if self.modals.covering_map()
+            || self.asking.is_some()
+            || self.stables.is_some()
+            || self
+                .exporting
+                .as_deref()
+                .is_some_and(|state| *state.get() == crate::pause::Exporting::Shown)
+        {
+            return true;
+        }
+        let paused = self
+            .play
+            .as_deref()
+            .is_some_and(|play| *play.get() == crate::pause::Play::Paused);
+        paused && !self.map.as_deref().is_some_and(|map| map.shown)
+    }
+}
+
 /// A button chosen: the window closes, the talk ends, and its function runs with no creature
-/// (`0x6E74E0`, `0x499DA0`).
+/// (`0x6E74E0`, `0x499DA0`), ignored while a higher modal or non-world-map pause blocks input.
 fn choose(world: &mut World, index: usize) {
+    if higher_modal_blocks_world(world) {
+        return;
+    }
     let Some(shown) = world.get_resource::<Shown>().cloned() else {
         return;
     };
@@ -1553,26 +1692,24 @@ fn end(world: &mut World, hero: Entity, creature: Entity) {
 /// window and its buttons"); without buttons, closes on Enter or a mouse button press
 /// (`0x655920`); and closes any window once the hero and the creature stand farther than 1,500
 /// apart or the creature is gone, its body lying on (`0x5370B0`): a dead one's dialogue that takes
-/// its dialogue away (`DelDlg`) keeps its window to the end ([`corpse_speech`]). Input acts while
-/// [`crate::pause::Play::Running`] holds (including under `GameActive 0`), while the Esc menu and
-/// P-pause (`Play::Paused`, #2877) leave it.
+/// its dialogue away (`DelDlg`) keeps its window to the end ([`corpse_speech`]). Input acts when
+/// no higher modal or non-world-map pause covers `+0x124` (`0x757840`, `0x75893C`–`0x758A9D`;
+/// docs/re/window.md).
 fn dismiss(
     mut commands: Commands,
     shown: Option<Res<Shown>>,
     keys: crate::controls::Keys,
-    (buttons, play): (
-        Res<ButtonInput<MouseButton>>,
-        Option<Res<State<crate::pause::Play>>>,
-    ),
+    buttons: Res<ButtonInput<MouseButton>>,
+    modals: TalkModals,
     heroes: Query<&Transform, With<Body>>,
     creatures: Query<(&Transform, Has<Dies>, Has<Corpse>)>,
 ) {
     let Some(shown) = shown else {
         return;
     };
-    let running = play.is_none_or(|play| *play.get() == crate::pause::Play::Running);
-    let confirm = running && keys.just_pressed(crate::controls::Action::Confirm);
-    let mouse = running && buttons.get_just_pressed().next().is_some();
+    let active = !modals.blocks();
+    let confirm = active && keys.just_pressed(crate::controls::Action::Confirm);
+    let mouse = active && buttons.get_just_pressed().next().is_some();
     let apart = match (heroes.iter().next(), creatures.get(shown.creature)) {
         (Some(hero), Ok((creature, dies, has_corpse))) => {
             let ended = if shown.corpse {
@@ -1598,12 +1735,16 @@ fn dismiss(
 /// where its pause's window darkens the dialogue's with the rest of the screen (seen, #2877).
 /// The pauses that show no menu leave it: the scripts' own, under which a tip's window waits,
 /// and the key P's.
-fn veil(
+pub(crate) fn veil(
     shown: Option<Res<Shown>>,
     play: Option<Res<State<crate::pause::Play>>>,
     (still, busy): (
         Option<Res<crate::pause::Still>>,
         Option<Res<crate::pause::Busy>>,
+    ),
+    (movie, pending): (
+        Option<Res<crate::movies::Movie>>,
+        Option<Res<crate::movies::Pending>>,
     ),
     mut windows: Query<&mut Visibility>,
 ) {
@@ -1613,8 +1754,9 @@ fn veil(
     let menu = play.is_some_and(|play| *play.get() == crate::pause::Play::Paused)
         && !still.is_some_and(|still| still.0)
         && !busy.is_some_and(|busy| busy.0);
+    let hidden = menu || crate::movies::busy(movie.as_deref(), pending.as_deref());
     if let Ok(mut visibility) = windows.get_mut(shown.root) {
-        visibility.set_if_neq(if menu {
+        visibility.set_if_neq(if hidden {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -1680,9 +1822,16 @@ pub(crate) fn popups(
     mut commands: Commands,
     mut popups: ResMut<scripts::Popups>,
     shown: Option<Res<Shown>>,
+    (movie, pending): (
+        Option<Res<crate::movies::Movie>>,
+        Option<Res<crate::movies::Pending>>,
+    ),
     mut heroes: Query<(Entity, &mut Body)>,
 ) {
-    if shown.is_some() || popups.0.is_empty() {
+    if shown.is_some()
+        || popups.0.is_empty()
+        || crate::movies::busy(movie.as_deref(), pending.as_deref())
+    {
         return;
     }
     let Some((hero, mut body)) = heroes.iter_mut().next() else {
@@ -1851,13 +2000,33 @@ fn close_first(world: &mut World) {
     }
 }
 
+/// Output of the command `answer`, in both text lines and structured JSON.
+pub struct AnswerOutcome {
+    /// Human-readable lines printed to the console.
+    pub lines: Vec<String>,
+    /// JSON representation with `text`, `buttons` (`index`, `label`, `function`) and `chosen`.
+    pub json: serde_json::Value,
+}
+
 /// Chooses the shown window's button `button` (from 1), as a click on it does, or tells its
-/// lines without one (the command `answer`).
-pub fn answer(world: &mut World, button: Option<usize>) -> Result<String, String> {
+/// lines without one (the command `answer`), returning both text lines and JSON.
+pub fn answer_json(world: &mut World, button: Option<usize>) -> Result<AnswerOutcome, String> {
     let shown = world
         .get_resource::<Shown>()
         .cloned()
         .ok_or("no dialogue's window shows")?;
+    let buttons: Vec<serde_json::Value> = shown
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            serde_json::json!({
+                "index": i + 1,
+                "label": label,
+                "function": shown.functions.get(i).cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
     let Some(button) = button else {
         let mut lines = vec![shown.text.clone()];
         lines.extend(
@@ -1867,17 +2036,32 @@ pub fn answer(world: &mut World, button: Option<usize>) -> Result<String, String
                 .enumerate()
                 .map(|(i, label)| format!("{}: {label}", i + 1)),
         );
-        return Ok(lines.join("\n"));
+        let json = serde_json::json!({
+            "text": shown.text,
+            "buttons": buttons,
+            "chosen": serde_json::Value::Null,
+        });
+        return Ok(AnswerOutcome { lines, json });
     };
     let index = button
         .checked_sub(1)
         .filter(|&i| i < shown.functions.len())
         .ok_or_else(|| format!("the window has {} buttons", shown.functions.len()))?;
+    let function = shown.functions[index].clone();
     choose(world, index);
-    Ok(format!(
-        "the button {button} runs {}",
-        shown.functions[index]
-    ))
+    let line = format!("the button {button} runs {function}");
+    let json = serde_json::json!({
+        "text": shown.text,
+        "buttons": buttons,
+        "chosen": {
+            "index": button,
+            "function": function,
+        },
+    });
+    Ok(AnswerOutcome {
+        lines: vec![line],
+        json,
+    })
 }
 
 /// Whether no dialogue's window shows, which holds back the hero's clicks on the world.
@@ -1911,19 +2095,17 @@ impl Plugin for TalkPlugin {
                         .after(crate::doors::pick)
                         .before(crate::pickup::pick),
                     approach.after(hero::run),
+                    listen.after(approach),
                 )
                     .in_set(Unpaused)
                     .in_set(Step::HeroMove),
             )
             .add_systems(
                 Update,
-                (
-                    listen.after(approach),
-                    first_tick
-                        .run_if(crate::frame::ticked)
-                        .after(approach)
-                        .after(crate::fight::resolve),
-                )
+                first_tick
+                    .run_if(crate::frame::ticked)
+                    .after(approach)
+                    .after(crate::fight::resolve)
                     .in_set(Unpaused),
             )
             .add_systems(
@@ -1985,7 +2167,7 @@ mod tests {
         };
         let template = [entry(1, 18, 24.0), entry(2, 1071, 15.0)];
         let mut arts = crate::arts::HeroArts::new_game(
-            std::path::Path::new("no assets"),
+            &crate::tables::Tables::new(std::path::Path::new("no assets")),
             1,
             &template,
             Vec::new(),
@@ -2383,7 +2565,10 @@ mod tests {
                 "{} = A hero tip.\n",
                 opensacred_data::text::message("TIP_BODY")
             )))
-            .insert_non_send(scripts::live_of(&[
+            .add_systems(Update, popups);
+        scripts::insert_test_scripts(
+            app.world_mut(),
+            &[
                 (
                     "start.luau",
                     "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
@@ -2397,8 +2582,8 @@ mod tests {
                      end\n\
                      return F",
                 ),
-            ]))
-            .add_systems(Update, popups);
+            ],
+        );
         let mut body = hero::Body::standing();
         body.send_onto(Vec3::new(300.0, 0.0, 0.0), None);
         assert!(body.ordered());
@@ -2525,21 +2710,24 @@ mod tests {
                 name: "SOUND_FX_BELL_SFX".into(),
             }],
         }));
-        world.insert_non_send(scripts::live_of(&[
-            (
-                "start.luau",
-                "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
-            ),
-            (
-                "silent.luau",
-                "local F = {}\n\
-                 F[\"Dialog:Silent\"] = function()\n\
-                 play_sound { _01 = \"BELL_SFX\" }\n\
-                 return true\n\
-                 end\n\
-                 return F",
-            ),
-        ]));
+        scripts::insert_test_scripts(
+            &mut world,
+            &[
+                (
+                    "start.luau",
+                    "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
+                ),
+                (
+                    "silent.luau",
+                    "local F = {}\n\
+                     F[\"Dialog:Silent\"] = function()\n\
+                     play_sound { _01 = \"BELL_SFX\" }\n\
+                     return true\n\
+                     end\n\
+                     return F",
+                ),
+            ],
+        );
         let hero = world.spawn(hero::Body::standing()).id();
         let npc = world.spawn_empty().id();
         world.entity_mut(hero).insert(Talking::with(npc, true));
@@ -2745,25 +2933,28 @@ mod tests {
             .init_resource::<scripts::Healths>()
             .init_resource::<scripts::WorldRecords>()
             .add_systems(Update, dismiss);
-        app.world_mut().insert_non_send(scripts::live_of(&[
-            (
-                "start.luau",
-                "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
-            ),
-            (
-                "btn.luau",
-                "local F = {}\n\
-                 F[\"btn_first\"] = function()\n\
-                 info_player { _0B = 0, _01 = \"first\" }\n\
-                 return true\n\
-                 end\n\
-                 F[\"btn_second\"] = function()\n\
-                 info_player { _0B = 0, _01 = \"second\" }\n\
-                 return true\n\
-                 end\n\
-                 return F",
-            ),
-        ]));
+        scripts::insert_test_scripts(
+            app.world_mut(),
+            &[
+                (
+                    "start.luau",
+                    "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
+                ),
+                (
+                    "btn.luau",
+                    "local F = {}\n\
+                     F[\"btn_first\"] = function()\n\
+                     info_player { _0B = 0, _01 = \"first\" }\n\
+                     return true\n\
+                     end\n\
+                     F[\"btn_second\"] = function()\n\
+                     info_player { _0B = 0, _01 = \"second\" }\n\
+                     return true\n\
+                     end\n\
+                     return F",
+                ),
+            ],
+        );
         let hero = app
             .world_mut()
             .spawn((Body::standing(), Transform::default()))
@@ -2944,8 +3135,10 @@ mod tests {
                 "{} = <color=FFFFFF80>West: \n{} = Silver Creek\n",
                 opensacred_data::text::message("PART_A"),
                 opensacred_data::text::message("PART_B"),
-            )))
-            .insert_non_send(scripts::live_of(&[
+            )));
+        scripts::insert_test_scripts(
+            app.world_mut(),
+            &[
                 (
                     "start.luau",
                     "local F = {}\nF[\"StartCode\"] = function() return true end\nreturn F",
@@ -2960,7 +3153,8 @@ mod tests {
                      end\n\
                      return F",
                 ),
-            ]));
+            ],
+        );
         let world = app.world_mut();
         let hero = world.spawn(hero::Body::standing()).id();
         open(world, (hero, hero), "Append", None);
@@ -3007,5 +3201,244 @@ mod tests {
         assert_eq!(plays[0].sound, crate::sfx::Of::Id(9001));
         assert_eq!(plays[0].at, Some(speaker));
         assert_eq!(plays[0].rate, (0.5, crate::sfx::Roll::None));
+    }
+
+    #[test]
+    fn horse_talk_refused_while_mounted_or_on_ridden_horse() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::hud::Pointer>()
+            .init_resource::<crate::under_cursor::UnderCursor>()
+            .init_resource::<Aim>()
+            .init_resource::<Atmospheres>()
+            .add_systems(Update, (pick, approach).chain());
+        let world = app.world_mut();
+        let trader = world
+            .spawn((
+                Transform::default(),
+                GlobalTransform::default(),
+                Mind::new(Vec3::ZERO, 0, (true, false), None, [70.0, 180.0], (301, 7)),
+                Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+                Trades(opensacred_rules::quests::TRADER),
+                crate::crowd::InTheWay::of(0, 0, None),
+            ))
+            .id();
+        let horse = world
+            .spawn((
+                Transform::default(),
+                GlobalTransform::default(),
+                Mind::new(Vec3::ZERO, 0, (true, false), None, [70.0, 180.0], (551, 4)),
+                Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+                crate::stables::Stabled {
+                    trader: "res:17317".into(),
+                },
+                crate::crowd::InTheWay::of(0, 0, None),
+            ))
+            .id();
+        let hero = world
+            .spawn((
+                Transform::default(),
+                GlobalTransform::default(),
+                Body::standing(),
+                crate::riding::Seat::Riding {
+                    horse,
+                    speeds: [100.0, 200.0],
+                    offset: Vec3::ZERO,
+                },
+            ))
+            .id();
+        world
+            .entity_mut(horse)
+            .insert(crate::riding::Ridden::by(hero, None));
+
+        // 1. Mounted hero clicking a horse trader does not start `Talking` or open `stables::Opened`.
+        world.resource_mut::<crate::hud::Pointer>().0 = Some(Vec2::ZERO);
+        world.resource_mut::<crate::under_cursor::UnderCursor>().0 = Some(trader);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(app.world().get::<Talking>(hero).is_none());
+        assert!(
+            app.world()
+                .get_resource::<crate::stables::Opened>()
+                .is_none()
+        );
+
+        // 2. Unmounted hero clicking a `Ridden` stabled horse does not start `Talking`.
+        let world = app.world_mut();
+        world.entity_mut(hero).remove::<crate::riding::Seat>();
+        world.resource_mut::<crate::under_cursor::UnderCursor>().0 = Some(horse);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(app.world().get::<Talking>(hero).is_none());
+        assert!(
+            app.world()
+                .get_resource::<crate::stables::Opened>()
+                .is_none()
+        );
+
+        // 3. `approach` cancels `Talking { dialogue: Speech::Horses }` if target is `Ridden` or
+        //    hero is mounted.
+        let world = app.world_mut();
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        world.entity_mut(hero).insert(Talking {
+            creature: horse,
+            dialogue: Speech::Horses,
+            open: false,
+            walks: None,
+            stops: 0,
+            first: false,
+        });
+        app.update();
+        assert!(app.world().get::<Talking>(hero).is_none());
+        assert!(
+            app.world()
+                .get_resource::<crate::stables::Opened>()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn talk_sits_above_world_map_and_blocks_under_higher_modals() {
+        let mut world = World::new();
+        let root = {
+            let mut queue = bevy::ecs::world::CommandQueue::default();
+            let entity = {
+                let mut commands = Commands::new(&mut queue, &world);
+                spawn_window(
+                    &mut commands,
+                    &Handle::default(),
+                    (None, None),
+                    (&Vec::new(), &[]),
+                    Vec::new(),
+                )
+            };
+            queue.apply(&mut world);
+            entity
+        };
+        assert_eq!(world.get::<GlobalZIndex>(root).unwrap().0, 4);
+
+        let run_dismiss = |enter: bool, setup: fn(&mut World)| -> bool {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(crate::controls::Controls::default())
+                .add_systems(Update, dismiss);
+            let mut keys = ButtonInput::<KeyCode>::default();
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            if enter {
+                keys.press(KeyCode::Enter);
+            } else {
+                buttons.press(MouseButton::Left);
+            }
+            app.insert_resource(keys);
+            app.insert_resource(buttons);
+            let creature = app.world_mut().spawn(Transform::default()).id();
+            app.world_mut()
+                .spawn((Transform::default(), Body::standing()));
+            let ui_root = app.world_mut().spawn_empty().id();
+            app.insert_resource(Shown {
+                root: ui_root,
+                creature,
+                functions: Vec::new(),
+                corpse: false,
+                text: String::new(),
+                labels: Vec::new(),
+            });
+            setup(app.world_mut());
+            app.update();
+            app.world().contains_resource::<Shown>()
+        };
+
+        type Case = (&'static str, fn(&mut World));
+        let blocked_cases: [Case; 6] = [
+            ("portals", |w| {
+                w.insert_resource(crate::portals::Menu(Some(
+                    opensacred_rules::portals::Mode::Ancaria,
+                )));
+            }),
+            ("purchase", |w| {
+                w.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Buy,
+                    price: 10,
+                });
+            }),
+            ("stables", |w| {
+                w.insert_resource(crate::stables::Opened::for_test(
+                    Entity::PLACEHOLDER,
+                    Entity::PLACEHOLDER,
+                ));
+            }),
+            ("exporting", |w| {
+                w.insert_resource(State::new(crate::pause::Exporting::Shown));
+            }),
+            ("paused_still_without_map", |w| {
+                w.insert_resource(State::new(crate::pause::Play::Paused));
+                w.insert_resource(crate::pause::Still(true));
+            }),
+            ("paused_esc_even_with_map", |w| {
+                w.insert_resource(State::new(crate::pause::Play::Paused));
+                let mut map = crate::world_map::Map::default();
+                map.shown = true;
+                w.insert_resource(map);
+                w.spawn(crate::esc_menu::Window);
+            }),
+        ];
+
+        for (name, setup) in blocked_cases {
+            assert!(
+                run_dismiss(true, setup),
+                "{name} must keep Shown open on Enter"
+            );
+            assert!(
+                run_dismiss(false, setup),
+                "{name} must keep Shown open on click"
+            );
+            // `choose` (button callback) must also stay blocked.
+            let mut w = World::new();
+            let ui_root = w.spawn_empty().id();
+            let creature = w.spawn_empty().id();
+            w.insert_resource(Shown {
+                root: ui_root,
+                creature,
+                functions: vec!["dummy".into()],
+                corpse: false,
+                text: String::new(),
+                labels: Vec::new(),
+            });
+            setup(&mut w);
+            choose(&mut w, 0);
+            assert!(
+                w.contains_resource::<Shown>(),
+                "{name} must block talk::choose"
+            );
+        }
+
+        // Under `world_map::Map { shown: true }` + `Play::Paused` (no higher modal), Enter and
+        // click dismiss `Shown`.
+        let world_map_only = |w: &mut World| {
+            w.insert_resource(State::new(crate::pause::Play::Paused));
+            let mut map = crate::world_map::Map::default();
+            map.shown = true;
+            w.insert_resource(map);
+        };
+        assert!(!run_dismiss(true, world_map_only));
+        assert!(!run_dismiss(false, world_map_only));
     }
 }

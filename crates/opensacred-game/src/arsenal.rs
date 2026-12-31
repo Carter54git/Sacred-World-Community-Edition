@@ -58,6 +58,47 @@ impl Arsenal {
         self.borne == Some(arts::BFG)
     }
 
+    /// The effect whose arms the hero currently bears ([`arts::BFG`] or [`arts::RAILGUN`]), or
+    /// `None` when holding the selected weapon set (`0x555E00`, `0x556A30`).
+    pub fn borne(&self) -> Option<u32> {
+        self.borne
+    }
+
+    /// Creates a minimal arsenal bearing `borne`, for tests of systems that inspect [`Self::borne`].
+    #[cfg(test)]
+    pub(crate) fn test_borne(borne: Option<u32>) -> Self {
+        let own = Arms {
+            form: Form {
+                creature: 0,
+                model: String::new(),
+                clips: crate::forms::Clips::default(),
+                base: Base(opensacred_rules::fight::Base::default()),
+                speeds: [0, 0],
+                size: 0,
+                armed: true,
+            },
+            held: Vec::new(),
+            holds: fight::Holds::default(),
+            armed: crate::sfx::Armed {
+                class: 0,
+                weapon: None,
+                kind: None,
+                gun: false,
+            },
+            blade: None,
+        };
+        Self {
+            borne,
+            ..Self::new(own)
+        }
+    }
+
+    /// Switches which effect's arms this test arsenal bears.
+    #[cfg(test)]
+    pub(crate) fn set_borne(&mut self, borne: Option<u32>) {
+        self.borne = borne;
+    }
+
     /// The Seraphim's, with the arms of her effect [`arts::BFG`].
     pub fn with_bfg(self, bfg: Arms) -> Self {
         Self {

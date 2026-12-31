@@ -5,12 +5,14 @@
 //! [`TABLE`] holds the bonuses that the switch writes into the stats, and [`READERS`] those that
 //! other code applies by the counts (the strike, the luck, the death, docs/re/sets.md §4).
 //! [`told`] gives the lines of the equipment window's list of the sets (#1670) from the same
-//! values that [`stats`] applies.
+//! values that [`stats`] applies (docs/decisions/interface.md, "Set list of what the code
+//! applies").
 
 use std::collections::BTreeMap;
 
 use opensacred_data::tables::WeaponArt;
 
+use crate::arts::ArtBonus;
 use crate::drops::Difficulty;
 use crate::fight::{Effect, ItemValues, KINDS};
 
@@ -86,8 +88,8 @@ pub enum Give {
     /// Set 46's: the four resistance factors by the Resistance skill's (11) curves at the level
     /// `max(1, ⌊level/4⌋)`, over 100, and the pace by its pace's curve, truncated.
     ResistanceCurves,
-    /// Set 48's: with a bow or a crossbow in hand (`0x54A2A0`, **hypothesis** of the weapon
-    /// groups 7 and 13), `A`'s multiplier by the Ranged Combat skill's (6) curve at the level
+    /// Set 48's: with a ranged weapon in hand (`0x54A2A0`, weapon kinds 7, 12, 13 or 14;
+    /// docs/re/fight.md), `A`'s multiplier by the Ranged Combat skill's (7) curve at the level
     /// `max(1, ⌊level/3⌋)`, over 100, and the attack speed by its speed's curve, truncated.
     RangedCurves,
     /// A [`Give::Flag`] only while the set's three first sockets of one of its pieces each hold
@@ -326,7 +328,21 @@ pub const TABLE: &[Entry] = &[
     at(65, 4, ArtsSpeedWhenFilled(0.15)),
 ];
 
-/// The bits of a set's sockets that its filled bonuses ask (`0x5711F0`'s test of the byte
+/// If `set` has a bonus gated on filling sockets 0 to 2 with pieces of the same set ([`FILLED`],
+/// `0x571710`: sets 60 to 65), returns `(pieces, required_sockets)` derived directly from
+/// [`TABLE`] and [`FILLED`].
+pub fn filled_socket_requirement(set: u8) -> Option<(u8, u32)> {
+    TABLE.iter().find_map(|entry| {
+        (entry.set == set
+            && matches!(
+                entry.gives,
+                FlagWhenFilled(_) | AttackSpeedWhenFilled(_) | ArtsSpeedWhenFilled(_)
+            ))
+        .then_some((entry.pieces, FILLED.count_ones()))
+    })
+}
+
+/// The bits of a set's sockets that its filled bonuses ask (`0x571710`'s test of the byte
 /// `+0x154 + set` for 7): the sockets 0, 1 and 2 of its pieces holding pieces of it.
 pub const FILLED: u8 = 7;
 
@@ -380,7 +396,7 @@ impl Worn {
         let mut worn = Self::of(pieces);
         worn.filled = masks
             .into_iter()
-            .filter(|&(_, mask)| mask & FILLED == FILLED)
+            .filter(|&(_, mask)| mask == FILLED)
             .map(|(set, _)| set)
             .collect();
         worn
@@ -411,6 +427,11 @@ impl Worn {
         self.types.keys().map(|&set| (set, self.count(set)))
     }
 
+    /// Whether `set`'s worn pieces hold pieces of the same set across sockets 0 to 2 ([`FILLED`]).
+    pub fn is_filled(&self, set: u8) -> bool {
+        self.filled.contains(&set)
+    }
+
     /// The entries of [`TABLE`] that the counts reach, those of a filled set's sockets only
     /// where it is filled.
     pub fn reached(&self) -> impl Iterator<Item = &'static Entry> + '_ {
@@ -419,7 +440,7 @@ impl Worn {
                 entry.gives,
                 FlagWhenFilled(_) | AttackSpeedWhenFilled(_) | ArtsSpeedWhenFilled(_)
             );
-            self.count(entry.set) >= entry.pieces && (!filled || self.filled.contains(&entry.set))
+            self.count(entry.set) >= entry.pieces && (!filled || self.is_filled(entry.set))
         })
     }
 }
@@ -467,9 +488,9 @@ pub struct Stats {
     pub attributes: [f32; 6],
     /// The skills' bonuses, by skill.
     pub skills: Vec<(u8, u32)>,
-    /// The arts' bonuses, by art, and the bonus of every art held.
-    pub arts: Vec<(u16, u32)>,
-    pub all_arts: u32,
+    /// The sets' art-bonus steps in ascending set order (`0x5711F0` through `0x571710`), kept
+    /// separate per set entry so each call to `0x581F80` checks the 255 ceiling on its own.
+    pub art_bonuses: Vec<ArtBonus>,
     /// The three arrays of damage multipliers.
     pub damage: [f32; KINDS],
     pub weapon: [f32; KINDS],
@@ -490,6 +511,13 @@ pub struct Stats {
     pub flags: u32,
     pub creature_flags: u32,
     pub specials: Vec<Special>,
+    /// Attribute bonuses (`a0` Strength, `a1` Constitution) added by worn sets strictly before
+    /// sets 33–38 (`Special::Festive`, `0x575CA3`, `0x575F32`), read before `0x57B09B` adds
+    /// items' 815–820.
+    pub festive_attributes: [f32; 2],
+    /// Strength bonus (`a0`) added by worn sets strictly before set 24 (`Special::StrengthPart`,
+    /// `0x574B61`), read before `0x57B09B` adds items' 815.
+    pub strength_part_attribute: f32,
     /// The factor of a strike's whole damage, `D`, where a bit of [`WHOLE_DAMAGE`] is set (the
     /// strike's resolution `0x56B130`, at `0x56D0C9`; the maintainer's decision keeps it, #1727).
     pub whole_damage: Option<f32>,
@@ -714,6 +742,14 @@ pub const NO_POISON: u32 = 0x10;
 /// wearer refuses a knock-back in two cases of three (`0x55D260`'s query `0x50`;
 /// docs/re/sets.md §5, #3437).
 pub const STEADY: u32 = 0x1000;
+/// The divisor of `rand() % 3 != 0` in `0x55D260`'s query `0x50` for [`STEADY`].
+const KNOCK_FACES: u32 = 3;
+
+/// The whole per cent of knock-backs that [`STEADY`] refuses (`2 * 100 / 3 = 66`, `0x571710`'s
+/// `66% {K:NOSTUNN}`).
+const fn steady_chance() -> u32 {
+    (KNOCK_FACES - 1) * 100 / KNOCK_FACES
+}
 /// The stats' flag `+0x148` bit `0x400000` (set 42 at 6), by which the Vampiress's night form
 /// 1022 lasts [`night_times`] as long (`0x5128D6`; [`Stats::night_form_times`], #3136).
 pub const LONGER_NIGHT: u32 = 0x40_0000;
@@ -829,6 +865,15 @@ fn stun_term(set: u8) -> f32 {
         49 | 50 => 0.15,
         _ => 0.05,
     }
+}
+
+/// The single set whose [`STUNS`] term [`Stats::stun`] applies for `worn` (`64` at 3+ wins over
+/// `49` at 4+, `50` at 6+ and `42` at 5+), or `None` if no worn set sets [`STUNS`].
+fn winning_stun_set(worn: &Worn) -> Option<u8> {
+    [(64, 3), (49, 4), (50, 6), (42, 5)]
+        .into_iter()
+        .find(|&(set, need)| worn.count(set) >= need)
+        .map(|(set, _)| set)
 }
 
 /// A bonus that other code applies by the counts of the sets worn (docs/re/sets.md §4), its
@@ -1106,9 +1151,9 @@ impl Stats {
     }
 
     /// Whether the wearer refuses a knock-back of the roll `roll` (`rand()`): its flag [`STEADY`]
-    /// and the roll's rest of 3 not 0.
+    /// and the roll's rest of [`KNOCK_FACES`] not 0.
     pub fn refuses_knock(&self, roll: u32) -> bool {
-        self.flags & STEADY != 0 && !roll.is_multiple_of(3)
+        self.flags & STEADY != 0 && !roll.is_multiple_of(KNOCK_FACES)
     }
 
     /// Whether the wearer's strikes mark their creatures for the breath's fires to spare: its
@@ -1430,14 +1475,15 @@ pub fn stats(worn: &Worn, difficulty: Difficulty, night: bool) -> Stats {
             Bonus::Attribute(i, value) => stats.attributes[i] += value,
             Bonus::Skill(skill, value) => add_skill(&mut stats, skill, value),
             Bonus::Arts(arts, value) => {
+                let value = u16::try_from(value).unwrap_or(u16::MAX);
                 for &art in arts {
-                    match stats.arts.iter_mut().find(|(id, _)| *id == art) {
-                        Some((_, bonus)) => *bonus += value,
-                        None => stats.arts.push((art, value)),
-                    }
+                    stats.art_bonuses.push(ArtBonus::Single(art, value));
                 }
             }
-            Bonus::AllArts(value) => stats.all_arts += value,
+            Bonus::AllArts(value) => {
+                let value = u16::try_from(value).unwrap_or(u16::MAX);
+                stats.art_bonuses.push(ArtBonus::All(value));
+            }
             Bonus::Multiplier(array, kinds, value) => {
                 let to = match array {
                     Damage => &mut stats.damage,
@@ -1457,7 +1503,18 @@ pub fn stats(worn: &Worn, difficulty: Difficulty, night: bool) -> Stats {
             Bonus::PaceTimes(times) => stats.pace_times = Some(times),
             Bonus::Flag(bit) => stats.flags |= bit,
             Bonus::CreatureFlag(bit) => stats.creature_flags |= bit,
-            Bonus::Special(special) => stats.specials.push(special),
+            Bonus::Special(special) => {
+                match special {
+                    Special::Festive => {
+                        stats.festive_attributes = [stats.attributes[0], stats.attributes[1]];
+                    }
+                    Special::StrengthPart(_) => {
+                        stats.strength_part_attribute = stats.attributes[0];
+                    }
+                    Special::ResistanceCurves | Special::RangedCurves => {}
+                }
+                stats.specials.push(special);
+            }
         }
     }
     if stats.flags & WHOLE_DAMAGE != 0 {
@@ -1482,9 +1539,9 @@ pub enum Told {
     KillExperience(f32),
     /// The share of a struck defender's physical resistance cut away ([`CUTS_PHYSICAL`]).
     CutsPhysical(f32),
-    /// How much higher the stored speeds' and the pace's cap stands ([`FASTER`]):
-    /// [`crate::fight::SPEED_MOST_FASTER`] less [`crate::fight::SPEED_MOST`].
-    FasterCap(f32),
+    /// The base speed cap and lifted pace/cast speed cap ([`FASTER`]):
+    /// `(`[`crate::fight::SPEED_MOST`]`, `[`crate::fight::SPEED_MOST_FASTER`]`)`.
+    FasterCap(f32, f32),
     /// The survival bonus's part, in per cent.
     Survival(f32),
     /// The backpack's items turned into gold ([`into_gold`]).
@@ -1557,25 +1614,56 @@ pub enum Told {
     Potions(f32),
     /// The wearer's steps leaving small fires ([`Reader::FierySteps`]).
     FierySteps,
+    /// The wearer's teleport at a creature sending that creature away ([`SENDS_AWAY`]).
+    SendsAway,
+    /// The weather snowing while worn ([`SNOWS`]).
+    Snows,
+    /// Poisons other than cures refused ([`NO_POISON`]).
+    NoPoison,
+    /// The per cent of enemy holds turned away ([`UNCAGED`], `crate::casts::turned_hold_chance`).
+    Uncaged(u32),
+    /// The per cent of knock-backs refused ([`STEADY`], [`Stats::refuses_knock`]).
+    Steady(u32),
+    /// The Gladiator's 1015 bonus kept while worn ([`KEEPS_BOON`]).
+    KeepsBoon,
+    /// Strikes marking creatures with effect 38 ([`MARKS_FOR_FIRE`]).
+    MarksForFire,
+    /// The Mage's mana spring kept while worn ([`SPRING_FLAG`]).
+    KeepsSpring,
 }
 
 /// The lines of the set `set` of `worn` on the difficulty `difficulty`, in the order of the pieces
 /// they ask, a count's bonuses before its readers': each bonus of [`TABLE`] reached, valued as
 /// [`stats`] values it; the six sets' flag of the whole damage as its share more, none on bronze,
-/// where `D` changes nothing; no line of a flag whose readers the game does not follow, or whose
-/// reader changes nothing; and each reader of [`READERS`] reached; to a wearer in its night form
-/// or not (`night`).
+/// where `D` changes nothing (set 39's snow line before it on every difficulty); no line of a flag
+/// whose reader changes nothing or that [`READERS`] tells; and each reader of [`READERS`] reached;
+/// to a wearer in its night form or not (`night`).
 pub fn told(set: u8, worn: &Worn, difficulty: Difficulty, night: bool) -> Vec<Told> {
     let d = factor(difficulty);
+    let stun_winner = winning_stun_set(worn);
+    let experienced_winner = worn
+        .reached()
+        .find(|entry| entry.gives == Flag(EXPERIENCED))
+        .map(|entry| entry.set);
     let bonuses = worn
         .reached()
         .filter(|entry| entry.set == set)
-        .filter_map(|entry| {
+        .flat_map(|entry| {
+            let mut out = [None, None];
             let line = match valued(entry.gives, d, night) {
                 Bonus::Flag(bit) if bit & WHOLE_DAMAGE != 0 => {
-                    (d > 1.0).then_some(Told::WholeDamage(d - 1.0))?
+                    out[0] = (bit == SNOWS).then_some((entry.pieces, Told::Snows));
+                    out[1] = (d > 1.0).then_some((entry.pieces, Told::WholeDamage(d - 1.0)));
+                    return out.into_iter().flatten();
                 }
-                Bonus::Flag(STUNS) => Told::Stun(stun_term(entry.set) * d),
+                Bonus::Flag(SENDS_AWAY) => Told::SendsAway,
+                Bonus::Flag(NO_POISON) => Told::NoPoison,
+                Bonus::Flag(UNCAGED) => Told::Uncaged(crate::casts::turned_hold_chance()),
+                Bonus::Flag(STEADY) => Told::Steady(steady_chance()),
+                Bonus::Flag(KEEPS_BOON) => Told::KeepsBoon,
+                Bonus::Flag(STUNS) if stun_winner == Some(entry.set) => {
+                    Told::Stun(stun_term(entry.set) * d)
+                }
                 Bonus::Flag(WARDS) => Told::MagicDefence(ward_term(entry.set) * d),
                 Bonus::Flag(PIERCES) => Told::Pierces,
                 Bonus::Flag(BINDS) => Told::Binds(crate::minds::bind_chance(difficulty)),
@@ -1587,49 +1675,71 @@ pub fn told(set: u8, worn: &Worn, difficulty: Difficulty, night: bool) -> Vec<To
                 Bonus::Flag(LONGER_NIGHT) => Told::NightForm(night_times(d) - 1.0),
                 Bonus::Flag(LONGER_FLIGHT) => Told::Flight(flight_times(d) - 1.0),
                 Bonus::Flag(HEALTHIER) => Told::Health(crate::fight::SET_HEALTH - 100),
-                Bonus::Flag(EXPERIENCED) => Told::KillExperience(kill_share(d)),
+                Bonus::Flag(EXPERIENCED) if experienced_winner == Some(entry.set) => {
+                    Told::KillExperience(kill_share(d))
+                }
                 Bonus::Flag(CUTS_PHYSICAL) => {
                     Told::CutsPhysical(crate::fight::stored(1.0 - physical_cut(d)))
                 }
                 Bonus::Flag(FASTER) => {
-                    Told::FasterCap(crate::fight::SPEED_MOST_FASTER - crate::fight::SPEED_MOST)
+                    Told::FasterCap(crate::fight::SPEED_MOST, crate::fight::SPEED_MOST_FASTER)
                 }
-                // A flag whose readers the game does not follow, or whose reader changes
-                // nothing, has no line (#1737's rule).
-                Bonus::Flag(_) | Bonus::CreatureFlag(_) => return None,
+                Bonus::CreatureFlag(MARKS_FOR_FIRE) => Told::MarksForFire,
+                Bonus::CreatureFlag(SPRING_FLAG) => Told::KeepsSpring,
+                // Dead flags (`0x2000` `TIERSCHRECK`), superseded non-stacking flags (`STUNS`,
+                // `EXPERIENCED`), and flags told via `READERS` (`0x200_0000`, `Reader::Exorcist`)
+                // emit no line here.
+                Bonus::Flag(_) | Bonus::CreatureFlag(_) => return out.into_iter().flatten(),
                 bonus => Told::Bonus(bonus),
             };
-            Some((entry.pieces, line))
+            out[0] = Some((entry.pieces, line));
+            out.into_iter().flatten()
         });
-    let readers = worn.reads().filter(|read| read.set == set).map(|read| {
-        let line = match read.reads {
-            Reader::Luck(c) => Told::Luck(c * d),
-            Reader::Exorcism(c) => Told::Exorcism(c * d),
-            Reader::Experience(c) => Told::Experience(c * d),
-            Reader::Survival(c) => Told::Survival(c * d),
-            Reader::IntoGold => Told::IntoGold,
-            Reader::Against(class, kinds, c) => Told::Against(class, kinds, c * d),
-            Reader::Potions => Told::Potions(crate::drops::set_potion_chance()),
-            Reader::Sight(c, _) => Told::Sight(c * d),
-            Reader::RangedDefence(c) => Told::RangedDefence(c * d),
-            Reader::Critical(c) => Told::Critical(c * d),
-            Reader::Wounds(c) => Told::Wounds(c * d),
-            Reader::GoldForHealth(c) => {
-                Told::GoldForHealth((c * d).min(crate::fight::gold_for_health_cap(difficulty)))
-            }
-            Reader::GoldPile(c) => Told::GoldPile(c * d),
-            Reader::Painkiller(c) => Told::Painkiller(c * d),
-            Reader::Exorcist(c) => Told::Exorcist(c * d),
-            Reader::Unseen => Told::Unseen,
-            Reader::Terror(c) => Told::Terror(
-                crate::fight::to_f32(crate::fight::whole_part(c * d))
-                    / crate::fight::to_f32(crate::fight::CRITICAL_FACES),
-            ),
-            Reader::OpenWounds(c) => Told::OpenWounds(crate::fight::wound_chance(c, d)),
-            Reader::FierySteps => Told::FierySteps,
-        };
-        (read.pieces, line)
-    });
+    let readers = worn
+        .reads()
+        .filter(|read| read.set == set)
+        .filter_map(|read| {
+            let line = match read.reads {
+                Reader::Luck(c) => Told::Luck(c * d),
+                Reader::Exorcism(c) => Told::Exorcism(c * d),
+                Reader::Experience(c) => Told::Experience(c * d),
+                Reader::Survival(c) => Told::Survival(c * d),
+                Reader::IntoGold => Told::IntoGold,
+                Reader::Against(class, kinds, c) => Told::Against(class, kinds, c * d),
+                Reader::Potions => Told::Potions(crate::drops::set_potion_chance()),
+                Reader::Sight(c, group) => {
+                    let first = worn
+                        .reads()
+                        .find(|r| matches!(r.reads, Reader::Sight(_, g) if g == group))
+                        .map(|r| r.set);
+                    (first == Some(set)).then_some(Told::Sight(c * d))?
+                }
+                Reader::RangedDefence(c) => Told::RangedDefence(c * d),
+                Reader::Critical(c) => Told::Critical(c * d),
+                Reader::Wounds(c) => Told::Wounds(c * d),
+                Reader::GoldForHealth(c) => {
+                    Told::GoldForHealth((c * d).min(crate::fight::gold_for_health_cap(difficulty)))
+                }
+                Reader::GoldPile(c) => Told::GoldPile(c * d),
+                Reader::Painkiller(c) => Told::Painkiller(c * d),
+                Reader::Exorcist(c) => Told::Exorcist(c * d),
+                Reader::Unseen => Told::Unseen,
+                Reader::Terror(c) => Told::Terror(
+                    crate::fight::to_f32(crate::fight::whole_part(c * d))
+                        / crate::fight::to_f32(crate::fight::CRITICAL_FACES),
+                ),
+                Reader::OpenWounds(c) => {
+                    let first = worn
+                        .reads()
+                        .find(|r| matches!(r.reads, Reader::OpenWounds(of) if of == c))
+                        .map(|r| r.set);
+                    (first == Some(set))
+                        .then_some(Told::OpenWounds(crate::fight::wound_chance(c, d)))?
+                }
+                Reader::FierySteps => Told::FierySteps,
+            };
+            Some((read.pieces, line))
+        });
     let mut lines: Vec<(u8, Told)> = bonuses.chain(readers).collect();
     lines.sort_by_key(|&(pieces, _)| pieces);
     lines.into_iter().map(|(_, line)| line).collect()

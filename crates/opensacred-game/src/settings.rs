@@ -14,7 +14,9 @@ use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
 use bevy::prelude::*;
-use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowPosition};
+use bevy::window::{
+    CursorGrabMode, CursorOptions, MonitorSelection, PrimaryWindow, WindowMode, WindowPosition,
+};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -23,7 +25,8 @@ const FILE: &str = "settings.toml";
 /// The game's directory in the user's configuration directory.
 const DIRECTORY: &str = "OpenSacred";
 
-/// How the game shows on the screen.
+/// How the game shows on the screen (docs/re/window.md; docs/decisions/interface.md, "Borderless
+/// fullscreen and resizable physical-pixel window").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -105,8 +108,15 @@ pub struct Interface {
     /// the installation's and its default (`0x81B540`; the options window).
     pub explore_map: bool,
     /// Whether the cursor follows the foe as the view scrolls by the hero walking to it, the
-    /// original's `AUTOTRACKENEMY`, on as the installation's (`0x81A330`; the options window).
+    /// original's `AUTOTRACKENEMY`, on as `loadSettings` writes it when missing (`0x813CB0`,
+    /// `0x81A330`; the options window).
     pub follow_foe: bool,
+    /// Active sort mode for the hero's backpack sort button (docs/decisions/interface.md, "Town
+    /// stash sort button and right-click sort modes").
+    pub backpack_sort: opensacred_rules::inventory::SortMode,
+    /// Active sort mode for the town stash sort button (docs/decisions/interface.md, "Town stash
+    /// sort button and right-click sort modes").
+    pub stash_sort: opensacred_rules::inventory::SortMode,
 }
 
 impl Default for Interface {
@@ -117,6 +127,8 @@ impl Default for Interface {
             map_alpha: 127,
             explore_map: true,
             follow_foe: true,
+            backpack_sort: opensacred_rules::inventory::SortMode::Category,
+            stash_sort: opensacred_rules::inventory::SortMode::Category,
         }
     }
 }
@@ -128,10 +140,10 @@ pub struct Graphics {
     /// The detail, 0 low, 1 medium and 2 high, the original's `DETAILLEVEL`, 2 as the
     /// installation's.
     pub detail: u8,
-    /// The original's `FSAA_FILTER`, on as the installation's: its client's ground tiles' texture
-    /// inset against the anti-aliasing's seams, which the game's ground does not show, so kept
-    /// for the window alone (`0x81C870`; docs/decisions/interface.md, "Options' FSAA filter and
-    /// data flow change nothing").
+    /// The original's `FSAA_FILTER`, off as the installation's and `0x81C870`'s default: its
+    /// client's ground tiles' texture inset against the anti-aliasing's seams, which the game's
+    /// ground does not show, so kept for the window alone (`0x81C870`;
+    /// docs/decisions/interface.md, "Options' FSAA filter and data flow change nothing").
     pub fsaa_filter: bool,
     /// Whether the screen quakes and jolts (the weather's kinds 7 and 12, docs/re/weather.md),
     /// the earthquake's sound with them, the original's `SCREEN_QUAKE` of `Settings.cfg`, on as
@@ -146,7 +158,7 @@ impl Default for Graphics {
     fn default() -> Self {
         Self {
             detail: 2,
-            fsaa_filter: true,
+            fsaa_filter: false,
             screen_quake: true,
             gpu: String::new(),
         }
@@ -249,7 +261,7 @@ pub struct Gameplay {
     /// `bodies`, #2516; a burst's body parts, `body_parts`, #1935) and a blow's bleed leaves its
     /// splashes on the ground (`blow_sights`, #2773), the original's `VIOLENCE` of
     /// `Settings.cfg`, off as the GOG installation's file holds it and as it reads where the file
-    /// lacks it (`0x819FD0`).
+    /// lacks it (`0x819FD0`; docs/decisions/interface.md, "Options' violence toggle always shown").
     pub violence: bool,
     /// Whether the hero takes items up, mounts and dismounts by its clips, the original's
     /// `PICKUPANIM` (the atmospheric animation), on as the installation's (`0x81A690`; the
@@ -272,10 +284,12 @@ impl Default for Gameplay {
 }
 
 /// Whether the options' sound quality is its lowest, 0, at which the original's sound manager
-/// plays none of ten kinds of sound (`+0x82`, `0x6780C0`; docs/re/sound.md, "The quality
-/// (`SOUNDQUALITY`)", #3333): the creatures' voices with the hero's fight comments, the idle
-/// noises, the footsteps, the objects' opening and closing, the fires' and the water's loops, the
-/// quake's rumble, the hero's breath and its comment on the foes' flight, and `REJECTNQ`.
+/// plays none of its silenced kinds (`+0x82`, `0x6780C0`; docs/re/sound.md, "The quality
+/// (`SOUNDQUALITY`)", #3333): the creatures' voices with the hero's fight comments, critical hit
+/// cry (`0x6852B0`), hero death (`MUSIC_DEATH`, `ENEMYKILLME`, fight-music end and peace-stream
+/// turn at `0x6852E2`), the idle noises, the footsteps, the objects' opening and closing, the
+/// fires' and the water's loops, the quake's rumble, the hero's breath and its comment on the
+/// foes' flight, and `REJECTNQ`.
 pub fn low_sound(settings: Option<&Settings>) -> bool {
     settings.is_some_and(|settings| settings.sound.quality == 0)
 }
@@ -443,14 +457,10 @@ impl SettingsFile {
                 }
             }
         }
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| anyhow!("creating {}: {e}", dir.display()))?;
-        }
-        // Written beside and renamed, so that a crash leaves the old file or the new one.
-        let temporary = path.with_extension("toml.new");
-        fs::write(&temporary, self.document.to_string())
-            .map_err(|e| anyhow!("writing {}: {e}", temporary.display()))?;
-        fs::rename(&temporary, path).map_err(|e| anyhow!("writing {}: {e}", path.display()))
+        // Written to a unique sibling, synced to disk, and renamed, so a crash leaves the old
+        // file or the new one whole.
+        crate::files::write_atomic(path, self.document.to_string().as_bytes())
+            .map_err(|e| anyhow!("writing {}: {e}", path.display()))
     }
 }
 
@@ -505,11 +515,17 @@ fn toggle(
 }
 
 /// Puts the display's settings on the window when they change: the mode, and for a window its
-/// size, centred on its monitor.
-fn display(settings: Res<Settings>, mut window: Single<&mut Window, With<PrimaryWindow>>) {
-    if !settings.is_changed() {
+/// size, centred on its monitor (docs/decisions/interface.md, "Borderless fullscreen and resizable
+/// physical-pixel window").
+fn display(
+    settings: Res<Settings>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    mut last: Local<Option<Display>>,
+) {
+    if last.as_ref() == Some(&settings.display) {
         return;
     }
+    *last = Some(settings.display.clone());
     let display = &settings.display;
     let size = (display.width, display.height);
     let sized = (
@@ -533,6 +549,28 @@ fn display(settings: Res<Settings>, mut window: Single<&mut Window, With<Primary
     }
 }
 
+/// Confines the pointer to the primary window while visible, focused, with a visible OS cursor,
+/// and in borderless fullscreen, releasing it in windowed mode, when unfocused, or when the OS
+/// cursor is hidden (`ClipCursor`, docs/re/window.md, "The window procedure and the focus"): on
+/// Windows, `winit` replaces full-window confinement with a 1 × 1 center lock whenever both
+/// `CursorGrabMode::Confined` and `CursorOptions::visible == false` hold together.
+fn confine_cursor(mut windows: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>) {
+    for (window, mut cursor) in &mut windows {
+        let wanted = if window.visible
+            && window.focused
+            && cursor.visible
+            && matches!(window.mode, WindowMode::BorderlessFullscreen(_))
+        {
+            CursorGrabMode::Confined
+        } else {
+            CursorGrabMode::None
+        };
+        if cursor.grab_mode != wanted {
+            cursor.grab_mode = wanted;
+        }
+    }
+}
+
 /// Hands the options' detail to the particle systems as it changes: the systems started from
 /// then on emit at its factor (`opensacred_rules::particles::set_detail`, #2352).
 fn particles(settings: Res<Settings>) {
@@ -547,8 +585,10 @@ pub struct SettingsPlugin;
 
 impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, report)
-            .add_systems(Update, ((toggle, display).chain(), particles));
+        app.add_systems(Startup, report).add_systems(
+            Update,
+            ((toggle, display, confine_cursor).chain(), particles),
+        );
     }
 }
 
@@ -585,6 +625,7 @@ mod tests {
         let (mut file, mut settings) = SettingsFile::read(Some(path.clone()));
         assert_eq!(settings, Settings::default());
         assert_eq!(settings.display.mode, Mode::Borderless);
+        assert!(!settings.graphics.fsaa_filter);
         assert!(file.warnings.is_empty());
         assert!(!path.exists());
         settings.display.mode = Mode::Windowed;
@@ -610,7 +651,7 @@ mod tests {
             },
             graphics: Graphics {
                 detail: 0,
-                fsaa_filter: false,
+                fsaa_filter: true,
                 screen_quake: false,
                 gpu: "RTX 4090".into(),
             },
@@ -620,6 +661,8 @@ mod tests {
                 map_alpha: 254,
                 explore_map: false,
                 follow_foe: false,
+                backpack_sort: opensacred_rules::inventory::SortMode::Rarity,
+                stash_sort: opensacred_rules::inventory::SortMode::Value,
             },
             sound: Sound {
                 on: false,
@@ -662,6 +705,8 @@ mod tests {
                 "interface.map_alpha",
                 "interface.explore_map",
                 "interface.follow_foe",
+                "interface.backpack_sort",
+                "interface.stash_sort",
                 "sound.on",
                 "sound.quality",
                 "sound.effects",
@@ -788,6 +833,150 @@ mod tests {
         assert_eq!(
             display.window_mode(MonitorSelection::Primary),
             WindowMode::Windowed
+        );
+    }
+
+    #[test]
+    fn unrelated_settings_change_keeps_manually_resized_window() {
+        let settings = Settings {
+            display: Display {
+                mode: Mode::Windowed,
+                width: 1920,
+                height: 1080,
+            },
+            ..Settings::default()
+        };
+        let mut app = App::new();
+        app.insert_resource(settings).add_systems(Update, display);
+        let mut initial = Window {
+            mode: WindowMode::Windowed,
+            position: WindowPosition::At(IVec2::new(50, 60)),
+            ..Window::default()
+        };
+        initial.resolution.set_physical_resolution(1920, 1080);
+        let entity = app.world_mut().spawn((PrimaryWindow, initial)).id();
+        app.update();
+
+        // Player manually resizes and moves the window.
+        {
+            let mut win = app.world_mut().get_mut::<Window>(entity).unwrap();
+            win.resolution.set_physical_resolution(1280, 720);
+            win.position = WindowPosition::At(IVec2::new(80, 90));
+        }
+
+        // Toggling an unrelated setting leaves the manually resized window untouched.
+        app.world_mut().resource_mut::<Settings>().debug.overlay = true;
+        app.update();
+        let win = app.world().get::<Window>(entity).unwrap();
+        assert_eq!(
+            (
+                win.resolution.physical_width(),
+                win.resolution.physical_height()
+            ),
+            (1280, 720)
+        );
+        assert_eq!(win.position, WindowPosition::At(IVec2::new(80, 90)));
+
+        // Changing settings.display resizes and re-centres the window.
+        app.world_mut().resource_mut::<Settings>().display.width = 1600;
+        app.world_mut().resource_mut::<Settings>().display.height = 900;
+        app.update();
+        let win = app.world().get::<Window>(entity).unwrap();
+        assert_eq!(
+            (
+                win.resolution.physical_width(),
+                win.resolution.physical_height()
+            ),
+            (1600, 900)
+        );
+        assert_eq!(
+            win.position,
+            WindowPosition::Centered(MonitorSelection::Current)
+        );
+    }
+
+    #[test]
+    fn cursor_confines_only_when_visible_focused_and_borderless_fullscreen() {
+        let mut app = App::new();
+        app.add_systems(Update, confine_cursor);
+        let entity = app
+            .world_mut()
+            .spawn((
+                PrimaryWindow,
+                Window {
+                    mode: WindowMode::BorderlessFullscreen(MonitorSelection::Primary),
+                    focused: true,
+                    visible: true,
+                    ..Window::default()
+                },
+                CursorOptions::default(),
+            ))
+            .id();
+
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorOptions>(entity).unwrap().grab_mode,
+            CursorGrabMode::Confined
+        );
+
+        app.world_mut().get_mut::<Window>(entity).unwrap().focused = false;
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorOptions>(entity).unwrap().grab_mode,
+            CursorGrabMode::None
+        );
+
+        app.world_mut().get_mut::<Window>(entity).unwrap().focused = true;
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorOptions>(entity).unwrap().grab_mode,
+            CursorGrabMode::Confined
+        );
+
+        app.world_mut().get_mut::<Window>(entity).unwrap().mode = WindowMode::Windowed;
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorOptions>(entity).unwrap().grab_mode,
+            CursorGrabMode::None
+        );
+
+        {
+            let mut win = app.world_mut().get_mut::<Window>(entity).unwrap();
+            win.mode = WindowMode::BorderlessFullscreen(MonitorSelection::Primary);
+            win.visible = false;
+        }
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorOptions>(entity).unwrap().grab_mode,
+            CursorGrabMode::None
+        );
+
+        // Hiding the OS cursor releases confinement so Windows winit does not lock to a 1x1 center.
+        app.world_mut().get_mut::<Window>(entity).unwrap().visible = true;
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorOptions>(entity).unwrap().grab_mode,
+            CursorGrabMode::Confined
+        );
+
+        app.world_mut()
+            .get_mut::<CursorOptions>(entity)
+            .unwrap()
+            .visible = false;
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorOptions>(entity).unwrap().grab_mode,
+            CursorGrabMode::None
+        );
+
+        app.world_mut()
+            .get_mut::<CursorOptions>(entity)
+            .unwrap()
+            .visible = true;
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorOptions>(entity).unwrap().grab_mode,
+            CursorGrabMode::Confined
         );
     }
 }

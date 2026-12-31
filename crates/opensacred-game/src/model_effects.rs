@@ -19,8 +19,9 @@
 //! flying skull's, has no model to draw over, and the kind 7 no type (docs/re/drawing.md, "The
 //! models' effects").
 //!
-//! A model finds its type's effect by its model's file ([`Table`]), read at the start, so that the
-//! choice of the hero's figures find theirs as a game's models do (#1875). The original draws an
+//! A model finds its type's effect by its item type ([`Table`], [`ItemType`]), read at the start,
+//! so that the choice of the hero's figures find theirs as a game's models do (#1875; `0x406510`,
+//! `0x426450`, `0x4262D0`, `0x426520`). The original draws an
 //! object, an item on the ground among them, and the figures by `renderComplex`, every kind; its
 //! orthographic item draw (`0x40F270`), the interface's, has the kinds 1 to 4 alone. A model drawn
 //! apart from the world, by a camera of its own (the interface's items, the figures), lies over
@@ -43,7 +44,7 @@ use bevy::render::render_resource::{
     AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError,
 };
 use bevy::shader::{ShaderDefVal, ShaderRef};
-use opensacred_data::tables::Item;
+use opensacred_data::tables::{Item, Weapon};
 
 use crate::models::{Effect, EffectMaterials};
 
@@ -51,53 +52,59 @@ use crate::models::{Effect, EffectMaterials};
 /// kind 1 (#1834).
 const MULTITEX_GLOW: u32 = 200;
 
-/// The effects that the second model renderer draws on the types' models (`0x406510`; #1309), by
-/// the models' files, which a model finds its own by (`npcs::retexture`): each flagged type's of
-/// a model and of an effect texture that the assets hold, the first type's where several share a
-/// model, its kind and its texture's file ([`Item::model_effect`]); and the glow's texture under
-/// the models of the kind 1.
+/// The `Items.pak` or derived `Weapon.pak` item type id of a spawned model entity (`0x406510`,
+/// `0x426450`, `0x4262D0`, `0x426520`; docs/re/drawing.md, "The models' effects"), read by
+/// `npcs::retexture` so effects belong to the item type rather than its `.GRN` file.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemType(pub u32);
+
+/// The effects that the second model renderer draws on the types' models (`0x406510`, `0x426450`,
+/// `0x4262D0`, `0x426520`), keyed by item type id (root `Items.pak` slots and derived `Weapon.pak`
+/// types inheriting their root slot, `0x4257A0`), which `npcs::retexture` reads: each flagged
+/// type's kind and effect texture file ([`Item::model_effect`]); and the glow's texture under the
+/// models of the kind 1.
 #[derive(Resource, Default)]
 pub struct Table {
-    by_model: HashMap<String, (u8, String)>,
+    by_item: HashMap<u32, (u8, String)>,
     glow: Option<String>,
 }
 
 impl Table {
-    /// The effects of the types `items`, the models' files `models` by their upper-case `.GRN`
-    /// names and the textures' files `textures` by their numbers.
+    /// The effects of the types `items` and derived `weapons`, with the textures' files `textures`
+    /// by their numbers.
     pub fn new(
         items: &[Item],
-        (models, textures): (
-            &std::collections::HashMap<String, String>,
-            &std::collections::HashMap<u32, String>,
-        ),
+        weapons: &[Weapon],
+        textures: &std::collections::HashMap<u32, String>,
     ) -> Self {
-        let mut flagged: Vec<(&Item, (u8, u32))> = items
-            .iter()
-            .filter_map(|item| item.model_effect().map(|effect| (item, effect)))
-            .collect();
-        flagged.sort_unstable_by_key(|(item, _)| item.slot);
-        let mut by_model = HashMap::new();
-        for (item, (kind, texture)) in flagged {
-            if let (Some(model), Some(texture)) = (
-                models.get(&item.name.to_ascii_uppercase()),
-                textures.get(&texture),
-            ) {
-                by_model
-                    .entry(model.clone())
-                    .or_insert((kind, texture.clone()));
+        let mut by_slot = HashMap::new();
+        for item in items {
+            if let Some((kind, texture)) = item.model_effect()
+                && let Some(file) = textures.get(&texture)
+            {
+                by_slot.insert(item.slot, (kind, file.clone()));
+            }
+        }
+        let slots = opensacred_rules::drops::resolve_item_slots(
+            items.iter().map(|item| item.slot),
+            weapons,
+        );
+        let mut by_item = HashMap::new();
+        for (item, root) in slots {
+            if let Some(effect) = by_slot.get(&root) {
+                by_item.insert(item, effect.clone());
             }
         }
         Self {
-            by_model,
+            by_item,
             glow: textures.get(&MULTITEX_GLOW).cloned(),
         }
     }
 
-    /// The effect of the model of the file `model`: its kind and its texture's file.
-    pub fn of(&self, model: &str) -> Option<(u8, &str)> {
-        self.by_model
-            .get(model)
+    /// The effect of item type `item` (or its derived root slot): its kind and its texture's file.
+    pub fn of(&self, item: u32) -> Option<(u8, &str)> {
+        self.by_item
+            .get(&item)
             .map(|(kind, texture)| (*kind, texture.as_str()))
     }
 
@@ -123,9 +130,9 @@ fn read(mut commands: Commands, data: Option<Res<crate::game::Data>>) {
     };
     let shared = &data.0;
     let table = shared.tables.items().and_then(|items| {
-        let models = crate::npcs::model_files(&shared.assets)?;
+        let weapons = shared.tables.weapons()?;
         let textures = crate::npcs::texture_files(&shared.assets)?;
-        Ok(Table::new(items, (&models, &textures)))
+        Ok(Table::new(items, weapons, &textures))
     });
     match table {
         Ok(table) => commands.insert_resource(table),
@@ -203,12 +210,45 @@ pub type FigureMaterial = ExtendedMaterial<StandardMaterial, TwoLights>;
 /// white for the figure under the cursor or chosen and times black for the others (`0x642FD0`),
 /// so that it lights the front of that one alone.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug, Default)]
+#[bind_group_data(TwoLightsKey)]
 pub struct TwoLights {
     #[uniform(110)]
     second: Vec4,
+    /// Whether this figure mesh blends translucent texels (`AlphaMode::Blend`) while keeping
+    /// `cGranny::render`'s (`0x405C90`) alpha test (`models::CUTOFF`) and depth write.
+    blended: bool,
+}
+
+/// Pipeline key of [`TwoLights`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TwoLightsKey {
+    blended: bool,
+}
+
+impl From<&TwoLights> for TwoLightsKey {
+    fn from(two_lights: &TwoLights) -> Self {
+        Self {
+            blended: two_lights.blended,
+        }
+    }
 }
 
 impl TwoLights {
+    /// A [`TwoLights`] for a blended figure mesh (`AlphaMode::Blend`) that keeps `0x405C90`'s
+    /// alpha test (`models::CUTOFF`) and depth write.
+    pub fn blended() -> Self {
+        Self {
+            second: Vec4::ZERO,
+            blended: true,
+        }
+    }
+
+    /// Whether this figure material enables `FIGURE_ALPHA_TEST` and depth write in its pipeline.
+    #[cfg(test)]
+    pub(crate) fn is_blended(&self) -> bool {
+        self.blended
+    }
+
     /// Lights a figure by its second light, or darkens it.
     pub fn light(&mut self, lit: bool) {
         self.second = second(lit);
@@ -230,7 +270,7 @@ impl MaterialExtension for TwoLights {
         _pipeline: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialExtensionKey<Self>,
+        key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         if descriptor
             .vertex
@@ -242,6 +282,14 @@ impl MaterialExtension for TwoLights {
         if let Some(fragment) = descriptor.fragment.as_mut() {
             fragment.shader_defs.push("FIGURE_LIGHT".into());
             fragment.shader_defs.push("LINEAR".into());
+            if key.bind_group_data.blended {
+                fragment.shader_defs.push("FIGURE_ALPHA_TEST".into());
+            }
+        }
+        if key.bind_group_data.blended
+            && let Some(depth) = descriptor.depth_stencil.as_mut()
+        {
+            depth.depth_write_enabled = Some(true);
         }
         Ok(())
     }
@@ -430,6 +478,7 @@ const SPEED_UP: f32 = 1.3;
 #[derive(Resource, Default)]
 pub struct Materials {
     running_bands: HashMap<(AssetId<StandardMaterial>, String), AssetId<StandardMaterial>>,
+    figure_bands: Vec<AssetId<FigureMaterial>>,
     textures: HashMap<String, AssetId<Image>>,
 }
 
@@ -499,6 +548,13 @@ impl Materials {
         self.running_bands.insert(key, handle.id());
         Some(handle)
     }
+
+    /// Registers a hero-choice [`FigureMaterial`] cloned from a kind-9 running-bands pass so
+    /// [`run`] animates its `uv_transform` by real time (`0x6F1B30`, `0x4068B9`;
+    /// docs/re/drawing.md, "The models' effects").
+    pub fn track_figure_band(&mut self, id: AssetId<FigureMaterial>) {
+        self.figure_bands.push(id);
+    }
 }
 
 /// Whether `mesh` is its model's first primitive, the first rendering state that the kind 9
@@ -563,8 +619,11 @@ fn run(
         Res<crate::models::Converted>,
         ResMut<EffectMaterials>,
     ),
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut models: ResMut<Assets<crate::models::ModelMaterial>>,
+    (mut materials, mut models): (
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<crate::models::ModelMaterial>>,
+    ),
+    mut figures: ResMut<Assets<FigureMaterial>>,
     (mut apart, mut aparts, mut dice): (
         ResMut<Apart>,
         ResMut<Assets<ApartMaterial>>,
@@ -629,7 +688,7 @@ fn run(
         }
         true
     });
-    if effects.running_bands.is_empty() {
+    if effects.running_bands.is_empty() && effects.figure_bands.is_empty() {
         return;
     }
     let offset = Affine2::from_translation(running_bands(t));
@@ -647,6 +706,17 @@ fn run(
                 .get(model)
                 .is_some_and(|current| current.base.uv_transform != offset)
             && let Some(mut material) = models.get_mut(model)
+        {
+            material.base.uv_transform = offset;
+        }
+        true
+    });
+    effects.figure_bands.retain(|&id| {
+        let Some(current) = figures.get(id) else {
+            return false;
+        };
+        if current.base.uv_transform != offset
+            && let Some(mut material) = figures.get_mut(id)
         {
             material.base.uv_transform = offset;
         }
@@ -676,7 +746,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_model_finds_the_effect_of_its_first_flagged_type() {
+    fn an_item_finds_the_effect_of_its_own_flagged_type_and_derived_parent() {
         // A type's effect: the subclass's bit 4 (`0x100000`), its texture the high half of
         // `words_58[3]`, its kind the third byte of `words_58[5]`.
         let item = |slot, name: &str, flagged: bool, (kind, texture): (u8, u32)| Item {
@@ -694,21 +764,30 @@ mod tests {
             byte_57: 0,
             words_58: [0, 0, 0, texture << 16, 0, u32::from(kind) << 16, 0, 0, 0, 0],
         };
+        let weapon = |id, parent| Weapon {
+            id,
+            parent,
+            name: String::new(),
+            floats_00: [0.0; 5],
+            bytes_14: [0; 4],
+            float_18: 0.0,
+            bytes_1c: [0; 8],
+            words_84: Vec::new(),
+        };
         let items = [
+            // Shared `ZOMBIE.GRN`: unflagged slot 33 gets none; slots 34 and 119 each keep their
+            // own distinct effect texture.
+            item(33, "ZOMBIE.GRN", false, (0, 0)),
+            item(34, "ZOMBIE.GRN", true, (1, 194)),
+            item(119, "ZOMBIE.GRN", true, (1, 195)),
             item(4018, "SeraWings04.grn", true, (3, 8637)),
-            // A later type of the same model, listed first, and a type of no flag.
-            item(3112, "SeraWings05.GRN", true, (1, 8636)),
             item(3111, "SeraWings05.GRN", true, (9, 8636)),
             item(4007, "SeraHair01.grn", false, (1, 8636)),
         ];
-        let models = [
-            ("SERAWINGS04.GRN", "models/models/1-SeraWings04.glb"),
-            ("SERAWINGS05.GRN", "models/models/2-SeraWings05.glb"),
-            ("SERAHAIR01.GRN", "models/models/3-SeraHair01.glb"),
-        ]
-        .map(|(name, file)| (name.to_owned(), file.to_owned()))
-        .into();
+        let weapons = [weapon(2500, 3111), weapon(2501, 9999)];
         let textures = [
+            (194, "textures/texture/00194-fx_multitex01.ktx2"),
+            (195, "textures/texture/00195-fx_multitex02.ktx2"),
             (8636, "textures/texture/08636-serawings05fx01.ktx2"),
             (
                 MULTITEX_GLOW,
@@ -717,14 +796,29 @@ mod tests {
         ]
         .map(|(number, file)| (number, file.to_owned()))
         .into();
-        let table = Table::new(&items, (&models, &textures));
+        let table = Table::new(&items, &weapons, &textures);
+        assert_eq!(table.of(33), None);
         assert_eq!(
-            table.of("models/models/2-SeraWings05.glb"),
+            table.of(34),
+            Some((MULTITEX, "textures/texture/00194-fx_multitex01.ktx2"))
+        );
+        assert_eq!(
+            table.of(119),
+            Some((MULTITEX, "textures/texture/00195-fx_multitex02.ktx2"))
+        );
+        assert_eq!(
+            table.of(3111),
             Some((RUNNING_BANDS, "textures/texture/08636-serawings05fx01.ktx2"))
         );
+        // Derived `Weapon.pak` item inherits its root slot's effect; unknown parent yields none.
+        assert_eq!(
+            table.of(2500),
+            Some((RUNNING_BANDS, "textures/texture/08636-serawings05fx01.ktx2"))
+        );
+        assert_eq!(table.of(2501), None);
         // An effect texture the assets lack, and a type of no flag, give no effect.
-        assert_eq!(table.of("models/models/1-SeraWings04.glb"), None);
-        assert_eq!(table.of("models/models/3-SeraHair01.glb"), None);
+        assert_eq!(table.of(4018), None);
+        assert_eq!(table.of(4007), None);
         assert_eq!(
             table.glow(),
             Some("textures/texture/00200-fx_multitexglow01.ktx2")
@@ -791,5 +885,248 @@ mod tests {
         assert!(!at(0) && at(1) && at(2));
         // Without the settings, at the installation's detail 2.
         assert!(shown(None));
+    }
+
+    #[test]
+    fn retexture_selects_effect_by_item_type_not_shared_model() {
+        let item = |slot, flagged: bool, (kind, texture): (u8, u32)| Item {
+            slot,
+            kind: 0,
+            class: 0,
+            subclass: if flagged { 0x10 } else { 0 },
+            name: "ZOMBIE.GRN".to_owned(),
+            texture: 0,
+            sprite: 0,
+            byte_03: 0,
+            words_08: [0; 2],
+            words_14: [0; 8],
+            bytes_34: [0; 3],
+            byte_57: 0,
+            words_58: [0, 0, 0, texture << 16, 0, u32::from(kind) << 16, 0, 0, 0, 0],
+        };
+        let table = Table::new(
+            &[
+                item(33, false, (0, 0)),
+                item(34, true, (MULTITEX, 194)),
+                item(119, true, (MULTITEX, 195)),
+            ],
+            &[],
+            &[
+                (194, "textures/texture/00194-fx_multitex01.ktx2".to_owned()),
+                (195, "textures/texture/00195-fx_multitex02.ktx2".to_owned()),
+                (
+                    MULTITEX_GLOW,
+                    "textures/texture/00200-fx_multitexglow01.ktx2".to_owned(),
+                ),
+            ]
+            .into(),
+        );
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::world_serialization::WorldSerializationPlugin,
+        ))
+        .register_type::<ChildOf>()
+        .register_type::<Children>()
+        .register_type::<Mesh3d>()
+        .register_type::<MeshMaterial3d<StandardMaterial>>()
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<Image>()
+        .insert_resource(table)
+        .init_resource::<Materials>()
+        .init_resource::<crate::npcs::Retextured>()
+        .add_observer(crate::npcs::retexture);
+
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                default(),
+            ));
+        let mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let make_scene = |world: &mut World| {
+            let mut scene = World::new();
+            scene.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone())));
+            world
+                .resource_mut::<Assets<bevy::world_serialization::WorldAsset>>()
+                .add(bevy::world_serialization::WorldAsset::new(scene))
+        };
+        let s33 = make_scene(app.world_mut());
+        let s34 = make_scene(app.world_mut());
+        let s119 = make_scene(app.world_mut());
+        let e33 = app
+            .world_mut()
+            .spawn((WorldAssetRoot(s33), ItemType(33)))
+            .id();
+        let e34 = app
+            .world_mut()
+            .spawn((WorldAssetRoot(s34), ItemType(34)))
+            .id();
+        let e119 = app
+            .world_mut()
+            .spawn((WorldAssetRoot(s119), ItemType(119)))
+            .id();
+        app.update();
+        app.update();
+
+        let effect_of = |world: &World, root: Entity| {
+            world.get::<Children>(root).and_then(|kids| {
+                kids.iter()
+                    .find_map(|child| world.get::<Effect>(child).cloned())
+            })
+        };
+        assert!(effect_of(app.world(), e33).is_none());
+        let eff34 = effect_of(app.world(), e34).expect("slot 34 gets effect");
+        let eff119 = effect_of(app.world(), e119).expect("slot 119 gets effect");
+        assert_ne!(eff34.effect, eff119.effect);
+    }
+
+    #[test]
+    fn laid_item_premultiplies_linearly_so_figures_shader_preserves_straight_srgb() {
+        // docs/re/drawing.md, "The models' light" (`0x40E9C0`, `0x40EFD9`): `LAID` outputs
+        // linear-premultiplied `out.color.rgb * alpha` into `Rgba8UnormSrgb`, so `figures.wesl`
+        // (`linear_to_srgb(texel.rgb / texel.a)`) returns straight sRGB `C` within 1/255 and UI
+        // blending yields `a * C + (1 - a) * B`.
+        let src = include_str!("standard.wesl");
+        let laid = src
+            .split("@if(LAID)")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("LAID block in standard.wesl");
+        let code = laid
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains("out.color.rgb * alpha") && !code.contains("linear_to_srgb"),
+            "LAID must premultiply in linear space: {code}"
+        );
+        let srgb_to_linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let linear_to_srgb = |l: f32| {
+            if l <= 0.003_130_8 {
+                l * 12.92
+            } else {
+                1.055 * l.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        let c = 0.8_f32;
+        let a = 119.0 / 255.0;
+        let out_rgb = srgb_to_linear(c) * a;
+        // Hardware encode to 8-bit Rgba8UnormSrgb and decode on textureSample in `figures.wesl`.
+        let stored = (linear_to_srgb(out_rgb) * 255.0).round() / 255.0;
+        let sampled_rgb = srgb_to_linear(stored);
+        let ui_c = linear_to_srgb(sampled_rgb / a);
+        assert!(
+            (ui_c - c).abs() < 1.0 / 255.0,
+            "expected straight sRGB {c}, got {ui_c}"
+        );
+    }
+
+    #[test]
+    fn run_animates_kind_9_running_bands_on_figure_materials() {
+        use std::time::Duration;
+
+        use bevy::asset::AssetApp;
+
+        // docs/re/drawing.md, "The models' effects" (`0x6F1B30`, `0x4068B9`): hero choice figures
+        // animate kind-9 running bands by real time `t` on their `FigureMaterial`.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<crate::models::ModelMaterial>()
+            .init_asset::<ApartMaterial>()
+            .init_asset::<FigureMaterial>()
+            .init_resource::<Materials>()
+            .init_resource::<crate::models::Converted>()
+            .init_resource::<EffectMaterials>()
+            .init_resource::<Apart>()
+            .add_systems(Update, run);
+
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<FigureMaterial>>()
+            .add(FigureMaterial {
+                base: StandardMaterial {
+                    alpha_mode: AlphaMode::Add,
+                    ..default()
+                },
+                extension: TwoLights::default(),
+            });
+        app.world_mut()
+            .resource_mut::<Materials>()
+            .track_figure_band(handle.id());
+
+        app.world_mut()
+            .resource_mut::<Time<bevy::time::Real>>()
+            .advance_by(Duration::from_millis(256));
+        app.update();
+
+        let actual = app
+            .world()
+            .resource::<Assets<FigureMaterial>>()
+            .get(&handle)
+            .expect("FigureMaterial")
+            .base
+            .uv_transform;
+        assert_eq!(actual, Affine2::from_translation(running_bands(256)));
+    }
+
+    #[test]
+    fn table_inherits_derived_effects_up_to_catalogue_limit() {
+        let base = Item {
+            slot: 3111,
+            kind: 0,
+            class: 0,
+            subclass: 0x10,
+            name: "SERAWINGS01.GRN".to_owned(),
+            texture: 0,
+            sprite: 0,
+            byte_03: 0,
+            words_08: [0; 2],
+            words_14: [0; 8],
+            bytes_34: [0; 3],
+            byte_57: 0,
+            words_58: [0, 0, 0, 194 << 16, 0, u32::from(MULTITEX) << 16, 0, 0, 0, 0],
+        };
+        let derived = |id| Weapon {
+            id,
+            parent: 3111,
+            name: String::new(),
+            floats_00: [0.0; 5],
+            bytes_14: [0; 4],
+            float_18: 0.0,
+            bytes_1c: [0; 8],
+            words_84: Vec::new(),
+        };
+        let texture = "textures/texture/00194-fx_multitex01.ktx2";
+        let table = Table::new(
+            &[base],
+            &[
+                derived(12_000),
+                derived(opensacred_rules::drops::TABLE - 1),
+                derived(opensacred_rules::drops::TABLE),
+            ],
+            &[(194, texture.to_owned())].into(),
+        );
+        assert_eq!(table.of(12_000), Some((MULTITEX, texture)));
+        assert_eq!(
+            table.of(opensacred_rules::drops::TABLE - 1),
+            Some((MULTITEX, texture))
+        );
+        assert_eq!(table.of(opensacred_rules::drops::TABLE), None);
     }
 }

@@ -37,7 +37,6 @@ pub(super) fn ball(acts: &mut Acts, caster: &Caster, spelled: &Spelled) {
         cast,
         mind,
         way,
-        arts,
         ..
     } = *caster;
     let Spelled { damages, here, .. } = *spelled;
@@ -64,13 +63,6 @@ pub(super) fn ball(acts: &mut Acts, caster: &Caster, spelled: &Spelled) {
             flown: 0.0,
             damages,
             level: way.level,
-            heal: arts.as_ref().and_then(|arts| {
-                arts.tables
-                    .spells
-                    .iter()
-                    .find(|s| s.id == spells::HEALING)
-                    .cloned()
-            }),
         },
         crate::trap_balls::Thrown(BALL),
         Transform::from_translation(from),
@@ -105,8 +97,6 @@ pub struct Ball {
     pub(super) flown: f32,
     pub(super) damages: [f32; 4],
     pub(super) level: Level,
-    /// The spell 7's record, which its heal takes.
-    pub(super) heal: Option<opensacred_data::tables::Spell>,
 }
 
 /// A ball's size, and the bone it leaves.
@@ -141,7 +131,7 @@ pub(super) fn ball_heals(
 )]
 pub(super) fn throw(
     mut commands: Commands,
-    (time, heights): (Res<Time>, Res<Heights>),
+    (time, heights, arts): (Res<Time>, Res<Heights>, Option<Res<crate::arts::HeroArts>>),
     mut balls: Query<(Entity, &mut Ball, &mut Transform)>,
     mut heroes: Query<(Entity, &GlobalTransform, &Body, &mut crate::fight::Health), Without<Dies>>,
     (mut creatures, sizes, minds): (
@@ -154,6 +144,12 @@ pub(super) fn throw(
     ),
     mut hits: MessageWriter<crate::fight::Hit>,
 ) {
+    let heal = arts.as_deref().and_then(|arts| {
+        arts.tables
+            .spells
+            .iter()
+            .find(|spell| spell.id == spells::HEALING)
+    });
     for (entity, mut ball, mut transform) in &mut balls {
         ball.flown = (ball.flown + opensacred_rules::arts::BALL_RATE * time.delta_secs()).min(1.0);
         let s = ball.flown;
@@ -187,12 +183,7 @@ pub(super) fn throw(
                 );
                 gathered = true;
                 if let Some(caster) = caster.as_ref().filter(|caster| !caster.hostile()) {
-                    ball_heals(
-                        &mut commands,
-                        (hero, &mut health),
-                        ball.heal.as_ref(),
-                        caster,
-                    );
+                    ball_heals(&mut commands, (hero, &mut health), heal, caster);
                     continue;
                 }
                 crate::goblin_impacts::spawn(&mut commands, at.translation(), GoblinLanding::Hit);
@@ -250,12 +241,7 @@ pub(super) fn throw(
                 });
                 continue;
             }
-            ball_heals(
-                &mut commands,
-                (creature, &mut health),
-                ball.heal.as_ref(),
-                caster,
-            );
+            ball_heals(&mut commands, (creature, &mut health), heal, caster);
         }
         if !gathered && let Some(mind) = caster.as_ref() {
             let landing = GoblinLanding::missed_by(mind.creature);

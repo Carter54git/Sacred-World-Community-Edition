@@ -73,6 +73,29 @@ pub fn gains(killer: Killer, raised: bool, rises: bool) -> Gains {
     }
 }
 
+/// The shares of a kill's base experience that its killer earns more (`0x57D860`'s bonuses, in
+/// their order): its items' effect 843 ([`crate::fight::items_experience`]), its sets' flag
+/// (`crate::set_bonuses::Stats::kill_share`, for [`Bonus::Hero`] alone, never a follower's
+/// master: `0x5347DB`–`0x534828`; docs/re/fight.md, "Who is sent the experience"), and its blue
+/// potions' of `effects` ([`crate::potions::mentored`]).
+pub fn killers_bonus(
+    kind: Bonus,
+    holder: u32,
+    holding: Option<&crate::fight::Holds>,
+    attributes: [f32; 6],
+    effects: &[crate::fight::Effect],
+) -> f32 {
+    let items = holding.map_or(0.0, |holding| {
+        crate::fight::items_experience(&holding.items, holder, attributes)
+    });
+    let set_share = if kind == Bonus::Hero {
+        holding.map_or(0.0, |holding| holding.sets.kill_share())
+    } else {
+        0.0
+    };
+    items + set_share + crate::potions::mentored(effects)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +139,43 @@ mod tests {
             assert!(!gains.worth, "{killer:?}");
         }
         assert!(gains(Killer::Hero, true, false).records);
+    }
+
+    #[test]
+    fn killers_bonus_combines_items_potions_and_hero_only_set_share() {
+        use crate::fight::{Bonus as ItemBonus, Effect, Holds, ItemValues};
+        use crate::set_bonuses::Stats;
+
+        let mut item = ItemValues::default();
+        item.bonuses[0] = ItemBonus {
+            effect: 843,
+            value: 25,
+            condition: 0,
+        };
+        let mut sets = Stats::default();
+        sets.flags |= crate::set_bonuses::EXPERIENCED;
+        sets.factor = 1.0;
+        let holds = Holds {
+            items: vec![item],
+            sets,
+            ..Holds::default()
+        };
+        let mut mentor = Effect::new(crate::fight::effects::DAMAGE_OF, 0.5);
+        mentor.whole = crate::potions::MENTORS;
+        let effects = [mentor];
+        let attrs = [10.0; 6];
+
+        let hero_bonus = killers_bonus(Bonus::Hero, 1, Some(&holds), attrs, &effects);
+        let master_bonus = killers_bonus(Bonus::Master, 1, Some(&holds), attrs, &effects);
+        let no_hold = killers_bonus(Bonus::Hero, 1, None, attrs, &effects);
+
+        // `KILL_EXPERIENCE` adds +0.20 for `Bonus::Hero` only, never `Bonus::Master`.
+        assert!(
+            (hero_bonus - (0.25 + holds.sets.kill_share() + 0.5)).abs() < 1e-6,
+            "{hero_bonus}"
+        );
+        assert!((master_bonus - (0.25 + 0.5)).abs() < 1e-6, "{master_bonus}");
+        assert!((no_hold - 0.5).abs() < 1e-6, "{no_hold}");
     }
 
     #[test]

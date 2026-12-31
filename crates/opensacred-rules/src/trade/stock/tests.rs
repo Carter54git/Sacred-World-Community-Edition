@@ -327,3 +327,38 @@ fn the_same_merchant_again_keeps_the_stock_in_one_case_of_two() {
     assert_eq!(stock.merchant, Some(8));
     assert!(stock.shelves.iter().all(|shelf| shelf.items.is_empty()));
 }
+
+#[test]
+fn shelf_auto_sort_compacts_by_category_and_columns() {
+    let mut shelf = Shelf::new(Page::Various);
+    let dropped = |item| Dropped {
+        kind: Kind::Other,
+        item,
+        level: 1,
+        key: 0,
+        quality: 0,
+        amount: 1,
+        values: None,
+        named: None,
+        socketed: Vec::new(),
+        name_key: 0,
+        script: None,
+    };
+    let filler = shelf.put(dropped(1), (1, 1)).unwrap();
+    let weapon = shelf.put(dropped(100), (1, 1)).unwrap();
+    let potion = shelf.put(dropped(200), (1, 1)).unwrap();
+    // Remove filler at (0, 0) so a gap sits before weapon (0, 1) and potion (0, 2).
+    assert!(shelf.take(filler).is_some());
+    assert!(shelf.grid.at((0, 0)).is_none());
+
+    // Potion (category 9) precedes weapon (category 5) in SORT_ORDER; mode 0 fills columns first:
+    // potion -> (0, 0), weapon -> (0, 1) (not (1, 0)).
+    shelf.auto_sort(|item| match item {
+        100 => 5,
+        200 => 9,
+        _ => 0,
+    });
+    assert_eq!(shelf.grid.at((0, 0)).map(|p| p.key), Some(potion));
+    assert_eq!(shelf.grid.at((0, 1)).map(|p| p.key), Some(weapon));
+    assert!(shelf.grid.at((1, 0)).is_none());
+}

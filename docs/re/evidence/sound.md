@@ -340,7 +340,7 @@ The claims it bears: docs/re/menus.md, "The options window (`UI_WND_OPTIONS`, `c
 - Traced: `playSFX` (`0x693510`), `cUI_EscMenu::show` (`0x6BB6C0`) and `0x6847B9` (`i16` at `ebp+0x698`, window id `[esp+0xe0]`, shown `[esp+0xe4]`).
 - Pressing Escape to open `UI_WND_ESCMENU` reached `0x6847B9: (2, 16, 1)` (`+0x698` = 2) and played 7000 (`UI_CLICK01`) once on every opening (frames 10503, 10607, 10726, 10857, 10987, 14815, 14899).
 - Pressing `UI_ESC_CONTINUE` (frame 14860) and pressing Escape to close (frame 14924) each reached `0x6847B9: (1, 16, 0)` (`+0x698` = 1) and played zero 7000 clicks.
-- Pressing `UI_ESC_OPTIONS`, `UI_ESC_SAVE`, `UI_ESC_EXPORT` and `UI_ESC_QUIT` each played zero 7000 clicks (`UI_ESC_EXPORT` played only 7017 `UI_MENUBURN` on frame 10909 as `UI_CHARACTER` opened).
+- Pressing `UI_ESC_OPTIONS`, `UI_ESC_SAVE`, `UI_ESC_EXPORT` and `UI_ESC_QUIT` each played zero 7000 clicks (`UI_ESC_EXPORT` played only 7017 `SOUND_FX_WATERDRIPPLE_CAVE01` on frame 10909 from `cConsoleFX`'s first cave water drop as `UI_CHARACTER` opened; docs/re/menus.md, "The sound").
 
 The claims it bears: docs/re/sound.md, "The interface"; docs/re/menus.md, "The menu over a game (Esc)".
 

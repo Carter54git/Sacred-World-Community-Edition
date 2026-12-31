@@ -30,7 +30,8 @@ import package::order;
 /// other model.
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage, read> floors: array<vec4<f32>>;
 
-/// The part of a vertex's own depth from its model's anchor that it keeps: a model about 80 units
+/// The part of a vertex's own depth from its model's anchor that it keeps
+/// (docs/decisions/drawing.md, "Models among the sprites by cell depth"): a model about 80 units
 /// deep stays within half a unit of its place, near the places of the sprites of its own cell and
 /// its neighbours on the diagonal (0.15 units apart) and far from the next diagonal's (33 units),
 /// while its parts keep a tenth of a unit's steps of the depth buffer apart.

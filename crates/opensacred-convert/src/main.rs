@@ -60,6 +60,10 @@ use clap::{Parser, Subcommand};
     about = "Convert a GOG or Steam Sacred Gold 2.28 installation into open formats"
 )]
 struct Cli {
+    /// Terminate active FFmpeg child processes and exit when stdin reaches EOF (used by
+    /// opensacred-game's first-start window)
+    #[arg(long, global = true, hide = true)]
+    abort_on_stdin_eof: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -475,7 +479,11 @@ impl Command {
 }
 
 fn main() -> Result<ExitCode> {
-    let mut command = Cli::parse().command;
+    let cli = Cli::parse();
+    if cli.abort_on_stdin_eof {
+        ffmpeg::watch_stdin_eof();
+    }
+    let mut command = cli.command;
     // Without `--game-dir` and `OriginalGame/`, the player's installation (#1496).
     if let Some(game_dir) = command.game_dir_mut() {
         let (dir, found) = locate::resolve(std::mem::take(game_dir));
@@ -1016,6 +1024,7 @@ fn install_run(
         return Ok(code);
     }
     work.finish(&opensacred_data::converted::Converted {
+        asset_format: opensacred_data::converted::ASSET_FORMAT_VERSION,
         version: env!("OPENSACRED_VERSION").to_owned(),
         release: match release {
             locate::Release::Gog => "gog",

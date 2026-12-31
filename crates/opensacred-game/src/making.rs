@@ -242,7 +242,9 @@ pub struct SavedPlaying {
     seconds: f32,
     point: Vec3,
     points: Vec<f32>,
+    #[serde(with = "crate::saves::fixed::index")]
     struck: usize,
+    #[serde(with = "crate::saves::fixed::index")]
     fired: usize,
     #[serde(with = "crate::names::many")]
     gathered: Vec<Entity>,

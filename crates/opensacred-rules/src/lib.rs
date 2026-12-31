@@ -21,8 +21,9 @@
 //! mouths ([`mouths`]), the quick-travel waypoint portals ([`portals`]), the potions and the belt
 //! ([`potions`]),
 //! the weapon sets ([`sets`]), the item sets' bonuses ([`set_bonuses`]), the prices and the
-//! merchants' stock ([`trade`]), the blacksmith ([`smith`]), the horses ([`horses`]) and the last
-//! fight's slaves with Shaddar's ward ([`shaddar`]).
+//! merchants' stock ([`trade`]), the blacksmith ([`smith`]), the horses ([`horses`]), day and
+//! night's clock and rates ([`daynight`]), the hero's progression statistics ([`statistics`]) and
+//! the last fight's slaves with Shaddar's ward ([`shaddar`]).
 
 pub mod arrows;
 pub mod arts;
@@ -31,11 +32,13 @@ pub mod butterflies;
 pub mod casts;
 pub mod combos;
 pub mod containers;
+pub mod daynight;
 pub mod drops;
 pub mod equipment;
 pub mod exchange;
 pub mod explored;
 pub mod fight;
+pub(crate) mod fixed;
 pub mod flight;
 pub mod hero;
 pub mod horses;
@@ -59,6 +62,7 @@ pub mod shaddar;
 pub mod smith;
 pub mod spawning;
 pub mod spells;
+pub mod statistics;
 pub mod timers;
 pub mod trade;
 pub mod undead;

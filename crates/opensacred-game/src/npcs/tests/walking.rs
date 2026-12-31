@@ -937,6 +937,143 @@ fn wide_walker_avoids_corner_offset_creature_outside_marks() {
 }
 
 #[test]
+fn wide_walker_chasing_tracked_hero_crosses_ford_and_reaches_bank_behind_boulder() {
+    // #7155 (reported in #7140): a Hill Giant (type 49, radius 1) chasing a tracked hero across a
+    // river ford spares the hero on its initial order (`+0x259`), switches to `Goal::Around` on
+    // moving re-searches (`+0x259 = 0`), and applies `0x4F8560` goal marks (`goal_bypasses_wide`)
+    // so it routes cleanly to both open bank and a cell directly behind a riverbank boulder.
+    let mut sector = grass(0, 0);
+    // River across rows 11..=14 with a 3-cell-wide ford at columns 10..=12 and a boulder at
+    // (13..=15, 11..=12) right below the north bank row 10.
+    for y in 11..=14 {
+        for x in 0..SIDE {
+            if !(10..=12).contains(&x) {
+                sector.cells[y * SIDE + x].ground = 0x92;
+            }
+        }
+    }
+    let point = |cell| {
+        let p = paths::centre(cell);
+        Vec3::new(p.x, 0.0, p.y)
+    };
+    for hero_cell in [(16, 9), (14, 10)] {
+        let mut heights = Heights::default();
+        heights.add(&sector);
+        let mut app = walking(heights);
+        let hero_pos = point(hero_cell);
+        let hero = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(hero_pos),
+                hero::Body::standing(),
+                crowd::InTheWay::of(0, 0, None),
+            ))
+            .id();
+        app.world_mut().resource_mut::<crowd::Crowd>().add(
+            hero_cell,
+            hero,
+            crowd::InTheWay::of(0, 0, None),
+        );
+        let start = point((14, 17));
+        let giant_mind = ai::Mind::new(start, 0x1, (true, false), None, [92.0, 262.0], (49, 2));
+        let giant = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(start),
+                Walk::run(hero_pos, None, 262.0)
+                    .within(115.0)
+                    .coming_on()
+                    .tracking(hero),
+                buildings::Layered {
+                    building: None,
+                    layer: 0,
+                    open: false,
+                },
+                crowd::InTheWay::of(crowd::BIG, 0x1, None),
+                walker(),
+                giant_mind,
+            ))
+            .id();
+        for _ in 0..350 {
+            app.update();
+            if app.world().get::<Walk>(giant).is_none() {
+                break;
+            }
+        }
+        assert!(
+            app.world().get::<Walk>(giant).is_none(),
+            "Hill Giant stalled instead of reaching hero at {hero_cell:?}; at {:?}",
+            paths::cell_of(
+                app.world().get::<Transform>(giant).unwrap().translation.x,
+                app.world().get::<Transform>(giant).unwrap().translation.z,
+            )
+        );
+        let pos = app.world().get::<Transform>(giant).unwrap().translation;
+        let d = (pos - hero_pos).xz().length();
+        assert!(
+            d < 115.0,
+            "Hill Giant stopped too far ({d:.1}) from hero at {hero_cell:?}, at {:?}",
+            paths::cell_of(pos.x, pos.z)
+        );
+    }
+}
+
+#[test]
+fn wide_walker_ordered_to_closed_cell_adjacent_to_wall_paths_beside_it() {
+    // #7155 (`0x4F8560`, `0x4F9410`): ordering a wide walker (type 49, radius 1) onto a closed
+    // target cell marks its walkable eight neighbours passable (`Goal::Around`), letting it path
+    // beside the closed cell even when those neighbours border another obstacle.
+    let mut sector = grass(0, 0);
+    // Wall along row 11 across the sector, leaving open ground on rows <= 10.
+    for x in 0..SIDE {
+        sector.cells[11 * SIDE + x].ground = 0x41;
+    }
+    // Closed cell at (14, 10) right against the wall; its northern neighbour (14, 9) is wide,
+    // while (13, 10) and (15, 10) border the wall.
+    sector.cells[10 * SIDE + 14].ground = 0x41;
+    let point = |cell| {
+        let p = paths::centre(cell);
+        Vec3::new(p.x, 0.0, p.y)
+    };
+    let mut heights = Heights::default();
+    heights.add(&sector);
+    let mut app = walking(heights);
+    let start = point((6, 6));
+    let closed_target = point((14, 10));
+    let giant_mind = ai::Mind::new(start, 0x1, (true, false), None, [92.0, 262.0], (49, 2));
+    let giant = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(start),
+            Walk::run(closed_target, None, 262.0),
+            buildings::Layered {
+                building: None,
+                layer: 0,
+                open: false,
+            },
+            crowd::InTheWay::of(crowd::BIG, 0x1, None),
+            walker(),
+            giant_mind,
+        ))
+        .id();
+    for _ in 0..250 {
+        app.update();
+        if app.world().get::<Walk>(giant).is_none() {
+            break;
+        }
+    }
+    assert!(app.world().get::<Walk>(giant).is_none());
+    let at = paths::cell_of(
+        app.world().get::<Transform>(giant).unwrap().translation.x,
+        app.world().get::<Transform>(giant).unwrap().translation.z,
+    );
+    assert!(
+        (at.0 - 14).abs() <= 1 && (at.1 - 10).abs() <= 1 && at != (14, 10),
+        "expected wide walker beside closed target (14, 10), got {at:?}"
+    );
+}
+
+#[test]
 fn walkers_cells_loads_for_pre_walk_mind_and_far_follower_and_applies_trigger_patches() {
     // #6153: `walkers_cells` loads idle sectors for ticking pre-walk `Mind`s and far `Follower`s,
     // applies `StartCode` / `npcs.closed` `TriggerPatch`es on every loaded sector, and
@@ -1469,9 +1606,10 @@ fn failed_order_search_retries_once_within_fifty_in_ai_state_2() {
 
 #[test]
 fn order_refuses_unwalkable_start_and_stops_far_townsfolk_unless_follower_or_owned() {
-    // `0x4F7710`: non-follower unowned NPC on unwalkable cell is refused; hero's follower and
-    // owned horse are exempt. Non-follower townsfolk (`+0x1F4 & 0x408`) ordered past 1,300 are
-    // stopped (`0x54E6D0(1, 0)`); hero's follower is exempt.
+    // `0x4F7710` (`0x4F7750`–`0x4F77E1`): non-follower unowned NPC on an unwalkable cell is
+    // refused on a non-retryable initial order (AI state 0, `Walk::idle`), while the hero's
+    // follower and owned horse are exempt. Non-follower townsfolk (`+0x1F4 & 0x408`) ordered
+    // past 1,300 are stopped (`0x54E6D0(1, 0)`); hero's follower is exempt.
     const SIDE: usize = 64;
     let mut cells = vec![
         opensacred_data::world::Cell {
@@ -1521,7 +1659,7 @@ fn order_refuses_unwalkable_start_and_stops_far_townsfolk_unless_follower_or_own
         .world_mut()
         .spawn((
             Transform::from_translation(closed_pos),
-            Walk::to(near_target, None, 120.0),
+            Walk::to(near_target, None, 120.0).idle(),
             layer(),
             crowd::InTheWay::of(0, 0, None),
             walker(),
@@ -1531,7 +1669,7 @@ fn order_refuses_unwalkable_start_and_stops_far_townsfolk_unless_follower_or_own
         .world_mut()
         .spawn((
             Transform::from_translation(closed_pos),
-            Walk::to(near_target, None, 120.0),
+            Walk::to(near_target, None, 120.0).idle(),
             layer(),
             crowd::InTheWay::of(0, 0, None),
             walker(),
@@ -1542,7 +1680,7 @@ fn order_refuses_unwalkable_start_and_stops_far_townsfolk_unless_follower_or_own
         .world_mut()
         .spawn((
             Transform::from_translation(closed_pos),
-            Walk::to(near_target, None, 120.0),
+            Walk::to(near_target, None, 120.0).idle(),
             layer(),
             crowd::InTheWay::of(0, 0, None),
             walker(),
@@ -1858,5 +1996,306 @@ fn search_paces_non_standing_factored_clip_by_motion_factor_as_well() {
     assert!(
         (speed - expected).abs() < 1e-5,
         "expected {expected}, got {speed}"
+    );
+}
+
+#[test]
+fn unwalkable_start_retries_only_in_ai_states_2_and_4_and_stops_when_boxed_in() {
+    // `0x4F7750`–`0x4F77E1` & `0x4F53A9`–`0x4F56F0`: on an unwalkable start cell (`0xD2`), an
+    // initial order (`+0x152 == 0`) fails `0x4F7750`, and only AI states 2 and 4 retry in the
+    // same frame with `+0x152 == 2` (bypassing `0x4F7750`) to step onto an open neighbour; AI
+    // states 0 (`Walk::idle`), 1 (door opening), and 8 (ranged fight) are refused without
+    // retrying, and a boxed-in AI-4 creature stops without stepping (`0x4F562E`).
+    let mut cells = vec![
+        opensacred_data::world::Cell {
+            tile: 0,
+            overlays: Vec::new(),
+            heights: [0; 4],
+            light: [255; 4],
+            heights2: [0; 4],
+            offsets: [0; 2],
+            flags: 0,
+            ground: 0x40,
+        };
+        SIDE * SIDE
+    ];
+    cells[5 * SIDE + 5].ground = 0xD2; // unwalkable low obstacle with open neighbours
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let x = usize::try_from(20 + dx).unwrap();
+            let y = usize::try_from(20 + dy).unwrap();
+            cells[y * SIDE + x].ground = 0x01;
+        }
+    }
+    cells[20 * SIDE + 20].ground = 0xD2; // boxed in on all 8 sides
+    let mut heights = Heights::default();
+    heights.add(&opensacred_data::world::Sector {
+        x: 0,
+        y: 0,
+        id: 0,
+        liquids: [0; 2],
+        cells,
+        statics: Vec::new(),
+        layers: Vec::new(),
+        buildings: Vec::new(),
+    });
+    let closed_pos = iso::ground(5.5, 5.5);
+    let target = iso::ground(9.5, 5.5);
+    let boxed_pos = iso::ground(20.5, 20.5);
+    let boxed_target = iso::ground(24.5, 20.5);
+
+    let mut app = walking(heights);
+    let door = app.world_mut().spawn_empty().id();
+    let layer = || buildings::Layered {
+        building: None,
+        layer: 0,
+        open: false,
+    };
+
+    let mut melee_mind = crate::ai::Mind::new(
+        closed_pos,
+        0x1,
+        (false, true),
+        None,
+        [70.0, 180.0],
+        (670, 2),
+    );
+    assert!(melee_mind.send_at_hero());
+    let melee = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(closed_pos),
+            Walk::run(target, None, 180.0).coming_on(),
+            layer(),
+            crowd::InTheWay::of(0, 0, None),
+            walker(),
+            melee_mind,
+        ))
+        .id();
+
+    let behaviour_mind = crate::ai::Mind::new(
+        closed_pos,
+        0x1,
+        (false, false),
+        None,
+        [70.0, 180.0],
+        (200, 3),
+    );
+    let behaviour = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(closed_pos),
+            Walk::to(target, None, 120.0),
+            layer(),
+            crowd::InTheWay::of(0, 0, None),
+            walker(),
+            behaviour_mind,
+        ))
+        .id();
+
+    let idle_npc = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(closed_pos),
+            Walk::to(target, None, 120.0).idle(),
+            layer(),
+            crowd::InTheWay::of(0, 0, None),
+            walker(),
+            crate::ai::Mind::new(
+                closed_pos,
+                0x1,
+                (false, false),
+                None,
+                [70.0, 180.0],
+                (200, 3),
+            ),
+        ))
+        .id();
+
+    let door_opener = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(closed_pos),
+            Walk::to(target, None, 120.0),
+            layer(),
+            crowd::InTheWay::of(0, 0, None),
+            walker(),
+            crate::ai::Mind::new(
+                closed_pos,
+                0x1,
+                (false, true),
+                None,
+                [70.0, 180.0],
+                (670, 2),
+            )
+            .opening_door_for_test(door),
+        ))
+        .id();
+
+    let mut ranged_mind = crate::ai::Mind::new(
+        closed_pos,
+        0x1,
+        (false, true),
+        None,
+        [70.0, 180.0],
+        (272, 2),
+    );
+    ranged_mind.thinks.ranged = true;
+    assert!(ranged_mind.send_at_hero());
+    let ranged = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(closed_pos),
+            Walk::run(target, None, 180.0),
+            layer(),
+            crowd::InTheWay::of(0, 0, None),
+            walker(),
+            ranged_mind,
+        ))
+        .id();
+
+    let mut boxed_mind =
+        crate::ai::Mind::new(boxed_pos, 0x1, (false, true), None, [70.0, 180.0], (670, 2));
+    assert!(boxed_mind.send_at_hero());
+    let boxed = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(boxed_pos),
+            Walk::run(boxed_target, None, 180.0).coming_on(),
+            layer(),
+            crowd::InTheWay::of(0, 0, None),
+            walker(),
+            boxed_mind,
+        ))
+        .id();
+
+    app.update();
+    assert!(
+        app.world().get::<Walk>(melee).is_some_and(|w| {
+            w.course
+                .as_ref()
+                .is_some_and(|p| !p.fallback && !p.is_unreachable())
+        }),
+        "melee AI-4 NPC on unwalkable cell should plan a way out via +0x152=2 retry"
+    );
+    assert!(
+        app.world().get::<Walk>(behaviour).is_some_and(|w| {
+            w.course
+                .as_ref()
+                .is_some_and(|p| !p.fallback && !p.is_unreachable())
+        }),
+        "AI-2 NPC on unwalkable cell should plan a way out via +0x152=2 retry"
+    );
+    assert!(
+        app.world().get::<Walk>(idle_npc).is_none(),
+        "AI-0 idle walk on unwalkable cell should be refused without retry"
+    );
+    assert!(
+        app.world().get::<Walk>(door_opener).is_none(),
+        "AI-1 door-opening walk on unwalkable cell should be refused without retry"
+    );
+    assert!(
+        app.world().get::<Walk>(ranged).is_none(),
+        "AI-8 ranged walk on unwalkable cell should be refused without retry"
+    );
+    assert!(
+        app.world().get::<Walk>(boxed).is_none(),
+        "boxed-in AI-4 NPC should stop without stepping (0x4F562E)"
+    );
+    assert_eq!(
+        app.world().get::<Transform>(boxed).unwrap().translation,
+        boxed_pos,
+        "boxed-in NPC must not creep inside its closed cell"
+    );
+
+    // Stepping several frames carries the melee fighter cleanly off (5, 5) onto walkable ground.
+    for _ in 0..25 {
+        app.update();
+    }
+    let after = app.world().get::<Transform>(melee).unwrap().translation;
+    let after_cell = paths::cell_of(after.x, after.z);
+    assert_ne!(
+        after_cell,
+        (5, 5),
+        "melee fighter should step off unwalkable (5, 5)"
+    );
+    assert!(
+        app.world()
+            .resource::<Heights>()
+            .walkable_on(after_cell, None),
+        "melee fighter should land on walkable ground, got {after_cell:?}"
+    );
+}
+
+#[test]
+fn moving_research_on_unwalkable_cell_bypasses_own_cell_gate() {
+    // `0x4F7750`: moving re-searches (`+0x152 == 1` at `0x4F6426`) skip the own-cell `0x4EBCA0`
+    // check, even for a non-follower unowned AI-0 walk still standing inside an unwalkable cell.
+    let mut cells = vec![
+        opensacred_data::world::Cell {
+            tile: 0,
+            overlays: Vec::new(),
+            heights: [0; 4],
+            light: [255; 4],
+            heights2: [0; 4],
+            offsets: [0; 2],
+            flags: 0,
+            ground: 0x40,
+        };
+        SIDE * SIDE
+    ];
+    cells[5 * SIDE + 5].ground = 0xD2;
+    let mut heights = Heights::default();
+    heights.add(&opensacred_data::world::Sector {
+        x: 0,
+        y: 0,
+        id: 0,
+        liquids: [0; 2],
+        cells,
+        statics: Vec::new(),
+        layers: Vec::new(),
+        buildings: Vec::new(),
+    });
+    let closed_pos = iso::ground(5.5, 5.5);
+    let target = iso::ground(9.5, 5.5);
+    let mut app = walking(heights);
+    // Advance past `OTHERS_AGAIN` (2.5 s) so `planned.due(...)` forces a moving re-search.
+    app.world_mut()
+        .resource_mut::<crate::frame::WorldTick>()
+        .seconds = Some(3.0);
+    let planned = paths::Planned::new(
+        target,
+        target,
+        paths::Course::Way(
+            vec![((5, 5), (None, 0, false)), ((6, 5), (None, 0, false))],
+            None,
+        ),
+        closed_pos,
+    );
+    let npc = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(closed_pos),
+            Walk::to(target, None, 120.0).idle().with_course(planned),
+            buildings::Layered {
+                building: None,
+                layer: 0,
+                open: false,
+            },
+            crowd::InTheWay::of(0, 0, None),
+            walker(),
+        ))
+        .id();
+    app.update();
+    let walk = app
+        .world()
+        .get::<Walk>(npc)
+        .expect("moving re-search (+0x152 == 1) must not refuse an unwalkable start cell");
+    assert!(
+        walk.course
+            .as_ref()
+            .is_some_and(|p| !p.fallback && !p.is_unreachable()),
+        "expected a valid re-searched course, got {:?}",
+        walk.course
     );
 }

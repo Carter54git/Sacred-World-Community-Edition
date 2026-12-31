@@ -18,7 +18,7 @@ use crate::game::Data;
 const EXCLUSIONS: &str = include_str!("../coverage-exclusions.ron");
 
 /// The kinds of the events' channel that the categories read.
-const READ: [Kind; 10] = [
+const READ: [Kind; 11] = [
     Kind::Fight,
     Kind::Streaming,
     Kind::Art,
@@ -29,6 +29,7 @@ const READ: [Kind; 10] = [
     Kind::Clip,
     Kind::Quest,
     Kind::Sound,
+    Kind::Skill,
 ];
 
 /// The types of the items' table whose records' categories are the items' kinds (docs/02 §6.1):
@@ -62,11 +63,17 @@ pub enum Category {
     Quests,
     /// The sounds played, by their files under the assets (`sound`'s `played`).
     Sounds,
+    /// The hero skills held or raised, by their skill ids (`skill`'s `held`).
+    Skills,
+    /// The item sets activated with at least two worn pieces, by their set slots (`item`'s `set`).
+    Sets,
+    /// The specific item types picked up, worn or used (`item`'s `picked`, `worn`, `used`).
+    Items,
 }
 
 impl Category {
     /// Every category, in the report's order.
-    pub const ALL: [Category; 11] = [
+    pub const ALL: [Category; 14] = [
         Category::Creatures,
         Category::Sectors,
         Category::Arts,
@@ -78,6 +85,9 @@ impl Category {
         Category::Clips,
         Category::Quests,
         Category::Sounds,
+        Category::Skills,
+        Category::Sets,
+        Category::Items,
     ];
 
     /// Its name, as the report, the exclusions and a file of [`Kept`] give it.
@@ -94,6 +104,9 @@ impl Category {
             Category::Clips => "clips",
             Category::Quests => "quests",
             Category::Sounds => "sounds",
+            Category::Skills => "skills",
+            Category::Sets => "sets",
+            Category::Items => "items",
         }
     }
 
@@ -149,6 +162,13 @@ impl Category {
             }
             (Category::Sounds, Kind::Sound, "played") => {
                 event.fields.get("file")?.as_str().map(str::to_owned)
+            }
+            (Category::Skills, Kind::Skill, "held") => {
+                event.fields.get("skill").map(Value::to_string)
+            }
+            (Category::Sets, Kind::Item, "set") => event.fields.get("set").map(Value::to_string),
+            (Category::Items, Kind::Item, "picked" | "worn" | "used") => {
+                event.fields.get("item").map(Value::to_string)
             }
             _ => None,
         }
@@ -358,7 +378,7 @@ fn counted(coverage: &Coverage, kept: Option<&Kept>) -> BTreeMap<Category, BTree
 /// ([`opensacred_rules::fight::effects::GIVEN`]), the kinds the categories of the items' table's records of
 /// [`ITEM_TYPES`], the slots the equipment's ([`opensacred_rules::equipment::SLOTS`]), the
 /// windows those the interface names ([`crate::ui_tree::WINDOWS`]), and the functions those of the
-/// tree played, `functions` ([`crate::scripts::Live::functions`]), none out of a game, the clips
+/// tree played, `functions` ([`crate::scripts::ScriptState::functions`]), none out of a game, the clips
 /// `clips` ([`Clips`]), the quests' stages `quests` ([`quest_stages`]) and the sounds' files
 /// `sounds` ([`sounds`]).
 fn every(
@@ -366,13 +386,48 @@ fn every(
     functions: BTreeSet<String>,
     (clips, quests, sounds): (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>),
 ) -> Result<BTreeMap<Category, BTreeSet<String>>, String> {
-    let creatures = data
-        .0
-        .tables
-        .creatures()
-        .map_err(|e| format!("{e:#}"))?
+    let creatures_table = data.0.tables.creatures().map_err(|e| format!("{e:#}"))?;
+    let creatures = creatures_table
         .iter()
         .map(|creature| creature.id.to_string())
+        .collect();
+    let skills = creatures_table
+        .iter()
+        .filter(|creature| creature.class == 1)
+        .flat_map(|creature| {
+            creature
+                .skills
+                .iter()
+                .chain(creature.skills_extra.iter())
+                .copied()
+        })
+        .filter(|&skill| skill != 0)
+        .map(|skill| skill.to_string())
+        .collect();
+    let sets = data
+        .0
+        .tables
+        .item_sets()
+        .map_err(|e| format!("{e:#}"))?
+        .iter()
+        .map(|set| set.slot.to_string())
+        .collect();
+    let items = data
+        .0
+        .tables
+        .weapons()
+        .map_err(|e| format!("{e:#}"))?
+        .iter()
+        .map(|weapon| weapon.id)
+        .chain(
+            data.0
+                .tables
+                .runes()
+                .map_err(|e| format!("{e:#}"))?
+                .iter()
+                .copied(),
+        )
+        .map(|id| id.to_string())
         .collect();
     let sectors = data
         .0
@@ -381,15 +436,7 @@ fn every(
         .iter()
         .map(|sector| format!("{},{}", sector.x, sector.y))
         .collect();
-    let path = data
-        .0
-        .assets
-        .join("tables")
-        .join(opensacred_data::tables::ARTS);
-    let text = crate::files::read_to_string(&path)
-        .map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let tables: opensacred_data::tables::Arts =
-        ron::from_str(&text).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let tables = data.0.tables.arts().map_err(|e| format!("{e:#}"))?;
     let arts = tables
         .spells
         .iter()
@@ -430,6 +477,9 @@ fn every(
         (Category::Clips, clips),
         (Category::Quests, quests),
         (Category::Sounds, sounds),
+        (Category::Skills, skills),
+        (Category::Sets, sets),
+        (Category::Items, items),
     ]))
 }
 
@@ -448,7 +498,7 @@ fn sounds(index: &opensacred_data::sound::Sound, held: impl Fn(&str) -> bool) ->
 }
 
 /// The stages that the quests `held` can reach, `QUEST,STAGE`, each quest by whether it has its
-/// `OnLose` ([`crate::scripts::Live::quests_held`]): set up, triggered and won, and lost where it
+/// `OnLose` ([`crate::scripts::ScriptState::quests_held`]): set up, triggered and won, and lost where it
 /// has one. A quest's `finished` (its flag 2 with no book entry that ended) is none's: every
 /// quest's entry comes as it is entered, before it can end.
 fn quest_stages(held: &BTreeMap<u32, bool>) -> BTreeSet<String> {
@@ -615,7 +665,7 @@ pub fn command(world: &mut World, on: Option<bool>) -> Result<Report, String> {
         .get_resource::<Data>()
         .ok_or("the assets are not read yet")?;
     let clips = world.resource::<Clips>();
-    let live = world.get_non_send::<crate::scripts::Live>();
+    let live = world.get_resource::<crate::scripts::ScriptState>();
     let functions = live
         .map(|live| live.functions().map(str::to_owned).collect())
         .unwrap_or_default();

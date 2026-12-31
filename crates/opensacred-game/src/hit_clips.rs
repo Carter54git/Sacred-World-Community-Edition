@@ -443,6 +443,7 @@ impl Plugin for HitClipsPlugin {
             Update,
             (ask.after(crate::fight::resolve), start, lay)
                 .chain()
+                .before(crate::frame::Step::Sectors)
                 .in_set(Playing)
                 .in_set(Unpaused)
                 .run_if(in_state(AppState::InGame)),

@@ -277,6 +277,13 @@ impl Mind {
         self.opening.is_some()
     }
 
+    /// Marks the mind as currently opening `door` (AI state 1, test helper).
+    #[cfg(test)]
+    pub(crate) fn opening_door_for_test(mut self, door: Entity) -> Self {
+        self.opening = Some(door);
+        self
+    }
+
     /// Whether it is walking through a door into or out of a building (AI sub-states 2 and 3,
     /// `0x4F3356` / `0x4F34B9`; docs/re/movement.md, "Searching again (`0x4F4770`)").
     pub(crate) fn in_door_substate(&self) -> bool {
@@ -713,12 +720,13 @@ pub(crate) struct SwoopPassed {
 const CREATURES_CAGE_HOLDS: f32 = 3.0;
 
 /// The terror of each swooping flyer's pass on its target after its strike (`0x4E25E0`–`0x4E28A4`;
-/// docs/re/ai.md, "The flyers", #3597; [`minds::pass_terror`]): where the target's items give
-/// the effect 855, or set 41's four pieces on it make `R(0, 100)` fall below `⌊20·D⌋` (M16), the
-/// flyer stops what it does and is set down at once ([`minds::Mind::set_down`], `flight`); with
-/// 855 a second `R(0, 100)` below its value makes ten plant cages about it, silent, their caster
-/// the target: a hero's of the spell 40's value 0 at a third of its level, else 3 s
-/// (`plant_cages`).
+/// docs/re/ai.md, "The flyers", docs/re/items.md, "The bonus effects that the code reads", #3597;
+/// [`minds::pass_terror`]): checks both hero [`crate::fight::Holding`] and NPC [`crate::npcs::Arms`];
+/// where the target's items give the effect 855, or set 41's four pieces on it make `R(0, 100)`
+/// fall below `⌊20·D⌋` (M16), the flyer stops what it does and is set down at once
+/// ([`minds::Mind::set_down`], `flight`); with 855 a second `R(0, 100)` below its value makes ten
+/// plant cages about it, silent, their caster the target: a hero's of the spell 40's value 0 at a
+/// third of its level, else 3 s (`plant_cages`).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
@@ -729,7 +737,9 @@ fn pass_terror(
     mut rolls: ResMut<Minds>,
     arts: Option<Res<crate::arts::HeroArts>>,
     targets: Query<(
-        &crate::fight::Holding,
+        Option<&crate::fight::Base>,
+        Option<&crate::fight::Holding>,
+        Option<&crate::npcs::Arms>,
         Option<&crate::fight::Combat>,
         Option<&crate::fight::Health>,
         Has<Body>,
@@ -737,19 +747,38 @@ fn pass_terror(
     mut flyers: Query<&mut Mind, Without<crate::npcs::Dies>>,
 ) {
     for pass in passes.read() {
-        let Ok((holding, combat, health, hero)) = targets.get(pass.target) else {
+        let Ok((base, holding, arms, combat, health, hero)) = targets.get(pass.target) else {
             continue;
         };
         let Ok(mut mind) = flyers.get_mut(pass.flyer) else {
             continue;
         };
+        let npc_items;
+        let (items, faces) = if let Some(holding) = holding {
+            (holding.0.items.as_slice(), holding.0.sets.terror_faces())
+        } else if let Some(arms) = arms {
+            npc_items = arms.item_values();
+            (npc_items.as_slice(), 0)
+        } else {
+            continue;
+        };
+        let holder = base.map_or_else(
+            || {
+                if hero {
+                    arts.as_deref().map_or(0, |arts| arts.kind)
+                } else {
+                    0
+                }
+            },
+            |base| base.id,
+        );
         let caging = opensacred_rules::fight::item_effect(
-            &holding.0.items,
+            items,
+            holder,
             opensacred_rules::fight::CAGING,
             crate::drops::attributes_of(combat),
             None,
         );
-        let faces = holding.0.sets.terror_faces();
         let terror = if caging > 0.0 {
             0
         } else {
@@ -1061,12 +1090,14 @@ pub(crate) fn way_onto(
 }
 
 /// Order-time `0x4F7710` gates for an NPC (`id > 16`; docs/re/movement.md, "Searching again
-/// (`0x4F4770`)"): non-follower unowned NPCs whose own cell fails `0x4EBCA0` get no way, and
-/// non-follower townsfolk (`+0x1F4 & 0x408`) ordered beyond 1,300 get no way.
+/// (`0x4F4770`)"): when `+0x152` is 0, non-follower unowned NPCs whose own cell fails `0x4EBCA0`
+/// get no way (`0x4F7750`–`0x4F77E1`); non-follower townsfolk (`+0x1F4 & 0x408`) ordered beyond
+/// 1,300 get no way. Standing probes (`0x544217`, `0x4E48F1`) normally run with `+0x152` 1 and
+/// pass `exempt_start: true`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WayGate {
-    /// Whether the creature is exempt from the unwalkable-start refusal (local player's follower
-    /// or owned creature).
+    /// Whether the creature bypasses the own-cell `0x4EBCA0` check (local player's follower,
+    /// owned creature, or `+0x152 != 0`).
     pub(crate) exempt_start: bool,
     /// Whether the creature is a follower of the local player (exempt from the 1,300-unit
     /// townsperson limit).
@@ -1076,7 +1107,8 @@ pub(crate) struct WayGate {
 }
 
 /// [`way_onto_wide`] with `0x4F7710`'s NPC unwalkable-start and 1,300-unit townsperson order
-/// gates applied via `gate`.
+/// gates applied via `gate`, and optional `crowd` occupancy (`+0x259 = 0` for standing probes
+/// `0x544217` and `0x4E48F1`).
 pub(crate) fn way_onto_gated(
     here: Vec3,
     level: Level,
@@ -1084,6 +1116,7 @@ pub(crate) fn way_onto_gated(
     radius: i32,
     gate: WayGate,
     heights: &Heights,
+    crowd: Option<(&Crowd, Entity)>,
 ) -> bool {
     let from = paths::cell_of(here.x, here.z);
     if !gate.exempt_start && !heights.walkable_on(from, level) {
@@ -1093,18 +1126,31 @@ pub(crate) fn way_onto_gated(
     if opensacred_rules::ways::townsperson_order_too_far(gate.flags, gate.hero_follower, distance) {
         return false;
     }
-    way_onto_wide(here, level, (to, onto), radius, heights)
+    way_onto_wide_with(here, level, (to, onto), radius, heights, crowd)
 }
 
 /// [`way_onto`] for a walker of wide radius `radius` (`ways::radius`, `0x4FABE0`, `0x4F9410`):
 /// tests `ways::nearer` on the target's floor (`heights.on_floor(cell, floor)`) and applies
-/// wide-walker marks and corner checks when `radius > 0`.
+/// wide-walker marks, `0x4F8560` goal marks (`opensacred_rules::ways::goal_bypasses_wide`), and
+/// corner checks when `radius > 0`.
 pub(crate) fn way_onto_wide(
     here: Vec3,
     level: Level,
     (to, onto): (Spot, Option<Level>),
     radius: i32,
     heights: &Heights,
+) -> bool {
+    way_onto_wide_with(here, level, (to, onto), radius, heights, None)
+}
+
+/// [`way_onto_wide`] with optional `crowd` occupancy (`0x4F7E10` with `+0x259 = 0`).
+fn way_onto_wide_with(
+    here: Vec3,
+    level: Level,
+    (to, onto): (Spot, Option<Level>),
+    radius: i32,
+    heights: &Heights,
+    crowd: Option<(&Crowd, Entity)>,
 ) -> bool {
     let from = paths::cell_of(here.x, here.z);
     let target_cell = paths::cell_of(to.x, to.y);
@@ -1124,13 +1170,17 @@ pub(crate) fn way_onto_wide(
             at
         }
     };
+    let free = |other, at: Level| {
+        heights.walkable_on(other, at)
+            && crowd.is_none_or(|(crowd, stepper)| !crowd.stops(other, at, stepper, false))
+    };
     let marks = (radius > 0).then(|| {
         opensacred_rules::ways::wide_marks(
             from,
             to,
             radius,
             start_floor == goal,
-            |other| heights.walkable_on(other, at_floor(other, level)),
+            |other| free(other, at_floor(other, level)),
             |other| heights.floor_change(other, start_floor).is_some(),
         )
     });
@@ -1143,23 +1193,28 @@ pub(crate) fn way_onto_wide(
     }
     let end_level = heights.on_floor(to, floor);
     let arrives = |(at, _): (Level, bool)| onto.is_none_or(|onto| at == onto);
+    // `0x4F8560`: a closed target cell paths beside it (`Goal::Around`) or succeeds immediately
+    // when already adjacent on the same floor (`Goal::Beside`), and its marked goal cell or
+    // walkable neighbours bypass `0x4F9410`'s wide corner check (`goal_bypasses_wide`).
+    let goal_kind = paths::goal(from, to, start_floor == goal, |cell| free(cell, end_level));
     let neighbours = |place| {
         let mut next = heights.neighbours(place);
         if let Some(marks) = &marks {
             next.retain(|&(cell, (at, _))| {
                 marks.contains(&cell)
+                    || (heights.floor_number(at) == goal
+                        && opensacred_rules::ways::goal_bypasses_wide(goal_kind, cell))
                     || opensacred_rules::ways::wide_passes(cell, radius, |other| {
-                        heights.walkable_on(other, at_floor(other, at))
+                        free(other, at_floor(other, at))
                     })
             });
         }
+        if let Some((crowd, stepper)) = crowd {
+            next.retain(|&(cell, (at, _))| !crowd.stops(cell, at, stepper, false));
+        }
         next
     };
-    // `0x4F8560`: a closed target cell paths beside it (`Goal::Around`) or succeeds immediately
-    // when already adjacent on the same floor (`Goal::Beside`).
-    match paths::goal(from, to, start_floor == goal, |cell| {
-        heights.walkable_on(cell, end_level)
-    }) {
+    match goal_kind {
         paths::Goal::Cell(_) => {
             paths::path_onto((from, (level, false)), to, arrives, neighbours).is_some()
         }
@@ -1314,12 +1369,11 @@ fn think(
     tick: Res<crate::frame::WorldTick>,
     mut minds: ResMut<Minds>,
     nearest: Res<Nearest>,
-    (heights, dungeons, lists, crowd, owned_horse): (
+    (heights, dungeons, lists, crowd): (
         Res<Heights>,
         Option<Res<crate::daynight::Dungeons>>,
         Option<Res<crate::groups::Lists>>,
         Option<Res<Crowd>>,
-        Option<Res<crate::riding::Owned>>,
     ),
     (balance, rules): (Res<FightRules>, Option<Res<crate::fight::Rules>>),
     experience: Res<crate::fight::Experience>,
@@ -1642,17 +1696,29 @@ fn think(
             found.is_some()
         };
         // A way to its target, round the cells that may not be walked on and through the doors
-        // (`0x4F7710` at `0x544217`).
+        // (`0x4F7710` at `0x544217`). Standing in action 0 leaves `+0x152` 1, bypassing `0x4F7750`'s
+        // own-cell `0x4EBCA0` check (docs/re/movement.md, "Searching again (`0x4F4770`)").
         let radius = opensacred_rules::ways::radius(mind.creature);
         let hero_follower = follower.is_some_and(|follower| heroes.contains(follower.master));
-        let owned = owned_horse.as_deref().and_then(|owned| owned.0) == Some(entity);
         let gate = WayGate {
-            exempt_start: hero_follower || owned,
+            exempt_start: true,
             hero_follower,
             flags: mind.flags,
         };
-        let reached =
-            |to: Spot| way_onto_gated(here, way.level, (to, None), radius, gate, &heights);
+        let probe_crowd = (!mind.flying)
+            .then_some(crowd.as_deref().map(|crowd| (crowd, entity)))
+            .flatten();
+        let reached = |to: Spot| {
+            way_onto_gated(
+                here,
+                way.level,
+                (to, None),
+                radius,
+                gate,
+                &heights,
+                probe_crowd,
+            )
+        };
         let thought = mind.think(&senses, clear, door, reached, &mut minds.rng);
         if let (true, Some(found)) = (thought.door, found) {
             go_for_door(
@@ -2551,6 +2617,135 @@ fn names(
     }
 }
 
+/// Delayed event `0x214` / AI state 13 weapon recovery after melee disarming
+/// (`0x4EA7DD`–`0x4EA855`, `0x531D23`; docs/re/ai.md, "The writers of bit 0"): waits
+/// `minds::DISARM_RECOVERY_DELAY` (2 s), then either moves slot 13 into empty slot 12 (AI state
+/// 13 sub-state 4) or sets `+0x1F4` bit 0 and walks back to pick up `item` (sub-state 0).
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DisarmRecovery {
+    /// Virtual seconds remaining before event `0x214` fires.
+    pub(crate) delay: f32,
+    /// Thrown ground item entity to recover if slot 13 is not moved into empty slot 12.
+    pub(crate) item: Entity,
+    /// Whether event `0x214` has fired and the creature is walking to recover `item`.
+    pub(crate) walking: bool,
+}
+
+impl DisarmRecovery {
+    /// Queues a 2,000 ms delayed `0x214` recovery event for `item` (`0x4EA7DD`–`0x4EA855`).
+    pub(crate) fn pending(item: Entity) -> Self {
+        Self {
+            delay: minds::DISARM_RECOVERY_DELAY,
+            item,
+            walking: false,
+        }
+    }
+}
+
+/// Marker held while a disarmed creature is actively walking in AI state 13 sub-state 0 to pick
+/// up its thrown weapon (`0x531D23`), keeping [`pursue`] from overwriting its walk.
+#[derive(Component)]
+pub(super) struct RecoveringWeapon;
+
+/// Advances delayed `0x214` weapon recovery (`0x531D23`; docs/re/ai.md, "The writers of bit 0"):
+/// after 2 s moves slot 13 to empty slot 12, or sets `+0x1F4` bit 0 and walks to pick up the
+/// thrown weapon, re-equipping it once within [`minds::DISARM_PICKUP_REACH`].
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
+fn recover_weapon(
+    mut commands: Commands,
+    time: Res<Time<Virtual>>,
+    tables: Option<Res<crate::drops::Tables>>,
+    mut creatures: Query<
+        (
+            Entity,
+            &mut DisarmRecovery,
+            &Transform,
+            &InTheWay,
+            &mut Mind,
+            &crate::npcs::Arms,
+            Option<&Walk>,
+        ),
+        Without<crate::npcs::Dies>,
+    >,
+    items: Query<(
+        &Transform,
+        &crate::drops::Lying,
+        Option<&crate::drops::Flying>,
+    )>,
+) {
+    let dt = time.delta_secs();
+    for (entity, mut recovery, at, way, mut mind, arms, walk) in &mut creatures {
+        if !recovery.walking {
+            recovery.delay -= dt;
+            if recovery.delay > 0.0 {
+                continue;
+            }
+            match minds::disarm_recovery(arms.left().is_some(), arms.right().is_some()) {
+                minds::DisarmRecovery::SwapRightToLeft => {
+                    if let Some((item, values)) = arms.right() {
+                        commands
+                            .entity(entity)
+                            .remove::<(DisarmRecovery, RecoveringWeapon)>()
+                            .insert(Rearms::move_right_to_left(item, values));
+                    } else {
+                        commands
+                            .entity(entity)
+                            .remove::<(DisarmRecovery, RecoveringWeapon)>();
+                    }
+                    continue;
+                }
+                minds::DisarmRecovery::RecoverDropped => {
+                    mind.thinks.wake_for_recovery();
+                    recovery.walking = true;
+                    commands.entity(entity).insert(RecoveringWeapon);
+                }
+            }
+        }
+        let Ok((item_at, lying, flying)) = items.get(recovery.item) else {
+            commands
+                .entity(entity)
+                .remove::<(DisarmRecovery, RecoveringWeapon)>();
+            continue;
+        };
+        let distance = (item_at.translation - at.translation).xz().length();
+        if flying.is_none() && distance <= minds::DISARM_PICKUP_REACH {
+            let values = lying
+                .dropped
+                .values
+                .or_else(|| tables.as_deref().map(|t| t.values(&lying.dropped)));
+            let rearm = tables
+                .as_deref()
+                .and_then(|tables| {
+                    let category = tables.category(lying.dropped.item);
+                    let kind = Some(tables.weapon_kind(lying.dropped.item));
+                    Rearms::equip_picked(
+                        lying.dropped.item,
+                        category,
+                        kind,
+                        values,
+                        (arms.left().is_some(), arms.right().is_some()),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let left = arms.right().is_some() && arms.left().is_none();
+                    Rearms::equip_hand(lying.dropped.item, left, values)
+                });
+            commands
+                .entity(entity)
+                .remove::<(Walk, DisarmRecovery, RecoveringWeapon)>()
+                .insert(rearm);
+            commands.entity(recovery.item).despawn();
+        } else if walk.is_none() {
+            commands
+                .entity(entity)
+                .insert(Walk::to(item_at.translation, way.level, mind.speed));
+        }
+    }
+}
+
 /// The struck creatures' answers to the tick's hits, in the order of the original's handler of a
 /// strike's event: the strikes at a group's members noted as they come ([`note_hits`]), the
 /// tail's turn on the attacker ([`turn_on_attackers`], `0x535A72`–`0x535C45`), a swooping flyer's
@@ -2586,7 +2781,14 @@ impl Plugin for AiPlugin {
                     .in_set(Step::Crowd)
                     .run_if(crate::frame::ticked),
             )
-            .add_systems(Update, struck_answers().in_set(Step::Crowd).before(think))
+            .add_systems(Update, recover_weapon.in_set(Step::Crowd).before(think))
+            .add_systems(
+                Update,
+                struck_answers()
+                    .in_set(Step::Crowd)
+                    .in_set(crate::frame::Unpaused)
+                    .before(think),
+            )
             .add_message::<SwoopPassed>()
             .add_message::<Push>()
             .add_systems(Update, take_pushes.in_set(Step::Crowd).after(pursue))
@@ -2598,7 +2800,16 @@ impl Plugin for AiPlugin {
                     .run_if(crate::frame::ticked),
             )
             .add_systems(Update, face_shooed.in_set(Step::Crowd).after(behave))
-            .add_systems(Update, dash_knocks.after(crate::hit_clips::ask));
+            .add_systems(
+                Update,
+                dash_knocks
+                    .after(crate::hit_clips::ask)
+                    .before(Step::Sectors),
+            )
+            .add_systems(
+                OnExit(crate::game::AppState::InGame),
+                |mut alarmings: ResMut<Alarmings>| alarmings.0.clear(),
+            );
     }
 }
 

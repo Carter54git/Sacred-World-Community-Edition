@@ -12,13 +12,16 @@
 //! `fx::Quads::at_order`, #3156, #4081; docs/decisions/drawing.md, "Effects at their bearers'
 //! places"): over the creature and what the order draws before it, under what it draws after.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, LightningBolt, lightning_sparks};
 use opensacred_rules::spawning::Rng;
 
 use crate::frame::Playing;
-use crate::fx::{Effect, Quads, empty, particle_texture, repeated_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Quads, empty, particle_texture, repeated_texture,
+    whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::{daynight, iso};
 
@@ -218,10 +221,9 @@ fn make(
             ))
             .id();
         // Its Direct3D light at its place (`0x77CD70`, `0x77D000`).
-        commands.spawn(crate::fx_lights::child(
-            crate::fx_lights::PALE_BLUE,
-            crate::fx_lights::HIGH,
-            strike,
+        commands.spawn((
+            crate::fx_lights::child(crate::fx_lights::PALE_BLUE, crate::fx_lights::HIGH, strike),
+            BoneMesh,
         ));
         for (mesh, material) in parts.iter().zip([made[kind].clone(), made[2].clone()]) {
             if let Some(material) = material {
@@ -231,6 +233,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                     ChildOf(strike),
                 ));
             }
@@ -266,22 +269,36 @@ fn make(
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut strikes: Query<(Entity, &mut Strike, &mut Transform), Without<daynight::Light>>,
+    mut strikes: Query<
+        (
+            Entity,
+            &mut Strike,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        (Without<daynight::Light>, LaidApart),
+    >,
     (places, mut lamps): (
-        Query<&GlobalTransform>,
-        Query<&mut Transform, (With<daynight::Light>, Without<Strike>)>,
+        Query<&GlobalTransform, (Without<Strike>, Without<BoneMesh>, Without<daynight::Light>)>,
+        Query<
+            (&mut Transform, &mut GlobalTransform),
+            (With<daynight::Light>, Without<Strike>, LaidApart),
+        >,
     ),
-    (mut meshes, orders): (ResMut<Assets<Mesh>>, crate::fx::Orders),
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, crate::fx::Orders, BoneMeshes),
 ) {
     let s = iso::MODEL_SCALE;
     let (across, down) = iso::fx_axes();
     let at = |[x, y, z]: [f32; 3]| (across * x + down * y + Vec3::Y * z) * s;
-    for (entity, mut strike, mut place) in &mut strikes {
+    for (entity, mut strike, (mut place, mut global), parts) in &mut strikes {
         let strike = &mut *strike;
         if let Some(at) = strike.follows.and_then(|follows| places.get(follows).ok()) {
-            place.translation = at.translation();
-            if let Ok(mut lamp) = lamps.get_mut(strike.lamp) {
-                lamp.translation = at.translation().with_y(0.0);
+            let origin = at.translation();
+            crate::fx::lay(origin, (&mut place, &mut global), parts, &mut laid);
+            if let Ok((mut lamp, mut lamp_global)) = lamps.get_mut(strike.lamp) {
+                let ground = origin.with_y(0.0);
+                lamp.translation = ground;
+                *lamp_global = GlobalTransform::from_translation(ground);
             }
         }
         let clock = strike.clock;
@@ -341,8 +358,12 @@ impl Plugin for LightningStrikesPlugin {
             .init_resource::<Rolls>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
+                make.in_set(Playing).run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .run_if(in_state(AppState::InGame)),
             );

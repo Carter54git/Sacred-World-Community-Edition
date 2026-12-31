@@ -1,0 +1,43 @@
+# Underworld campaign opening smoke scenario (#7218): Underworld tree start, initial quests,
+# and save/load consistency with zero unsaved creatures.
+
+[scenario]
+name = "underworld-opening"
+about = "Seraphim Underworld opening: addon tree quests and save/load hygiene"
+
+[run]
+game = "--class seraphim --tree addon-type_npc_seraphim"
+seed = 7218
+step = 16
+size = [1280, 720]
+events = ["quest"]
+
+[script]
+steps = [
+  "god on",
+  { run = "quests", as = "start_quests" },
+  { run = "unsaved 30", as = "unsaved_before" },
+  "save uw-opening-ckpt",
+  "wait frames 10",
+  "load uw-opening-ckpt",
+  "wait ready",
+  { run = "quests", as = "after_quests" },
+]
+
+[select.unsaved_rows]
+rows = "unsaved_before.creatures"
+
+[[expect]]
+name = "no unsaved components at underworld opening"
+of = "unsaved_rows"
+each = { components = [] }
+
+[[expect]]
+name = "active tree is addon seraphim"
+json = "start_quests.tree"
+equals = "addon-type_npc_seraphim"
+
+[[expect]]
+name = "underworld tree preserved across save/load"
+json = "after_quests.tree"
+equals = "addon-type_npc_seraphim"

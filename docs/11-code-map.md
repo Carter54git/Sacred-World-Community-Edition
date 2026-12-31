@@ -54,6 +54,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-data/src/archive/web.rs`: Browser backend of the normal archive reader
 - `crates/opensacred-data/src/converted.rs`: The assets converted for a player
 - `crates/opensacred-data/src/heroes.rs`: The converted heroes
+- `crates/opensacred-data/src/layouts.rs`: Asset format schema snapshot guard
 - `crates/opensacred-data/src/lib.rs`: Open-format types shared by the converter and the game
 - `crates/opensacred-data/src/luau.rs`: The scripts translated into Luau
 - `crates/opensacred-data/src/netscript.rs`: The converted scripts
@@ -134,6 +135,8 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/ai/partners.rs`: The townsfolk's partners as their followers find them
 - `crates/opensacred-game/src/ai/pursuit.rs`: The pursuit of the awake hostile creatures
 - `crates/opensacred-game/src/ai/struck.rs`: The creatures that a strike turns on its attacker
+- `crates/opensacred-game/src/ai/tests/combat.rs`: Tests of AI combat, groups, targeting, and special actions
+- `crates/opensacred-game/src/ai/tests/disarm.rs`: Tests of post-disarm weapon recovery
 - `crates/opensacred-game/src/ambience.rs`: The world's ambience of the sound manager
 - `crates/opensacred-game/src/arrow_elements.rs`: The arrows' elements
 - `crates/opensacred-game/src/arrow_sights.rs`: The Wood Elf's special arrows' sights where they strike
@@ -188,6 +191,8 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/combos.rs`: The hero's combos
 - `crates/opensacred-game/src/combos_page.rs`: The inventory's combos page
 - `crates/opensacred-game/src/command.rs`: The game's commands
+- `crates/opensacred-game/src/command/inspect.rs`: Programmatic tooltip and bonus-list inspection commands (`tooltip`, `bonus-list`) and their JSON outputs for [`super::Command`]
+- `crates/opensacred-game/src/command/sweep.rs`: Sweep and inventory helper commands (`pack`, `socket`, `use`) and their JSON outputs for [`super::Command`]
 - `crates/opensacred-game/src/compass.rs`: The bar's compass
 - `crates/opensacred-game/src/console.rs`: The console
 - `crates/opensacred-game/src/containers.rs`: The containers that the hero opens
@@ -308,6 +313,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/info_glow.wesl`: The glow of an info line's text
 - `crates/opensacred-game/src/info_lines.rs`: The info lines of the scripts' `InfoPlayer`s
 - `crates/opensacred-game/src/inventory.rs`: The inventory's windows
+- `crates/opensacred-game/src/inventory/sort_menu.rs`: Shared sort-mode item descriptor
 - `crates/opensacred-game/src/iso.rs`: The original's isometric view in 3D
 - `crates/opensacred-game/src/item_glows.rs`: The items' own glows
 - `crates/opensacred-game/src/item_pictures.rs`: The items' pictures drawn only when they change
@@ -347,6 +353,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/making/order.rs`: The hero's order to make an art
 - `crates/opensacred-game/src/making/strikes.rs`: The arts that strike once they play
 - `crates/opensacred-game/src/making/styles.rs`: The hero's order and its art's action by its style
+- `crates/opensacred-game/src/making/tests/effects.rs`: Tests of combat art execution, targeting, and timed effects
 - `crates/opensacred-game/src/making/vampiress.rs`: The Vampiress's arts once they play
 - `crates/opensacred-game/src/marks.rs`: The marks laid on the ground
 - `crates/opensacred-game/src/master.rs`: The combat master's window
@@ -398,6 +405,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/npcs/tests/health.rs`: Tests of script `SetHP` handling
 - `crates/opensacred-game/src/npcs/tests/horses.rs`: Tests of an owned horse loaded from a save and guarded from restabling
 - `crates/opensacred-game/src/npcs/tests/hunting.rs`: Tests of what an Underworld hunter earns of its hunted one it kills
+- `crates/opensacred-game/src/npcs/tests/levelling.rs`: Tests of NPC levelling, combat rewards, and kill accounting
 - `crates/opensacred-game/src/npcs/tests/pace.rs`: Tests of NPC pace
 - `crates/opensacred-game/src/npcs/tests/posing.rs`: Tests of how an NPC's model waits
 - `crates/opensacred-game/src/npcs/tests/preload.rs`: Tests of load-time preloading of dialogues and `TriggerPatch` cells from all `StartCode` + `FunkCode` records and `DefPos` position resolution
@@ -450,6 +458,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/riding.rs`: The hero on horseback
 - `crates/opensacred-game/src/ripples.rs`: The menus' water
 - `crates/opensacred-game/src/runes.rs`: The runes read from the backpack
+- `crates/opensacred-game/src/save_notice.rs`: The quick save's status notice
 - `crates/opensacred-game/src/save_picture.rs`: A save's picture
 - `crates/opensacred-game/src/saves.rs`: The saves
 - `crates/opensacred-game/src/saves/layouts.rs`: The saves' layouts
@@ -478,6 +487,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/sheet_pool.rs`: The pool of the ground's tile sheets that the loaded sectors share
 - `crates/opensacred-game/src/shields.rs`: The shields and the regenerations about their bearers
 - `crates/opensacred-game/src/shipped_heroes.rs`: The installation's heroes of the Underworld campaign
+- `crates/opensacred-game/src/signposts.rs`: The signposts and bounty board that the hero reads when clicked
 - `crates/opensacred-game/src/skies.rs`: The weather drawn and heard
 - `crates/opensacred-game/src/skies.wesl`: The weather drawn over the world
 - `crates/opensacred-game/src/skins.rs`: The skins over a creature's model
@@ -543,7 +553,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/tooltip/set.rs`: The list of the sets worn that the equipment window's set icon shows
 - `crates/opensacred-game/src/torches.rs`: The torches' flames
 - `crates/opensacred-game/src/town_stash.rs`: The town stash's window (#1411; docs/re/containers.md, "The town stash
-- `crates/opensacred-game/src/trade_frame.rs`: The iron frame of the merchant's and the combat master's windows (#2940; docs/re/trade.md, "The merchant's window
+- `crates/opensacred-game/src/trade_frame.rs`: The iron frame of the merchant's and the combat master's windows (docs/re/trade.md, "The merchant's window
 - `crates/opensacred-game/src/trample.rs`: The horse's trample
 - `crates/opensacred-game/src/trap_balls.rs`: The look of the thrown balls
 - `crates/opensacred-game/src/trap_landings.rs`: The looks of what the Dark Elf's trap balls make where they land
@@ -551,7 +561,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/ui_layers.rs`: The interface's layers
 - `crates/opensacred-game/src/ui_tree.rs`: The interface's tree for the tools
 - `crates/opensacred-game/src/undead.rs`: The undead that rise again
-- `crates/opensacred-game/src/under_cursor.rs`: What lies under the cursor
+- `crates/opensacred-game/src/under_cursor.rs`: What lies under the cursor (docs/re/cursor.md, "The chooser's tests, in order
 - `crates/opensacred-game/src/underworld_glyphs.rs`: The Underworld's glyphs
 - `crates/opensacred-game/src/vamp_casts.rs`: The Vampiress's casts' sights
 - `crates/opensacred-game/src/vamp_sights.rs`: The Vampiress's domination's ring and her raising's pentagram
@@ -568,6 +578,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/weapon_streaks.rs`: The weapons' streaks in the arts
 - `crates/opensacred-game/src/weather.rs`: The world's weather
 - `crates/opensacred-game/src/web_atlas.rs`: A sector's sprite pages put together by the browser's worker
+- `crates/opensacred-game/src/worktree.rs`: Linked Git worktree discovery for development runs
 - `crates/opensacred-game/src/world_map.rs`: The world map
 - `crates/opensacred-game/src/zhadums.rs`: The zhadum
 
@@ -605,10 +616,12 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/casts.rs`: The creatures' casts
 - `crates/opensacred-rules/src/combos.rs`: A hero's combos
 - `crates/opensacred-rules/src/containers.rs`: What a container gives as it opens
+- `crates/opensacred-rules/src/daynight.rs`: Day and night
 - `crates/opensacred-rules/src/drops.rs`: What a killed creature drops
 - `crates/opensacred-rules/src/drops/names.rs`: The names that the item maker gives the items it makes
 - `crates/opensacred-rules/src/drops/quality.rs`: The item maker's quality pass
 - `crates/opensacred-rules/src/drops/sockets.rs`: The sockets that the item maker's quality pass rolls for an item it makes
+- `crates/opensacred-rules/src/drops/tables.rs`: Engine-free item tables
 - `crates/opensacred-rules/src/equipment.rs`: The equipment window's slots and who may use an item
 - `crates/opensacred-rules/src/exchange.rs`: The combat master's exchange of runes
 - `crates/opensacred-rules/src/explored.rs`: The land explored
@@ -631,15 +644,29 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/fight/templates.rs`: The templates of the items' values
 - `crates/opensacred-rules/src/fight/tests/guns.rs`: Tests of the guns' fall-off of a strike's sum by its distance
 - `crates/opensacred-rules/src/fight/tests/hero_kills.rs`: Tests of the fixed amounts that a creature earns of a kill
+- `crates/opensacred-rules/src/fight/tests/items_high.rs`: Tests of [`Combat::striking_with`]
 - `crates/opensacred-rules/src/fight/tests/multipliers.rs`: Tests of the fight's four arrays of multipliers and the factors of `A` and `D`
+- `crates/opensacred-rules/src/fight/tests/scaling.rs`: Tests of combat scaling, weapon modifiers, and difficulty rules
+- `crates/opensacred-rules/src/fight/tests/templates.rs`: Tests of [`Templates::make`]
+- `crates/opensacred-rules/src/fixed.rs`: Fixed-width `u32` serialization adapters for `usize` fields in saved rule structures
 - `crates/opensacred-rules/src/flight.rs`: The effects' flights in their own frame
 - `crates/opensacred-rules/src/hero.rs`: The rules' own table of the hero
 - `crates/opensacred-rules/src/horses.rs`: The horses
 - `crates/opensacred-rules/src/inventory.rs`: The hero's backpack as the original's grid
+- `crates/opensacred-rules/src/inventory/pack.rs`: The hero's carried pack state machine
+- `crates/opensacred-rules/src/inventory/sort.rs`: Sorting modes for the backpack and town stash grids
 - `crates/opensacred-rules/src/kills.rs`: Who a kill's gains go to
 - `crates/opensacred-rules/src/lib.rs`: `opensacred-rules`: the game's rules with no engine
 - `crates/opensacred-rules/src/minds.rs`: The creatures' decisions
+- `crates/opensacred-rules/src/minds/casting.rs`: Casters' spell and art decisions, group sight, and special-attack marks
+- `crates/opensacred-rules/src/minds/idle.rs`: Creatures' timers
+- `crates/opensacred-rules/src/minds/pursue.rs`: Melee and ranged pursuit
+- `crates/opensacred-rules/src/minds/senses.rs`: Sight
+- `crates/opensacred-rules/src/minds/tests/behaviour.rs`: Tests of townsfolk routines, followers, and peaceful creatures
+- `crates/opensacred-rules/src/minds/tests/casters.rs`: Tests of casters, marks, group calls, and special behaviours
+- `crates/opensacred-rules/src/minds/tests/combat.rs`: Tests of melee combat decisions, pursuit, and weapon switching
 - `crates/opensacred-rules/src/minds/tests/dodging.rs`: Tests of a creature's dodge from a stronger target after its strikes
+- `crates/opensacred-rules/src/minds/tests/pursuit.rs`: Tests of ranged combat, charges, parting, and doors
 - `crates/opensacred-rules/src/mouths.rs`: The ways across a dungeon's mouth that the compass's markers point at (#3419; docs/re/ interface.md, "The markers
 - `crates/opensacred-rules/src/music.rs`: The peace stream's alternation
 - `crates/opensacred-rules/src/particles.rs`: The particle systems' machinery
@@ -688,6 +715,8 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/particles/summons.rs`: The summonings
 - `crates/opensacred-rules/src/particles/teleports.rs`: The teleport's sight
 - `crates/opensacred-rules/src/particles/tentacles.rs`: The Daemon's tentacles and the terror sprinters' aura
+- `crates/opensacred-rules/src/particles/tests/effects.rs`: Tests of combat, impact, and environmental particle systems
+- `crates/opensacred-rules/src/particles/tests/spells.rs`: Tests of hero and creature spell particle systems
 - `crates/opensacred-rules/src/particles/torches.rs`: The torches' flames and the breath of fire's wall
 - `crates/opensacred-rules/src/particles/traps.rs`: The thrown balls and the traps
 - `crates/opensacred-rules/src/particles/vampiress.rs`: The Vampiress's sights
@@ -698,6 +727,8 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/portals.rs`: Quick-travel waypoint portals (docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)"; docs/re/menus.md, "Portal selection
 - `crates/opensacred-rules/src/potions.rs`: The potions and the belt
 - `crates/opensacred-rules/src/quests.rs`: The scripts' state
+- `crates/opensacred-rules/src/quests/eval.rs`: Engine-free NetScript operand decoding
+- `crates/opensacred-rules/src/quests/npcs.rs`: Engine-free NetScript NPC record
 - `crates/opensacred-rules/src/regions.rs`: The regions' kills
 - `crates/opensacred-rules/src/rewards.rs`: A quest's reward
 - `crates/opensacred-rules/src/script_traps.rs`: The scripts' traps
@@ -712,6 +743,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-rules/src/spells/mage.rs`: The Mage's spells' objects
 - `crates/opensacred-rules/src/spells/skins.rs`: The skins that the spells draw over their bearers and the visions' looks
 - `crates/opensacred-rules/src/spells/wood_elf.rs`: The Wood Elf's spells' objects
+- `crates/opensacred-rules/src/statistics.rs`: The hero's progression statistics and kill records
 - `crates/opensacred-rules/src/timers.rs`: Whether a creature stands off the timer by where its sector lies from the hero's
 - `crates/opensacred-rules/src/trade.rs`: The prices
 - `crates/opensacred-rules/src/trade/stock.rs`: The merchants' stock

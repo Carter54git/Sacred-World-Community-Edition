@@ -378,5 +378,11 @@ textures/texture/15603-mix10591.444.png
 textures/texture/06837-warrior_sword.png
 textures/texture/07188-elve_sorceress_bow.png
 textures/texture/07459-dummy.png
+textures/texture/07815-upgrade_mage.png
+textures/texture/07816-upgrade_sera.png
+textures/texture/07817-upgrade_vamp.png
+textures/texture/07818-upgrade_welf.png
+textures/texture/07920-upg_dem_diener.png
+textures/texture/07942-upg_dwarf_spiralgeschoss.png
 textures/texture/07959-big_demon.png
 textures/texture03/00002-krombacher.png

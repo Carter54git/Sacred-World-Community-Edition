@@ -37,10 +37,11 @@ pub(super) struct Gear {
 
 /// A `MakeGroup` rule (`0x4AB940`): the creature types it equips, its three items' pools and
 /// chances in percent (`87`, `88`, `89`; a pool of −1 or a chance of 0 gives nothing), and its
-/// spells (`67`, up to ten, each the reader's value, [`script_spell`]), of which each creature it
-/// equips takes one at random ([`ruled_spell`], #2949), and its name, the id of the text that its
-/// last `1D` (a `res:` number), `1E` or `16` names (`+0x74`), which the creatures it names are
-/// called by ([`called_of`], #3071).
+/// spells (`67`, up to ten, each the reader's value, [`script_spell`]), of which `FillSector`
+/// (`0x47EFE7`–`0x47F0E2`) draws one at random ([`spell_of`], #2949), and its name (`+0x74`), set
+/// by each `1D` (non-zero `res:` number), `1E` (key present in `global.res`), or `16` (clears to
+/// `None`) in order (`0x4AB940`, `0x472BC0`, `0x672740`), which the creatures it names are called
+/// by ([`called_of`], #3071).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Rule {
     pub(super) types: Vec<u32>,
@@ -89,23 +90,24 @@ pub(super) fn pools(records: &[&Record]) -> HashMap<i32, Vec<u32>> {
 /// them.
 pub(super) fn with_groups(
     mut pools: HashMap<i32, Vec<u32>>,
-    groups: Option<&[Vec<u32>]>,
+    groups: Option<&[opensacred_data::tables::WeaponGroup]>,
 ) -> HashMap<i32, Vec<u32>> {
-    for (pool, items) in groups.unwrap_or_default().iter().enumerate() {
-        let Ok(pool) = i32::try_from(pool) else {
-            break;
+    for group in groups.unwrap_or_default() {
+        let Ok(pool) = i32::try_from(group.id) else {
+            continue;
         };
-        if items.is_empty() {
+        if group.items.is_empty() {
             pools.remove(&pool);
         } else {
-            pools.insert(pool, items.clone());
+            pools.insert(pool, group.items.clone());
         }
     }
     pools
 }
 
 /// The `MakeGroup` rules of the sectors' `Enter` functions, by sector, in order.
-pub(super) fn rules(tree: &Tree) -> HashMap<(u32, u32), Vec<Rule>> {
+/// `has_text` checks whether a `1E` key's hash exists in `global.res` (`0x672740`).
+pub(super) fn rules(tree: &Tree, has_text: impl Fn(u32) -> bool) -> HashMap<(u32, u32), Vec<Rule>> {
     let mut out: HashMap<(u32, u32), Vec<Rule>> = HashMap::new();
     for function in tree.functions.iter().filter(|f| f.name.ends_with("Enter")) {
         let Some(sector) = sector_function(&function.name) else {
@@ -143,15 +145,23 @@ pub(super) fn rules(tree: &Tree) -> HashMap<(u32, u32), Vec<Rule>> {
                 })
                 .take(RULE_SPELLS)
                 .collect();
-            let name = ops
-                .iter()
-                .filter_map(|o| match (o.tag, &o.value) {
-                    (0x1D, Value::I32(id)) => Some(id.to_string()),
-                    (0x1E | 0x16, Value::Str(key)) => Some(key.clone()),
-                    _ => None,
-                })
-                .next_back()
-                .map(|key| opensacred_data::text::sacred_hash(key.as_bytes()));
+            let mut name = None;
+            for o in ops {
+                match (o.tag, &o.value) {
+                    (0x1D, Value::I32(0)) => name = None,
+                    (0x1D, Value::I32(id)) => {
+                        name = Some(opensacred_data::text::sacred_hash(
+                            id.to_string().as_bytes(),
+                        ));
+                    }
+                    (0x1E, Value::Str(key)) => {
+                        let hash = opensacred_data::text::sacred_hash(key.as_bytes());
+                        name = has_text(hash).then_some(hash);
+                    }
+                    (0x16, Value::Str(_)) => name = None,
+                    _ => {}
+                }
+            }
             out.entry(sector).or_default().push(Rule {
                 types,
                 items,
@@ -178,16 +188,36 @@ pub(super) fn called_of(rules: &[Rule], creature: u32) -> Option<u32> {
         .next_back()
 }
 
-/// The spell that a creature of `creature` takes by the first of the sector's rules that names
-/// it, one of the rule's at random (`0x47F8E0`, `+0x2B6`; **hypothesis** for the roll, a draw of
-/// the fill's dice after its items'), or its mark cleared ([`ruled_spell`]); none where no rule
-/// names it or its rule has none (#2949).
-pub(super) fn spell_of(rules: &[Rule], creature: u32, rng: &mut spawning::Rng) -> Option<Given> {
-    let rule = rules.iter().find(|r| r.types.contains(&creature))?;
-    let count = u32::try_from(rule.spells.len()).ok().filter(|&n| n > 0)?;
-    rule.spells
-        .get(usize::try_from(rng.below(count)).unwrap_or(0))
-        .map(|&value| ruled_spell(value))
+/// The spell (`+0x2B6`) and mark clear (`+0x25F = 0`) that `FillSector` (`0x47EFE7`–`0x47F0E2`,
+/// docs/re/spawning.md, "`MakeGroup`") gives a creature of `creature`: walking every matching
+/// rule in order, skipping any with no spells or with `spells[0] == 0`, picking index 0 directly
+/// for a single spell else `rand() % n`; a drawn `0xFF` sets `unmarked` without overwriting an
+/// earlier rule's spell (`0x47F08A`), and any other sets `spell` (last matching rule winning,
+/// `0x47F09B`).
+pub(super) fn spell_of(
+    rules: &[Rule],
+    creature: u32,
+    rng: &mut spawning::Rng,
+) -> (Option<u8>, bool) {
+    let mut spell = None;
+    let mut unmarked = false;
+    for rule in rules.iter().filter(|r| r.types.contains(&creature)) {
+        let Some(&first) = rule.spells.first().filter(|&&first| first != 0) else {
+            continue;
+        };
+        let value = if rule.spells.len() == 1 {
+            first
+        } else {
+            let count = u32::try_from(rule.spells.len()).unwrap_or(1);
+            let index = usize::try_from(rng.below(count)).unwrap_or(0);
+            rule.spells.get(index).copied().unwrap_or(first)
+        };
+        match ruled_spell(value) {
+            Given::Spell(s) => spell = Some(s),
+            Given::Unmarked => unmarked = true,
+        }
+    }
+    (spell, unmarked)
 }
 
 /// The weapon kinds after which a creature takes no second item: the two-handed, the staves, the
@@ -271,7 +301,7 @@ pub(super) fn worn_of<'a>(
     rules: &[Rule],
     creature: u32,
     (pools, gear): (&HashMap<i32, Vec<u32>>, &'a HashMap<u32, Gear>),
-    switches: &[Vec<[u32; 2]>],
+    switches: &[opensacred_data::tables::ArmourSwitch],
     rng: &mut spawning::Rng,
 ) -> Option<(u32, &'a Gear)> {
     let rule = rules.iter().find(|r| r.types.contains(&creature))?;
@@ -290,7 +320,7 @@ pub(super) fn switched<'a>(
     item: u32,
     creature: u32,
     gear: &'a HashMap<u32, Gear>,
-    switches: &[Vec<[u32; 2]>],
+    switches: &[opensacred_data::tables::ArmourSwitch],
 ) -> Option<(u32, &'a Gear)> {
     let derived = |item: u32| (2000..=2999).contains(&item) || (6500..=7999).contains(&item);
     let mut root = item;
@@ -325,9 +355,12 @@ pub(super) fn switched<'a>(
     reason = "the makers' closures as the rules' path takes them"
 )]
 pub(super) fn general_of<'a>(
-    creature: u32,
+    (creature, elf): (u32, bool),
     (slots, shots): (Option<&motions::Slots>, spawning::Shots),
-    (gear, switches): (&'a HashMap<u32, Gear>, &[Vec<[u32; 2]>]),
+    (gear, switches): (
+        &'a HashMap<u32, Gear>,
+        &[opensacred_data::tables::ArmourSwitch],
+    ),
     (mut weapon, mut shield): (
         impl FnMut(u8, &mut spawning::Rng) -> Option<u32>,
         impl FnMut(&mut spawning::Rng) -> Option<u32>,
@@ -336,7 +369,7 @@ pub(super) fn general_of<'a>(
     rng: &mut spawning::Rng,
 ) -> (Vec<(u32, &'a Gear)>, Option<(u32, &'a Gear)>) {
     let has = |slot| slots.is_some_and(|slots| slots.slot(slot).is_some());
-    let (first, second) = match spawning::general_kind(creature, has, rng) {
+    let (first, second) = match spawning::general_kind(elf, has, rng) {
         Some(spawning::KIND_TWO_WEAPONS) => {
             let first = weapon(spawning::BLADE, rng);
             (first, first)
@@ -368,36 +401,15 @@ pub(super) struct RuledItems {
     pub(super) worn: bool,
 }
 
-impl RuledItems {
-    /// The level its item in a hand at `index` is made at, `held` where the rules gave none: the
-    /// first made anew at the creature's level on bronze's scale, `on_bronze`, the others kept at
-    /// the items' level [`spawning::CREATE_NPC_ITEMS_LEVEL`].
-    pub(super) fn held_level(self, index: usize, (held, on_bronze): (u32, u32)) -> u32 {
-        match (self.held, index) {
-            (false, _) => held,
-            (true, 0) => on_bronze,
-            (true, _) => spawning::CREATE_NPC_ITEMS_LEVEL,
-        }
-    }
-
-    /// The level its worn piece is made at, `grade` where the rules gave none: the items' level
-    /// [`spawning::CREATE_NPC_ITEMS_LEVEL`], which nothing makes anew.
-    pub(super) fn worn_level(self, grade: u32) -> u32 {
-        if self.worn {
-            spawning::CREATE_NPC_ITEMS_LEVEL
-        } else {
-            grade
-        }
-    }
-}
-
 /// What arms a creature by the `MakeGroup` rules ([`arm_by_rules`]): the weapon pools, the items'
-/// gear, the armour switch's groups and the models' clips' slots.
+/// gear, the armour switch's groups, the models' clips' slots, and the type names from
+/// `global.res` (`0x47FD20`'s `"ELVE"` test).
 pub(super) type Armouries<'a> = (
     &'a HashMap<i32, Vec<u32>>,
     &'a HashMap<u32, Gear>,
-    &'a [Vec<[u32; 2]>],
+    &'a [opensacred_data::tables::ArmourSwitch],
     &'a HashMap<String, motions::Slots>,
+    &'a HashMap<u32, String>,
 );
 
 /// Arms `placement`, a creature of `creature`, by the rules `rules` as `0x47F8E0` does a fill's
@@ -409,7 +421,7 @@ pub(super) type Armouries<'a> = (
 pub(super) fn arm_by_rules(
     placement: &mut Placement,
     (rules, creature): (&[Rule], u32),
-    (pools, gear, switches, slots): Armouries<'_>,
+    (pools, gear, switches, slots, type_names): Armouries<'_>,
     (chooses, weapon, shield): (
         bool,
         impl FnMut(u8, &mut spawning::Rng) -> Option<u32>,
@@ -432,8 +444,11 @@ pub(super) fn arm_by_rules(
             worn_of(rules, creature, (pools, gear), switches, rng),
         )
     } else {
+        let elf = type_names
+            .get(&creature)
+            .is_some_and(|name| spawning::is_named_elf(name));
         general_of(
-            creature,
+            (creature, elf),
             (model_slots, shots),
             (gear, switches),
             (weapon, shield),
@@ -443,38 +458,44 @@ pub(super) fn arm_by_rules(
     };
     let worn_model = worn.and_then(|(item, worn)| {
         placement.worn = vec![(item, worn.category)];
-        placement.ruled.worn = true;
+        if placement.made.1 {
+            placement.ruled.worn = true;
+        }
         (!ATTACHED.contains(&worn.category)).then_some(())?;
         Some(Held {
             item,
             model: worn.model.clone()?,
             texture: worn.texture.clone(),
             hand: Hand::Right,
-            mount: Mount::Worn,
+            mount: non_hand_mount(worn.category),
             slot: opensacred_rules::equipment::slot_for(worn.category, |_| false),
         })
     });
     if !held.is_empty() {
-        let categories: Vec<(u8, Option<u8>)> =
-            held.iter().map(|(_, g)| (g.category, g.kind)).collect();
-        placement.holding = InHand::of(held.iter().map(|&(item, g)| (item, g.category, g.kind)));
-        placement.ruled.held = true;
+        let held_items: Vec<(u32, u8, Option<u8>)> = held
+            .iter()
+            .map(|&(item, g)| (item, g.category, g.kind))
+            .collect();
+        placement.holding = InHand::of(held_items.iter().copied());
+        if placement.made.1 {
+            placement.ruled.held = true;
+        }
         placement.equipment = held
             .iter()
-            .zip(hands(&categories))
+            .zip(hands(&held_items))
             .filter_map(|(&(item, g), hand)| {
                 Some(Held {
                     item,
                     model: g.model.clone()?,
                     texture: g.texture.clone(),
                     hand: hand?,
-                    mount: Mount::held(g.category),
+                    mount: Mount::held(item, g.parent, g.category),
                     slot: None,
                 })
             })
             .collect();
-        placement.held = held_class(&categories);
-        placement.ranged = ranged(&categories);
+        placement.held = held_class(&held_items);
+        placement.ranged = ranged(&held_items);
         if let Some(slots) = slots.get(&placement.model) {
             placement.clips = ClipNames::of(slots, placement.held);
         }
@@ -483,13 +504,68 @@ pub(super) fn arm_by_rules(
     held.into_iter().map(|(item, _)| item).collect()
 }
 
-/// The group of the armour switch of an item of the record `record` (`items.pak +0x74`).
-pub(super) fn switch_group(record: &Item) -> u16 {
-    u16::try_from(record.words_58[7] & 0xFFFF).unwrap_or(0)
+/// Maps each variant item id to its last `bin/Rust.bin` group id (`0x42FAB0`), matching
+/// `drops::Tables`'s `switch_of` (`armour_switches.ron`).
+pub(super) fn switch_map(switches: &[opensacred_data::tables::ArmourSwitch]) -> HashMap<u32, u16> {
+    switches
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .variants
+                .iter()
+                .map(move |&[_, variant]| (variant, entry.group))
+        })
+        .collect()
 }
 
-/// A `FillSector` record's count (`35`) and entries (`19:(type, weight, hostile)`, or a bare `02`
-/// type of weight 100, peaceful), its `08` or `0E` making every entry hostile or peaceful.
+/// The last `bin/Rust.bin` armour-switch group id naming `item` (`0x42FAB0`), or 0 where none
+/// names it.
+pub(super) fn switch_group(item: u32, switches: &[opensacred_data::tables::ArmourSwitch]) -> u16 {
+    switches
+        .iter()
+        .rev()
+        .find_map(|entry| {
+            entry
+                .variants
+                .iter()
+                .any(|&[_, variant]| variant == item)
+                .then_some(entry.group)
+        })
+        .unwrap_or(0)
+}
+
+/// The flags word of a `FillSector` / `FillRegion` record's own mode tags (`0x47C7FD`–`0x47CA85`;
+/// docs/re/spawning.md, "`FillSector`"): one mode in its low half (overwritten by each mode tag,
+/// cleared by `0x14`), with `0x13` (`0x2`), `0x45` (`0x2000`) and `0x74` (`0x800_0000`) ORed in.
+pub(super) fn fill_word(tags: impl IntoIterator<Item = u8>) -> u32 {
+    let (mut mode, mut more) = (0u32, 0u32);
+    for tag in tags {
+        match tag {
+            0x12 => mode = 0x1,
+            0x14 => mode = 0,
+            0x2B => mode = 0x8,
+            0x2E => mode = 0x10,
+            0x30 => mode = 0x20,
+            0x31 => mode = 0x40,
+            0x32 => mode = 0x80,
+            0x42 => mode = 0x400,
+            0x43 => mode = 0x800,
+            0x44 => mode = 0x1000,
+            0x46 => mode = 0x4000,
+            0x4C => mode = 0x8000,
+            0x13 => more |= 0x2,
+            0x45 => more |= 0x2000,
+            0x74 => more |= 0x800_0000,
+            _ => {}
+        }
+    }
+    mode | more
+}
+
+/// A `FillSector` or `FillRegion` (`0x47C610`) record's count (`35`), entries (`19:(type, weight,
+/// hostile)` and bare `02:type` of weight 100 peaceful, walked by the count of `19` lines alone at
+/// `0x47C8F3`), side (`08`/`0E`), and mode-tag flags word (`0x47C7FD`–`0x47CA85`). Returns `None`
+/// when the reached entries' weight sum is at most 1 (`0x47D17E`: `CMP EDI, 1; JLE`).
 pub(super) fn fill_of(ops: &[opensacred_data::netscript::Operand]) -> Option<spawning::Fill> {
     let per_area = ops.iter().find_map(|o| match (o.tag, &o.value) {
         (0x35, Value::I32x3([a, b, area])) => Some((
@@ -507,7 +583,11 @@ pub(super) fn fill_of(ops: &[opensacred_data::netscript::Operand]) -> Option<spa
             _ => None,
         })
         .next_back();
-    let entries = ops
+    let nineteen = ops
+        .iter()
+        .filter(|o| matches!((o.tag, &o.value), (0x19, Value::I32x3(_))))
+        .count();
+    let mut entries: Vec<spawning::Entry> = ops
         .iter()
         .filter_map(|o| match (o.tag, &o.value) {
             (0x19, Value::I32x3([creature, weight, hostile])) => Some(spawning::Entry {
@@ -527,33 +607,32 @@ pub(super) fn fill_of(ops: &[opensacred_data::netscript::Operand]) -> Option<spa
             ..entry
         })
         .collect();
-    Some(spawning::Fill {
-        per_area,
-        entries,
-        hostile: forced == Some(true),
-        word: 0,
-    })
-}
-
-/// Parses a `FillRegion` (35, `0x47C610`) record: its cell rectangle (`0x04`/`0x0C` and `0x0D`,
-/// resolving `DefPos` names through `named`, or sector `0x34`), density `0x35`, optional `0x33`
-/// level range, creature entries (`0x19`/`0x02`), hostility (`0x08`/`0x0E`) and flags word.
-/// Returns `None` when the weight sum is at most 1 (`0x47D17E`: `CMP EDI, 1; JLE`), matching the
-/// original's early exit on single-weight-1 records.
-pub(super) fn fill_region_of(
-    ops: &[opensacred_data::netscript::Operand],
-    named: &Places,
-) -> Option<RegionFill> {
-    let mut fill = fill_of(ops)?;
-    let total_weight: u64 = fill.entries.iter().map(|e| u64::from(e.weight)).sum();
+    entries.truncate(nineteen);
+    let total_weight: u64 = entries.iter().map(|e| u64::from(e.weight)).sum();
     if total_weight <= 1 {
         return None;
     }
-    fill.word = quests::spawn_word(
+    let word = fill_word(
         ops.iter()
             .filter(|o| matches!(o.value, Value::Marker))
             .map(|o| o.tag),
     );
+    Some(spawning::Fill {
+        per_area,
+        entries,
+        hostile: forced == Some(true),
+        word,
+    })
+}
+
+/// Parses a `FillRegion` (35, `0x47C610`) record: its cell rectangle (`0x04`/`0x0C` and `0x0D`,
+/// resolving `DefPos` names through `named`, or sector `0x34`), optional `0x33` level range, and
+/// shared fill specification ([`fill_of`]).
+pub(super) fn fill_region_of(
+    ops: &[opensacred_data::netscript::Operand],
+    named: &Places,
+) -> Option<RegionFill> {
+    let fill = fill_of(ops)?;
     let corner = |value: &Value| match value {
         Value::I32x3([x, y, _]) => Some((*x, *y)),
         Value::Str(name) => named.place(name).map(|place| place.cell),
@@ -606,44 +685,31 @@ pub(super) fn fill_region_of(
     })
 }
 
-/// Clips a [`RegionFill`]'s cell rectangle into one slice per overlapping 64 × 64 sector.
-pub(super) fn clip_region_fill(region: &RegionFill) -> Vec<((u32, u32), RegionFill)> {
-    let (Ok(w), Ok(h)) = (i32::try_from(region.size.0), i32::try_from(region.size.1)) else {
+/// Every 64 × 64 sector overlapped by a cell box `(origin, size)` expanded by `margin` cells on
+/// each side (so pack followers placed within ±2 cells of a leader also see loaded terrain).
+pub(super) fn box_sectors(origin: (i32, i32), size: (u32, u32), margin: i32) -> Vec<(u32, u32)> {
+    let side = i32::try_from(SIDE).unwrap_or(64);
+    let (Ok(w), Ok(h)) = (i32::try_from(size.0), i32::try_from(size.1)) else {
         return Vec::new();
     };
-    if w <= 0 || h <= 0 || region.origin.0 < 0 || region.origin.1 < 0 {
+    if w <= 0 || h <= 0 {
         return Vec::new();
     }
-    let (min_x, max_x) = (region.origin.0, region.origin.0 + w - 1);
-    let (min_y, max_y) = (region.origin.1, region.origin.1 + h - 1);
-    let (sx0, sx1) = (min_x / 64, max_x / 64);
-    let (sy0, sy1) = (min_y / 64, max_y / 64);
-    let mut slices = Vec::new();
+    let min_x = origin.0.saturating_sub(margin).max(0);
+    let min_y = origin.1.saturating_sub(margin).max(0);
+    let max_x = origin.0.saturating_add(w - 1).saturating_add(margin).max(0);
+    let max_y = origin.1.saturating_add(h - 1).saturating_add(margin).max(0);
+    let (sx0, sx1) = (min_x / side, max_x / side);
+    let (sy0, sy1) = (min_y / side, max_y / side);
+    let mut sectors = Vec::new();
     for sy in sy0..=sy1 {
         for sx in sx0..=sx1 {
-            let (Ok(usx), Ok(usy)) = (u32::try_from(sx), u32::try_from(sy)) else {
-                continue;
-            };
-            let cx0 = min_x.max(sx * 64);
-            let cx1 = max_x.min(sx * 64 + 63);
-            let cy0 = min_y.max(sy * 64);
-            let cy1 = max_y.min(sy * 64 + 63);
-            let (Ok(cw), Ok(ch)) = (u32::try_from(cx1 - cx0 + 1), u32::try_from(cy1 - cy0 + 1))
-            else {
-                continue;
-            };
-            slices.push((
-                (usx, usy),
-                RegionFill {
-                    origin: (cx0, cy0),
-                    size: (cw, ch),
-                    levels: region.levels,
-                    fill: region.fill.clone(),
-                },
-            ));
+            if let (Ok(usx), Ok(usy)) = (u32::try_from(sx), u32::try_from(sy)) {
+                sectors.push((usx, usy));
+            }
         }
     }
-    slices
+    sectors
 }
 
 /// The balance's factors of the fills' density (`SpawnAnimalsSP`, `SpawnEnemysSP`), 0.8 and 1.2
@@ -705,6 +771,30 @@ impl Npcs {
                 (item, gear)
             })
             .collect();
+        npcs
+    }
+
+    /// The tables of no placement and no record of the tests with one horse template of type
+    /// `creature` (`HORSES_CLASS`), for `stables::restock` tests.
+    pub(crate) fn with_horse_template(creature: u32) -> Self {
+        let mut npcs = super::tests::bare_npcs();
+        npcs.classes.insert(creature, HORSES_CLASS);
+        npcs.templates.insert(
+            creature,
+            Placement {
+                creature: (creature, 0, 0),
+                class: HORSES_CLASS,
+                ..Placement::default()
+            },
+        );
+        npcs
+    }
+
+    /// The tables of no placement and no record of the tests with the horse balance rows `rows`
+    /// alone, each its class and its seven words (`Balance.bin` tail table 4).
+    pub(crate) fn with_horses(rows: &[(u32, [u32; 7])]) -> Self {
+        let mut npcs = super::tests::bare_npcs();
+        npcs.horses = rows.to_vec();
         npcs
     }
 }

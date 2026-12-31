@@ -42,6 +42,7 @@ pub struct GrenadeImpact {
     pub system: System,
     pub tongues: Vec<GrenadeTongue>,
     /// Its crater's index in [`GRENADE_CRATERS`].
+    #[serde(with = "crate::fixed::index")]
     pub crater: usize,
     clock: f32,
     fired: bool,

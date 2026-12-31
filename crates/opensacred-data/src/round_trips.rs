@@ -112,8 +112,35 @@ ron_round_trips! {
     the_balance_reads_back_from_its_ron: tables::Balance,
     an_item_set_reads_back_from_its_ron: tables::ItemSet,
     a_weapon_modifier_reads_back_from_its_ron: tables::WeaponModifier,
+    a_weapon_group_reads_back_from_its_ron: tables::WeaponGroup,
+    an_armour_switch_reads_back_from_its_ron: tables::ArmourSwitch,
+    a_boss_drop_reads_back_from_its_ron: tables::BossDrop,
+    a_stair_reads_back_from_its_ron: tables::Stair,
     a_mercenary_reads_back_from_its_ron: tables::Mercenary,
     a_start_point_reads_back_from_its_ron: tables::StartPoint,
     the_arts_read_back_from_their_ron: tables::Arts,
     a_trigger_reads_back_from_its_ron: tables::Trigger,
+}
+
+#[test]
+fn legacy_converted_mark_defaults_asset_format_to_zero() {
+    let legacy: converted::Converted =
+        ron::from_str("(version: \"0.1.0\", release: \"gog\")").expect("deserialize legacy mark");
+    assert_eq!(legacy.asset_format, 0);
+    assert_eq!(legacy.version, "0.1.0");
+    assert_eq!(legacy.release, "gog");
+}
+
+#[test]
+fn an_eleven_piece_item_set_round_trips_through_ron() {
+    let set = tables::ItemSet {
+        slot: 66,
+        items: (4001..=4011).collect(),
+        hash: 0x8000_1234,
+        bytes: [11, 66, 0, 0],
+    };
+    let text = ron::ser::to_string(&set).expect("serialize ItemSet");
+    let back: tables::ItemSet = ron::from_str(&text).expect("deserialize ItemSet");
+    assert_eq!(back, set);
+    assert_eq!(back.items.len(), 11);
 }

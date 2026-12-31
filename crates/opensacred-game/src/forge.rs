@@ -26,7 +26,7 @@ use crate::lines::Texts;
 use crate::tooltip::{Rest, TipRoot, spawn_tip};
 
 /// The smithing's skill.
-const FORGE_LORE: u8 = 33;
+pub(crate) const FORGE_LORE: u8 = 33;
 /// The button's corner in the equipment window.
 const AT: Vec2 = Vec2::new(190.0, 105.0);
 /// Its pictures: usable and greyed, each without and with a smith's window shown.
@@ -40,8 +40,8 @@ struct Forge(u32);
 
 /// The windows of the traders and the stashes but the smith's (`0x75ADB0`: the interface
 /// manager's `+0x90` the merchant's, `+0xB8` the combat master's, `+0xC0` the town stash's and
-/// `+0xD8` the players' trade, which the game has not; `+0x8C` the smith's), and a dialogue's,
-/// one of the tooltips' windows of the manager's list `+0x124` (#2878).
+/// `+0xD8` the players' trade; `+0x8C` the smith's), and a dialogue's, one of the tooltips'
+/// windows of the manager's list `+0x124` (#2878).
 type Others<'w> = (
     Option<Res<'w, crate::town_stash::Opened>>,
     Option<Res<'w, crate::master::Master>>,
@@ -51,6 +51,7 @@ type Others<'w> = (
 
 /// Whether one of the [`Others`] shows.
 fn others_show((stash, master, merchant, dialogue): &Others) -> bool {
+    // Not followed (#6662): grey Dwarf smithing button while UI_WND_TRADE (+0xD8) shows (0x75ADB0).
     stash.as_ref().is_some_and(|stash| stash.0.is_some())
         || master.is_some()
         || merchant.is_some()
@@ -139,9 +140,9 @@ fn draw(
 }
 
 /// Its tooltip (`0x6B7700` at `0x6B8054`) after the rest (`0x7327B0`): the skill's lines
-/// (`UI_TOOLTIP_SCHMIEDEN`, its `_ITEM`, `_NEXT` and `_COST`, as the skill's panel tells them,
-/// `opensacred_rules::fight::skill_effects`), of the style `0x209` centred 48 along and 16 above
-/// its corner.
+/// (`UI_TOOLTIP_SCHMIEDEN`, its `_ITEM`, `_NEXT` below `opensacred_rules::smith::TOP_TIER` and
+/// `_COST`, as the skill's panel tells them, `opensacred_rules::fight::skill_effects`), of the
+/// style `0x209` centred 48 along and 16 above its corner.
 #[expect(
     clippy::too_many_arguments,
     reason = "a Bevy system takes its resources and queries as arguments"
@@ -173,7 +174,13 @@ fn tooltip(
     let Some((_, _, skill)) = dwarf(&hero) else {
         return;
     };
-    let text = |name: &str| texts.named(name).unwrap_or_default().to_owned();
+    let text = |name: &str| {
+        texts
+            .named(name)
+            .or_else(|| crate::own_texts::get(name))
+            .unwrap_or_default()
+            .to_owned()
+    };
     let lines: Vec<String> = opensacred_rules::fight::skill_effects(
         FORGE_LORE,
         u32::from(skill),
@@ -206,13 +213,17 @@ fn tooltip(
 /// window where it shows as his (`0x6B6E71`: the event `0x12`).
 fn press(
     mut commands: Commands,
-    (mouse, shown): (Res<ButtonInput<MouseButton>>, Res<Shown>),
+    (mouse, shown, modals): (
+        Res<ButtonInput<MouseButton>>,
+        Res<Shown>,
+        crate::inventory::Modals,
+    ),
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     images: Res<UiImages>,
     (hero, experience): (Dwarf, Option<Res<Experience>>),
     (others, mut smith): (Others, Option<ResMut<Blacksmith>>),
 ) {
-    if !shown.0 || !mouse.just_pressed(MouseButton::Left) {
+    if modals.blocks() || !shown.0 || !mouse.just_pressed(MouseButton::Left) {
         return;
     }
     let Some(at) = screen_point(&pointer, &ui_scale, &windows) else {
@@ -242,7 +253,7 @@ impl Plugin for ForgePlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            (press, draw, tooltip)
+            (press.in_set(crate::frame::Unpaused), draw, tooltip)
                 .chain()
                 .after(crate::inventory::Opened)
                 .run_if(in_state(AppState::InGame)),
@@ -292,5 +303,44 @@ mod tests {
         assert!(!shows(&mut app));
         app.insert_resource(crate::town_stash::Opened(Some(Entity::PLACEHOLDER)));
         assert!(shows(&mut app));
+    }
+
+    #[test]
+    fn modals_block_forge_press() {
+        let mut hero = crate::hero::Hero::new(
+            String::new(),
+            [String::new(), String::new(), String::new()],
+            Vec3::ZERO,
+        );
+        hero.creature = opensacred_rules::horses::DWARF;
+        let mut arts = crate::arts::HeroArts::default();
+        arts.skills.push((FORGE_LORE, 5));
+        let images = UiImages::for_test_entries(&[(1607, [0, 0, 32, 31], [false; 2])]);
+        let target = rect(&images).center();
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+
+        let mut app = App::new();
+        app.add_message::<crate::sfx::Play>()
+            .insert_resource(mouse)
+            .insert_resource(Shown(true))
+            .insert_resource(Pointer(Some(target)))
+            .insert_resource(UiScale(1.0))
+            .insert_resource(images)
+            .insert_resource(hero)
+            .insert_resource(arts)
+            .insert_resource(Experience::default())
+            .insert_resource(crate::purchase::Asking {
+                ask: crate::purchase::Ask::Buy,
+                price: 5,
+            })
+            .add_systems(Update, press);
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        app.world_mut().spawn(crate::hero::Body::standing());
+        app.update();
+        assert!(!app.world().contains_resource::<Blacksmith>());
     }
 }

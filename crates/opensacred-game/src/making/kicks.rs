@@ -322,6 +322,8 @@ pub(super) fn hurl(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     let Around {
         commands,
         speed,
+        factors,
+        graphs,
         creatures,
         dying,
         hits,
@@ -332,6 +334,7 @@ pub(super) fn hurl(around: &mut Around, parts: &mut Parts, act: &mut Act) {
         hero,
         making,
         here,
+        clips,
         ref mut player,
         ref mut transitions,
         ref mut arts,
@@ -417,6 +420,7 @@ pub(super) fn hurl(around: &mut Around, parts: &mut Parts, act: &mut Act) {
     playing.struck = 1;
     playing.act();
     if let Some(blend) = arts::act_cut(making.art) {
+        let factor = factors.of_node(Some(&**graphs), clips.graph(), standing);
         transitions
             .play(
                 player,
@@ -424,7 +428,7 @@ pub(super) fn hurl(around: &mut Around, parts: &mut Parts, act: &mut Act) {
                 Duration::from_secs_f32(arts::clip_blend(blend, 1.0)),
             )
             .repeat()
-            .set_speed(speed.0);
+            .set_speed(speed.0 * factor);
     }
     playing.stance = arts::stance_at_act(making.art);
 }

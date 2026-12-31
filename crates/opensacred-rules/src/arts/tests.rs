@@ -158,8 +158,12 @@ fn the_items_bonuses_raise_the_arts_they_name_by_their_generic_ones() {
     // Another class's `Attacke` (1059) finds hers through the generic 1002; an art not held and
     // a bonus that passes 255 count for nothing.
     held.set_bonuses(
-        &[(1059, 2), (18, 1), (1057, 5), (18, 255)],
-        (0, 0),
+        &[
+            ArtBonus::Single(1059, 2),
+            ArtBonus::Single(18, 1),
+            ArtBonus::Single(1057, 5),
+            ArtBonus::Single(18, 255),
+        ],
         SERAPHIM,
     );
     let bonuses: Vec<_> = held.entries.iter().map(|e| (e.art, e.bonus)).collect();
@@ -183,10 +187,20 @@ fn the_items_bonus_of_every_weapon_art_leaves_the_spells_and_1019() {
             entry(Table::WeaponArts, 1085, 5, 3),
         ],
     };
-    held.set_bonuses(&[(1080, 1)], (1, 0), crate::horses::DWARF);
+    held.set_bonuses(
+        &[ArtBonus::Single(1080, 1), ArtBonus::WeaponArts(1)],
+        crate::horses::DWARF,
+    );
     let bonuses: Vec<_> = held.entries.iter().map(|e| (e.art, e.bonus)).collect();
     assert_eq!(bonuses, [(1080, 2), (55, 0), (1019, 0), (1085, 1)]);
-    held.set_bonuses(&[], (0, 2), crate::horses::DWARF);
+    // Per-slot concentration lets earlier slots stick before an overflowing one (`0x57A9E3`).
+    held.set_bonuses(
+        &[ArtBonus::WeaponArts(200), ArtBonus::WeaponArts(100)],
+        crate::horses::DWARF,
+    );
+    let bonuses: Vec<_> = held.entries.iter().map(|e| (e.art, e.bonus)).collect();
+    assert_eq!(bonuses, [(1080, 200), (55, 0), (1019, 0), (1085, 200)]);
+    held.set_bonuses(&[ArtBonus::All(2)], crate::horses::DWARF);
     assert!(held.entries.iter().all(|e| e.bonus == 2));
 }
 
@@ -202,7 +216,7 @@ fn an_items_art_bonus_raises_the_linked_form_too() {
     };
     for (art, kind) in [(1073, VAMPIRESS_BY_DAY), (1038, VAMPIRESS_BY_NIGHT)] {
         let mut held = pair();
-        held.set_bonuses(&[(art, 2)], (0, 0), kind);
+        held.set_bonuses(&[ArtBonus::Single(art, 2)], kind);
         let in_play: Vec<_> = held.entries.iter().map(|e| (e.art, e.in_play())).collect();
         assert_eq!(in_play, [(1073, 3), (1038, 3)], "{art}");
     }
@@ -215,17 +229,123 @@ fn an_items_art_bonus_raises_the_linked_form_too() {
             entry(Table::WeaponArts, 1097, 1, 3),
         ],
     };
-    daemon.set_bonuses(&[(1091, 1), (1092, 3)], (0, 0), DAEMON);
+    daemon.set_bonuses(
+        &[ArtBonus::Single(1091, 1), ArtBonus::Single(1092, 3)],
+        DAEMON,
+    );
     let bonuses: Vec<_> = daemon.entries.iter().map(|e| (e.art, e.bonus)).collect();
     assert_eq!(bonuses, [(1091, 1), (1094, 1), (1092, 3), (1097, 3)]);
-    // The bonus of every weapon art and the sets' leave the linked forms: once each.
-    daemon.set_bonuses(&[], (1, 2), DAEMON);
-    assert!(daemon.entries.iter().all(|e| e.bonus == 3));
+    // Item 845 leaves linked forms (+1), while a set's all-arts loop passes `skip_linked = 0`
+    // (`0x574560`, `0x576481`, `0x576E49`), raising each mutually linked pair twice (+2 + 2 = +4).
+    daemon.set_bonuses(&[ArtBonus::WeaponArts(1), ArtBonus::All(2)], DAEMON);
+    assert!(daemon.entries.iter().all(|e| e.bonus == 5));
     // A bonus refused at 255 raises no linked form.
     let mut held = pair();
-    held.set_bonuses(&[(1073, 255), (1073, 1)], (0, 0), VAMPIRESS_BY_DAY);
+    held.set_bonuses(
+        &[ArtBonus::Single(1073, 255), ArtBonus::Single(1073, 1)],
+        VAMPIRESS_BY_DAY,
+    );
     let bonuses: Vec<_> = held.entries.iter().map(|e| (e.art, e.bonus)).collect();
     assert_eq!(bonuses, [(1073, 255), (1038, 255)]);
+}
+
+#[test]
+fn sets_all_arts_raises_vampiress_paired_arts_twice_and_solo_once() {
+    use crate::drops::Difficulty;
+    use crate::set_bonuses::{Worn, stats};
+
+    let vampiress = || Arts {
+        entries: vec![
+            entry(Table::WeaponArts, 1024, 1, 3),
+            entry(Table::WeaponArts, 1025, 1, 3),
+            entry(Table::WeaponArts, 1030, 1, 3),
+        ],
+    };
+    let set_42 = Worn::of((1..=4).map(|id| (id, 42)));
+    for (difficulty, solo, paired) in [(Difficulty::Bronze, 3, 6), (Difficulty::Silver, 4, 8)] {
+        let mut held = vampiress();
+        let set_stats = stats(&set_42, difficulty, true);
+        held.set_bonuses(&set_stats.art_bonuses, VAMPIRESS_BY_NIGHT);
+        let bonuses: Vec<_> = held.entries.iter().map(|e| (e.art, e.bonus)).collect();
+        assert_eq!(
+            bonuses,
+            [(1024, paired), (1025, paired), (1030, solo)],
+            "{difficulty:?}"
+        );
+    }
+    // Overflow on a linked partner during `All` refuses only that step without cascading back.
+    let mut near = vampiress();
+    near.set_bonuses(
+        &[
+            ArtBonus::Single(1024, 250),
+            ArtBonus::WeaponArts(4),
+            ArtBonus::All(2),
+        ],
+        VAMPIRESS_BY_NIGHT,
+    );
+    // 1024: 254 (250 + 4), 1025: 254 (250 + 4), 1030: 4 -> `All(2)` overflows both 1024 & 1025
+    // (254 + 2 = 256) so both stay at 254 while solo 1030 reaches 6.
+    let bonuses: Vec<_> = near.entries.iter().map(|e| (e.art, e.bonus)).collect();
+    assert_eq!(bonuses, [(1024, 254), (1025, 254), (1030, 6)]);
+}
+
+#[test]
+fn item_concentration_845_runs_before_sets_and_sets_check_255_separately() {
+    use crate::drops::Difficulty;
+    use crate::fight::{Base, Bonus, CONCENTRATION, Holds, ItemValues, art_bonuses};
+    use crate::set_bonuses::{Worn, stats};
+
+    let base = Base {
+        id: 1,
+        ..Base::default()
+    };
+    // Item single-art +250, item 845 +3 (total 253), then set 42@4 by night on Silver (+4):
+    // item 845 succeeds first (253) and the set's +4 is refused at 255.
+    let mut item = ItemValues::default();
+    item.bonuses[0] = Bonus {
+        condition: 0,
+        effect: 1030,
+        value: 250,
+    };
+    item.bonuses[1] = Bonus {
+        condition: 0,
+        effect: CONCENTRATION,
+        value: 3,
+    };
+    let holds = Holds {
+        items: vec![item],
+        sets: stats(
+            &Worn::of((1..=4).map(|id| (id, 42))),
+            Difficulty::Silver,
+            true,
+        ),
+        ..Holds::default()
+    };
+    let mut held = Arts {
+        entries: vec![entry(Table::WeaponArts, 1030, 1, 3)],
+    };
+    held.set_bonuses(&art_bonuses(&base, 1, &holds), VAMPIRESS_BY_NIGHT);
+    assert_eq!(held.entries[0].bonus, 253);
+
+    // Two sets adding +2 (set 19@5) and +3 (set 42@4 by night) on Bronze onto 252:
+    // the first set succeeds (254) and the second (+3) is refused instead of pre-summing +5.
+    let mut base_item = ItemValues::default();
+    base_item.bonuses[0] = Bonus {
+        condition: 0,
+        effect: 1030,
+        value: 252,
+    };
+    let two_sets = Holds {
+        items: vec![base_item],
+        sets: stats(
+            &Worn::of((1..=5).map(|i| (i, 19)).chain((6..=9).map(|i| (i, 42)))),
+            Difficulty::Bronze,
+            true,
+        ),
+        ..Holds::default()
+    };
+    held.set_bonuses(&art_bonuses(&base, 1, &two_sets), VAMPIRESS_BY_NIGHT);
+    assert_eq!(held.entries[0].bonus, 254);
 }
 
 #[test]
@@ -684,7 +804,7 @@ fn the_regeneration_runs_each_kind_at_its_speed() {
 
 #[test]
 fn the_speeds_follow_the_items_and_the_regeneration_attributes() {
-    let speeds = Speeds::of([0.1, 0.0], 0.0, 20.0, 50.0, SERAPHIM);
+    let speeds = Speeds::of([1.1, 1.0], 20.0, 50.0, SERAPHIM);
     assert_eq!(
         speeds,
         Speeds {
@@ -693,9 +813,9 @@ fn the_speeds_follow_the_items_and_the_regeneration_attributes() {
         }
     );
     // The Dwarf's spells at the weapon arts' speed.
-    assert_eq!(Speeds::of([0.1, 0.0], 0.0, 20.0, 50.0, 8).spells, 1.5);
+    assert_eq!(Speeds::of([1.1, 1.0], 20.0, 50.0, 8).spells, 1.5);
     // None below 0.
-    assert_eq!(Speeds::of([-3.0, 0.0], 0.0, 0.0, 0.0, 1).spells, 0.0);
+    assert_eq!(Speeds::of([-2.0, 1.0], 0.0, 0.0, 1).spells, 0.0);
     assert_eq!(Speeds::default().spells, 1.0);
 }
 
@@ -709,6 +829,33 @@ fn the_classes_own_arts_strike_by_their_style() {
     assert_eq!(style(1070), Some(Style::Hardhit));
     assert_eq!(style(1013), Some(Style::Throw));
     assert_eq!(style(6), None);
+}
+
+#[test]
+fn for_class_resolves_generic_arts_and_omits_inapplicable_classes() {
+    let expected: [(u32, [Option<u16>; 4]); 10] = [
+        (0, [None, None, None, None]),
+        (1, [Some(1069), Some(1070), Some(1071), Some(1072)]),
+        (2, [Some(1057), Some(1058), Some(1059), Some(1060)]),
+        (3, [None, None, None, None]),
+        (4, [Some(1065), Some(1066), Some(1067), Some(1068)]),
+        (5, [Some(1061), Some(1062), Some(1063), None]),
+        (6, [Some(1073), Some(1074), Some(1075), Some(1076)]),
+        (7, [Some(1038), Some(1039), Some(1040), Some(1041)]),
+        (8, [Some(1078), Some(1079), Some(1080), None]),
+        (9, [None, Some(1091), Some(1092), None]),
+    ];
+    for (kind, wants) in expected {
+        for (gen_id, want) in [1000, 1001, 1002, 1009].into_iter().zip(wants) {
+            assert_eq!(for_class(gen_id, kind), want, "art {gen_id}, kind {kind}");
+            if let Some(own) = want {
+                assert_eq!(generic(own), gen_id);
+            }
+        }
+        // Non-generic spells and weapon arts stay unchanged for every kind.
+        assert_eq!(for_class(5, kind), Some(5));
+        assert_eq!(for_class(1078, kind), Some(1078));
+    }
 }
 
 #[test]
@@ -3341,6 +3488,9 @@ fn an_arts_clip_blends_in_over_its_blend_over_its_rate_at_most_a_fifth_of_a_seco
     assert!((clip_blend(0.5, 2.5) - 0.2).abs() < 1e-6);
     assert!((clip_blend(0.5, 1.54) - 0.2).abs() < 1e-6);
     assert!((clip_blend(0.15, 1.0) - 0.15).abs() < 1e-6);
+    // Effect-15 time factor (`+0x2C9`) divides the blend together with rate (`0x593320`, #6767).
+    assert!((clip_blend(0.2, 2.0 * 0.5) - 0.2).abs() < 1e-6);
+    assert!((clip_blend(0.2, 2.0 * 0.8) - 0.125).abs() < 1e-6);
     // No rate blends over the longest.
     assert!((clip_blend(0.5, 0.0) - 0.2).abs() < 1e-6);
     // Most executors give 0.5; the jumps 0.15, the Wood Elf's three 0.25, the changeling 0.25,
@@ -3655,4 +3805,158 @@ fn the_cannon_turns_and_shoots_only_after_its_flash() {
     // Without a first hit point (first <= 0), skips the flash gate.
     assert_eq!(cannon_run(0.55, 0.0, rate, 100.0, false), CannonRun::Turn);
     assert_eq!(cannon_run(0.47, 0.0, rate, 100.0, false), CannonRun::Shoot);
+}
+
+#[test]
+fn window_level_factor_matches_strike_and_special_art_factors() {
+    let mut art = weapon_art(1001, [4.0, 0.5], 1);
+    art.factor = [1.2, 0.2];
+    art.value_58 = [1.5, 0.5];
+
+    // Regular weapon art: W50, halved when dual-wielding.
+    assert!((window_level_factor(1001, 4, &art, false) - 2.0).abs() < 1e-6);
+    assert!((window_level_factor(1001, 4, &art, true) - 1.0).abs() < 1e-6);
+
+    // Gladiator jump 1003: landing factor W58, halved when dual-wielding.
+    assert!((window_level_factor(1003, 4, &art, false) - 3.5).abs() < 1e-6);
+    assert!((window_level_factor(1003, 4, &art, true) - 1.75).abs() < 1e-6);
+
+    // Dwarf hurl 1083: hurl_factor (unhalved, two-handed).
+    assert!((window_level_factor(1083, 4, &art, false) - 3.5).abs() < 1e-6);
+    assert!((window_level_factor(1083, 4, &art, true) - 3.5).abs() < 1e-6);
+
+    // Vampiress dominate 1024/1025: sqrt(L)/value_58[1] + value_58[0], guarding step == 0.
+    assert!((window_level_factor(1024, 4, &art, false) - (2.0 / 0.5 + 1.5)).abs() < 1e-6);
+    let mut zero_step = art.clone();
+    zero_step.value_58 = [1.5, 0.0];
+    assert!((window_level_factor(1025, 4, &zero_step, false) - 1.5).abs() < 1e-6);
+
+    // Gladiator backbreaker 1010: backbreaker_factor (unhalved).
+    assert!(
+        (window_level_factor(1010, 4, &art, false) - f64::from(backbreaker_factor(4))).abs() < 1e-6
+    );
+    assert!(
+        (window_level_factor(1010, 4, &art, true) - f64::from(backbreaker_factor(4))).abs() < 1e-6
+    );
+
+    // Other ids yield 0.0.
+    assert_eq!(window_level_factor(1099, 4, &art, false), 0.0);
+}
+
+#[test]
+fn class_art_applicability_helpers_match_tables_and_rules() {
+    let make_spell = |id: u16, classes: u32, dmg: [u16; 2]| Spell {
+        id,
+        name: 0,
+        description: 0,
+        short_description: 0,
+        icon: String::new(),
+        sprites: [0; 3],
+        launch: 1,
+        regeneration: [10, 2],
+        effects: {
+            let mut e = [[0, 0]; 13];
+            e[1] = dmg;
+            e
+        },
+        values: [[0, 0]; 3],
+        caps: [0; 3],
+        element: 0,
+        classes,
+        flags: 0,
+    };
+    let make_wa = |id: u16, classes: u32| WeaponArt {
+        id,
+        name: 0,
+        description: 0,
+        short_description: 0,
+        icon: String::new(),
+        sprites: [0; 3],
+        value_3c: 0,
+        regeneration: [5.0, 1.0],
+        distance: 0,
+        launch: 1,
+        factor: [1.0, 0.1],
+        value_58: [0.0; 2],
+        value_60: [0; 2],
+        value_68: [0; 2],
+        classes,
+        flags: 0,
+    };
+    let tables = Tables {
+        spells: vec![
+            make_spell(5, class_mask(3), [10, 5]), // Mage fireball (dmg)
+            make_spell(45, 0, [6, 9]),             // Dark Elf trap 1049 cast spell (dmg)
+            make_spell(51, 0, [0, 5]),             // Seraphim 1019 cast spell (step dmg only)
+            make_spell(8, 0, [10, 10]),            // Seraphim 1018 BFG cast spell (weapon mult)
+            make_spell(55, class_mask(8), [0, 0]), // Dwarf taunt (no dmg)
+            make_spell(56, class_mask(8), [8, 8]), // Dwarf mine (weapon mult, not spells)
+            make_spell(60, class_mask(9), [5, 0]), // Daemon spell (base dmg only)
+        ],
+        weapon_arts: vec![
+            make_wa(1018, class_mask(1)), // BFG alone shouldn't mark spell damage
+            make_wa(1019, class_mask(1)), // Seraphim cast art (spell regen + spell dmg)
+            make_wa(1057, class_mask(2)), // Gladiator weapon art
+            make_wa(1049, class_mask(4)), // Dark Elf trap (casts 45 -> spell dmg, no spell regen)
+            make_wa(1078, class_mask(8)), // Dwarf weapon art
+        ],
+    };
+
+    // Spell regeneration: Seraphim (via 1019), Mage (spell 5), Daemon (spell 60); NOT Gladiator,
+    // Dark Elf, Vampiress, Dwarf (kind == 8 copies weapon_arts), or non-hero (0).
+    assert!(uses_spell_regeneration(1, &tables));
+    assert!(!uses_spell_regeneration(2, &tables));
+    assert!(uses_spell_regeneration(3, &tables));
+    assert!(!uses_spell_regeneration(4, &tables));
+    assert!(!uses_spell_regeneration(6, &tables));
+    assert!(!uses_spell_regeneration(8, &tables));
+    assert!(uses_spell_regeneration(9, &tables));
+    assert!(!uses_spell_regeneration(0, &tables));
+
+    // Spell damage: Seraphim (1019->51), Mage (5), Dark Elf (1049->45), Daemon (60); NOT
+    // Gladiator, Vampiress, Dwarf (55 no dmg, 56 excluded), or non-hero (0).
+    assert!(uses_spell_damage(1, &tables));
+    assert!(!uses_spell_damage(2, &tables));
+    assert!(uses_spell_damage(3, &tables));
+    assert!(uses_spell_damage(4, &tables));
+    assert!(!uses_spell_damage(6, &tables));
+    assert!(!uses_spell_damage(8, &tables));
+    assert!(uses_spell_damage(9, &tables));
+    assert!(!uses_spell_damage(0, &tables));
+
+    // BFG 1018 alone does not confer spell damage or spell regen.
+    let bfg_only = Tables {
+        spells: vec![make_spell(8, 0, [10, 10])],
+        weapon_arts: vec![make_wa(1018, class_mask(1))],
+    };
+    assert!(!uses_spell_damage(1, &bfg_only));
+    assert!(!uses_spell_regeneration(1, &bfg_only));
+
+    // Cast-spell lookup matches the exact spell ID, not another damaging spell in the table.
+    let zero_trap = Tables {
+        spells: vec![
+            make_spell(5, class_mask(3), [10, 5]),
+            make_spell(45, 0, [0, 0]),
+        ],
+        weapon_arts: vec![make_wa(1049, class_mask(4))],
+    };
+    assert!(!uses_spell_damage(4, &zero_trap));
+
+    // Weapon arts: Mage (3) and non-hero (0) false; Gladiator, Dark Elf, Dwarf, Seraphim true.
+    assert!(uses_weapon_arts(1, &tables));
+    assert!(uses_weapon_arts(2, &tables));
+    assert!(!uses_weapon_arts(3, &tables));
+    assert!(uses_weapon_arts(4, &tables));
+    assert!(uses_weapon_arts(8, &tables));
+    assert!(!uses_weapon_arts(0, &tables));
+
+    // class_admits_art checks spell and weapon_art IDs and class masks.
+    assert!(class_admits_art(5, 3, &tables));
+    assert!(!class_admits_art(5, 2, &tables));
+    assert!(!class_admits_art(999, 3, &tables));
+    assert!(class_admits_art(1057, 2, &tables));
+    assert!(!class_admits_art(1057, 3, &tables));
+    assert!(!class_admits_art(1999, 2, &tables));
+    assert!(!class_admits_art(45, 4, &tables));
+    assert!(!class_admits_art(5, 0, &tables));
 }

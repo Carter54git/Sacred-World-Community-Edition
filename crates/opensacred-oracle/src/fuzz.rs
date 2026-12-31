@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 
 use anyhow::{Context, Result};
-use opensacred_data::tables::{Balance, BalanceValue, BalanceVariable};
+use opensacred_data::tables::{Balance, BalanceValue, BalanceVariable, EffectNorm, HorsePrice};
 use opensacred_formats::bin_tables::{self, BALANCE_KEYS, Kind};
 use opensacred_rules::drops;
 use opensacred_rules::fight::{self, Rules};
@@ -31,22 +31,48 @@ pub fn rules(balance: &[u8]) -> Result<Rules> {
     let variables = BALANCE_KEYS
         .iter()
         .map(|key| {
-            let word = read
-                .word(key)
-                .with_context(|| format!("bin/Balance.bin: no word for {}", key.name))?;
+            let words = read
+                .words(key)
+                .with_context(|| format!("bin/Balance.bin: no words for {}", key.name))?;
+            let value = match (key.kind, words) {
+                (Kind::F32, &[word]) => BalanceValue::F32(f32::from_bits(word)),
+                (Kind::I32, &[word]) => BalanceValue::I32(i32::from_le_bytes(word.to_le_bytes())),
+                (Kind::F32, many) => {
+                    BalanceValue::F32s(many.iter().copied().map(f32::from_bits).collect())
+                }
+                (Kind::I32, many) => BalanceValue::I32s(
+                    many.iter()
+                        .map(|&w| i32::from_le_bytes(w.to_le_bytes()))
+                        .collect(),
+                ),
+            };
             Ok(BalanceVariable {
                 name: key.name.to_owned(),
                 offset: key.offset,
-                value: match key.kind {
-                    Kind::F32 => BalanceValue::F32(f32::from_bits(word)),
-                    Kind::I32 => BalanceValue::I32(i32::from_le_bytes(word.to_le_bytes())),
-                },
+                value,
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let horse_prices = read
+        .horse_prices()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(class, coefficients)| HorsePrice {
+            class,
+            coefficients,
+        })
+        .collect();
+    let effect_norms = read
+        .effect_norms()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(slot, values)| EffectNorm { slot, values })
+        .collect();
     let balance = Balance {
         variables,
-        image: read.image,
+        horse_prices,
+        effect_norms,
+        queen_boss_bonus: read.queen_boss_bonus(),
         ..Balance::default()
     };
     Ok(Rules::of(Some(&balance)))

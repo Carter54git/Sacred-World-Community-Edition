@@ -5,21 +5,24 @@
 //! types' names of `Sacred.exe` → one RON file each under `<out>/tables/`
 //! (docs/02 §6; the format is [`opensacred_data::tables`]). `treppe.bin`'s pairs at one cave
 //! mouth store its trigger's cell ([`repaired`]; docs/decisions/movement.md, "Cave mouth's click
-//! sent to its trigger").
+//! sent to its trigger"), and the 17 non-working category-28 runes are dropped from `items.ron`,
+//! `weapons.ron` and `type_names.ron` ([`non_working_runes`]; docs/decisions/items.md,
+//! "Non-working runes removed").
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use opensacred_data::tables::{
-    ARMOUR_SWITCHES, ARTS, Arts, BALANCE, BOSS_DROPS, Balance, BalanceItems, BalanceList,
-    BalanceRow, BalanceValue, BalanceVariable, CREATURES, ColumnPortrait, Creature,
-    CreaturePortrait, EffectChance, FIGURES, Figure, IDLE_NOISES, ITEM_SETS, ITEMS, Item, ItemSet,
-    MERCENARIES, MERCENARIES_ADDON, MOTIONS, Mercenary, Motion, PORTRAITS, Portrait, Portraits,
-    QualityPass, QualityWeight, RUNES, STAIRS, START_POINTS, STATIC_REMAP, Spell, Stair,
-    StartPoint, TRIGGERS, TYPE_NAMES, Trigger, TypeName, UI_IMAGES, UiImage, VOICES, WEAPON_GROUPS,
-    WEAPON_MODIFIERS, WEAPONS, WEATHER_ROLLS, WORLD_INDEX, WORLD_MAP, Weapon, WeaponArt,
-    WeaponModifier,
+    ARMOUR_SWITCHES, ARTS, ArmourSwitch, Arts, BALANCE, BOSS_DROPS, Balance, BalanceItems,
+    BalanceList, BalanceRow, BalanceValue, BalanceVariable, CREATURES, ColumnPortrait, Creature,
+    CreaturePortrait, EffectChance, EffectNorm, FIGURES, Figure, HorsePrice, IDLE_NOISES,
+    ITEM_SETS, ITEMS, Item, ItemSet, MERCENARIES, MERCENARIES_ADDON, MOTIONS, Mercenary, Motion,
+    PORTRAITS, Portrait, Portraits, QualityPass, QualityWeight, RUNES, STAIRS, START_POINTS,
+    STATIC_REMAP, Spell, Stair, StartPoint, TRIGGERS, TYPE_NAMES, Trigger, TypeName, UI_IMAGES,
+    UiImage, VOICES, WEAPON_GROUPS, WEAPON_MODIFIERS, WEAPONS, WEATHER_ROLLS, WORLD_INDEX,
+    WORLD_MAP, Weapon, WeaponArt, WeaponGroup, WeaponModifier,
 };
 use opensacred_formats::arts::{self, Head};
 use opensacred_formats::bin_tables;
@@ -34,6 +37,58 @@ use crate::verify::{read_game_file, read_reference_file};
 
 /// How many indices a short description's text lies after the long one's (`0x5893B0`).
 const SHORT_DESCRIPTION: u32 = 600;
+/// Category of combat-art runes (`items.pak +0x2E`).
+const RUNE_CATEGORY: u8 = 28;
+/// Hero class bits in `Weapon.pak +0x84` and in the spells and weapon-arts tables (`0x43ED30`).
+const HERO_CLASSES: u32 = 0x00C0_003F;
+/// Excluded / no-class bit in `Weapon.pak +0x84` (`0x4340B0`, `0x5BF810`).
+const EXCLUDED_ITEM: u32 = 0x40;
+/// Offset of the category byte (`+0x2E`) and 32-bit destination slot (`+0x76`) inside an
+/// `Items.pak` record (`0x429190`).
+const ITEM_CATEGORY: usize = 0x2E;
+const ITEM_OWN_SLOT: usize = 0x76;
+/// Slots in the `Items.pak` table (`0x429190`).
+const ITEM_SLOTS: usize = 32_768;
+
+/// The category-28 runes in `items` (post-`item_patches`) that no hero class can learn
+/// (docs/decisions/items.md, "Non-working runes removed"): those whose `+0x6A` art id is 0 or
+/// absent from `arts` with a hero class bit, or whose `Weapon.pak` record is absent, sets
+/// [`EXCLUDED_ITEM`], or has no [`HERO_CLASSES`] bit.
+fn non_working_runes(items: &[Item], weapons: &[Weapon], arts: &Arts) -> HashSet<u32> {
+    let learnable_arts: HashSet<u16> = arts
+        .spells
+        .iter()
+        .filter(|s| s.classes & HERO_CLASSES != 0)
+        .map(|s| s.id)
+        .chain(
+            arts.weapon_arts
+                .iter()
+                .filter(|a| a.classes & HERO_CLASSES != 0)
+                .map(|a| a.id),
+        )
+        .collect();
+    let weapon_flags: HashMap<u32, u32> = weapons
+        .iter()
+        .map(|w| {
+            let lo = u32::from(w.words_84.first().copied().unwrap_or(0));
+            let hi = u32::from(w.words_84.get(1).copied().unwrap_or(0));
+            (w.id, lo | (hi << 16))
+        })
+        .collect();
+    items
+        .iter()
+        .filter(|item| item.category() == RUNE_CATEGORY)
+        .filter(|item| {
+            let art = u16::try_from(item.words_58[4] >> 16).unwrap_or(0);
+            let art_ok = art != 0 && learnable_arts.contains(&art);
+            let weapon_ok = weapon_flags
+                .get(&item.slot)
+                .is_some_and(|&flags| flags & EXCLUDED_ITEM == 0 && flags & HERO_CLASSES != 0);
+            !(art_ok && weapon_ok)
+        })
+        .map(|item| item.slot)
+        .collect()
+}
 
 pub fn output_dir(out: &Path) -> PathBuf {
     out.join("tables")
@@ -122,38 +177,70 @@ fn item(slot: usize, r: items::Record) -> Result<Item> {
 }
 
 /// The used slots of `Items.pak`, with the client's changes made to them as it loads its table
-/// (`item_patches`), and those of the overlay `Items03.pak` in slots the base leaves empty.
+/// (`0x429190`, `0x4293B0`, `0x429950`; `item_patches`), and those of the overlay `Items03.pak`.
 fn items(game_dir: &Path) -> Result<Vec<Item>> {
     let base_data = read(game_dir, "PAK/Items.pak")?;
     let base = Items::parse(&base_data).context("PAK/Items.pak")?;
     let overlay_data = read(game_dir, "PAK/Items03.pak")?;
     let overlay = Items::parse(&overlay_data).context("PAK/Items03.pak")?;
-    let mut out = Vec::new();
-    for slot in 0..base.len().max(overlay.len()) {
-        let used = slot < base.len() && base.get(slot).context("PAK/Items.pak")?.is_some();
-        let record = if used {
-            let mut bytes = base.bytes(slot).context("PAK/Items.pak")?.to_vec();
-            crate::item_patches::apply(u32::try_from(slot)?, &mut bytes);
-            Some(items::parse_record(&bytes, slot).context("PAK/Items.pak")?)
-        } else {
-            None
-        };
-        // The overlay's record, its textures in the client's one numbering (#1152).
-        let extra =
-            if slot < overlay.len() && overlay.get(slot).context("PAK/Items03.pak")?.is_some() {
-                let mut bytes = overlay.bytes(slot).context("PAK/Items03.pak")?.to_vec();
-                crate::item_patches::overlay(&mut bytes, opensacred_data::texture::TEXTURE03_BASE);
-                Some(items::parse_record(&bytes, slot).context("PAK/Items03.pak")?)
-            } else {
-                None
-            };
-        anyhow::ensure!(
-            record.is_none() || extra.is_none(),
-            "PAK/Items03.pak: slot {slot} is used in PAK/Items.pak too"
-        );
-        if let Some(r) = record.or(extra) {
-            out.push(item(slot, r)?);
+    merge_items(&base, &overlay)
+}
+
+/// Merges `base` (`PAK/Items.pak`) and `overlay` (`PAK/Items03.pak`) as `0x429190`, `0x4293B0`,
+/// and `0x429950` do: skips records whose category (`+0x2E`) is 0, runs pre-overlay patches on
+/// base entries, lays each overlay entry onto the 32-bit slot named at `+0x76` (overwriting any
+/// occupied base entry with a warning, offsetting `+0x08`/`+0x66` and clearing `+0x70`), and runs
+/// post-overlay patches on all resulting entries.
+fn merge_items(base: &Items<'_>, overlay: &Items<'_>) -> Result<Vec<Item>> {
+    let mut records: BTreeMap<usize, [u8; 128]> = BTreeMap::new();
+    for slot in 0..base.len() {
+        if base.get(slot).context("PAK/Items.pak")?.is_none() {
+            continue;
         }
+        let mut bytes: [u8; 128] = base
+            .bytes(slot)
+            .context("PAK/Items.pak")?
+            .try_into()
+            .context("PAK/Items.pak record size")?;
+        if bytes[ITEM_CATEGORY] == 0 {
+            continue;
+        }
+        crate::item_patches::apply_pre_overlay(u32::try_from(slot)?, &mut bytes);
+        records.insert(slot, bytes);
+    }
+    for index in 0..overlay.len() {
+        if overlay.get(index).context("PAK/Items03.pak")?.is_none() {
+            continue;
+        }
+        let mut bytes: [u8; 128] = overlay
+            .bytes(index)
+            .context("PAK/Items03.pak")?
+            .try_into()
+            .context("PAK/Items03.pak record size")?;
+        if bytes[ITEM_CATEGORY] == 0 {
+            continue;
+        }
+        let dest_u32 = u32::from_le_bytes(
+            bytes[ITEM_OWN_SLOT..ITEM_OWN_SLOT + 4]
+                .try_into()
+                .context("PAK/Items03.pak destination slot")?,
+        );
+        let dest = usize::try_from(dest_u32)?;
+        anyhow::ensure!(
+            dest < ITEM_SLOTS,
+            "PAK/Items03.pak: record {index} names slot {dest}, past the table"
+        );
+        if records.contains_key(&dest) {
+            eprintln!("PAK/Items03.pak: record {index} overwrites base slot {dest}");
+        }
+        crate::item_patches::overlay(&mut bytes, opensacred_data::texture::TEXTURE03_BASE);
+        records.insert(dest, bytes);
+    }
+    let mut out = Vec::with_capacity(records.len());
+    for (slot, mut bytes) in records {
+        crate::item_patches::apply_post_overlay(u32::try_from(slot)?, &mut bytes);
+        let r = items::parse_record(&bytes, slot).context("PAK/Items.pak")?;
+        out.push(item(slot, r)?);
     }
     Ok(out)
 }
@@ -198,7 +285,7 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
         .collect();
     write(&dir, CREATURES, &creatures)?;
 
-    let weapons: Vec<Weapon> = tables::weapons(&read(game_dir, "PAK/Weapon.pak")?)
+    let mut weapons: Vec<Weapon> = tables::weapons(&read(game_dir, "PAK/Weapon.pak")?)
         .context("PAK/Weapon.pak")?
         .into_iter()
         .map(|w| Weapon {
@@ -212,9 +299,14 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
             words_84: w.words_84.to_vec(),
         })
         .collect();
-    write(&dir, WEAPONS, &weapons)?;
 
-    let items = items(game_dir)?;
+    let mut items = items(game_dir)?;
+    let arts = arts(game_dir)?;
+    let dead_runes = non_working_runes(&items, &weapons, &arts);
+    weapons.retain(|w| !dead_runes.contains(&w.id));
+    items.retain(|i| !dead_runes.contains(&i.slot));
+
+    write(&dir, WEAPONS, &weapons)?;
     write(&dir, ITEMS, &items)?;
 
     let names = motion_names(game_dir)?;
@@ -228,16 +320,20 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
     let motions: Vec<Motion> = names
         .into_iter()
         .zip(params)
-        .map(|(name, m)| Motion {
-            // The bows' clips whose arrows leave before their fractions (#3983).
-            release: releases::release(&name),
-            name,
-            value_06: m.value_06,
-            floats_46: m.floats_46,
-            floats_62: m.floats_62,
-            value_be: m.value_be,
+        .enumerate()
+        .map(|(id, (name, m))| {
+            Ok(Motion {
+                id: u32::try_from(id)?,
+                // The bows' clips whose arrows leave before their fractions (#3983).
+                release: releases::release(&name),
+                name,
+                value_06: m.value_06,
+                floats_46: m.floats_46,
+                floats_62: m.floats_62,
+                value_be: m.value_be,
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     write(&dir, MOTIONS, &motions)?;
 
     let triggers = tables::triggers(&read(game_dir, "World/Triggers.PAK")?)
@@ -256,7 +352,6 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
         .collect::<Result<Vec<_>>>()?;
     write(&dir, TRIGGERS, &triggers)?;
     let bin_tables = convert_bin_tables(game_dir, &dir)?;
-    let arts = arts(game_dir)?;
     write(&dir, ARTS, &arts)?;
     let exe = read_reference_file(game_dir, "Sacred.exe")?;
     let voices = crate::voices::voices();
@@ -266,14 +361,16 @@ pub fn convert(game_dir: &Path, out: &Path) -> Result<Summary> {
     write(&dir, WEATHER_ROLLS, &weather_rolls(&exe)?)?;
     let figures = figures(&exe)?;
     write(&dir, FIGURES, &figures)?;
-    let runes = runes(&exe)?;
+    let mut runes = runes(&exe)?;
+    runes.retain(|r| !dead_runes.contains(r));
     write(&dir, RUNES, &runes)?;
     let ui_images = ui_images(&exe)?;
     write(&dir, UI_IMAGES, &ui_images)?;
-    let type_names: Vec<TypeName> = opensacred_formats::type_names::type_names(&exe)?
+    let mut type_names: Vec<TypeName> = opensacred_formats::type_names::type_names(&exe)?
         .into_iter()
         .map(|(kind, name)| TypeName { kind, name })
         .collect();
+    type_names.retain(|n| !dead_runes.contains(&n.kind));
     write(&dir, TYPE_NAMES, &type_names)?;
     let idle_noises = crate::idle_noises::idle_noises();
     write(&dir, IDLE_NOISES, &idle_noises)?;
@@ -402,6 +499,7 @@ fn ui_image(image: &opensacred_formats::portraits::InterfaceImage) -> UiImage {
     let (left, width, across) = axis(x0, x1);
     let (top, height, along) = axis(y0, y1);
     UiImage {
+        id: image.index,
         texture,
         rect: [left, top, width, height],
         turned: [across, along],
@@ -613,29 +711,56 @@ fn convert_bin_tables(game_dir: &Path, dir: &Path) -> Result<usize> {
     let variables = bin_tables::BALANCE_KEYS
         .iter()
         .map(|key| -> Result<BalanceVariable> {
-            let word = b
-                .word(key)
-                .with_context(|| format!("bin/Balance.bin: no word for {}", key.name))?;
+            let words = b
+                .words(key)
+                .with_context(|| format!("bin/Balance.bin: no words for {}", key.name))?;
+            let value = match (key.kind, words) {
+                (bin_tables::Kind::F32, &[word]) => BalanceValue::F32(f32::from_bits(word)),
+                (bin_tables::Kind::I32, &[word]) => {
+                    BalanceValue::I32(i32::from_le_bytes(word.to_le_bytes()))
+                }
+                (bin_tables::Kind::F32, many) => {
+                    BalanceValue::F32s(many.iter().copied().map(f32::from_bits).collect())
+                }
+                (bin_tables::Kind::I32, many) => BalanceValue::I32s(
+                    many.iter()
+                        .map(|&w| i32::from_le_bytes(w.to_le_bytes()))
+                        .collect(),
+                ),
+            };
             Ok(BalanceVariable {
                 name: key.name.to_owned(),
                 offset: key.offset,
-                value: match key.kind {
-                    bin_tables::Kind::F32 => BalanceValue::F32(f32::from_bits(word)),
-                    bin_tables::Kind::I32 => {
-                        BalanceValue::I32(i32::from_le_bytes(word.to_le_bytes()))
-                    }
-                },
+                value,
             })
         })
         .collect::<Result<_>>()?;
+    let horse_prices = b
+        .horse_prices()
+        .context("bin/Balance.bin: image too short for horse base prices")?
+        .into_iter()
+        .map(|(class, coefficients)| HorsePrice {
+            class,
+            coefficients,
+        })
+        .collect();
+    let effect_norms = b
+        .effect_norms()
+        .context("bin/Balance.bin: image too short for item effect norms")?
+        .into_iter()
+        .map(|(slot, values)| EffectNorm { slot, values })
+        .collect();
+    let queen_boss_bonus = b.queen_boss_bonus();
     let tail = b.tail;
     write(
         dir,
         BALANCE,
         &Balance {
             variables,
-            image: b.image,
-            tail_1: tail
+            horse_prices,
+            effect_norms,
+            queen_boss_bonus,
+            item_families: tail
                 .lists
                 .into_iter()
                 .map(|(key, records)| BalanceList { key, records })
@@ -650,7 +775,7 @@ fn convert_bin_tables(game_dir: &Path, dir: &Path) -> Result<usize> {
                 .into_iter()
                 .map(|(key, value)| QualityPass { key, value })
                 .collect(),
-            tail_4: tail
+            horse_data: tail
                 .rows
                 .into_iter()
                 .map(|(key, words)| BalanceRow { key, words })
@@ -691,7 +816,7 @@ fn convert_bin_tables(game_dir: &Path, dir: &Path) -> Result<usize> {
             s.map(|s| {
                 Ok(ItemSet {
                     slot: u32::try_from(slot)?,
-                    items: s.items,
+                    items: s.items.into_iter().filter(|&item| item != 0).collect(),
                     hash: s.hash,
                     bytes: s.bytes,
                 })
@@ -702,15 +827,39 @@ fn convert_bin_tables(game_dir: &Path, dir: &Path) -> Result<usize> {
     let modifiers: Vec<WeaponModifier> = bin_tables::weapon_modifiers(&file("bin/wpmod.bin")?)
         .context("bin/wpmod.bin")?
         .into_iter()
-        .map(|m| WeaponModifier {
-            words: m.words.to_vec(),
-            entries: m.entries,
+        .enumerate()
+        .map(|(id, m)| {
+            Ok(WeaponModifier {
+                id: u32::try_from(id)?,
+                words: m.words.to_vec(),
+                entries: m.entries,
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     write(dir, WEAPON_MODIFIERS, &modifiers)?;
-    let groups = bin_tables::weapon_groups(&file("bin/wea.bin")?).context("bin/wea.bin")?;
+    let groups: Vec<WeaponGroup> = bin_tables::weapon_groups(&file("bin/wea.bin")?)
+        .context("bin/wea.bin")?
+        .into_iter()
+        .enumerate()
+        .map(|(id, items)| {
+            Ok(WeaponGroup {
+                id: u32::try_from(id)?,
+                items,
+            })
+        })
+        .collect::<Result<_>>()?;
     write(dir, WEAPON_GROUPS, &groups)?;
-    let switches = bin_tables::armour_switches(&file("bin/Rust.bin")?).context("bin/Rust.bin")?;
+    let switches: Vec<ArmourSwitch> = bin_tables::armour_switches(&file("bin/Rust.bin")?)
+        .context("bin/Rust.bin")?
+        .into_iter()
+        .enumerate()
+        .map(|(group, variants)| {
+            Ok(ArmourSwitch {
+                group: u16::try_from(group)?,
+                variants,
+            })
+        })
+        .collect::<Result<_>>()?;
     write(dir, ARMOUR_SWITCHES, &switches)?;
     let stairs: Vec<Stair> = bin_tables::stairs(&file("bin/treppe.bin")?)
         .context("bin/treppe.bin")?
@@ -819,9 +968,16 @@ mod tests {
     /// tables come back as they were written.
     #[test]
     fn a_balance_reads_with_or_without_its_tail() {
-        let old: Balance = ron::from_str("(variables: [], image: [1], rest: [2])").unwrap();
-        assert_eq!((old.image, old.rest), (vec![1], vec![2]));
+        let old: Balance = ron::from_str("(variables: [], rest: [2])").unwrap();
+        assert_eq!(old.rest, vec![2]);
         assert!(old.quality_weights.is_empty() && old.effect_chances.is_empty());
+        // Legacy `tail_1`/`tail_4` field names deserialize via serde aliases.
+        let legacy: Balance = ron::from_str(
+            "(variables: [], tail_1: [(key: 0, records: [(1, 2, 3)])], tail_4: [(key: 1, words: (1, 2, 3, 4, 5, 6, 7))])",
+        )
+        .unwrap();
+        assert_eq!(legacy.item_families.len(), 1);
+        assert_eq!(legacy.horse_data.len(), 1);
         let balance = Balance {
             quality_weights: vec![QualityWeight { key: 0, weight: 7 }],
             effect_chances: vec![EffectChance {
@@ -853,6 +1009,7 @@ mod tests {
         assert_eq!(
             corner,
             UiImage {
+                id: 0,
                 texture: "gui_main_12".into(),
                 rect: [150, 178, 39, 44],
                 turned: [true, false],
@@ -870,7 +1027,8 @@ mod tests {
             ([148, 178, 41, 44], [false, false])
         );
         assert!(!ron::to_string(&plain).unwrap().contains("turned"));
-        let old: UiImage = ron::from_str("(texture: \"gui_main_12\", rect: (1, 2, 3, 4))").unwrap();
+        let old: UiImage =
+            ron::from_str("(id: 0, texture: \"gui_main_12\", rect: (1, 2, 3, 4))").unwrap();
         assert_eq!(old.turned, [false, false]);
         let text = ron::to_string(&corner).unwrap();
         assert_eq!(ron::from_str::<UiImage>(&text).unwrap(), corner);
@@ -905,10 +1063,124 @@ mod tests {
         assert!(ron::to_string(&edge).unwrap().contains("anchors"));
     }
 
+    /// Non-working category-28 runes are identified and non-rune items are never flagged.
+    #[test]
+    fn non_working_runes_flags_only_broken_category_28_entries() {
+        let make_item = |slot: u32, category: u8, art: u16| Item {
+            slot,
+            kind: 34,
+            class: 1,
+            subclass: 8,
+            name: String::new(),
+            texture: 0,
+            sprite: 0,
+            byte_03: 0,
+            words_08: [0; 2],
+            words_14: [0, 0, 0, 0, 0, 0, u32::from(category) << 16, 0],
+            bytes_34: [0; 3],
+            byte_57: 0,
+            words_58: [0, 0, 0, 0, u32::from(art) << 16, 0, 0, 0, 0, 0],
+        };
+        let make_weapon = |id: u32, flags: u32| Weapon {
+            id,
+            parent: 0,
+            name: String::new(),
+            floats_00: [0.0; 5],
+            bytes_14: [0; 4],
+            float_18: 0.0,
+            bytes_1c: [0; 8],
+            words_84: vec![
+                u16::try_from(flags & 0xFFFF).unwrap(),
+                u16::try_from(flags >> 16).unwrap(),
+            ],
+        };
+        let arts = Arts {
+            spells: vec![
+                Spell {
+                    id: 18,
+                    name: 0,
+                    description: 0,
+                    short_description: 0,
+                    icon: String::new(),
+                    sprites: [0; 3],
+                    launch: 1,
+                    regeneration: [0; 2],
+                    effects: [[0; 2]; 13],
+                    values: [[0; 2]; 3],
+                    caps: [0; 3],
+                    element: 0,
+                    classes: 0x1,
+                    flags: 0,
+                },
+                Spell {
+                    id: 69,
+                    name: 0,
+                    description: 0,
+                    short_description: 0,
+                    icon: String::new(),
+                    sprites: [0; 3],
+                    launch: 1,
+                    regeneration: [0; 2],
+                    effects: [[0; 2]; 13],
+                    values: [[0; 2]; 3],
+                    caps: [0; 3],
+                    element: 0,
+                    classes: 0,
+                    flags: 0,
+                },
+            ],
+            weapon_arts: vec![WeaponArt {
+                id: 1085,
+                name: 0,
+                description: 0,
+                short_description: 0,
+                icon: String::new(),
+                sprites: [0; 3],
+                value_3c: 0,
+                regeneration: [0.0; 2],
+                distance: 130,
+                launch: 1,
+                factor: [1.0, 0.1],
+                value_58: [0.0; 2],
+                value_60: [0; 2],
+                value_68: [0; 2],
+                classes: 0x0040_0000,
+                flags: 0,
+            }],
+        };
+        let items = vec![
+            make_item(5387, RUNE_CATEGORY, 18),   // valid spell rune
+            make_item(5767, RUNE_CATEGORY, 1085), // valid weapon-art rune
+            make_item(5776, RUNE_CATEGORY, 0),    // +0x6A == 0
+            make_item(5635, RUNE_CATEGORY, 68),   // art missing from tables
+            make_item(5620, RUNE_CATEGORY, 69),   // art has no hero class bit
+            make_item(5383, RUNE_CATEGORY, 18),   // weapon has EXCLUDED bit 0x40
+            make_item(5564, RUNE_CATEGORY, 18),   // weapon has no hero class bit
+            make_item(5622, RUNE_CATEGORY, 18),   // missing Weapon.pak record
+            make_item(1729, 5, 0),                // non-rune item
+        ];
+        let weapons = vec![
+            make_weapon(5387, 0x800F_1D01),
+            make_weapon(5767, 0x804F_1D00),
+            make_weapon(5776, 0x800F_1D40),
+            make_weapon(5635, 0x800F_1D40),
+            make_weapon(5620, 0x800F_1D01),
+            make_weapon(5383, 0x800F_1D41),
+            make_weapon(5564, 0x800F_1D00),
+            make_weapon(1729, 0x8000_0040),
+        ];
+        let dead = non_working_runes(&items, &weapons, &arts);
+        assert_eq!(dead, HashSet::from([5776, 5635, 5620, 5383, 5564, 5622]));
+    }
+
     /// Every table converts and reads back.
     #[test]
     #[ignore = "needs the game files in OriginalGame/"]
     fn every_table_converts() {
+        const DEAD_RUNES: [u32; 17] = [
+            5380, 5382, 5383, 5384, 5386, 5390, 5419, 5420, 5564, 5610, 5620, 5622, 5629, 5630,
+            5631, 5635, 5776,
+        ];
         let out = scratch_dir("tables");
         let game = opensacred_locate::original();
         let summary = convert(&game, &out).unwrap();
@@ -916,8 +1188,8 @@ mod tests {
             summary,
             Summary {
                 creatures: 474,
-                weapons: 4_883,
-                items: 17_409,
+                weapons: 4_866,
+                items: 17_392,
                 motions: 3_423,
                 triggers: 1_246,
                 bin_tables: 12,
@@ -929,7 +1201,7 @@ mod tests {
                 figures: 8,
                 runes: 123,
                 ui_images: 1_887,
-                type_names: 5_624,
+                type_names: 5_607,
             }
         );
         let dir = output_dir(&out);
@@ -952,9 +1224,10 @@ mod tests {
         assert_eq!(portraits.of(9_999), &portraits.default);
         // The interface's images by their indices: the entry 0 of no size, the first piece of
         // `GUI_main_03.TGA`, and the type 1's portrait (#1087).
-        // The types' names: the first door's and the goblin's (#1171).
+        // The types' names: the first door's and the goblin's (#1171), without the 17 dead runes.
         let names: Vec<TypeName> = ron::from_str(&read(TYPE_NAMES)).unwrap();
-        assert_eq!(names.len(), 5_624);
+        assert_eq!(names.len(), 5_607);
+        assert!(names.iter().all(|n| !DEAD_RUNES.contains(&n.kind)));
         assert!(
             names
                 .iter()
@@ -997,6 +1270,7 @@ mod tests {
         assert_eq!(
             ui_images[319],
             UiImage {
+                id: 319,
                 texture: "gui_main_12".into(),
                 rect: [150, 178, 39, 44],
                 turned: [true, false],
@@ -1032,6 +1306,14 @@ mod tests {
             let item = items.iter().find(|i| i.slot == *rune).unwrap();
             assert_eq!(item.words_14[6].to_le_bytes()[2], 28, "{rune}");
         }
+        // Only the 123 working runes remain in category 28; none of the 17 dead runes survives.
+        let kept_runes: HashSet<u32> = items
+            .iter()
+            .filter(|i| i.category() == RUNE_CATEGORY)
+            .map(|i| i.slot)
+            .collect();
+        assert_eq!(kept_runes, runes.iter().copied().collect::<HashSet<_>>());
+        assert!(items.iter().all(|i| !DEAD_RUNES.contains(&i.slot)));
         let overlay = items.iter().find(|i| i.slot == 3999).unwrap();
         assert_eq!(overlay.name, "Krombacher.grn");
         // Its texture is `texture03.pak`'s first, in the client's one numbering (#1152).
@@ -1049,13 +1331,18 @@ mod tests {
         assert_eq!((item(4073).category(), item(3240).category()), (24, 22));
         assert_eq!(item(536).flags() & 0x0400_0000, 0);
         let weapons: Vec<Weapon> = ron::from_str(&read(WEAPONS)).unwrap();
-        let original = tables::weapons(&game_file_bytes(&game, "PAK/Weapon.pak")).unwrap();
+        assert!(weapons.iter().all(|w| !DEAD_RUNES.contains(&w.id)));
+        let original: Vec<_> = tables::weapons(&game_file_bytes(&game, "PAK/Weapon.pak"))
+            .unwrap()
+            .into_iter()
+            .filter(|w| !DEAD_RUNES.contains(&w.id))
+            .collect();
         // Floats survive the text form exactly.
+        assert_eq!(weapons.len(), original.len());
         assert!(
-            weapons
-                .iter()
-                .zip(&original)
-                .all(|(w, o)| w.floats_00 == o.floats_00 && w.float_18 == o.float_18)
+            weapons.iter().zip(&original).all(|(w, o)| w.id == o.id
+                && w.floats_00 == o.floats_00
+                && w.float_18 == o.float_18)
         );
         let motions: Vec<Motion> = ron::from_str(&read(MOTIONS)).unwrap();
         assert_eq!(motions.len(), 3_423);
@@ -1077,12 +1364,124 @@ mod tests {
         };
         assert_eq!(release("ELFF_ATTACK_BOGEN_A.GRN"), Some(0.49));
         assert_eq!(release("ELFF_ATTACK_ARMBRUST_A.GRN"), None);
-        let _: Vec<Creature> = ron::from_str(&read(CREATURES)).unwrap();
-        let _: Vec<Trigger> = ron::from_str(&read(TRIGGERS)).unwrap();
+        let creatures: Vec<Creature> = ron::from_str(&read(CREATURES)).unwrap();
+        let triggers: Vec<Trigger> = ron::from_str(&read(TRIGGERS)).unwrap();
+        let balance: Balance = ron::from_str(&read(BALANCE)).unwrap();
+        let item_sets: Vec<ItemSet> = ron::from_str(&read(ITEM_SETS)).unwrap();
+        let weapon_modifiers: Vec<WeaponModifier> = ron::from_str(&read(WEAPON_MODIFIERS)).unwrap();
+        let weapon_groups: Vec<WeaponGroup> = ron::from_str(&read(WEAPON_GROUPS)).unwrap();
+        let armour_switches: Vec<ArmourSwitch> = ron::from_str(&read(ARMOUR_SWITCHES)).unwrap();
+        let stairs: Vec<Stair> = ron::from_str(&read(STAIRS)).unwrap();
+        let mercenaries: Vec<Mercenary> = ron::from_str(&read(MERCENARIES)).unwrap();
+        let voices: opensacred_data::tables::Voices = ron::from_str(&read(VOICES)).unwrap();
+        let idle_noises: opensacred_data::tables::IdleNoises =
+            ron::from_str(&read(IDLE_NOISES)).unwrap();
+        let boss_drops: Vec<opensacred_data::tables::BossDrop> =
+            ron::from_str(&read(BOSS_DROPS)).unwrap();
         // The arts come back from their text as they were read.
         let arts: Arts = ron::from_str(&read(ARTS)).unwrap();
         assert_eq!(arts, super::arts(&game).unwrap());
+        // Every converted table carries a unique scalar or composite key per record (#7061).
+        assert_unique_keys("creatures.ron", creatures.iter().map(|c| c.id));
+        assert_unique_keys("weapons.ron", weapons.iter().map(|w| w.id));
+        assert_unique_keys("items.ron", items.iter().map(|i| i.slot));
+        assert_unique_keys("motions.ron", motions.iter().map(|m| m.id));
+        assert_unique_keys("triggers.ron", triggers.iter().map(|t| t.slot));
+        assert_unique_keys(
+            "balance.ron variables",
+            balance.variables.iter().map(|v| v.name.as_str()),
+        );
+        assert_unique_keys(
+            "balance.ron horse_prices",
+            balance.horse_prices.iter().map(|p| p.class),
+        );
+        assert_unique_keys(
+            "balance.ron effect_norms",
+            balance.effect_norms.iter().map(|n| n.slot),
+        );
+        assert_unique_keys(
+            "balance.ron item_families",
+            balance.item_families.iter().map(|l| l.key),
+        );
+        assert_unique_keys(
+            "balance.ron quality_weights",
+            balance.quality_weights.iter().map(|w| w.key),
+        );
+        assert_unique_keys(
+            "balance.ron quality_passes",
+            balance.quality_passes.iter().map(|p| p.key),
+        );
+        assert_unique_keys(
+            "balance.ron horse_data",
+            balance.horse_data.iter().map(|r| r.key),
+        );
+        assert_unique_keys(
+            "balance.ron effect_chances",
+            balance.effect_chances.iter().map(|c| c.effect),
+        );
+        assert_unique_keys(
+            "balance.ron item_lists",
+            balance.item_lists.iter().map(|l| l.key),
+        );
+        assert_unique_keys(
+            "balance.ron regions",
+            balance.regions.iter().map(|r| r.index),
+        );
+        assert_unique_keys("item_sets.ron", item_sets.iter().map(|s| s.slot));
+        assert_unique_keys(
+            "weapon_modifiers.ron",
+            weapon_modifiers.iter().map(|m| m.id),
+        );
+        assert_unique_keys("weapon_groups.ron", weapon_groups.iter().map(|g| g.id));
+        assert_unique_keys(
+            "armour_switches.ron",
+            armour_switches.iter().map(|s| s.group),
+        );
+        assert_unique_keys("stairs.ron", stairs.iter().map(|s| (s.cell, s.floor)));
+        assert_unique_keys("mercenaries.ron", mercenaries.iter().map(|m| (m.x, m.y)));
+        assert_unique_keys("arts.ron spells", arts.spells.iter().map(|s| s.id));
+        assert_unique_keys(
+            "arts.ron weapon_arts",
+            arts.weapon_arts.iter().map(|a| a.id),
+        );
+        assert_unique_keys("voices.ron", voices.voices.iter().map(|v| v.creature));
+        assert_unique_keys(
+            "portraits.ron creatures",
+            portraits.creatures.iter().map(|p| p.creature),
+        );
+        assert_unique_keys(
+            "portraits.ron column",
+            portraits.column.iter().map(|p| p.creature),
+        );
+        assert_unique_keys("figures.ron", figures.iter().map(|f| f.class));
+        assert_unique_keys("runes.ron", runes.iter().copied());
+        assert_unique_keys("ui_images.ron", ui_images.iter().map(|u| u.id));
+        assert_unique_keys("type_names.ron", names.iter().map(|n| n.kind));
+        assert_unique_keys(
+            "idle_noises.ron hostile",
+            idle_noises.hostile.iter().map(|n| n.creature),
+        );
+        assert_unique_keys(
+            "idle_noises.ron peaceful",
+            idle_noises.peaceful.iter().map(|n| n.creature),
+        );
+        assert_unique_keys("boss_drops.ron", boss_drops.iter().map(|b| b.creature));
+        assert_eq!(weapon_modifiers.len(), 572);
+        assert_eq!(weapon_groups.len(), 256);
+        assert_eq!(armour_switches.len(), 85);
+        assert_eq!(boss_drops.len(), 25);
         fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Asserts that `keys` contains no duplicates for table `label`.
+    fn assert_unique_keys<K: Eq + std::hash::Hash + std::fmt::Debug>(
+        label: &str,
+        keys: impl IntoIterator<Item = K>,
+    ) {
+        let mut seen = HashSet::new();
+        for key in keys {
+            assert!(seen.insert(key), "{label}: duplicate key");
+        }
     }
 
     /// The tables that the converter carries are those of the GOG `Sacred.exe`'s code: the
@@ -1247,7 +1646,18 @@ mod tests {
             (b.i32("GoldProLevel"), b.i32("GoldProLevel[1]")),
             (Some(20), Some(2000))
         );
-        assert_eq!((b.tail_1.len(), b.tail_4.len(), b.rest.len()), (33, 9, 0));
+        assert_eq!(
+            (b.item_families.len(), b.horse_data.len(), b.rest.len()),
+            (33, 9, 0)
+        );
+        assert_eq!(
+            (
+                b.horse_prices.len(),
+                b.effect_norms.len(),
+                b.queen_boss_bonus
+            ),
+            (9, 74, Some(25))
+        );
         assert_eq!((b.item_lists.len(), b.regions.len()), (6, 9));
         assert_eq!(
             b.regions.iter().map(|region| region.total).sum::<u32>(),
@@ -1256,5 +1666,84 @@ mod tests {
         for out in runs {
             fs::remove_dir_all(out).unwrap();
         }
+    }
+
+    fn build_items_pak(entries: &[(usize, [u8; 128])]) -> Vec<u8> {
+        let count = entries.iter().map(|(slot, _)| *slot + 1).max().unwrap_or(0);
+        let dir_offset = 0x100usize;
+        let data_start = dir_offset + count * 12;
+        let mut out = vec![0u8; data_start];
+        out[0..3].copy_from_slice(&items::MAGIC);
+        out[3] = items::VERSION;
+        out[4..8].copy_from_slice(&u32::try_from(count).unwrap().to_le_bytes());
+        for &(slot, ref record) in entries {
+            let offset = u32::try_from(out.len()).unwrap();
+            let dir_at = dir_offset + slot * 12;
+            out[dir_at..dir_at + 4].copy_from_slice(&2u32.to_le_bytes());
+            out[dir_at + 4..dir_at + 8].copy_from_slice(&offset.to_le_bytes());
+            out[dir_at + 8..dir_at + 12].copy_from_slice(&128u32.to_le_bytes());
+            out.extend_from_slice(record);
+        }
+        out
+    }
+
+    fn raw_item(category: u8, own_slot: u32, name: &[u8]) -> [u8; 128] {
+        let mut record = [0u8; 128];
+        record[ITEM_CATEGORY] = category;
+        record[0x37..0x37 + name.len()].copy_from_slice(name);
+        record[ITEM_OWN_SLOT..ITEM_OWN_SLOT + 4].copy_from_slice(&own_slot.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn merge_items_follows_0x429190_slot_filter_overwrite_and_post_overlay_patches() {
+        let mut base_10 = raw_item(5, 10, b"base10.grn");
+        base_10[0x08..0x0C].copy_from_slice(&7u32.to_le_bytes());
+        let base_cat0 = raw_item(0, 11, b"zero_base.grn");
+        let base_12 = raw_item(5, 12, b"base12.grn");
+        let base_buf = build_items_pak(&[(10, base_10), (11, base_cat0), (12, base_12)]);
+
+        // Category-0 overlay pointing at slot 12 is ignored (base slot 12 kept).
+        let ov_cat0 = raw_item(0, 12, b"zero_ov.grn");
+        // Category-9 overlay at index 5 targeting slot 10 via 32-bit +0x76 overwrites base 10.
+        let mut ov_10 = raw_item(9, 10, b"ov10.grn");
+        ov_10[0x08..0x0C].copy_from_slice(&3u32.to_le_bytes());
+        ov_10[0x66..0x6A].copy_from_slice(&4u32.to_le_bytes());
+        ov_10[0x70..0x74].copy_from_slice(&99u32.to_le_bytes());
+        // Overlays targeting 3240 and 802 receive post-overlay patches (category 22, FLAG_26).
+        let ov_3240 = raw_item(6, 3240, b"ov3240.grn");
+        let ov_802 = raw_item(2, 802, b"ov802.grn");
+        let ov_buf = build_items_pak(&[(1, ov_cat0), (5, ov_10), (6, ov_3240), (7, ov_802)]);
+
+        let base = Items::parse(&base_buf).unwrap();
+        let overlay = Items::parse(&ov_buf).unwrap();
+        let merged = merge_items(&base, &overlay).unwrap();
+
+        let by_slot: HashMap<u32, &Item> = merged.iter().map(|i| (i.slot, i)).collect();
+        // Category-0 base slot 11 skipped; base slot 12 untouched by category-0 overlay.
+        assert!(!by_slot.contains_key(&11));
+        assert_eq!(by_slot[&12].name, "base12.grn");
+
+        // Slot 10 overwritten by overlay record from index 5, textures offset, model +0x70 cleared.
+        let ten = by_slot[&10];
+        assert_eq!(ten.name, "ov10.grn");
+        assert_eq!(ten.category(), 9);
+        assert_eq!(
+            ten.words_08[0],
+            3 + opensacred_data::texture::TEXTURE03_BASE
+        );
+        // +0x66 sits in the upper 16 bits of words_58[3] and lower 16 bits of words_58[4].
+        let effects = (ten.words_58[3] >> 16) | (ten.words_58[4] << 16);
+        assert_eq!(effects, 4 + opensacred_data::texture::TEXTURE03_BASE);
+        assert_eq!(ten.words_58[6], 0);
+
+        // Post-overlay patches applied to overlay entries 3240 and 802.
+        assert_eq!(by_slot[&3240].category(), 22);
+        assert_ne!(by_slot[&802].byte_03 & 0x04, 0);
+
+        // Out-of-range 32-bit destination slot is rejected rather than truncated.
+        let bad_ov_buf = build_items_pak(&[(0, raw_item(9, 0x0001_000A, b"bad.grn"))]);
+        let bad_ov = Items::parse(&bad_ov_buf).unwrap();
+        assert!(merge_items(&base, &bad_ov).is_err());
     }
 }

@@ -152,3 +152,151 @@ The claims it bears: docs/re/menus.md, "The main menu's controls".
 - In Underworld mode 6 with bits 14 and 15 unlocked, the same 320 × 504 panel showed `UI_PORTAL_TITLE`, rows 0–6 (row 0 lit yellow under hover at `(512, 205)`, row 1 white, rows 2–6 dim grey), then six empty rows of dark fill above Cancel.
 
 The claims it bears: docs/re/menus.md, "Portal selection (modes 5 and 6)".
+
+## Escape on the main menu asks to quit
+
+**Seen** 2026-11-22 for #3418: Escape on the main menu showed the darkened screen, the dialog's box with a question in white and OK and Cancel under it; Cancel hid it and left the menu as it was, and Escape again asked again.
+
+The claims it bears: docs/re/menus.md, "The main menu".
+
+## The difficulty's list: Import dimmed beneath the box
+
+Import is drawn whole beneath the list, its button and its word dimmed by the box as its blend gives: the word's white (255) shows at 101 and its yellow under the cursor (255, 255, 128) at (101, 101, 61), the button's middle within 3 levels of the blend, while the list's own words stand at their full colour over the box (**seen** 2026-11-30, the pixels measured against the frame with the list closed).
+
+The claims it bears: docs/re/menus.md, "The choice of the hero".
+
+## The difficulty's list: clicks over Import and Back close the list alone
+
+So a click on the row of Silver over Import chooses Silver and does not press Import; a click on Import's foot under the box (the row 682), which presses Import while the list is closed, only closes the list; a click on Back only closes it (**seen** 2026-11-30).
+
+The claims it bears: docs/re/menus.md, "The choice of the hero".
+
+## The menus' water drops and screens
+
+Read 2026-10-26 in the code (#1127) and seen with the driver of #448: 109 drops traced, the frames of the three screens.
+
+The claims it bears: docs/re/menus.md, "The water".
+
+## The menus' sounds and drops over five minutes
+
+Read 2026-10-26 in the code (#1128) and in the original's traces of `playSFX` (`0x693510`) and the drops, about five minutes over the three screens.
+
+The claims it bears: docs/re/menus.md, "The sound".
+
+## The menu over a game at the Seraphim's start
+
+Seen 2026-10-29 with the driver of #448 (#1410: the Seraphim's new game, its window's controls listed by `ui`, the cursor moved over each item) and read in the code where marked.
+
+The claims it bears: docs/re/menus.md, "The menu over a game (Esc)".
+
+## The busy dialog at the Seraphim's smith of 50,44
+
+Read 2026-11-01 (#1687), **confirmed** by code unless marked otherwise, and **seen** with the driver of #448 at the Seraphim's smith of 50,44.
+
+The claims it bears: docs/re/menus.md, "The busy dialog (`DEFAULT_BUSYDLG`)".
+
+## The pause dialog on P
+
+**Seen**: P shows the screen darkened, the box and frame of the quit's question, the line in white about the row 367 and an OK alone under it, centred at x 512 about the row 440; Esc does nothing under it; the OK and P again go on.
+
+The claims it bears: docs/re/menus.md, "The busy dialog (`DEFAULT_BUSYDLG`)".
+
+## The saves' window from the main menu and in a game
+
+Read 2026-11-04 for #1990 in the code (**confirmed** unless marked) and seen with the driver of #448: the main menu's Load Game, the menu over a game's Save Game and the key S, saves made, overwritten, loaded and erased through it (docs/re/saves.md for the files and the picture).
+
+The claims it bears: docs/re/menus.md, "The saves' window (`UI_WND_SAVEGAME`)".
+
+## The saves' list skips GAME00.PAK
+
+**Seen**: with `GAME00.PAK` (the quick save) and `GAME01.PAK` to `GAME46.PAK` in `save/`, the row 13 of the list counted from 0 loaded the slot 14 and the row 12 the slot 13.
+
+The claims it bears: docs/re/menus.md, "The saves' window (`UI_WND_SAVEGAME`)".
+
+## The options window opened from the main menu
+
+Read 2026-11-08 for #1096 in the code, with a frame of the running original's window (opened from the main menu) to check places by sight.
+
+The claims it bears: docs/re/menus.md, "The options window (`UI_WND_OPTIONS`, `cUI_Options`)".
+
+## Holding the plus button on an options slider
+
+**seen**: a trace of `0x752A60` while "+" was held gave the four sliders a press at each of the frames that the button stayed down, one after the input's own, and a click held for one frame moved the volume two positions, for two frames three;
+
+The claims it bears: docs/re/menus.md, "How the controls work".
+
+## Options OK and Cancel button words measured on a frame
+
+**Measured** 2026-11-29 (#3987): the frame's top line on the row 646 and its foot's lines on 671 and 673; the words' capitals from the row 654 (an antialiased row, the first full one 655) and their feet on 667, Cancel over the columns 626 to 675 and OK over 839 to 864, each centred on its button within half a pixel.
+
+The claims it bears: docs/re/menus.md, "The panels, the background and the buttons' looks".
+
+## The buttons' words measured in the saves' and options windows
+
+Read 2026-11-29 for #3987 in the code (**confirmed**) and measured on the original's frames at 1,024 × 768 under the driver of #448: the main menu's Load Game (the saves' window, its first save selected) and its Options.
+
+The claims it bears: docs/re/menus.md, "The buttons' words (`cUI_Button2`)".
+
+## The saves' window buttons' words measured on a frame
+
+**Measured**: Load (y 288) its `d` from the row 294, its `L` from 295, its `o` and `a` from 300, its feet on 308; Delete (416) its `D` and `l` from 423, its lower case from 428, its feet on 436; Back (672) its `k` from 678, its `B` from 679, its lower case from 684, its feet on 692.
+
+The claims it bears: docs/re/menus.md, "The buttons' words (`cUI_Button2`)".
+
+## Statue power-up kneel with PICKUPANIM off
+
+**Seen** 2026-11-22 for #3418: with `PICKUPANIM` turned off by the options window's tick and OK, the Seraphim's statue's dialogue `Powerup0` and its link `statue_ok` pressed played her slot 172 at once, its blend 0.25, once, at the rate 2.772, under the power-up's glow.
+
+The claims it bears: docs/re/menus.md, "What the settings change in play".
+
+## Credits' Cancel plays UI_CLICK01 on page 3 and off-page
+
+**Seen** 2026-12-27 for #6870 under the driver (`--mute`, docs/03 §3.8) in a 1024 × 768 window on the main menu, with `playSFX` (`0x693510`, `thiscall`, 9 args) traced.
+
+- Clicking `UI_LABEL_EXTRAS` at `(512, 445)` switched to Extras (page 2) with zero `7000` calls (only background ambience `16122` and water drop `7016` on the audio thread).
+- Clicking the undrawn Cancel rectangle `(882, 722)` while on Extras (page 2) logged `playSFX(7000)` on the UI thread at frame 1632 while staying on page 2.
+- Clicking `UI_LABEL_XTR_CREDITS` at `(512, 285)` opened Credits (page 3) with zero `7000` calls; `ui` listed `DEFAULT_BUTTON (cancel)` at `844,704 76x37 +0x18c`.
+- Clicking `cancel` at `(882, 722)` on page 3 logged `playSFX(7000)` on the UI thread at frame 1681 and returned `UI_MAINMENU` to Extras (page 2).
+
+The claims it bears: docs/re/menus.md, "The main menu's controls", "The credits", "The sound"; docs/re/sound.md, "The interface".
+
+## UI_EDIT_NAME focus loss, 63-character cap, and class re-click/double-click
+
+**Seen** 2026-12-27 for #6870 under the driver (`--mute`, docs/03 §3.8) in a 1024 × 768 window on Ancaria's choice screen (`UI_CHARACTER`, mode 0 → 1).
+
+- Clicking `pedestal0` (Gladiator, `(95, 480)`) entered mode 1 and focused `UI_EDIT_NAME`; typing `XYZ` appended to the default name (`GladiatorXYZ`, Bronze).
+- Opening `UI_COMBOBOX_DIFFICULTY` at `(590, 624)`, moving to Silver at `(512, 666)`, and clicking chose Silver and closed the list; the `_` caret disappeared and typing `QQQ` left `GladiatorXYZ` unchanged.
+- Clicking inside `UI_EDIT_NAME` at `(512, 586)` restored focus, and typing `Z` produced `GladiatorXYZZ`.
+- Clearing the field with 25 Backspaces and typing the 70-character string `A123456789B123456789C123456789D123456789E123456789F123456789G123456789` scrolled the box horizontally and stored exactly 63 characters (the visible right tail read `56789E123456789F123456789G12`, dropping characters 64–70); 62 Backspaces then left the single character `A_`.
+- Clearing the field, typing `CustomOne` (with Silver chosen), and single-clicking the already-chosen `pedestal0` reset the name field to `Gladiator_` (restoring the caret) and reset the difficulty bar to `Bronze`.
+- Clicking `(512, 586)`, clearing, typing `CustomTwo`, selecting `Silver` again, and double-clicking `pedestal0` (`click 95 480 --double`, sending `WM_LBUTTONDBLCLK`) launched an Ancaria Gladiator game on `bronze` (`state` reported `difficulty bronze`).
+  Its character statistics header (`UI_WND_STATS_CHAR` after closing the opening tooltips and pressing `C`) showed `Gladiator` rather than `CustomTwo`.
+
+The claims it bears: docs/re/menus.md, "The choice of the hero", "The choice's controls".
+
+## Portal row boundaries confirm font 3 height 25 and pitch 29
+
+**Seen** 2026-12-27 for #6870 under the driver (`--mute`, docs/03 §3.8) in a 1024 × 768 window, in an Ancaria Gladiator new game (`god on`) after unlocking Bellevue (`(3355, 2457)`, bit 0) and stepping onto Porto Vallum's trigger (`(2642, 3057)`, bit 1) to open `DEFAULT_BUSYDLG` in mode 5 with rows 0 and 1 unlocked.
+
+- Sweeping hover at `x = 620` across `y = 187..190, 213..220, 242..246` and counting lit yellow vs white pixels in rows 0 and 1 gave:
+  - row 0 unlit white at `y = 187, 188`, lit yellow (`307`–`308` yellow px, `0` white) at `y = 189, 190, 213, 214`, and unlit white again at `y = 215, 216, 217`;
+  - row 1 unlit white at `y = 215, 216, 217`, lit yellow (`440`–`441` yellow px, `0` white) at `y = 218, 219, 220, 242, 243`, and unlit white again at `y = 244, 245, 246`.
+- Clicking the inter-row gap `(620, 215)` left `DEFAULT_BUSYDLG` open.
+- Clicking row 0's top edge `(620, 189)` closed `DEFAULT_BUSYDLG` and teleported the hero to Bellevue `(3357, 2459)`.
+- Both boundaries (`160 + (H + 4) = 189`, `189 + H = 214`, `218 − 189 = H + 4 = 29`) uniquely confirm `H = 25`.
+
+The claims it bears: docs/re/menus.md, "Portal selection (modes 5 and 6)".
+
+## cUI_Button2 hover rectangle is shifted downward relative to click hit-test
+
+**Seen** 2026-12-27 for #6870 under the driver (`--mute`, docs/03 §3.8) in a 1024 × 768 window on `UI_WND_OPTIONS` (opened from the main menu) and `UI_CHARACTER` (Ancaria New Game), with `playSFX` (`0x693510`) traced.
+
+- On Options' Cancel (`(604, 644) 95 × 37`, `dy = −3`, font 1 `H = 20`, giving `T = 649` and hover `[649, 686]`):
+  - moving to `(650, y)` showed unlit white text at `y = 643, 644, 646, 648`, lit yellow text (`(201, 201, 109)`) at `y = 649, 650, 681, 682, 684, 686`, and unlit white text again at `y = 687`;
+  - clicking `(650, 684)` (lit yellow, below click bottom `681`) kept `UI_WND_OPTIONS` open with zero `playSFX(7000)`;
+  - clicking `(650, 646)` (unlit white, inside click `[644, 681]`) logged `playSFX(7000)` at frame 2030 and closed `UI_WND_OPTIONS`.
+- On Ancaria choice's `UI_BTN_BACK` (`(368, 698) 96 × 37`, `dy = −4`, giving `T = 702` and hover `[702, 739]`):
+  - moving to `(460, y)` showed unlit white text (`147` white px, `0` yellow) at `y = 697, 698, 701`, lit yellow text (`148` yellow px, `0` white) at `y = 702, 735, 736, 738, 739`, and unlit white text (`147` white px, `0` yellow) at `y = 740`;
+  - clicking `(460, 738)` (lit yellow, below click bottom `735`) kept `UI_CHARACTER` open.
+
+The claims it bears: docs/re/menus.md, "The buttons' words (`cUI_Button2`)"; docs/re/window.md, "A press within a window".

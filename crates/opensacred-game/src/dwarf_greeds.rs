@@ -5,13 +5,15 @@
 //! untinted by the night, drawn at his place in the order, each quad at its own depth from his
 //! root (`fx::Orders::borne_by`, #3458) (`opensacred_rules::particles::Greed`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{GREED_BONE, GREED_CORE, GREED_LIGHT, GREED_TEXTURE, Greed};
 
 use crate::bolt_looks::world;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_texture, whole_material,
+};
 use crate::fx_lights::FxLight;
 use crate::game::{AppState, Data};
 use crate::iso;
@@ -156,6 +158,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -173,21 +176,31 @@ fn make(
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(Entity, &mut Shown, &mut Transform)>,
+    mut shown: Query<
+        (Entity, &mut Shown, (&mut Transform, &mut GlobalTransform)),
+        (Without<FxLight>, LaidApart),
+    >,
     (places, children, bones, worn): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>, Without<FxLight>)>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    mut lights: Query<(&mut FxLight, &mut Transform), Without<Shown>>,
-    (mut meshes, mut dice): (ResMut<Assets<Mesh>>, ResMut<Dice>),
-    orders: Orders,
+    mut lights: Query<
+        (&mut FxLight, &mut Transform, &mut GlobalTransform),
+        (Without<Shown>, LaidApart),
+    >,
+    (mut meshes, mut dice, orders, mut laid): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Dice>,
+        Orders,
+        BoneMeshes,
+    ),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
     let whole = (Vec2::ZERO, 1.0);
-    for (entity, mut greed, mut transform) in &mut shown {
+    for (entity, mut greed, (mut transform, mut global)) in &mut shown {
         let greed = &mut *greed;
         let Ok(place) = places.get(greed.bearer).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
@@ -198,12 +211,19 @@ fn run(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation =
-            crate::making::bone(greed.bearer, &[GREED_BONE], &children, (&bones, &worn))
-                .unwrap_or(place);
-        if let Ok((mut light, mut at)) = lights.get_mut(greed.light) {
+        let origin = crate::making::bone(greed.bearer, &[GREED_BONE], &children, (&bones, &worn))
+            .unwrap_or(place);
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
+        if let Ok((mut light, mut at, mut light_global)) = lights.get_mut(greed.light) {
             light.colour = greed.look.light_colour();
-            at.translation = world(greed.look.light_point());
+            let offset = world(greed.look.light_point());
+            at.translation = offset;
+            *light_global = GlobalTransform::from_translation(origin + offset);
         }
         let mut parts: [Quads; 2] = std::array::from_fn(|_| Quads::default());
         for spark in &greed.look.sparks.particles {
@@ -236,8 +256,14 @@ impl Plugin for DwarfGreedsPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

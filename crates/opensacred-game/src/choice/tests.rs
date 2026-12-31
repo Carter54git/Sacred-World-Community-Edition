@@ -1,9 +1,37 @@
 use super::*;
 
+/// The original eight-class pedestal order from `0x9E3248` (`tables/figures.ron`), used by tests.
+const DEFAULT_CLASSES: [Class; 8] = [
+    Class::Gladiator,
+    Class::Seraphim,
+    Class::Daemon,
+    Class::Dwarf,
+    Class::WoodElf,
+    Class::Mage,
+    Class::DarkElf,
+    Class::Vampiress,
+];
+
+fn class_look(pedestal: usize, class: Class) -> Look {
+    Look {
+        stand: Stand { class, saved: None },
+        pedestal,
+        window: Rect::from_corners(Vec2::ZERO, Vec2::splat(100.0)),
+        place: Transform::IDENTITY,
+        model: None,
+        idle: String::new(),
+        held: Vec::new(),
+    }
+}
+
 #[test]
 fn the_arrows_choose_the_figures_in_the_screens_order() {
     let class = |chosen: Option<Class>, by| {
-        ORDER[step(chosen.and_then(|c| ORDER.iter().position(|&o| o == c)), by)]
+        DEFAULT_CLASSES[step(
+            chosen.and_then(|c| DEFAULT_CLASSES.iter().position(|&o| o == c)),
+            DEFAULT_CLASSES.len(),
+            by,
+        )]
     };
     assert_eq!(class(None, 1), Class::Gladiator);
     assert_eq!(class(None, -1), Class::Vampiress);
@@ -142,14 +170,14 @@ fn a_new_game_after_a_load_begins_from_the_command_lines_game() {
         ..crate::game::NewGame::default()
     }));
     let mut choice = Choice {
-        stands: ORDER.map(|class| Some(Stand { class, saved: None })),
+        stands: DEFAULT_CLASSES.map(|class| Some(Stand { class, saved: None })),
         ..Choice::default()
     };
     choose(&mut choice, &Words::default(), 3);
     app.insert_resource(choice);
     app.world_mut().run_system_cached(start).unwrap();
     let request = &app.world().resource::<Request>().0;
-    assert_eq!(request.class, Some(ORDER[3]));
+    assert_eq!(request.class, Some(DEFAULT_CLASSES[3]));
     assert_eq!(request.sector, None);
     assert_eq!(request.difficulty, Some(Difficulty::Bronze));
     assert_eq!(request.zoom, Some(1.5));
@@ -243,6 +271,14 @@ fn the_arrows_choose_a_hero_whose_name_the_keys_type_and_enter_starts_it() {
     .init_resource::<ButtonInput<KeyCode>>()
     .init_resource::<Request>();
     crate::frame::held_back(&mut app);
+    app.insert_resource(Figures(Some(Lineup {
+        classes: DEFAULT_CLASSES
+            .into_iter()
+            .enumerate()
+            .map(|(pedestal, class)| class_look(pedestal, class))
+            .collect(),
+        ..Lineup::default()
+    })));
     app.update();
     app.world_mut()
         .resource_mut::<NextState<Screen>>()
@@ -517,32 +553,77 @@ fn the_figures_texture_follows_the_windows_height() {
 }
 
 #[test]
-fn the_export_runs_over_the_game_its_back_returns_to_it_and_esc_to_the_menu() {
-    // docs/re/underworld.md, "When the original writes one": under the export the game's time
-    // runs; Back hides the choice alone (`0x70D6E0`'s action 0), Esc brings the menu back paused.
+fn the_export_pauses_the_game_its_back_resumes_it_and_esc_reopens_the_menu() {
+    // docs/decisions/interface.md, "Export screen pauses the game": under the export the game
+    // stays paused; Back resumes the game (`0x70D6E0`'s action 0), and Esc dismisses an open
+    // overwrite dialog or reopens the Esc menu over the still-paused game.
+    #[derive(Resource, Default)]
+    struct WorldTicks(u32);
+
     let mut app = App::new();
-    app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
-        .insert_state(AppState::InGame)
-        .add_plugins(crate::pause::PausePlugin)
-        .init_resource::<ButtonInput<KeyCode>>()
-        .insert_resource(Choice {
-            scope: Some(Scope::Export),
-            ..Default::default()
-        })
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::state::app::StatesPlugin,
+        AssetPlugin::default(),
+    ))
+    .init_asset::<Font>()
+    .init_asset::<Image>()
+    .insert_state(AppState::InGame)
+    .add_plugins((crate::pause::PausePlugin, crate::esc_menu::EscMenuPlugin))
+    .init_resource::<ButtonInput<KeyCode>>()
+    .init_resource::<ButtonInput<MouseButton>>()
+    .init_resource::<Images>()
+    .init_resource::<UiImages>()
+    .init_resource::<crate::hud::Pointer>()
+    .init_resource::<UiScale>()
+    .init_resource::<WorldTicks>()
+    .add_message::<crate::sfx::Play>()
+    .insert_resource(Choice {
+        scope: Some(Scope::Export),
+        ..Default::default()
+    });
+    crate::frame::held_back(&mut app);
+    app.hold_control(|exporting: Option<Res<State<Exporting>>>| !exported(exporting))
         .add_systems(
             Update,
-            export_keys
-                .before(crate::pause::toggle)
-                .run_if(in_state(Exporting::Shown)),
+            (
+                (|mut ticks: ResMut<WorldTicks>| ticks.0 += 1).in_set(crate::frame::Unpaused),
+                export_keys
+                    .before(crate::pause::toggle)
+                    .run_if(in_state(Exporting::Shown)),
+            ),
         );
     app.update();
     let states = |app: &App| {
         (
-            *app.world().resource::<State<Exporting>>().get(),
+            app.world()
+                .get_resource::<State<Exporting>>()
+                .map(|s| *s.get()),
             *app.world().resource::<State<crate::pause::Play>>().get(),
+            app.world().resource::<Time<Virtual>>().is_paused(),
         )
     };
+    let esc_menus = |app: &mut App| {
+        app.world_mut()
+            .query_filtered::<(), With<crate::esc_menu::Window>>()
+            .iter(app.world())
+            .count()
+    };
+    let ticks = |app: &App| app.world().resource::<WorldTicks>().0;
+    assert!(ticks(&app) > 0);
     let show = |app: &mut App| {
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Paused);
+        app.update();
+        for entity in app
+            .world_mut()
+            .query_filtered::<Entity, With<crate::esc_menu::Window>>()
+            .iter(app.world())
+            .collect::<Vec<_>>()
+        {
+            app.world_mut().entity_mut(entity).despawn();
+        }
         app.world_mut()
             .resource_mut::<NextState<Exporting>>()
             .set(Exporting::Shown);
@@ -551,26 +632,139 @@ fn the_export_runs_over_the_game_its_back_returns_to_it_and_esc_to_the_menu() {
     show(&mut app);
     assert_eq!(
         states(&app),
-        (Exporting::Shown, crate::pause::Play::Running)
+        (Some(Exporting::Shown), crate::pause::Play::Paused, true)
     );
-    // Back: the game again, running.
+    assert_eq!(esc_menus(&mut app), 0);
+    let frozen = ticks(&app);
+    app.update();
+    app.update();
+    assert_eq!(ticks(&app), frozen);
+    // Back: exits Exporting and resumes the game and its `Unpaused` systems.
     app.world_mut().run_system_cached(back).unwrap();
     app.update();
-    assert_eq!(
-        states(&app),
-        (Exporting::Hidden, crate::pause::Play::Running)
-    );
-    // Esc: the menu over the game, paused.
+    assert_eq!(states(&app), (None, crate::pause::Play::Running, false));
+    assert_eq!(esc_menus(&mut app), 0);
+    assert!(ticks(&app) > frozen);
+    let press_esc = |app: &mut App| {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::Escape);
+        keys.clear();
+        app.update();
+    };
+    // Esc with an overwrite Question open closes the Question alone while staying in Export.
     show(&mut app);
-    app.world_mut()
-        .resource_mut::<ButtonInput<KeyCode>>()
-        .press(KeyCode::Escape);
-    app.update();
-    app.update();
+    let paused_ticks = ticks(&app);
+    let question = app.world_mut().spawn(Question).id();
+    press_esc(&mut app);
+    assert!(app.world().get_entity(question).is_err());
     assert_eq!(
         states(&app),
-        (Exporting::Hidden, crate::pause::Play::Paused)
+        (Some(Exporting::Shown), crate::pause::Play::Paused, true)
     );
+    assert_eq!(esc_menus(&mut app), 0);
+    assert_eq!(ticks(&app), paused_ticks);
+    // Esc with no Question leaves Export and reopens the Esc menu over the still-paused game.
+    press_esc(&mut app);
+    assert_eq!(
+        states(&app),
+        (Some(Exporting::Hidden), crate::pause::Play::Paused, true)
+    );
+    assert_eq!(esc_menus(&mut app), 1);
+    assert_eq!(ticks(&app), paused_ticks);
+}
+
+#[test]
+fn idle_paused_advances_pedestal_figures_on_real_time_alone() {
+    use std::time::Duration;
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<AnimationClip>()
+        .init_asset::<AnimationGraph>()
+        .init_resource::<crate::pause::FocusPause>()
+        .add_systems(Update, idle_paused);
+
+    let mut clip = AnimationClip::default();
+    clip.set_duration(2.0);
+    let clip = app
+        .world_mut()
+        .resource_mut::<Assets<AnimationClip>>()
+        .add(clip);
+    let (graph, node) = AnimationGraph::from_clip(clip);
+    let graph = app
+        .world_mut()
+        .resource_mut::<Assets<AnimationGraph>>()
+        .add(graph);
+
+    let mut figure_player = AnimationPlayer::default();
+    figure_player.play(node).repeat();
+    let figure_anim = app
+        .world_mut()
+        .spawn((figure_player, AnimationGraphHandle(graph.clone())))
+        .id();
+    let _figure = app
+        .world_mut()
+        .spawn(Figure {
+            pedestal: 0,
+            gltf: None,
+            idle: String::new(),
+        })
+        .add_child(figure_anim)
+        .id();
+
+    let mut world_player = AnimationPlayer::default();
+    world_player.play(node).repeat();
+    let world_anim = app
+        .world_mut()
+        .spawn((world_player, AnimationGraphHandle(graph)))
+        .id();
+
+    let seek = |app: &App, entity: Entity| {
+        app.world()
+            .get::<AnimationPlayer>(entity)
+            .unwrap()
+            .animation(node)
+            .unwrap()
+            .seek_time()
+    };
+
+    // Prime TimePlugin on frame 0 before applying manual real-time steps.
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::ZERO,
+    ));
+    app.world_mut().resource_mut::<Time<Virtual>>().pause();
+    app.update();
+
+    // Advance real time by 0.5 s while virtual time is paused: only the pedestal figure advances.
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_secs_f32(0.5),
+    ));
+    app.update();
+    let t1 = seek(&app, figure_anim);
+    assert!((t1 - 0.5).abs() < 1e-4, "expected 0.5, got {t1}");
+    assert_eq!(seek(&app, world_anim), 0.0);
+
+    // Wraps modulo clip duration (2.0 s).
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_secs_f32(1.75),
+    ));
+    app.update();
+    let t2 = seek(&app, figure_anim);
+    assert!((t2 - 0.25).abs() < 1e-4, "expected 0.25, got {t2}");
+    assert_eq!(seek(&app, world_anim), 0.0);
+
+    // While virtual time is unpaused, `idle_paused` leaves clips alone.
+    app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_secs_f32(0.5),
+    ));
+    app.update();
+    let t3 = seek(&app, figure_anim);
+    assert!((t3 - 0.25).abs() < 1e-4, "expected 0.25, got {t3}");
 }
 
 #[test]
@@ -757,4 +951,486 @@ fn frame_pieces_read_from_ui_images_and_empty_table_does_not_loop() {
     let (_, rect, turned) = atlases.piece(BUTTON_LEFT).expect("button piece loaded");
     assert_eq!(rect, Rect::new(0.0, 0.0, 45.0, 37.0));
     assert_eq!(turned, [false, false]);
+}
+
+#[test]
+fn settle_applies_alpha_test_and_blend_while_preserving_bands_add() {
+    // docs/re/drawing.md, "The models" & "The models' light" (`0x6F1B30`, `0x405C90`): plain
+    // glTF figure materials receive `AlphaMode::Mask(models::CUTOFF)` (or `AlphaMode::Blend` with
+    // `TwoLights::is_blended()` when translucent texels are present), while `Bands` preserves
+    // `AlphaMode::Add`.
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<model_effects::FigureMaterial>()
+        .init_asset::<model_effects::ApartMaterial>()
+        .init_asset::<AnimationGraph>()
+        .init_resource::<model_effects::Apart>()
+        .init_resource::<model_effects::Materials>()
+        .add_systems(Update, settle);
+
+    let semi_tex = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new(
+            Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![200, 150, 100, 128],
+            TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::default(),
+        ));
+    let (plain_mat, translucent_mat, bands_mat) = {
+        let mut mats = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        (
+            mats.add(StandardMaterial {
+                alpha_mode: AlphaMode::Opaque,
+                ..default()
+            }),
+            mats.add(StandardMaterial {
+                alpha_mode: AlphaMode::Opaque,
+                base_color_texture: Some(semi_tex),
+                ..default()
+            }),
+            mats.add(StandardMaterial {
+                alpha_mode: AlphaMode::Add,
+                ..default()
+            }),
+        )
+    };
+    let figure = app
+        .world_mut()
+        .spawn((
+            Figure {
+                pedestal: 0,
+                gltf: None,
+                idle: String::new(),
+            },
+            Shades::default(),
+        ))
+        .id();
+    let plain_mesh = app
+        .world_mut()
+        .spawn((ChildOf(figure), MeshMaterial3d(plain_mat)))
+        .id();
+    let translucent_mesh = app
+        .world_mut()
+        .spawn((ChildOf(figure), MeshMaterial3d(translucent_mat)))
+        .id();
+    let bands_mesh = app
+        .world_mut()
+        .spawn((
+            ChildOf(figure),
+            MeshMaterial3d(Handle::<StandardMaterial>::default()),
+            crate::models::Bands(bands_mat),
+        ))
+        .id();
+
+    app.update();
+    let figs = app
+        .world()
+        .resource::<Assets<model_effects::FigureMaterial>>();
+    let mat_of = |entity: Entity| {
+        let handle = &app
+            .world()
+            .get::<MeshMaterial3d<model_effects::FigureMaterial>>(entity)
+            .expect("settled into FigureMaterial")
+            .0;
+        figs.get(handle).expect("FigureMaterial asset")
+    };
+    let plain = mat_of(plain_mesh);
+    assert_eq!(
+        plain.base.alpha_mode,
+        AlphaMode::Mask(crate::models::CUTOFF)
+    );
+    assert!(!plain.extension.is_blended());
+
+    let translucent = mat_of(translucent_mesh);
+    assert_eq!(translucent.base.alpha_mode, AlphaMode::Blend);
+    assert!(translucent.extension.is_blended());
+
+    let bands = mat_of(bands_mesh);
+    assert_eq!(bands.base.alpha_mode, AlphaMode::Add);
+    assert!(!bands.extension.is_blended());
+}
+
+#[test]
+fn free_pedestal_labels_derive_from_figure_windows_including_erased_slots_6_and_7() {
+    // Original `0x9E3248` pedestal windows (`docs/re/menus.md`, "The choice's controls"):
+    // slot 1 `(170..270, 220..510)` middle `(220, 365)`, slot 6 `(760..850, 250..470)` middle
+    // `(805, 360)`, and slot 7 `(860..950, 345..655)` middle `(905, 500)`; `0x6F15A0` top-aligns
+    // font 3 at `window.center().y`, putting the midline `+17` px below (`(220, 382)`, `(805, 377)`
+    // and `(905, 517)`).
+    let slot6 = Rect::from_corners(Vec2::new(760.0, 250.0), Vec2::new(850.0, 470.0));
+    let slot7 = Rect::from_corners(Vec2::new(860.0, 345.0), Vec2::new(950.0, 655.0));
+    assert_eq!(free_label_center(slot6), Vec2::new(805.0, 377.0));
+    assert_eq!(free_label_center(slot7), Vec2::new(905.0, 517.0));
+    let slot1 = Rect::from_corners(Vec2::new(170.0, 220.0), Vec2::new(270.0, 510.0));
+    assert_eq!(free_label_center(slot1), Vec2::new(220.0, 382.0));
+}
+
+#[test]
+fn class_screen_derives_stands_from_tables_figures_not_hardcoded_order() {
+    let looks = vec![
+        class_look(0, Class::Seraphim),
+        class_look(1, Class::Gladiator),
+    ];
+    let stands = stands_of_classes(&looks);
+    assert_eq!(stands[0].as_ref().map(|s| s.class), Some(Class::Seraphim));
+    assert_eq!(stands[1].as_ref().map(|s| s.class), Some(Class::Gladiator));
+    assert!(stands[2].is_none());
+}
+
+#[test]
+fn erase_tip_is_suppressed_in_export_mode_dropped_on_exit_and_bordered_at_712_546() {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::state::app::StatesPlugin,
+        AssetPlugin::default(),
+    ))
+    .init_asset::<Font>()
+    .init_asset::<Image>()
+    .init_state::<AppState>()
+    .add_sub_state::<Screen>()
+    .init_state::<Exporting>()
+    .init_resource::<Words>()
+    .insert_resource(UiScale(1.0))
+    .insert_resource(crate::hud::Pointer(Some(Vec2::new(688.0, 586.0))))
+    .insert_resource(UiImages::for_test_entries(&[
+        (21, [0, 0, 16, 6], [false; 2]),
+        (34, [0, 0, 6, 16], [false; 2]),
+        (55, [0, 0, 38, 18], [false; 2]),
+    ]))
+    .add_systems(Update, erase_tip.run_if(choosing_saved))
+    .add_systems(OnExit(Exporting::Shown), drop_tips);
+
+    app.world_mut().spawn(Window {
+        resolution: bevy::window::WindowResolution::new(1024, 768),
+        ..default()
+    });
+    let saved = Stand {
+        class: Class::Dwarf,
+        saved: Some(Saved {
+            name: "Hero".into(),
+            level: 29,
+            highest: 0,
+            slot: 6,
+            version: crate::saves::VERSION,
+        }),
+    };
+
+    // 1. Export mode: resting over `(680..696, 578..594)` past `TIP_AFTER` must NOT spawn a tip.
+    let mut export_choice = Choice {
+        exporting: true,
+        scope: Some(Scope::Export),
+        chosen: Some(6),
+        ..Choice::default()
+    };
+    export_choice.stands[6] = Some(saved.clone());
+    app.insert_resource(export_choice);
+    app.world_mut()
+        .resource_mut::<NextState<Exporting>>()
+        .set(Exporting::Shown);
+    app.update();
+    app.world_mut()
+        .resource_mut::<Time<Real>>()
+        .advance_by(std::time::Duration::from_secs_f32(0.1));
+    app.update();
+    app.world_mut()
+        .resource_mut::<Time<Real>>()
+        .advance_by(std::time::Duration::from_secs_f32(0.5));
+    app.update();
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<crate::tooltip::TipRoot>>()
+            .iter(app.world())
+            .count(),
+        0,
+        "Export mode must not spawn a phantom erase tooltip"
+    );
+
+    // Leaving `Exporting::Shown` despawns any `TipRoot`.
+    app.world_mut().spawn(crate::tooltip::TipRoot);
+    app.world_mut()
+        .resource_mut::<NextState<Exporting>>()
+        .set(Exporting::Hidden);
+    app.update();
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<crate::tooltip::TipRoot>>()
+            .iter(app.world())
+            .count(),
+        0,
+        "OnExit(Exporting::Shown) must despawn any TipRoot"
+    );
+
+    // 2. Underworld mode: resting over the erase button spawns a bordered style-0x0B panel at
+    // top-left `(712, 546)` (clamped 16 px inside `1024 × 768`).
+    let mut uw_choice = Choice {
+        scope: Some(Scope::Menu(Screen::Underworld)),
+        chosen: Some(6),
+        ..Choice::default()
+    };
+    uw_choice.stands[6] = Some(saved);
+    app.insert_resource(uw_choice);
+    app.world_mut()
+        .resource_mut::<NextState<Screen>>()
+        .set(Screen::Underworld);
+    app.update();
+    app.world_mut()
+        .resource_mut::<Time<Real>>()
+        .advance_by(std::time::Duration::from_secs_f32(0.1));
+    app.update();
+    app.world_mut()
+        .resource_mut::<Time<Real>>()
+        .advance_by(std::time::Duration::from_secs_f32(0.5));
+    app.update();
+
+    let roots: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<Entity, With<crate::tooltip::TipRoot>>()
+        .iter(app.world())
+        .collect();
+    assert_eq!(roots.len(), 1);
+    let panel = app
+        .world()
+        .get::<Children>(roots[0])
+        .expect("TipRoot has panel child")[0];
+    let border_images = app
+        .world()
+        .get::<Children>(panel)
+        .expect("panel has children")
+        .iter()
+        .filter(|&child| app.world().get::<ImageNode>(child).is_some())
+        .count();
+    assert_eq!(border_images, 8, "erase tooltip must carry 8 border pieces");
+
+    app.world_mut().entity_mut(panel).insert(ComputedNode {
+        unrounded_size: Vec2::new(100.0, 30.0),
+        size: Vec2::new(100.0, 30.0),
+        inverse_scale_factor: 1.0,
+        ..ComputedNode::DEFAULT
+    });
+    crate::tooltip::run_centre_tips(app.world_mut());
+    let node = app.world().get::<Node>(panel).unwrap();
+    assert_eq!((node.left, node.top), (Val::Px(712.0), Val::Px(546.0)));
+
+    // A 400 px wide panel clamps 16 px from the right edge (`1024 - 16 - 400 = 608`).
+    app.world_mut().entity_mut(panel).insert(ComputedNode {
+        unrounded_size: Vec2::new(400.0, 30.0),
+        size: Vec2::new(400.0, 30.0),
+        inverse_scale_factor: 1.0,
+        ..ComputedNode::DEFAULT
+    });
+    crate::tooltip::run_centre_tips(app.world_mut());
+    let node = app.world().get::<Node>(panel).unwrap();
+    assert_eq!(node.left, Val::Px(608.0));
+}
+
+#[test]
+fn esc_closes_choice_question_before_leaving_underworld_or_import() {
+    for (screen, expected_exit) in [
+        (Screen::Underworld, Screen::Main),
+        (Screen::Import, Screen::Heroes),
+    ] {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<bevy::shader::Shader>()
+        .init_state::<AppState>()
+        .add_message::<KeyboardInput>()
+        .add_plugins((menu::MenuPlugin, ChoicePlugin))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<UiScale>()
+        .init_resource::<Request>();
+        crate::frame::held_back(&mut app);
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<Screen>>()
+            .set(screen);
+        app.update();
+        app.world_mut().spawn((Question, DespawnOnExit(screen)));
+        app.update();
+
+        // First Esc dismisses `Question` and keeps the choice screen open.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::Escape);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<Question>>()
+                .iter(app.world())
+                .count(),
+            0,
+            "first Esc must despawn choice::Question on {screen:?}"
+        );
+        assert_eq!(
+            *app.world().resource::<State<Screen>>().get(),
+            screen,
+            "first Esc must keep {screen:?} open"
+        );
+
+        // Second Esc leaves the choice screen cleanly.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        app.update();
+        assert_eq!(
+            *app.world().resource::<State<Screen>>().get(),
+            expected_exit
+        );
+    }
+}
+
+#[test]
+fn difficulty_list_rows_and_erase_button_match_original_geometry_and_ui_name() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Font>()
+        .init_asset::<Image>();
+    let assets = app.world().resource::<AssetServer>().clone();
+    let ui = UiImages::for_test_entries(&[(
+        usize::try_from(ERASE).unwrap(),
+        [0, 0, 16, 16],
+        [false; 2],
+    )]);
+    let words = Words::default();
+    let font = Handle::<Font>::default();
+
+    app.world_mut()
+        .commands()
+        .spawn(Node::default())
+        .with_children(|parent| {
+            list(parent, &words, &font);
+            erase_button(parent, (&ui, &assets));
+        });
+    app.world_mut().flush();
+
+    let mut rows: Vec<(usize, &Node)> = app
+        .world_mut()
+        .query::<(&Listed, &Node)>()
+        .iter(app.world())
+        .filter_map(|(listed, node)| match *listed {
+            Listed::Row(row) => Some((row, node)),
+            Listed::Box => None,
+        })
+        .collect();
+    rows.sort_unstable_by_key(|(row, _)| *row);
+    assert_eq!(rows.len(), Difficulty::ALL.len());
+    for (row, node) in rows {
+        assert_eq!(node.left, Val::Px(448.0), "row {row}");
+        assert_eq!(node.width, Val::Px(128.0), "row {row}");
+        assert_eq!(node.height, Val::Px(21.0), "row {row}");
+        let expected_top = 634.0 + 22.0 * f32::from(u8::try_from(row).unwrap());
+        assert_eq!(node.top, Val::Px(expected_top), "row {row}");
+        assert_eq!(node.padding.top, Val::Px(3.0), "row {row}");
+    }
+
+    let erase_names: Vec<&str> = app
+        .world_mut()
+        .query_filtered::<&UiName, With<Part>>()
+        .iter(app.world())
+        .map(|name| name.name)
+        .collect();
+    assert_eq!(erase_names, ["UI_CHAR_ERASE_TOOLTIP"]);
+}
+
+#[test]
+fn name_field_accepts_up_to_63_chars_and_clips_horizontally() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .add_message::<KeyboardInput>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .insert_resource(crate::controls::Controls::default())
+        .insert_resource(Words::default())
+        .insert_resource(Choice {
+            chosen: Some(0),
+            ..Choice::default()
+        })
+        .add_systems(Update, keys);
+
+    let input = "A123456789B123456789C123456789D123456789E123456789F123456789G123456789";
+    assert_eq!(input.len(), 70);
+    for ch in input.chars() {
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyA,
+            logical_key: Key::Character(ch.to_string().into()),
+            state: bevy::input::ButtonState::Pressed,
+            text: Some(ch.to_string().into()),
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+    }
+    app.update();
+    let typed = &app.world().resource::<Choice>().name;
+    assert_eq!(typed.chars().count(), 63);
+    assert_eq!(typed, &input[..63]);
+
+    // `choice::name` places `Part::Name` with `NoWrap` inside an `Overflow::clip()` box of
+    // `NAME_FIELD.max.x - NAME_AT.x` (259 px) and `caret` scrolls it left when wider.
+    let assets = app.world().resource::<AssetServer>().clone();
+    let ui = UiImages::default();
+    let atlases = Atlases::load(&ui, &assets);
+    let font = Handle::<Font>::default();
+    app.world_mut()
+        .commands()
+        .spawn(Node::default())
+        .with_children(|parent| {
+            name(parent, &atlases, &font, true);
+        });
+    app.world_mut().flush();
+
+    let (name_entity, layout, parent) = app
+        .world_mut()
+        .query::<(Entity, &Part, &TextLayout, &ChildOf)>()
+        .iter(app.world())
+        .find_map(|(e, p, l, parent)| (*p == Part::Name).then_some((e, *l, parent.parent())))
+        .expect("Part::Name spawned");
+    assert_eq!(layout.linebreak, LineBreak::NoWrap);
+    let clip_node = app.world().get::<Node>(parent).unwrap();
+    assert_eq!(clip_node.overflow, Overflow::clip());
+    assert_eq!(clip_node.width, Val::Px(NAME_FIELD.max.x - NAME_AT.x));
+
+    // Simulate a 400 px wide laid-out name text and verify `caret` shifts `left` to -(400 - 259).
+    app.world_mut()
+        .entity_mut(name_entity)
+        .insert(ComputedNode {
+            size: Vec2::new(400.0, 20.0),
+            unrounded_size: Vec2::new(400.0, 20.0),
+            inverse_scale_factor: 1.0,
+            ..ComputedNode::DEFAULT
+        });
+    let mut scroll_app = app;
+    scroll_app.add_systems(Update, caret);
+    scroll_app.update();
+    let shifted = scroll_app.world().get::<Node>(name_entity).unwrap();
+    assert_eq!(
+        shifted.left,
+        Val::Px(-(400.0 - (NAME_FIELD.max.x - NAME_AT.x)))
+    );
 }

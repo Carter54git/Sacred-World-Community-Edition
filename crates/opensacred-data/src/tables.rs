@@ -46,7 +46,7 @@ pub const FIGURES: &str = "figures.ron";
 /// (`0x9565A0`, `0x559BF0`; #1183), as a list of their 123 types.
 pub const RUNES: &str = "runes.ron";
 /// The interface's images that `Sacred.exe` holds (`0x9ECEB0`; #1087), which the interface's
-/// controls name by their indices, as a list of [`UiImage`]s in the order of the indices.
+/// controls name by their [`UiImage::id`], as a list of [`UiImage`]s.
 pub const UI_IMAGES: &str = "ui_images.ron";
 /// The types' names that `Sacred.exe` holds (`0x8EC328`; #1171), by which the client's code
 /// sorts some types (the footsteps' sounds), as a list of [`TypeName`]s in the table's order.
@@ -155,6 +155,14 @@ impl Item {
         (self.flags() & 0x10_0000 != 0)
             .then(|| (self.words_58[5].to_le_bytes()[2], self.words_58[3] >> 16))
     }
+
+    /// Whether this type is an element stone (`0x428680`; docs/re/items.md): `flags` bit 24
+    /// (`0x0100_0000`) set and either `+0x1C` (`words_14[2]`) or `+0x61..+0x62`
+    /// (`words_58[2] & 0x00FF_FF00`) non-zero (matches slots `6008..=6017` on shipped files).
+    pub fn is_element_stone(&self) -> bool {
+        self.flags() & 0x0100_0000 != 0
+            && (self.words_14[2] != 0 || self.words_58[2] & 0x00FF_FF00 != 0)
+    }
 }
 
 /// The creatures' voices (`0x6852B0`, docs/re/sound.md, "The fight's sounds"), `voices.ron`: the
@@ -244,12 +252,14 @@ pub struct TypeName {
     pub name: String,
 }
 
-/// An image of the interface: the texture of `texture.pak` it is a part of, by its name
-/// lower-cased (`gui_main_03`), and its part, its left, top, width and height in pixels; the
-/// entry 0, `INVALID`, of no size.
+/// An image of the interface: its table index [`Self::id`], the texture of `texture.pak` it is a
+/// part of, by its name lower-cased (`gui_main_03`), and its part, its left, top, width and height
+/// in pixels; the entry 0, `INVALID`, of no size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct UiImage {
+    /// Its slot index in `Sacred.exe`'s interface images table (`0x9ECEB0`, 0 to 1,886).
+    pub id: u32,
     pub texture: String,
     pub rect: [u16; 4],
     /// Whether the original draws its part turned about across and along, as the table's
@@ -293,16 +303,15 @@ impl Portraits {
     }
 }
 
-/// What a boss of some types adds to its death's drops, `boss_drops.ron` (#2269; docs/re/items.md,
-/// "How many drops, and the bonus"): the switch by the type at `0x533E2E`, which the converter
-/// carries as its constants (docs/08 §3).
+/// What a boss creature type adds to its death's drops, `boss_drops.ron` (#2269; docs/re/
+/// items.md, "How many drops, and the bonus"): one record per boss creature type from the switch
+/// at `0x533E2E`, which the converter carries as its constants (docs/08 §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct BossDrop {
-    /// The boss types that take it.
-    pub types: Vec<u16>,
-    /// What it adds to the calls' bonus: a balance key's value, or the balance image's value at a
-    /// byte offset that no key names.
+    /// The boss creature type.
+    pub creature: u16,
+    /// What it adds to the calls' bonus: a balance key's value, or the unnamed queen bonus.
     pub bonus: Option<BossBonus>,
     /// The calls more, `R(least, most)`.
     pub more: Option<[u8; 2]>,
@@ -317,10 +326,11 @@ pub struct BossDrop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub enum BossBonus {
-    /// The value of the balance's key of this name.
+    /// The value of the balance's variable of this name.
     Key(String),
-    /// The balance image's word at this byte offset.
-    Offset(u32),
+    /// The unnamed boss drop bonus (`Balance.bin +0x1248`, slime-worm and insect-larva queens),
+    /// read from [`Balance::queen_boss_bonus`].
+    Queen,
 }
 
 /// A boss's drop of its own ([`BossDrop::special`]).
@@ -395,11 +405,13 @@ pub enum IdleSound {
     Ids { first: u16, count: u16 },
 }
 
-/// The parameters of a motion of `MOTIONS.PAK`, in the global motion order: those of
-/// `models.pak`, then those of `models03.pak`.
+/// The parameters of a motion of `MOTIONS.PAK`, keyed by its global motion [`Self::id`] across
+/// `models.pak` and `models03.pak`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct Motion {
+    /// Global motion index across `models.pak` and `models03.pak` (`MOTIONS.PAK` record index).
+    pub id: u32,
     /// The motion's `.GRN` file.
     pub name: String,
     pub value_06: u16,
@@ -415,22 +427,35 @@ pub struct Motion {
 }
 
 /// `bin/Balance.bin`: the client's balance variables (docs/02 §6.3), by name the 357 that the
-/// keys of the balance text name and `GoldProLevel`'s second value, the image of all of them as
-/// stored, and the tables after the image ("The tail of `Balance.bin`"), the first and the fourth
-/// as words and the others by their meaning.
+/// keys of the balance text name (scalars and multi-column rows) plus `GoldProLevel`'s second
+/// value, the typed tables extracted from the image (horse base prices, item effect norms, and
+/// the unnamed queen boss drop bonus), and the seven tail tables after the image ("The tail of
+/// `Balance.bin`").
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct Balance {
-    /// The named variables, in the image's order.
+    /// The named variables (scalars and multi-column rows), in the image's order.
+    #[serde(default)]
     pub variables: Vec<BalanceVariable>,
-    /// The image's 1,224 words as stored, the named and the unnamed: each an f32 or an i32.
-    pub image: Vec<u32>,
+    /// The horses' base price quadratic coefficients by class 1 to 9 (`Balance.bin +0x830`,
+    /// `0x426920`; docs/re/horses.md, "The price and the horse data").
+    #[serde(default)]
+    pub horse_prices: Vec<HorsePrice>,
+    /// The 74 item effect normalization records (`Balance.bin +0x9DC`, `0x5E22B0`): slots 0..=69
+    /// for effects 800..=869, 70 for spells `< 200`, 71 for weapon arts `> 999`, 72 for skills
+    /// `600..=799`, and 73 default.
+    #[serde(default)]
+    pub effect_norms: Vec<EffectNorm>,
+    /// The unnamed boss drop bonus (`Balance.bin +0x1248`, `0xAD56D8`, `25` in shipped files)
+    /// added for slime-worm queen (247) and insect-larva queen (354).
+    #[serde(default)]
+    pub queen_boss_bonus: Option<i32>,
     /// The tail's first table: 33 lists of records of three words (−1 or effect numbers) by the
     /// item maker's family, 0 to 32, the first `(−1, −1, n)` with the family's most sockets `n`
     /// (`opensacred_rules::drops::Sockets`), the others an effect or a range of effects each,
     /// which the quality pass reads (`opensacred_rules::drops::quality`).
-    #[serde(default)]
-    pub tail_1: Vec<BalanceList>,
+    #[serde(default, alias = "tail_1")]
+    pub item_families: Vec<BalanceList>,
     /// The tail's second table: the drops' weights of the quality keys 0 to 17, in their order.
     #[serde(default)]
     pub quality_weights: Vec<QualityWeight>,
@@ -440,8 +465,8 @@ pub struct Balance {
     pub quality_passes: Vec<QualityPass>,
     /// The tail's fourth table: the horse data, nine rows of seven words by the horse's class, 1
     /// to 9 (docs/re/horses.md, "The price and the horse data"; `opensacred_rules::horses::Row`).
-    #[serde(default)]
-    pub tail_4: Vec<BalanceRow>,
+    #[serde(default, alias = "tail_4")]
+    pub horse_data: Vec<BalanceRow>,
     /// The tail's fifth table: the parameters of a chance by an effect's value.
     #[serde(default)]
     pub effect_chances: Vec<EffectChance>,
@@ -454,7 +479,29 @@ pub struct Balance {
     #[serde(default)]
     pub regions: Vec<Region>,
     /// The words after the tail's tables: none in the file, whose seventh table ends it.
+    #[serde(default)]
     pub rest: Vec<u32>,
+}
+
+/// A horse class's base price quadratic coefficients (`Balance.bin +0x830`, `0x426920`):
+/// `floor((c2 * x + b) * x + a)` for `x = max(level - 1, 1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct HorsePrice {
+    /// Horse class, 1 to 9.
+    pub class: u8,
+    /// Quadratic coefficients `[a, b, c2]`.
+    pub coefficients: [f32; 3],
+}
+
+/// An item effect normalization record (`Balance.bin +0x9DC`, `0x5E22B0`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct EffectNorm {
+    /// Record slot, 0 to 73.
+    pub slot: u8,
+    /// The six normalization floats of this record.
+    pub values: [f32; 6],
 }
 
 /// An entry of the tail's first table.
@@ -527,76 +574,133 @@ pub struct BalanceVariable {
     /// The key, as the client's parser has it (a key that ends in `:` heads a row of values;
     /// `GoldProLevel[1]` names `GoldProLevel`'s second value).
     pub name: String,
-    /// Its offset in the image, in bytes.
+    /// Its byte offset in the original `Balance.bin` image (informational; omitted in mod patches).
+    #[serde(default)]
     pub offset: u16,
     pub value: BalanceValue,
 }
 
-/// A balance variable's value, of its kind.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// A balance variable's value, scalar or multi-column row, of its kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub enum BalanceValue {
     F32(f32),
     I32(i32),
+    F32s(Vec<f32>),
+    I32s(Vec<i32>),
 }
 
 impl Balance {
-    /// The value of the float variable `name`.
+    /// The value of the float variable `name` (column 0 for multi-column float rows).
     pub fn f32(&self, name: &str) -> Option<f32> {
-        match self.variables.iter().find(|v| v.name == name)?.value {
-            BalanceValue::F32(value) => Some(value),
-            BalanceValue::I32(_) => None,
+        match &self.variables.iter().find(|v| v.name == name)?.value {
+            BalanceValue::F32(value) => Some(*value),
+            BalanceValue::F32s(values) => values.first().copied(),
+            BalanceValue::I32(_) | BalanceValue::I32s(_) => None,
         }
     }
 
-    /// The float `index` of the row that the key `name` heads, a row of values by the difficulty
-    /// (docs/re/fight.md): the image's word `index` after the key's variable.
+    /// The float at `index` of the row variable `name` (also returns a scalar `F32` at index 0).
     pub fn row_f32(&self, name: &str, index: usize) -> Option<f32> {
-        let variable = self.variables.iter().find(|v| v.name == name)?;
-        let word = usize::from(variable.offset) / 4 + index;
-        self.image.get(word).copied().map(f32::from_bits)
-    }
-
-    /// The integer `index` of the row that the key `name` heads, as [`Balance::row_f32`].
-    pub fn row_i32(&self, name: &str, index: usize) -> Option<i32> {
-        let variable = self.variables.iter().find(|v| v.name == name)?;
-        let word = usize::from(variable.offset) / 4 + index;
-        self.image
-            .get(word)
-            .map(|&word| i32::from_ne_bytes(word.to_ne_bytes()))
-    }
-
-    /// The value of the integer variable `name`.
-    pub fn i32(&self, name: &str) -> Option<i32> {
-        match self.variables.iter().find(|v| v.name == name)?.value {
-            BalanceValue::I32(value) => Some(value),
-            BalanceValue::F32(_) => None,
+        match &self.variables.iter().find(|v| v.name == name)?.value {
+            BalanceValue::F32s(values) => values.get(index).copied(),
+            BalanceValue::F32(value) if index == 0 => Some(*value),
+            BalanceValue::F32(_) | BalanceValue::I32(_) | BalanceValue::I32s(_) => None,
         }
+    }
+
+    /// The integer at `index` of the row variable `name` (also returns a scalar `I32` at index 0).
+    pub fn row_i32(&self, name: &str, index: usize) -> Option<i32> {
+        match &self.variables.iter().find(|v| v.name == name)?.value {
+            BalanceValue::I32s(values) => values.get(index).copied(),
+            BalanceValue::I32(value) if index == 0 => Some(*value),
+            BalanceValue::I32(_) | BalanceValue::F32(_) | BalanceValue::F32s(_) => None,
+        }
+    }
+
+    /// The value of the integer variable `name` (column 0 for multi-column integer rows).
+    pub fn i32(&self, name: &str) -> Option<i32> {
+        match &self.variables.iter().find(|v| v.name == name)?.value {
+            BalanceValue::I32(value) => Some(*value),
+            BalanceValue::I32s(values) => values.first().copied(),
+            BalanceValue::F32(_) | BalanceValue::F32s(_) => None,
+        }
+    }
+
+    /// Base price coefficients `[a, b, c2]` for horse `class` (1 to 9), if present.
+    pub fn horse_price(&self, class: u8) -> Option<[f32; 3]> {
+        self.horse_prices
+            .iter()
+            .find(|price| price.class == class)
+            .map(|price| price.coefficients)
+    }
+
+    /// All 74 item effect normalization records indexed by `slot` (0..=73), or empty if
+    /// [`Self::effect_norms`] is empty.
+    pub fn effect_norms_table(&self) -> Vec<[f32; 6]> {
+        if self.effect_norms.is_empty() {
+            return Vec::new();
+        }
+        let mut table = vec![[0.0; 6]; 74];
+        for norm in &self.effect_norms {
+            if let Some(slot) = table.get_mut(usize::from(norm.slot)) {
+                *slot = norm.values;
+            }
+        }
+        table
     }
 }
 
-/// An item set of `bin/sets.bin`; slot 0 is unused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// An item set of `bin/sets.bin`; slot 0 is unused. `items` holds the non-zero piece type ids as
+/// a variable-length list so mods can define sets with more than ten pieces (`docs/13-mods.md` §8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct ItemSet {
+    /// Slot index in `sets.bin` (1-based).
     pub slot: u32,
-    pub items: [u32; 10],
+    /// Non-zero piece item type ids belonging to this set.
+    pub items: Vec<u32>,
+    /// Set name hash (low 31 bits are the `global.res` text id).
     pub hash: u32,
+    /// Trailing metadata bytes (`bytes[0]` original count, `bytes[1]` set number).
     pub bytes: [u8; 4],
 }
 
-/// A weapon modifier of `bin/wpmod.bin`.
+/// A weapon modifier of `bin/wpmod.bin`, keyed by [`Self::id`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct WeaponModifier {
+    /// Zero-based record index in `bin/wpmod.bin`.
+    pub id: u32,
     /// The 53 words of the fixed part.
     pub words: Vec<u32>,
     pub entries: Vec<[u32; 6]>,
 }
 
-/// A pair of `bin/treppe.bin` (#2508): a cell of a floor, 0 the ground and `n` a building's floor
-/// `n`, and the cell on that floor that a click on it sends the hero to, a stair's or a teleport's
-/// (`0x617030`); the cursor shows the hand over it (`0x612CBC`).
+/// A weapon pool list of `bin/wea.bin` (`tables/weapon_groups.ron`, #2651), keyed by [`Self::id`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct WeaponGroup {
+    /// Zero-based pool index in `bin/wea.bin`.
+    pub id: u32,
+    /// Item type ids in this weapon pool (empty clears the script pool).
+    pub items: Vec<u32>,
+}
+
+/// An armour class-variant switch group of `bin/Rust.bin` (`tables/armour_switches.ron`,
+/// `0x42FAB0`, `0x43CA20`; #1516), keyed by [`Self::group`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct ArmourSwitch {
+    /// Zero-based switch group id (`items.pak +0x74`, index in `bin/Rust.bin`).
+    pub group: u16,
+    /// Pairs `[creature_key, variant_item_id]` mapping creature keys to their variant item ids.
+    pub variants: Vec<[u32; 2]>,
+}
+
+/// A pair of `bin/treppe.bin` (#2508), keyed by `(cell, floor)`: a cell of a floor, 0 the ground
+/// and `n` a building's floor `n`, and the cell on that floor that a click on it sends the hero
+/// to, a stair's or a teleport's (`0x617030`); the cursor shows the hand over it (`0x612CBC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct Stair {
@@ -605,8 +709,9 @@ pub struct Stair {
     pub to: [u16; 2],
 }
 
-/// A record of `bin/merc.bin`: the cell of a trader, a smith, a combat master or a horse trader,
-/// whose icon the world map shows (`0x46F9B0`, `0x49A350`; #1567, docs/re/maps.md).
+/// A record of `bin/merc.bin`, keyed by `(x, y)`: the cell of a trader, a smith, a combat master
+/// or a horse trader, whose icon the world map shows (`0x46F9B0`, `0x49A350`; #1567,
+/// docs/re/maps.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct Mercenary {
@@ -772,5 +877,146 @@ mod tests {
         assert_eq!(wings.model_effect(), Some((9, 8636)));
         wings.subclass = 0x28;
         assert_eq!(wings.model_effect(), None);
+    }
+
+    #[test]
+    fn is_element_stone_follows_0x428680_flags_and_fields() {
+        let mut item = Item {
+            slot: 9999,
+            kind: 0,
+            class: 0,
+            subclass: 0,
+            name: "Elementstein_mod.grn".into(),
+            texture: 0,
+            sprite: 0,
+            byte_03: 0,
+            words_08: [0; 2],
+            words_14: [0; 8],
+            bytes_34: [0; 3],
+            byte_57: 0,
+            words_58: [0; 10],
+        };
+        // Bit 24 clear: false even with both fields set.
+        item.words_14[2] = 1;
+        item.words_58[2] = 0x0001_0000;
+        assert!(!item.is_element_stone());
+        // Bit 24 set (`byte_03 = 1`), both fields zero: false.
+        item.byte_03 = 0x01;
+        item.words_14[2] = 0;
+        item.words_58[2] = 0xFF00_00FF; // only bytes outside +0x61..+0x62 set
+        assert!(!item.is_element_stone());
+        // Bit 24 set + `+0x1C` (`words_14[2]`) non-zero: true.
+        item.words_14[2] = 1;
+        assert!(item.is_element_stone());
+        // Bit 24 set + `+0x61` (`words_58[2] & 0x0000_FF00`) non-zero: true.
+        item.words_14[2] = 0;
+        item.words_58[2] = 0x0000_0100;
+        assert!(item.is_element_stone());
+        // Bit 24 set + `+0x62` (`words_58[2] & 0x00FF_0000`) non-zero: true.
+        item.words_58[2] = 0x0001_0000;
+        assert!(item.is_element_stone());
+    }
+
+    #[test]
+    fn balance_lookups_read_scalars_rows_horse_prices_and_effect_norms() {
+        let balance = Balance {
+            variables: vec![
+                BalanceVariable {
+                    name: "ScalarF".into(),
+                    offset: 0,
+                    value: BalanceValue::F32(1.5),
+                },
+                BalanceVariable {
+                    name: "ScalarI".into(),
+                    offset: 0,
+                    value: BalanceValue::I32(42),
+                },
+                BalanceVariable {
+                    name: "RowF".into(),
+                    offset: 0,
+                    value: BalanceValue::F32s(vec![2.0, 3.0, 4.0]),
+                },
+                BalanceVariable {
+                    name: "RowI".into(),
+                    offset: 0,
+                    value: BalanceValue::I32s(vec![10, 20, 30]),
+                },
+            ],
+            horse_prices: vec![
+                HorsePrice {
+                    class: 3,
+                    coefficients: [3000.0, 100.0, 2.0],
+                },
+                HorsePrice {
+                    class: 1,
+                    coefficients: [1000.0, 50.0, 1.0],
+                },
+            ],
+            effect_norms: vec![
+                EffectNorm {
+                    slot: 70,
+                    values: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                },
+                EffectNorm {
+                    slot: 2,
+                    values: [7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+                },
+                EffectNorm {
+                    slot: 99,
+                    values: [1.0; 6],
+                },
+            ],
+            queen_boss_bonus: Some(25),
+            ..Balance::default()
+        };
+
+        // Scalar lookups work on both scalars and column 0 of multi-column rows, and reject mismatched kinds.
+        assert_eq!(balance.f32("ScalarF"), Some(1.5));
+        assert_eq!(balance.f32("RowF"), Some(2.0));
+        assert_eq!(balance.f32("ScalarI"), None);
+        assert_eq!(balance.f32("RowI"), None);
+        assert_eq!(balance.f32("Missing"), None);
+
+        assert_eq!(balance.i32("ScalarI"), Some(42));
+        assert_eq!(balance.i32("RowI"), Some(10));
+        assert_eq!(balance.i32("ScalarF"), None);
+        assert_eq!(balance.i32("RowF"), None);
+        assert_eq!(balance.i32("Missing"), None);
+
+        // Row lookups read all columns on rows, column 0 on scalars, and return None past end or on wrong kind.
+        assert_eq!(balance.row_f32("RowF", 0), Some(2.0));
+        assert_eq!(balance.row_f32("RowF", 2), Some(4.0));
+        assert_eq!(balance.row_f32("RowF", 3), None);
+        assert_eq!(balance.row_f32("ScalarF", 0), Some(1.5));
+        assert_eq!(balance.row_f32("ScalarF", 1), None);
+        assert_eq!(balance.row_f32("RowI", 0), None);
+        assert_eq!(balance.row_f32("Missing", 0), None);
+
+        assert_eq!(balance.row_i32("RowI", 0), Some(10));
+        assert_eq!(balance.row_i32("RowI", 2), Some(30));
+        assert_eq!(balance.row_i32("RowI", 3), None);
+        assert_eq!(balance.row_i32("ScalarI", 0), Some(42));
+        assert_eq!(balance.row_i32("ScalarI", 1), None);
+        assert_eq!(balance.row_i32("RowF", 0), None);
+        assert_eq!(balance.row_i32("Missing", 0), None);
+
+        // Keyed horse prices.
+        assert_eq!(balance.horse_price(1), Some([1000.0, 50.0, 1.0]));
+        assert_eq!(balance.horse_price(3), Some([3000.0, 100.0, 2.0]));
+        assert_eq!(balance.horse_price(2), None);
+
+        // Keyed effect norms assemble a 74-slot table ignoring out-of-range slots, and stay empty when none exist.
+        let norms = balance.effect_norms_table();
+        assert_eq!(norms.len(), 74);
+        assert_eq!(norms[2], [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+        assert_eq!(norms[70], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(norms[0], [0.0; 6]);
+        assert!(Balance::default().effect_norms_table().is_empty());
+
+        // RON mod patch omitting `offset` deserializes cleanly.
+        let patched: Balance =
+            ron::from_str("(variables: [(name: \"ProzHP\", value: F32s([2.0, 3.0]))])").unwrap();
+        assert_eq!(patched.row_f32("ProzHP", 0), Some(2.0));
+        assert_eq!(patched.row_f32("ProzHP", 1), Some(3.0));
     }
 }

@@ -50,8 +50,8 @@ use bevy::input::mouse::{MouseButtonInput, MouseWheel};
 use bevy::log::debug;
 use bevy::prelude::{
     App, AssetServer, Assets, ButtonInput, CursorMoved, Entity, GlobalTransform,
-    IntoScheduleConfigs, Message, MessageReader, MessageWriter, MouseButton, NonSend, OnEnter,
-    Plugin, Query, Res, ResMut, Resource, Time, Transform, Update, Vec2, Vec3, With, Without,
+    IntoScheduleConfigs, Message, MessageReader, MessageWriter, MouseButton, OnEnter, Plugin,
+    Query, Res, ResMut, Resource, Time, Transform, Update, Vec2, Vec3, With, Without,
 };
 use bevy_kira_audio::prelude::{AudioChannel, AudioInstance};
 use opensacred_rules::quests::{self, Marker};
@@ -486,7 +486,7 @@ fn land(
     mut remarks: ResMut<Remarks>,
     heroes: Query<(&Transform, &Body, Option<&Health>)>,
     (npcs, dungeons, heights): (Option<Res<Npcs>>, Option<Res<Dungeons>>, Res<Heights>),
-    (scripts, seek): (Option<NonSend<scripts::Live>>, crate::compass::Seek),
+    (scripts, seek): (Option<Res<scripts::ScriptState>>, crate::compass::Seek),
     mut posts: MessageWriter<Remark>,
 ) {
     let Ok((at, body, health)) = heroes.single() else {
@@ -1365,32 +1365,33 @@ mod tests {
         let inside_near_at = paths::centre(inside_near_cell);
 
         let run_land = |body: Body, target_at: Vec2| -> Vec<Remark> {
+            let (scripts_state, _vm) = scripts::scripts_of(&[
+                (
+                    "start.luau",
+                    "local F = {}\n\
+                     F[\"StartCode\"] = function()\n\
+                       quest_compass_obj { _01 = \"TARGET\", _0B = 1 }\n\
+                       set_up_quest { _0B = 1 }\n\
+                       trigger_quest { _0B = 1 }\n\
+                       return true\n\
+                     end\n\
+                     return F",
+                ),
+                (
+                    "quests/1.luau",
+                    "local F = {}\n\
+                     F[\"QIS_Trigger1\"] = function() return true end\n\
+                     F[\"QIS_OnEnter1\"] = function() return true end\n\
+                     return F",
+                ),
+            ]);
             let mut app = App::new();
             app.add_plugins(bevy::prelude::MinimalPlugins)
                 .insert_resource(Remarks::default())
                 .insert_resource(Heights::default())
                 .insert_resource(Dungeons::with_sectors([sector]))
                 .add_message::<Remark>()
-                .insert_non_send(scripts::live_of(&[
-                    (
-                        "start.luau",
-                        "local F = {}\n\
-                         F[\"StartCode\"] = function()\n\
-                           quest_compass_obj { _01 = \"TARGET\", _0B = 1 }\n\
-                           set_up_quest { _0B = 1 }\n\
-                           trigger_quest { _0B = 1 }\n\
-                           return true\n\
-                         end\n\
-                         return F",
-                    ),
-                    (
-                        "quests/1.luau",
-                        "local F = {}\n\
-                         F[\"QIS_Trigger1\"] = function() return true end\n\
-                         F[\"QIS_OnEnter1\"] = function() return true end\n\
-                         return F",
-                    ),
-                ]));
+                .insert_resource(scripts_state);
             // Seed `remarks.cell` to the hero's exact current cell so `stepped` is `None`,
             // testing sub-cell / post-teleport walk steps.
             app.world_mut().resource_mut::<Remarks>().cell = Some((hero_cell, body.placed()));

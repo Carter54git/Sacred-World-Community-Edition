@@ -19,13 +19,14 @@
 //! places on the ground at height 0 (`0x5AA26E`, `0x41B200`; #61), and the fireball's Direct3D
 //! point light lights the models about it (`fx_lights`, #2106).
 
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, Emperor, Firestrike};
 use opensacred_rules::spawning::Rng;
 
 use crate::frame::{Playing, Step};
-use crate::fx::{Quads, empty, particle_material, particle_texture};
+use crate::fx::{LaidApart, Quads, empty, particle_material, particle_texture};
 use crate::game::{AppState, Data};
 use crate::{daynight, iso};
 
@@ -289,7 +290,7 @@ fn run(
     time: Res<Time>,
     mut looks: Query<(Entity, &mut Look, &mut Visibility)>,
     bolts: Query<(&Transform, &Visibility), (Without<Look>, Without<Lamp>)>,
-    mut lamps: Query<&mut Transform, With<Lamp>>,
+    mut lamps: Query<(&mut Transform, &mut GlobalTransform), (With<Lamp>, LaidApart)>,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
@@ -324,9 +325,11 @@ fn run(
         }
         *visibility = Visibility::Inherited;
         if let Some((lamp, radius)) = look.light
-            && let Ok(mut at) = lamps.get_mut(lamp)
+            && let Ok((mut at, mut global)) = lamps.get_mut(lamp)
         {
-            at.translation = look.place.with_y(0.0);
+            let origin = look.place.with_y(0.0);
+            at.translation = origin;
+            *global = GlobalTransform::from_translation(origin);
             commands.entity(lamp).insert(daynight::Light(radius));
         }
         look.clock += dt;
@@ -536,10 +539,17 @@ impl Plugin for BoltLooksPlugin {
             .init_resource::<Rolls>()
             .add_systems(
                 Update,
-                (make, end, run)
+                (make, end)
                     .chain()
                     .after(crate::bolts::Flown)
                     .after(Step::Npcs)
+                    .in_set(Playing)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .run_if(in_state(AppState::InGame)),
             );

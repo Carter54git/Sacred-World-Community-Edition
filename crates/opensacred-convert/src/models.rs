@@ -184,11 +184,9 @@ pub fn convert_pak(
                 Kind::Model => model_repairs::apply(name, &mut skeleton, &mut model),
                 Kind::Motion => Outcome::None,
             };
-            // The client's own scale of a model as it loads its items, else the record's.
-            let scale = match (record.kind, model_scales::scale(name)) {
-                (Kind::Model, Some(scale)) => scale,
-                _ => own_scale(record.scale).with_context(what)?,
-            };
+            // The client's own scale of a model as it loads its items, else the record's, plus
+            // `0x411F50`'s extra +0.1 per axis on `RING.GRN`.
+            let scale = model_scale(record.kind, name, record.scale).with_context(what)?;
             scale_model(scale, &mut skeleton, &mut model);
             let mut animation = grn.animation().with_context(what)?;
             scale_animation(scale, &mut animation);
@@ -212,7 +210,8 @@ pub fn convert_pak(
                 skeleton: &m.skeleton,
                 animation: &m.animation,
             }));
-            // Embedded textures without an image of their name in texture.pak.
+            // Embedded textures without an image of their name in texture.pak
+            // (docs/decisions/models.md, "Missing textures from the embedded images").
             let images = model
                 .textures
                 .iter()
@@ -256,6 +255,25 @@ pub fn convert_pak(
         }
     }
     Ok(summary)
+}
+
+/// Extra per-axis scale added by `cGrannyModelManager::getModel` (`0x411F50`) to `RING.GRN`
+/// (entry 1143; docs/02 §4.1; docs/re/drawing.md, "The models' scale").
+const RING_SCALE_BONUS: f32 = 0.1;
+
+/// The uniform scale applied to a record as the client loads it (`cGrannyModelManager::getModel`,
+/// `0x411F50`, `0x429950`; docs/02 §4.1; docs/re/drawing.md, "The models' scale"):
+/// [`model_scales::scale`] for the 24 client-scaled models, else [`own_scale`]
+/// (`ModelDesc +0x470`), plus [`RING_SCALE_BONUS`] for `RING.GRN`.
+fn model_scale(kind: Kind, name: &[u8], record_scale: Option<[f32; 3]>) -> Result<f32> {
+    let mut scale = match (kind, model_scales::scale(name)) {
+        (Kind::Model, Some(scale)) => scale,
+        _ => own_scale(record_scale)?,
+    };
+    if kind == Kind::Model && name.eq_ignore_ascii_case(b"RING.GRN") {
+        scale += RING_SCALE_BONUS;
+    }
+    Ok(scale)
 }
 
 /// The scale of a record ([`Record::scale`], `ModelDesc +0x470`), the same along a model's three
@@ -761,6 +779,26 @@ mod tests {
             "{issues:#}"
         );
         fs::remove_dir_all(out).unwrap();
+    }
+
+    /// `cGrannyModelManager::getModel` (`0x411F50`; docs/02 §4.1; docs/re/drawing.md, "The
+    /// models' scale") adds `+0.1` per axis to `RING.GRN` (entry 1143) alone while other models
+    /// keep `model_scales::scale` or `own_scale`.
+    #[test]
+    fn ring_model_adds_get_model_scale_bonus() {
+        let ring = model_scale(Kind::Model, b"RING.GRN", Some([1.0; 3])).unwrap();
+        assert!((ring - 1.1).abs() < 1e-6, "{ring}");
+        let ring_lower = model_scale(Kind::Model, b"ring.grn", Some([0.5; 3])).unwrap();
+        assert!((ring_lower - 0.6).abs() < 1e-6, "{ring_lower}");
+        assert_eq!(model_scale(Kind::Motion, b"RING.GRN", None).unwrap(), 1.0);
+        assert_eq!(
+            model_scale(Kind::Model, b"SCHLAGRING.GRN", Some([1.0; 3])).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            model_scale(Kind::Model, b"HORNISSE.GRN", Some([1.0; 3])).unwrap(),
+            0.33
+        );
     }
 
     /// `HORNISSE.GRN` at the client's scale of its load, 0.33 (`model_scales`, #2578): its meshes,

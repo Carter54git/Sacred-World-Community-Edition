@@ -62,6 +62,7 @@ impl Shown {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename = "SavedRune")]
 pub struct SavedLook {
+    #[serde(with = "crate::saves::fixed::index")]
     index: usize,
     at: Vec3,
     shown: (Rune, Rng, f32),

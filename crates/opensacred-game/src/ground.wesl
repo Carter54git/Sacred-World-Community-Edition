@@ -87,7 +87,8 @@ fn texel(t: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Bilinear filtering by hand, between the four texels around the fragment.
+    // Bilinear filtering by hand, between the four texels around the fragment
+    // (docs/decisions/drawing.md, "Linear filter at every zoom").
     let p = in.uv - 0.5;
     let base = floor(p) + 0.5;
     let f = p - floor(p);

@@ -13,14 +13,14 @@
 //! (`daynight`, #61). Its system's Direct3D light on the models about it is made with its loop
 //! (`fx_lights`, #2106).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, Torchsmoke};
 use opensacred_rules::spawning::Rng;
 
 use crate::bolt_looks::{flames, models};
 use crate::frame::{Playing, Step};
-use crate::fx::{Quads, empty, particle_material, particle_texture};
+use crate::fx::{LaidApart, Quads, empty, particle_material, particle_texture};
 use crate::game::{AppState, Data};
 use crate::hums::{Hum, Loudness};
 use crate::iso;
@@ -157,8 +157,8 @@ fn burn(
     time: Res<Time>,
     mut burning: Query<(Entity, &mut Flame, &mut Visibility)>,
     torches: Query<Option<&InheritedVisibility>, With<Wielded>>,
-    holders: Query<&GlobalTransform>,
-    mut crackles: Query<&mut Transform, With<Hum>>,
+    holders: Query<&GlobalTransform, Without<Hum>>,
+    mut crackles: Query<(&mut Transform, &mut GlobalTransform), (With<Hum>, LaidApart)>,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
@@ -199,8 +199,9 @@ fn burn(
             for (dt, _) in preroll.steps(dt) {
                 flame.system.update(dt, models(here), &mut rolls.0);
             }
-            if let Ok(mut crackle) = crackles.get_mut(flame.crackle) {
+            if let Ok((mut crackle, mut global)) = crackles.get_mut(flame.crackle) {
                 crackle.translation = at;
+                *global = GlobalTransform::from_translation(at);
             }
         } else {
             // A load's first frame runs it on first (#3805).
@@ -252,9 +253,15 @@ impl Plugin for TorchesPlugin {
             .init_resource::<Rolls>()
             .add_systems(
                 Update,
-                (light, burn)
-                    .chain()
+                light
                     .after(Step::Npcs)
+                    .in_set(Playing)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                burn.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .run_if(in_state(AppState::InGame)),
             );

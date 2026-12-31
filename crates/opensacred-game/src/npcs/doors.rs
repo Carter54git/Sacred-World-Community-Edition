@@ -109,6 +109,14 @@ impl Swing {
     }
 }
 
+/// Palisade gate item types (`Door_Pali01.GRN`, `Door_Pali02.GRN`) whose `SetObjState` sets
+/// trigger flag `0x04` and clears flag `0x08` (`0x48B079`).
+pub(super) const PALISADE_GATES: std::ops::RangeInclusive<u32> = 5676..=5679;
+
+/// Duration in seconds of the `0x4000` latch armed by `0x415F00` / `0x416280` on a trigger with
+/// flag `0x44` (`cEvent_trigger` mode 2, `0x8092F0`: 1,000 ms).
+pub(super) const LATCH_SECONDS: f32 = 1.0;
+
 /// The speed of an opening's clip that ends it in a frame: a door placed open ([`Swing::placed_open`])
 /// and a container placed again emptied (`containers`).
 pub(crate) const AT_ONCE: f32 = 1000.0;
@@ -282,8 +290,9 @@ pub(super) fn swing(
             if door.player.is_some() {
                 let name = npcs.type_names.get(&door.kind).map(String::as_str);
                 sound(entity, &door, swing.open, name);
-                turn_trigger(&mut npcs, &mut heights, &door, swing);
-                door.open = swing.open;
+                if turn_trigger(&mut npcs, &mut heights, &door, swing) {
+                    door.open = swing.open;
+                }
                 commands.entity(entity).remove::<Swing>();
             }
             continue;
@@ -301,8 +310,9 @@ pub(super) fn swing(
         }
         let name = npcs.type_names.get(&door.kind).map(String::as_str);
         sound(entity, &door, swing.open, name);
-        turn_trigger(&mut npcs, &mut heights, &door, swing);
-        door.open = swing.open;
+        if turn_trigger(&mut npcs, &mut heights, &door, swing) {
+            door.open = swing.open;
+        }
         commands.entity(entity).remove::<Swing>();
     }
 }
@@ -332,22 +342,39 @@ pub(super) fn stand_open(
 }
 
 /// Opens or closes the cells of `door`'s trigger as `swing` turns it (bit 0 of the trigger's
-/// state, docs/re/movement.md), and keeps a hero's mark on it (#372).
-pub(super) fn turn_trigger(npcs: &mut Npcs, heights: &mut Heights, door: &Door, swing: &Swing) {
+/// state, docs/re/movement.md), keeps a hero's mark on it (#372), and enforces `0x415F00` /
+/// `0x416280`'s 1,000 ms `0x4000` latch on triggers carrying flag `0x44` ([`PALISADE_GATES`]).
+/// Returns `false` when the trigger is currently latched and refuses the state change.
+pub(super) fn turn_trigger(
+    npcs: &mut Npcs,
+    heights: &mut Heights,
+    door: &Door,
+    swing: &Swing,
+) -> bool {
     // A hero's swing alone marks it: the events 1 and 2 that would mark it too come with the
     // sender 0 in a game of one player (`0x415F00`, `0x416280`; docs/re/fight.md, "Doors in the
     // way").
     let Some(name) = door.trigger.as_ref() else {
-        return;
+        return true;
     };
+    if npcs.latched.contains_key(name) {
+        bevy::log::debug!("npcs: trigger {name} is latched");
+        return false;
+    }
     if swing.by_hero {
         npcs.marked.insert(name.clone());
     }
+    let was_open = npcs.opened.contains(name);
     open_trigger(npcs, heights, name, swing.open);
+    if was_open != swing.open && npcs.latching.contains(name) {
+        npcs.latched.insert(name.clone(), LATCH_SECONDS);
+    }
+    true
 }
 
 /// Opens the trigger `name` of a container as it opens (`0x44BCD0`, #1380): its cells, if it has
-/// any (a dwarves' chest's `chestTrigger`), freed.
+/// any, freed; `containers::open` skips the shared `chestTrigger` so barrel and chest cells stay
+/// solid (docs/decisions/items.md, "Containers emptied by their placements").
 pub(crate) fn open_container_trigger(npcs: &mut Npcs, heights: &mut Heights, name: &str) {
     open_trigger(npcs, heights, name, true);
 }
@@ -374,5 +401,174 @@ pub(super) fn open_trigger(npcs: &mut Npcs, heights: &mut Heights, name: &str, o
                 heights.occupy(cell, level);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palisade_gate_touched_by_set_obj_state_enforces_one_second_latch() {
+        use std::time::Duration;
+
+        let mut npcs = super::super::tests::bare_npcs();
+        npcs.named
+            .insert("gate_obj".to_owned(), "tr_gate".to_owned());
+        npcs.named
+            .insert("plain_obj".to_owned(), "tr_plain".to_owned());
+        npcs.triggers
+            .insert("tr_gate".to_owned(), vec![(10, 10, 0)]);
+        npcs.triggers
+            .insert("tr_plain".to_owned(), vec![(12, 10, 0)]);
+        let mut heights = Heights::default();
+        heights.occupy((10, 10), None);
+        heights.occupy((12, 10), None);
+
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .insert_resource(npcs)
+            .insert_resource(heights)
+            .insert_resource(hero::GameSpeed(1.0))
+            .init_resource::<crate::scripts::ObjStates>()
+            .add_message::<crate::forge_elements::Signal>()
+            .add_message::<sfx::Play>()
+            .add_systems(Update, (tick, script_states, swing).chain());
+
+        // Spawn a palisade gate (`5676`) and an ordinary door (`5700`), both with a dummy player
+        // so `swing` executes immediately without waiting for GLTF clips.
+        let dummy_player = app.world_mut().spawn_empty().id();
+        let gate = app
+            .world_mut()
+            .spawn(Door {
+                kind: 5676,
+                gltf: Handle::default(),
+                clips: None,
+                player: Some(dummy_player),
+                open: false,
+                trigger: Some("tr_gate".to_owned()),
+                along: Vec2::X,
+            })
+            .id();
+        let plain = app
+            .world_mut()
+            .spawn(Door {
+                kind: 5700,
+                gltf: Handle::default(),
+                clips: None,
+                player: Some(dummy_player),
+                open: false,
+                trigger: Some("tr_plain".to_owned()),
+                along: Vec2::X,
+            })
+            .id();
+
+        // `SetObjState` unbars & opens both: sets flag `0x04` (`latching`) on the palisade gate
+        // only, and opening latches `tr_gate` for 1.0 s (`0x48B079`, `0x415F00`).
+        app.world_mut()
+            .resource_mut::<crate::scripts::ObjStates>()
+            .0
+            .extend([
+                crate::scripts::ObjState {
+                    name: "gate_obj".to_owned(),
+                    barred: Some(false),
+                    open: Some(true),
+                    signal: false,
+                    trigger: false,
+                },
+                crate::scripts::ObjState {
+                    name: "plain_obj".to_owned(),
+                    barred: Some(false),
+                    open: Some(true),
+                    signal: false,
+                    trigger: false,
+                },
+            ]);
+        app.update();
+        assert!(app.world().get::<Door>(gate).unwrap().open);
+        assert!(app.world().get::<Door>(plain).unwrap().open);
+        assert!(app.world().resource::<Npcs>().latching.contains("tr_gate"));
+        assert!(!app.world().resource::<Npcs>().latching.contains("tr_plain"));
+        assert!(
+            app.world()
+                .resource::<Npcs>()
+                .latched
+                .contains_key("tr_gate")
+        );
+        assert!(app.world().resource::<Npcs>().opened.contains("tr_gate"));
+
+        // Advance 0.5 s (< 1.0 s) and click both doors to close: palisade gate refuses state
+        // change while latched, ordinary door closes immediately.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(500));
+        app.world_mut()
+            .entity_mut(gate)
+            .insert(Swing::by_hero(false));
+        app.world_mut()
+            .entity_mut(plain)
+            .insert(Swing::by_hero(false));
+        app.update();
+        assert!(app.world().get::<Door>(gate).unwrap().open);
+        assert!(app.world().resource::<Npcs>().opened.contains("tr_gate"));
+        assert!(!app.world().get::<Door>(plain).unwrap().open);
+        assert!(!app.world().resource::<Npcs>().opened.contains("tr_plain"));
+
+        // `SetObjState` bar/unbar (`0x06`/`0x07`) is never blocked by the `0x4000` latch.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::ZERO);
+        app.world_mut()
+            .resource_mut::<crate::scripts::ObjStates>()
+            .0
+            .push(crate::scripts::ObjState {
+                name: "gate_obj".to_owned(),
+                barred: Some(true),
+                open: None,
+                signal: false,
+                trigger: false,
+            });
+        app.update();
+        assert!(app.world().resource::<Npcs>().locked.contains("tr_gate"));
+        app.world_mut()
+            .resource_mut::<crate::scripts::ObjStates>()
+            .0
+            .push(crate::scripts::ObjState {
+                name: "gate_obj".to_owned(),
+                barred: Some(false),
+                open: None,
+                signal: false,
+                trigger: false,
+            });
+        app.update();
+        assert!(!app.world().resource::<Npcs>().locked.contains("tr_gate"));
+
+        // Advance another 0.6 s (total 1.1 s > 1.0 s): latch expires and clicking closes the gate
+        // and re-arms the 1.0 s latch (`0x416280`).
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(600));
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<Npcs>()
+                .latched
+                .contains_key("tr_gate")
+        );
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::ZERO);
+        app.world_mut()
+            .entity_mut(gate)
+            .insert(Swing::by_hero(false));
+        app.update();
+        assert!(!app.world().get::<Door>(gate).unwrap().open);
+        assert!(!app.world().resource::<Npcs>().opened.contains("tr_gate"));
+        assert!(
+            app.world()
+                .resource::<Npcs>()
+                .latched
+                .contains_key("tr_gate")
+        );
     }
 }

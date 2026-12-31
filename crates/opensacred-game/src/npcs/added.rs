@@ -76,14 +76,7 @@ impl Npcs {
             }
             if record.kind == FILL_REGION {
                 if let Some(region_fill) = fill_region_of(ops, &self.places) {
-                    for (sector, slice) in clip_region_fill(&region_fill) {
-                        if self.spawned.contains(&sector) {
-                            self.pending_fills.push((sector, slice));
-                        } else {
-                            self.region_filled.remove(&sector);
-                            self.region_fills.entry(sector).or_default().push(slice);
-                        }
-                    }
+                    self.pending_fills.push(region_fill);
                 }
                 continue;
             }
@@ -112,7 +105,7 @@ impl Npcs {
                 ops,
                 Origin::default(),
                 (&self.places, &targets),
-                &mut self.slots,
+                (&mut self.slots, &mut self.headings),
             )?
             else {
                 continue;
@@ -312,7 +305,7 @@ impl Npcs {
         let laid = laid_item(
             (&mut self.laid, self.values.get(&at), &self.fight),
             (index, &placement),
-            (hero, made),
+            (hero, self.start_hero.0, made),
         );
         let dropped = opensacred_rules::drops::Dropped {
             script: placement.key.as_ref().map(|key| key.to_lowercase()),
@@ -328,10 +321,13 @@ impl Npcs {
             opened: self.opened.clone(),
             marked: self.marked.clone(),
             locked: self.locked.clone(),
+            latching: self.latching.clone(),
             taken: self.taken.clone(),
             emptied: self.emptied.clone(),
             laid: self.laid.clone(),
             near: self.near.clone(),
+            region_fills_done: self.region_fills_done.clone(),
+            start_hero: Some(self.start_hero),
         }
     }
 
@@ -341,7 +337,8 @@ impl Npcs {
     /// objects' triggers, icons, states, groups and moves), none in the world yet, their
     /// creatures placed as their sectors come in (`area` the area of a sector); then the triggers
     /// open, marked and locked, the quests' items taken and the containers emptied as they stood,
-    /// and the levels that the lying items were made at (#1125).
+    /// the levels that the lying items were made at (#1125), the regions entered, and which
+    /// start/init `FillRegion` runs already completed.
     pub fn resume(&mut self, saved: Saved, area: impl Fn((u32, u32)) -> Option<u8>) {
         for records in &saved.records {
             let born = match self.add(records, &area) {
@@ -357,6 +354,9 @@ impl Npcs {
             self.regroup(records, &born);
             self.moves(records, 0.0);
         }
+        // Any play-time `FillRegion` recorded in `saved.records` already executed during the
+        // saved session, and its surviving creatures are restored via `Kept::region_kept`.
+        self.pending_fills.clear();
         bevy::log::info!(
             "npcs: the save's {} batches of records of the world placed again",
             saved.records.len()
@@ -365,10 +365,14 @@ impl Npcs {
         self.opened = saved.opened;
         self.marked = saved.marked;
         self.locked = saved.locked;
+        self.latching = saved.latching;
+        self.latched.clear();
         self.taken = saved.taken;
         self.emptied = saved.emptied;
         self.laid = saved.laid;
         self.near = saved.near;
+        self.region_fills_done = saved.region_fills_done;
+        self.start_hero = saved.start_hero.unwrap_or_else(super::default_start_hero);
     }
 
     /// Puts back what the sectors of a loaded save kept of their creatures (#1959), on the
@@ -476,6 +480,28 @@ impl Npcs {
                 }
             }
         }
+        for gone in self.kept.region_kept.values_mut() {
+            for creature in gone.iter_mut() {
+                let cell = creature
+                    .stood
+                    .map_or(creature.placement.cell, |stood| stood.cell);
+                if !creature.placement.changes()
+                    || creature.stood.is_some_and(|stood| stood.lies())
+                    || !reaches(cell)
+                {
+                    continue;
+                }
+                if let Some(changed) =
+                    self.makers
+                        .change(&creature.placement, change, &mut self.slots)?
+                {
+                    if let Some(stood) = &mut creature.stood {
+                        stood.health = health_kept(stood.health, &changed, &self.fight);
+                    }
+                    creature.placement = changed;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -560,15 +586,33 @@ impl Npcs {
                 && name != HERO
                 && let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y))
             {
-                for (index, placement) in self.placements.iter_mut().enumerate() {
-                    if placement.name.as_ref() == Some(&name) && !self.kept.out.contains(&index) {
-                        placement.cell = (x, y);
-                        placement.layer = layer;
-                        if let Some(degrees) = heading {
-                            placement.heading = f32::from(degrees);
-                        }
-                        self.left.remove(&index);
+                let side = u32::try_from(SIDE).unwrap_or(64);
+                let to = (x / side, y / side);
+                let indices: Vec<usize> = self
+                    .placements
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, placement)| {
+                        placement.name.as_ref() == Some(&name) && !self.kept.out.contains(&index)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                for index in indices {
+                    let placement = &mut self.placements[index];
+                    placement.cell = (x, y);
+                    placement.layer = layer;
+                    if let Some(degrees) = heading {
+                        placement.heading = f32::from(degrees);
                     }
+                    self.left.remove(&index);
+                    if let Some(Some(stood)) = self.kept.went.get_mut(&index) {
+                        stood.cell = (x, y);
+                        stood.layer = layer;
+                        if let Some(degrees) = heading {
+                            stood.heading = f32::from(degrees);
+                        }
+                    }
+                    self.file_under(index, to);
                 }
             }
             moves.push(Moved {
@@ -591,12 +635,19 @@ impl Npcs {
     }
 
     /// The icon of the dialogue `talk`'s entry, the first of its name case aside (`+0x48`,
-    /// #1039), none for a dialogue the table does not hold.
+    /// #1039), none for an empty dialogue or one the table does not hold (index 0 is the empty
+    /// sentinel of `0x46F9B0`, rejected by `0x54FBC0`'s `0 < +0x245`).
     pub fn icon(&self, talk: &str) -> Option<i32> {
+        if talk.is_empty() {
+            return None;
+        }
         let index = self
             .dialogues
             .iter()
-            .position(|name| name.eq_ignore_ascii_case(talk))?;
+            .enumerate()
+            .skip(1)
+            .find(|(_, name)| name.eq_ignore_ascii_case(talk))
+            .map(|(index, _)| index)?;
         self.icons.get(index).copied()
     }
 
@@ -1102,6 +1153,61 @@ impl Npcs {
             .is_some_and(|name| self.locked.contains(name))
     }
 
+    /// Whether the trigger `name` is both barred (`0x8000`) and closed (bit 0 clear): a container
+    /// carrying it refuses opening without running `Take:` (docs/decisions/items.md, "Containers
+    /// emptied by their placements").
+    pub(crate) fn trigger_barred_closed(&self, name: &str) -> bool {
+        self.locked.contains(name) && !self.opened.contains(name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_trigger_for_test(
+        &mut self,
+        name: &str,
+        spots: Vec<Spot>,
+        opened: bool,
+        locked: bool,
+    ) {
+        self.triggers.insert(name.to_owned(), spots);
+        if opened {
+            self.opened.insert(name.to_owned());
+        } else {
+            self.opened.remove(name);
+        }
+        if locked {
+            self.locked.insert(name.to_owned());
+        } else {
+            self.locked.remove(name);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_open_for_test(&self, name: &str) -> bool {
+        self.opened.contains(name)
+    }
+
+    /// Lower-cased script names of objects for which `IF` test `0x81` (`IsLocked`, `0x4987B0`;
+    /// docs/re/containers.md, "The triggers and the locks") holds: every registered named object
+    /// ([`Self::named`]) whose trigger carries bar bit `0x8000` ([`Self::locked`]), plus every
+    /// live `ObjectName` entity that has no trigger.
+    pub fn locked_objects<'a>(
+        &self,
+        live_objects: impl IntoIterator<Item = &'a str>,
+    ) -> HashSet<String> {
+        let mut out: HashSet<String> = self
+            .named
+            .iter()
+            .filter(|(_, trigger)| self.locked.contains(*trigger))
+            .map(|(object, _)| object.clone())
+            .collect();
+        for object in live_objects {
+            if !self.named.contains_key(object) {
+                out.insert(object.to_owned());
+            }
+        }
+        out
+    }
+
     /// The cells and levels that `door`'s trigger closes ([`spot_levels`]); none for a door that
     /// names no trigger.
     pub fn door_cells(&self, door: &Door, heights: &Heights) -> Vec<((i32, i32), Level)> {
@@ -1126,7 +1232,7 @@ pub struct ScriptName(pub String);
 pub struct Talk(pub String);
 
 /// An NPC's trades (`+0x200` bits, `opensacred_rules::quests::SMITH` and the others), as its
-/// `CreateNPC`'s and the start's `SetNPCState`s' tags give them ([`TRADES`]), by which it shows
+/// `CreateNPC`'s and the start's `SetNPCState`s' tags give them (`opensacred_rules::quests::npcs::TRADES`), by which it shows
 /// its icon (#1039).
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Trades(pub u32);
@@ -1139,7 +1245,15 @@ pub struct OnDeath(pub DeathFunctions);
 /// The placement that an `Enter`'s creature was made of at its sector's coming, which a
 /// `RegionChange` changes it from (#1064, [`region_changes`]).
 #[derive(Component, Clone)]
-pub(super) struct Remakes(pub(super) Box<Placement>);
+pub(crate) struct Remakes(pub(super) Box<Placement>);
+
+#[cfg(test)]
+impl Remakes {
+    /// An empty `Remakes` marker for unit tests outside `npcs`.
+    pub(crate) fn dummy() -> Self {
+        Self(Box::default())
+    }
+}
 
 /// A creature that a `RegionChange` made again (#1064): it goes, its new self in its place, and
 /// what it leaves is not kept ([`keep`]).
@@ -1242,7 +1356,9 @@ pub(super) fn region_changes(
         let unplaced = placed.is_none() && remakes.is_none();
         let placement = match (placed.map(|placed| &placed.source), remakes) {
             (Some(Source::Kept(index)), _) => npcs.placements.get(*index).cloned(),
-            (Some(Source::Filled(placement)), _) => Some((**placement).clone()),
+            (Some(Source::Filled(placement) | Source::RegionFilled(placement)), _) => {
+                Some((**placement).clone())
+            }
             (None, Some(remakes)) => Some((*remakes.0).clone()),
             (None, None) => npcs.template(mind.creature, &assets_dir).ok().map(|mut p| {
                 p.creature.2 = mind.flags;
@@ -1319,7 +1435,12 @@ pub(super) fn region_changes(
             &heights,
             &states,
             &assets,
-            (health.level, &npcs.fight, &npcs.items, &npcs.horses),
+            (
+                health.level,
+                &npcs.fight,
+                (&npcs.items, &npcs.sockets),
+                &npcs.horses,
+            ),
         );
         commands.entity(made).insert(kept);
         if let Some(hired) = hired {
@@ -1346,6 +1467,7 @@ pub(super) fn region_changes(
                 let source = match &placed.source {
                     Source::Kept(index) => Source::Kept(*index),
                     Source::Filled(_) => Source::Filled(Box::new(placement)),
+                    Source::RegionFilled(_) => Source::RegionFilled(Box::new(placement)),
                 };
                 commands.entity(made).insert(Placed {
                     at: placed.at,
@@ -1413,14 +1535,19 @@ pub(super) fn region_changes(
             &heights,
             &states,
             &assets,
-            (1, &npcs.fight, &npcs.items, &npcs.horses),
+            (1, &npcs.fight, (&npcs.items, &npcs.sockets), &npcs.horses),
         );
         commands.entity(made).insert(Named(Id::Placed(idx)));
         if let Some(name) = object_name {
             commands.entity(made).insert(name.clone());
         }
         if special.is_some() || there.special {
-            commands.entity(made).insert(Special(there.creature.0));
+            commands.entity(made).insert(Special {
+                kind: there.creature.0,
+                take: special
+                    .and_then(|s| s.take.clone())
+                    .or_else(|| there.taking.clone()),
+            });
         }
         made_again(&mut commands, entity, made);
         streamer.disown(entity);
@@ -1593,4 +1720,273 @@ pub(crate) fn lift(commands: &mut Commands, entity: Entity, stashed: &Stashed) {
         .remove::<(Dies, Corpse, Stashed)>()
         .insert((mind, stashed.way));
     crate::bodies::stands_again(&mut lifted);
+}
+
+/// Script ref name (`0x448C`), destination cell, and appended death function for Shaddar when a
+/// hero teleports to `(6300, 1425)` (`sdk_ENGINE_TP`, `0x54D9E3`–`0x54DBA5`; docs/re/objects.md).
+pub(crate) const FINALE_SHADDAR_NAME: &str = "res:17548";
+pub(crate) const FINALE_SHADDAR_CELL: (u32, u32) = (6287, 1437);
+pub(crate) const FINALE_SHADDAR_DEATH: &str = "GAMEFINALWIN81";
+
+/// Ensures Shaddar (`res:17548`, type `700`) stands at `(6287, 1437)` floor 0 with
+/// `GAMEFINALWIN81` appended to its `OnDeath(DeathFunctions)` (`sdk_ENGINE_TP`,
+/// `0x54D9E3`–`0x54DBA5`; docs/re/objects.md).
+pub(crate) fn ensure_finale_shaddar(world: &mut bevy::prelude::World) {
+    let side = u32::try_from(SIDE).unwrap_or(64);
+    let target_sector = (FINALE_SHADDAR_CELL.0 / side, FINALE_SHADDAR_CELL.1 / side);
+    let mut pos = iso::ground(
+        FINALE_SHADDAR_CELL.0 as f32 + 0.5,
+        FINALE_SHADDAR_CELL.1 as f32 + 0.5,
+    );
+    if let Some(y) = world
+        .get_resource::<Heights>()
+        .and_then(|heights| heights.standing(pos.x, pos.z, None))
+    {
+        pos.y = y;
+    }
+
+    // 1. Existing spawned creature with `ScriptName("res:17548")`.
+    let existing = {
+        let mut query =
+            world.query_filtered::<(Entity, &ScriptName), (With<ai::Mind>, Without<Remade>)>();
+        query
+            .iter(world)
+            .find(|(_, name)| name.0.eq_ignore_ascii_case(FINALE_SHADDAR_NAME))
+            .map(|(entity, _)| entity)
+    };
+    if let Some(shaddar) = existing {
+        if world.contains_resource::<Heights>() {
+            world.resource_scope::<Heights, _>(|world, heights| {
+                let mut moved_all = false;
+                if let Ok((mut transform, mut way, mut layered)) = world
+                    .query::<(
+                        &mut Transform,
+                        &mut crowd::InTheWay,
+                        &mut buildings::Layered,
+                    )>()
+                    .get_mut(world, shaddar)
+                {
+                    put_now(
+                        &heights,
+                        (&mut transform, &mut way, &mut layered),
+                        pos,
+                        None,
+                    );
+                    moved_all = true;
+                }
+                if let Ok(mut entity) = world.get_entity_mut(shaddar) {
+                    if !moved_all && let Some(mut transform) = entity.get_mut::<Transform>() {
+                        transform.translation = pos;
+                    }
+                    let moved = entity.get::<Transform>().copied();
+                    if let (Some(moved), Some(mut global)) =
+                        (moved, entity.get_mut::<GlobalTransform>())
+                    {
+                        *global = GlobalTransform::from(moved);
+                    }
+                    entity.remove::<Walk>().insert(JustPlaced);
+                }
+            });
+        } else if let Ok(mut entity) = world.get_entity_mut(shaddar) {
+            if let Some(mut transform) = entity.get_mut::<Transform>() {
+                transform.translation = pos;
+            }
+            let moved = entity.get::<Transform>().copied();
+            if let (Some(moved), Some(mut global)) = (moved, entity.get_mut::<GlobalTransform>()) {
+                *global = GlobalTransform::from(moved);
+            }
+            entity.remove::<Walk>().insert(JustPlaced);
+        }
+        if let Ok(mut entity) = world.get_entity_mut(shaddar) {
+            if let Some(mut on_death) = entity.get_mut::<OnDeath>() {
+                on_death.0.add(FINALE_SHADDAR_DEATH);
+            } else {
+                let mut functions = DeathFunctions::default();
+                functions.add(FINALE_SHADDAR_DEATH);
+                entity.insert(OnDeath(functions));
+            }
+            if let Some(mut placed) = entity.get_mut::<Placed>() {
+                placed.at = target_sector;
+            }
+        }
+        return;
+    }
+
+    // 2. Existing away/unspawned placement with name `res:17548`.
+    if let Some(mut npcs) = world.get_resource_mut::<Npcs>() {
+        let away = (0..npcs.placements.len()).rev().find(|&idx| {
+            let p = &npcs.placements[idx];
+            !p.object
+                && !p.ended
+                && !npcs.removed.contains(&idx)
+                && p.name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(FINALE_SHADDAR_NAME))
+        });
+        if let Some(idx) = away {
+            npcs.placements[idx].cell = FINALE_SHADDAR_CELL;
+            npcs.placements[idx].layer = 0;
+            npcs.placements[idx].on_death.add(FINALE_SHADDAR_DEATH);
+            if let Some(Some(stood)) = npcs.kept.went.get_mut(&idx) {
+                stood.cell = FINALE_SHADDAR_CELL;
+                stood.layer = 0;
+            }
+            npcs.left.remove(&idx);
+            npcs.file_under(idx, target_sector);
+            if npcs.spawned.contains(&target_sector)
+                && !npcs.kept.out.contains(&idx)
+                && !npcs.pending.contains(&idx)
+            {
+                npcs.pending.push(idx);
+            }
+            return;
+        }
+    }
+
+    // 3. Missing: spawn Shaddar (creature type 700) at (6287, 1437) floor 0 with `res:17548` and
+    //    `GAMEFINALWIN81` (`sdk_CREATE(700, pos, 0, 1, 0)`).
+    let assets_path = world
+        .get_resource::<crate::game::Data>()
+        .map(|data| data.0.assets.clone())
+        .unwrap_or_default();
+    let request = Spawn {
+        creature: SHADDAR,
+        cells: vec![FINALE_SHADDAR_CELL],
+        floor: 0,
+        level: None,
+        rank: fight::Rank::Common,
+        hostile: None,
+        immortal: false,
+        roams: false,
+        heading: None,
+        items: Vec::new(),
+    };
+    let hero_level = world
+        .get_resource::<fight::Experience>()
+        .map_or(fight::HERO_LEVEL, |exp| exp.level);
+    let hero_holding = {
+        let mut holding = world.query_filtered::<&fight::Holding, With<hero::Body>>();
+        holding.iter(world).next().cloned()
+    };
+    let played = world
+        .get_resource::<drops::Survival>()
+        .map(|survival| survival.time(hero_holding.as_ref()))
+        .unwrap_or_default();
+    let Some(mut npcs) = world.remove_resource::<Npcs>() else {
+        return;
+    };
+    let made = npcs.requested(&request, &assets_path);
+    let Ok(mut placement) = made else {
+        if let Err(err) = made {
+            bevy::log::warn!("npcs: finale Shaddar ({SHADDAR}) could not spawn: {err}");
+        }
+        world.insert_resource(npcs);
+        return;
+    };
+    placement.cell = FINALE_SHADDAR_CELL;
+    placement.layer = 0;
+    placement.name = Some(FINALE_SHADDAR_NAME.to_owned());
+    placement.on_death.add(FINALE_SHADDAR_DEATH);
+    let values = npcs.values.get(&target_sector).copied().unwrap_or_default();
+    let level = {
+        let level = npcs.scripted_level(&placement, hero_level, played);
+        placement.made_level(level, (hero_level, played), &values, &npcs.fight)
+    };
+    let had_heights = world.remove_resource::<Heights>();
+    let default_heights = Heights::default();
+    let heights = had_heights.as_ref().unwrap_or(&default_heights);
+    let had_states = world.remove_resource::<buildings::Buildings>();
+    let default_states = buildings::Buildings::default();
+    let states = had_states.as_ref().unwrap_or(&default_states);
+    let entity = if let Some(assets) = world.get_resource::<AssetServer>().cloned() {
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let entity = {
+            let mut commands = Commands::new(&mut queue, world);
+            let entity = spawn(
+                &mut commands,
+                &placement,
+                heights,
+                states,
+                &assets,
+                (
+                    level,
+                    &npcs.fight,
+                    (&npcs.items, &npcs.sockets),
+                    &npcs.horses,
+                ),
+            );
+            let placed = Placed {
+                at: target_sector,
+                source: Source::Filled(Box::new(placement.clone())),
+            };
+            npcs.kept.spawned(&placed);
+            commands.entity(entity).insert(placed);
+            entity
+        };
+        queue.apply(world);
+        entity
+    } else {
+        let placed = Placed {
+            at: target_sector,
+            source: Source::Filled(Box::new(placement.clone())),
+        };
+        npcs.kept.spawned(&placed);
+        let layered = buildings::Layered::at(heights, pos.x, pos.z, None);
+        let mut mind = ai::Mind::new(
+            pos,
+            placement.creature.2,
+            placement.made,
+            placement.group,
+            placement.speed,
+            (placement.creature.0, placement.class),
+        );
+        mind.side = placement.side;
+        mind.level = level;
+        world
+            .spawn((
+                Transform::from_translation(pos),
+                GlobalTransform::from(Transform::from_translation(pos)),
+                layered,
+                mind,
+                ScriptName(FINALE_SHADDAR_NAME.to_owned()),
+                OnDeath(placement.on_death.clone()),
+                placed,
+                bevy::prelude::DespawnOnExit(crate::game::AppState::InGame),
+            ))
+            .id()
+    };
+    if let Some(heights) = had_heights {
+        world.insert_resource(heights);
+    }
+    if let Some(states) = had_states {
+        world.insert_resource(states);
+    }
+    if let Some(mut streamer) = world.remove_resource::<Streamer>() {
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut commands = Commands::new(&mut queue, world);
+            streamer.adopt(&mut commands, target_sector, entity);
+        }
+        queue.apply(world);
+        world.insert_resource(streamer);
+    }
+    world.insert_resource(npcs);
+}
+
+/// Runs [`ensure_finale_shaddar`] whenever any hero [`hero::Body::put`] landed on
+/// [`hero::FINALE_HERO_CELL`] (`(6300, 1425)`).
+pub(super) fn finale_shaddar(world: &mut bevy::prelude::World) {
+    let triggered = {
+        let mut bodies = world.query::<&mut hero::Body>();
+        let mut any = false;
+        for mut body in bodies.iter_mut(world) {
+            if body.take_finale_shaddar() {
+                any = true;
+            }
+        }
+        any
+    };
+    if triggered {
+        ensure_finale_shaddar(world);
+    }
 }

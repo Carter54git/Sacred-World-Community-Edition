@@ -560,13 +560,29 @@ pub fn chance(plain: bool, banished: bool) -> u32 {
     }
 }
 
+/// The divisor applied to an undead's resurrection chance when struck by fire or by a holder
+/// with an anti-undead bonus ([`halved`], `0x532BFC`).
+pub const RISE_HALVING_DIVISOR: u32 = 2;
+
+/// The percentage cut [`halved`] applies to an undead's resurrection chance (`50%`,
+/// `100 / RISE_HALVING_DIVISOR`).
+pub const RISE_HALVING_PERCENT: u32 = 100 / RISE_HALVING_DIVISOR;
+
 /// The chance `chance` halved, each halving whole (90, 45, 22; or 45, 22, 11), where the fire's
 /// share of the killing blow won its roll ([`fire_halves`], `0x532BFC`), and again where the dead
 /// bears the mark of a bonus against the undead (`+0x2B7` bit `0x80`,
 /// `crate::fight::marks_undead`); docs/re/fight.md, "The undead that rise again" (#3385).
 pub fn halved(chance: u32, (fire, marked): (bool, bool)) -> u32 {
-    let chance = if fire { chance / 2 } else { chance };
-    if marked { chance / 2 } else { chance }
+    let chance = if fire {
+        chance / RISE_HALVING_DIVISOR
+    } else {
+        chance
+    };
+    if marked {
+        chance / RISE_HALVING_DIVISOR
+    } else {
+        chance
+    }
 }
 
 /// Whether the fire's share of the killing blow halves the chance (`0x532BFC`): a roll of
@@ -631,6 +647,7 @@ mod tests {
     #[test]
     fn the_rising_chance_halves_whole_by_the_fire_and_by_the_mark() {
         // 90, 45, 22; or 45, 22, 11 (#3385).
+        assert_eq!(RISE_HALVING_PERCENT, 50);
         assert_eq!(halved(90, (false, false)), 90);
         assert_eq!(halved(90, (true, false)), 45);
         assert_eq!(halved(90, (false, true)), 45);
@@ -672,7 +689,10 @@ mod tests {
         };
         let level = crate::fight::item_level(&values, &crate::fight::Rules::default());
         assert_eq!(level, 4);
-        assert_eq!(crate::equipment::asked_level(level), 1);
+        assert_eq!(
+            crate::equipment::asked_level(level, crate::equipment::MIN_LEVEL_FACTOR),
+            1
+        );
     }
 
     #[test]

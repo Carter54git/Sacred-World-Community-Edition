@@ -293,7 +293,10 @@ impl Plugin for HitSparksPlugin {
                     .after(crate::fight::resolve)
                     .before(crate::frame::Step::Npcs)
                     .run_if(in_state(AppState::InGame)),
-            );
+            )
+            .add_systems(OnExit(AppState::InGame), |mut waiting: ResMut<Waiting>| {
+                waiting.0.clear()
+            });
     }
 }
 

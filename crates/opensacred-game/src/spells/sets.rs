@@ -1,6 +1,7 @@
 //! The sets' boons that act as spells: set 43's kept rings ([`set_boon`], [`RingsKept`], [`boon`]),
 //! set 61's fireballs ([`set_fireballs`]), set 64's bolts ([`set_bolts`]) and set 32's mana spring
-//! ([`set_spring`], [`SpringKept`]) (docs/re/sets.md, "The blows' fireball and bolts").
+//! ([`set_spring`], [`SpringKept`]) (docs/re/sets.md, "Set 43's 1015", "The blows' fireball and
+//! bolts", "Set 32's spring").
 
 use super::*;
 
@@ -181,10 +182,10 @@ pub(super) fn set_bolts(
         };
         let level = blows_level(blow.level);
         let n = daemon_ratio(record, level);
-        // `0x4D22E0` answers 1.0 for every creature (including the Daemon); `0x4D22B0` answers 1.0
-        // for any creature but the Daemon's type.
+        // `0x4D22E0` answers 1.0 for every creature (including the Daemon); `0x4D22B0` answers
+        // the struck creature's weapon magic multiplier when it is a type-9 Daemon, else 1.0.
         let physical = ring_poison(record, level, 1.0);
-        let magic = fan_magic(record, level, 1.0);
+        let magic = fan_magic(record, level, blow.daemon_magic);
         // The line to the struck one with its height, the bolts' directions brought to the
         // ground, as 1103's (`0x51AF2B`); along the hero's facing where it stands on her place.
         let here = at.translation();
@@ -285,8 +286,8 @@ pub(super) fn set_spring(
             if marked {
                 continue;
             }
-            // A Mage who has not learnt the spell makes it at his items' bonus alone
-            // (**hypothesis**, docs/re/sets.md, "Set 32's spring").
+            // Both `0x58370E`–`0x58373F` and `0x58703D`–`0x58705E` clamp `0x580A10(31)` to
+            // `1..=100`, giving an unlearnt Mage level 1 (docs/re/sets.md, "Set 32's spring").
             let level = arts
                 .arts
                 .level_in_play(
@@ -297,7 +298,8 @@ pub(super) fn set_spring(
                         player: true,
                     },
                 )
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .clamp(1, 100);
             let spring = arts
                 .tables
                 .spells

@@ -1,6 +1,6 @@
 //! The world map's places' names (#1577; docs/re/maps.md, "The places, the people, the portals,
 //! the frontier and the pacified areas"): each name that the start scripts' `SetMapIcon`s keep
-//! (`scripts::Live::map_names`) written on an arc about its place, as the original's font 3 writes
+//! (`scripts::ScriptState::map_names`) written on an arc about its place, as the original's font 3 writes
 //! it with the flags `0x820` (`0x6C8A40`, `cFontTTF2`'s draw `0x64E9C0`).
 //!
 //! The arc: the curvature R gives the inner radius 5120 / |R| (the text's rectangle's width 256
@@ -16,9 +16,12 @@
 //!
 //! The glyphs are hinted and their advances whole at the font's size, as GDI's cells are; the
 //! arc's angle takes no kerning in the original either. The original's glyph cell (`0x64E1D0`) is
-//! its whole-pixel extent plus 2 (stepped `cell − 1` between glyphs, docs/re/interface.md, "The
-//! wrapped texts' lines (`cFontTTF2`)") and font 3's line is 25 up ([`LINE`]); this rasteriser
-//! steps each glyph by its rounded advance across.
+//! `hdmx + 2` across by `tmHeight + 2` high: non-arc mode steps `cell − 1` between glyphs
+//! (docs/re/interface.md, "The wrapped texts' lines (`cFontTTF2`)"), while arc mode steps
+//! `(hdmx + 2) · 0.01` rad without `−1` (only `0x650F70`'s start angle subtracts `1`), and font
+//! 3's line is 25 up ([`LINE`]); this rasteriser steps each glyph by its rounded advance across
+//! (docs/decisions/interface.md, "Place names and info lines rasterised at 24 px without UV
+//! stretch").
 //!
 //! [`line()`] writes a text upright the same way, white and on no arc, for `info_lines` (#2499).
 
@@ -35,9 +38,10 @@ use swash::zeno::Format;
 /// (docs/decisions/interface.md, "Place names and info lines rasterised at 24 px without UV
 /// stretch").
 pub const SIZE: f32 = 24.0;
-/// The font 3's line and its glyphs' cells' height, in the original's pixels: its `tmHeight`
-/// (`0x651780`, GDI's font of `−MulDiv(16, 96, 72)`), the info lines measured 25 apart
-/// (docs/re/interface.md, "The info lines (`cUI_TextLines`)", #3422).
+/// Font 3's line stepping and strip height in the original's pixels: `tmHeight` (`0x651780`,
+/// GDI's font of `−MulDiv(16, 96, 72)`), distinct from the original's glyph cell height
+/// `tmHeight + 2 = 27` (`0x64E1D0`, `0x64E9C0`; docs/re/interface.md, "The info lines
+/// (`cUI_TextLines`)").
 pub const LINE: f32 = 25.0;
 /// Font 3's word-wrap space width (`tmHeight >> 2`, `0x64DEF5`–`0x64DF05`, `0x651810`): `25 >> 2`.
 const SPACE: f32 = 6.0;
@@ -301,7 +305,8 @@ pub struct Ink {
 impl Ink {
     /// The backdrop of the texture file `file` of the assets, an 8-bit RGBA one.
     pub fn read(file: &str) -> anyhow::Result<Self> {
-        let data = crate::files::read(file).map_err(|e| anyhow::anyhow!("reading {file}: {e}"))?;
+        let data = crate::files::read(crate::files::path(file))
+            .map_err(|e| anyhow::anyhow!("reading {file}: {e}"))?;
         let texture = opensacred_data::texture::read(&data)
             .map_err(|e| anyhow::anyhow!("decoding {file}: {e}"))?;
         Self::new(texture.width, texture.height, &texture.pixels)

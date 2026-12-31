@@ -47,6 +47,11 @@ pub struct SavedHero {
     /// which its import puts back.
     #[serde(default)]
     pub statistics: SavedStatistics,
+    /// The non-zero 128-byte sector explored bitmaps from section `0xCD`, keyed by `(x, y)`
+    /// sector coordinates (`0x606A80`, `0x622BA0`; docs/02 §9, docs/re/underworld.md, "What the
+    /// hero's file carries").
+    #[serde(default)]
+    pub explored: Vec<((u16, u16), Vec<u8>)>,
 }
 
 /// A saved hero's statistics of its section `0xC4`, in whole counts and seconds.
@@ -221,8 +226,8 @@ pub struct Section {
     /// The slot of the original table, 0–15.
     pub slot: u8,
     /// 0xC7 the creature, 0xCA the backpack, 0xCB a second inventory container, 0xC8 the
-    /// inventory, 0xC3 the summary, 0xC4 a small block, 0xCD the world state, 0xCE zeros (docs/02
-    /// §9).
+    /// inventory, 0xC3 the summary, 0xC4 player statistics, 0xCD the world state, 0xCE quest bits
+    /// of the five difficulties (docs/02 §9).
     pub tag: u32,
     /// The size in the original table; the data of tag 0xC4 is 64 bytes for a size of 556.
     pub size: u32,

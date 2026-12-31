@@ -2,7 +2,7 @@
 
 The record format is in [docs/02 §7](../02-data-formats.md#7-netscript-scripts); this document describes how Sacred Gold 2.28 reads it.
 Status: **confirmed** on the code and on all 2,203,278 records of the 20 trees, unless marked otherwise.
-Implemented in `opensacred-convert` (`flow`, `luau`, `portraits`, `script_repairs`, `ui`), `opensacred-data` (`luau`, `netscript`, `tables`, `text`), `opensacred-formats` (`netscript`, `portraits`), `opensacred-game` (`bodies`, `carried`, `cinema`, `fades`, `fight`, `frame`, `group_looks`, `icons`, `lens_creatures`, `mercenaries`, `npcs`, `npcs/added`, `npcs/animating`, `npcs/levels`, `npcs/morphing`, `npcs/objects`, `npcs/queue`, `npcs/records`, `npcs/running`, `npcs/states`, `npcs/walking`, `pause`, `pictures`, `portals`, `rewards`, `riding`, `saves`, `script_attacks`, `script_particles`, `scripts`, `talk`), `opensacred-rules` (`drops`, `fight/rules`, `minds`, `portals`, `quests`, `rewards`, `shaddar`, `ways`) and `opensacred-scripts` (`lib`) (generated from the code's citations of this note).
+Implemented in `opensacred-convert` (`flow`, `luau`, `portraits`, `script_repairs`, `ui`), `opensacred-data` (`luau`, `netscript`, `tables`, `text`), `opensacred-formats` (`netscript`, `portraits`), `opensacred-game` (`bodies`, `carried`, `cinema`, `fades`, `fight`, `frame`, `group_looks`, `icons`, `lens_creatures`, `mercenaries`, `npcs`, `npcs/added`, `npcs/animating`, `npcs/levels`, `npcs/morphing`, `npcs/objects`, `npcs/queue`, `npcs/records`, `npcs/running`, `npcs/states`, `npcs/tests/levelling`, `npcs/walking`, `pause`, `pictures`, `portals`, `rewards`, `riding`, `saves`, `script_attacks`, `script_particles`, `scripts`, `talk`) and `opensacred-rules` (`drops`, `fight/rules`, `minds`, `minds/senses`, `minds/tests/casters`, `portals`, `quests`, `quests/eval`, `quests/npcs`, `rewards`, `shaddar`, `ways`) (generated from the code's citations of this note).
 
 ## Record walker `FUN_00475680`
 
@@ -102,7 +102,8 @@ The strings' handler of `01 29 63 68 69 6A 9D` (`0x472C4D`) and the texts' of `1
 For a `+Var(NAME)` whose variable is found in `[0xAB44D0..0xAB44D4]` (`0x859690` at `0x4607FC`, exact length at `0x46081E`), it formats the signed 32-bit integer in base 10 via `_itoa` (`0x854059` at `0x4608D1`: `0` as `"0"`, negative values as `"-N"`), zeroes the spare bytes and shifts any suffix left (`0x460858`–`0x46090C`).
 When `NAME` has never been set, it deletes the entire `+Var(NAME)` span (`0x460851`–`0x460897`, `0x460911`–`0x46092A`), expanding to the empty string `""` rather than `"0"`.
 A bare `+` without `VAR(` after it strips only the `+` itself (`0x46092C`–`0x46095B`), which joins literal suffixes such as `+_+Var(…)`, while a `+Var(` with no closing `)` jumps back to the `+` search without advancing (`0x4607A3`), looping indefinitely on malformed input.
-So a function's name of `CallFunktion`, a dialogue's of `Popup`, a button's function and a text's key are built so: the gravestones' `grabsteintake` sets `GNr` and opens `grabsteintext`, whose text is `GRAB_+Var(GNr)`, and its `grab_ok` calls `grab_+Var(GNr)` (`grab_11` and the others) or opens `grabsteintext_+Var(GTO)`.
+So a function's name of `CallFunktion`, a dialogue's of `Popup`, a button's function and a text's key are built so: the gravestones' `setvar_*` sets `GNr` and `GTO` and calls `grabsteintake` (or sets `GNr2` and calls `grabsteintake_2`), which tests `grabstein_dialog_+Var(GNr)` (or `GNr2`) and opens `grabsteintext` (whose text is `GRAB_+Var(GNr)`), `grabsteintext2` or `grabsteintext_+Var(GTO)`.
+Its `grab_ok` opens `grabsteintext_+Var(GTO)` (`GTO < 5`), spawns a random item (`GTO == 5`), or calls `grab_+Var(GNr)` (`grab_11` and the others).
 Each Ancaria tree calls 8 such names 97 times, each Underworld tree `grab_uw_+Var(GNr_uw)`.
 
 **Variable references.**
@@ -112,6 +113,11 @@ It moves the cursor past the name whether or not the name is found.
 - If the name is not found, the handler of tag 0x1F reads 4 more bytes as the number.
   The data relies on every reference resolving (**hypothesis**: the script defines its variables before using them).
 - The handler of tag 0x9F reads 4 bytes at the tag itself when the reference does not resolve.
+
+**Named integer operands (`0x0B`, `0x38`, `0x5F`).**
+When the `i32` after tag `0x0B`, `0x38` or `0x5F` equals `0xFFED2979` (`-0x12D687`), `0x47487C`–`0x4749A7` initializes `this+0xA860` to 0 and reads a NUL-terminated variable name immediately following.
+It scans `this+0x7550..0x7554` (`0x24`-byte variable entries, case-insensitive via `0x859690` with an exact-length match and no `ConstructVar` `+Var(…)` expansion) and copies `entry+0x20` (`i32`) into `this+0xA860`, leaving 0 when the variable is unset.
+Across all 20 trees, 60 operands carry the `0xFFED2979` sentinel, all on `AddGold` (18) tag `0x0B` (none on `0x38`, `0x5F`, or any other record type): `belohnung203` (`RG0203aGold`, 11 trees), `verkaufe_whiskey` (`Belohnung_Whiskey`, 20 trees × 2 branches = 40) and `Exit65` (`HQ65Gold`, 9 campaign trees).
 
 **Truncated operands.**
 A payload that runs past the record end is read from whatever follows the record in the copy buffer.
@@ -135,6 +141,7 @@ Its third number is a radius in cells: where it is above 0, the reader draws up 
 `0x472AF0` refuses a cell whose byte `+0x1E` has bit 0 or 3, whose `+0x1F` low nibble is 1 or 2 (a mass, a wall or water), or whose objects hold one of the kinds 2, 3 or `0x20` of `items.pak +0x2E` (**hypothesis**: the creatures), and takes a cell of no sector for free; fetching the cell loads its sector (`0x634AF0`, `0x634340`, `0x637790`).
 Its fourth number is the level (`+0xA868`), 0 where it is below 0.
 `CreateNPC` draws its heading first (`rand() % 361`, `0x482671`), then reads the place; its creature stands at the cell drawn and takes it for its home (`+0x2B9`, `0x4833EF`), and a sector's load puts its objects again at their own places with no draw (`0x637AF0`).
+With radius 0, `0x472AF0` is not called, and `CreateNPC` (`0x482510`, via `sdk_CREATE` `0x5FBA40` and `0x5FCCB0`) places the creature at that cell without testing `0x4EBCA0`, lifting floor 0 only when the cell belongs to a building with ground flag bit 0 (docs/re/movement.md, "Changing layers").
 So the start's soldiers of `posSoldatenDMG` (1321, 2254, radius 6) stand on different cells about it at each new game (**seen**: docs/re/evidence/netscript.md, "Radius draw of posSoldatenDMG soldiers").
 Of the Seraphim's 1,908 places 139 have a radius (up to 20), named by 1,887 `CreateNPC`s, 10 `Teleport`s and 3 `NPC_Goto`s; 195 have a fourth number above 0.
 17 of the Seraphim's 1,311 `MouseEvent`s name a `DefPos` place, among them quest 61's four elements (`posElementLuft1` and the others).
@@ -286,11 +293,26 @@ What the tags mean in each type is told where the type is read, in the sections 
   For `0x48` alone, a name starting with `LOC_RG` (6 bytes, case aside, `0x85AA60` at `0x49911E`) scans `+0x334` (`DefPos`, `+0x00` equal to 0, exact-length case-insensitive match at `+0x04`) and compares only `+0x44` (`x`) against the number (`0x4991BD`–`0x4991DB`).
   When that `LOC_RG` name is absent from `+0x334`, `0x48` answers true (`0x49914F`, `0x4991B8`).
   `0x47`, `0x49`, `0x4A`, `0x6D` and `0x6E` have no `LOC_RG` branch and scan `+0x7550` directly (`0x498CD3`, `0x4992A3`, `0x4993A0`, `0x498F6A`, `0x499045`).
+- The `IF` and `ELSEIF` operand `0x93` (compiler keyword `HasGold:` at `0x94D668`, resolved in `0x454420` at `0x454626`–`0x454640`) reads a `u16` threshold zero-extended to `u32` in `this+0xA880` (`0x473A58`–`0x473A81`) and tests the local hero's gold (`0x4987B0`, `0x498C3C`–`0x498C83`, fail exits `0x499956`–`0x4999A1`).
+  It fetches the local hero via `0x603E30` (failing when null) and compares the unsigned 32-bit gold field `*(u32*)(hero + 0x3EE)` (`cInventory + 0x46` with `cInventory` at `hero + 0x3A8`, clamped by `0x57FD80` to `0..0x7FFFFFFE`) against `this+0xA880`, failing on `<` and passing on `>=`.
+  Because `0x4987B0` loops over every operand in the record and returns 0 on the first failure, repeated `0x93` operands in one `IF` or `ELSEIF` must all hold (no record in the 20 trees repeats `0x93`).
+  Because the operand is `u16`, script thresholds above 65,535 wrap modulo 65,536 in the shipped bytecode: `trigger5001` and `btn_FinishLose9520` test `34464` (`100000 mod 65536`) before deducting `100000` gold via `AddGold`.
+  Across all 20 trees, `0x93` occurs 280 times (102 in `IF`, 178 in `ELSEIF`, none in other record types) across 9 functions:
+  - `belohnung203` (11 trees): `500`;
+  - `Whiskeylieferant` (11): `800`;
+  - `onenter2303` (11): `1000`;
+  - `Dialog:DlgHure56` (9): `50`, `100`, `25`, `250`;
+  - `trigger5001` (20): `34464`;
+  - `rghs_goodie1_offen` (11): `800`;
+  - `Dialog:dlg_UW14_AUFTRAG` (20): `1`;
+  - `btn_Instrumente9515` (20): `3000`;
+  - `btn_FinishLose9520` (20): `34464`, `50000`, `10000`, `5000`, `1000`, `500`, `100`.
 - The groups of creatures are one map of the global interpreter (`0xAACF80`, `+0x7510`), keyed by the group's number alone, each a list of object ids: no quest, area or function enters the key.
   `CreateNPC`'s `0x11` adds the creature to its number's group (`0x4A9EF0`) and keeps the number in the creature (`+0x249`); a destroyed creature leaves its group (`0x463A70`).
   During an `Enter`, creatures of some types also join a group keyed `0xFFFF0000` with the creature's word `+0x18` (**hypothesis**: its sector), which never meets the scripts' numbers.
 - `GroupIsDead` (24, `0x48C860`) answers alive at the first member that lives (`0x549080`) and lacks `+0x1F4` bit `0x2000000`, wherever it stands, and takes the others out of the group.
 - `SetGroupState` (73, `0x49E760`) takes out of the group the members of `+0x14` bit `0x10`; with `0x51` it makes an object of type `0x30C` (780, `FX_PUZZLE_SOLVED`) at each other creature's place, posts it the FX event `0xC` and destroys the creature where it lives, wherever it is ("`SetGroupState`, `DelNPC`, `SetOnKill` and `SetOnCollect`" below).
+- `GroupGoto` (74, `0x49FC50`) walks or teleports each creature in a group from the same map ("`GroupGoto`" below).
 - `Attack` (92, `0x4A2B40`) looks both of its groups up in the same map.
 
 Not read: when the map of groups is emptied, and whether a save keeps it.
@@ -461,6 +483,8 @@ The trees hold 1,023 `AddExp` (17), 1,473 `AddGold` (18) and 5,666 `Gewinn` (125
   A record without a name differs between the two: `AddGold`'s name starts as `hero` (the string at `0x94E118`, copied at `0x48DA5B`), so that it acts on the local hero; `AddExp`'s starts empty (the byte at `0xAA453C`), so that it acts on the function's creature, and on nothing where the function runs without one, as a dialogue's button's does ("Dialogues").
   `AddExp` adds the points through the creature's `addExperience` (`0x549520`), with no difficulty's factor.
   `AddGold` adds the amount through the gold's handler (`0x57FD80`), less than 0 too, and sends the creature the engine's event 6, a line over it of the amount and the game's text 1004 (the word for gold), `0xFFFFFF80` for a gain and `0xFFFF4040` for a loss (**seen**: docs/re/evidence/netscript.md, "AddGold floating line on F_Gold").
+  `AddGold`'s `0x0B` operand resolves variable names after the `0xFFED2979` sentinel in `0x47487C` ("Operand reader `FUN_00472BC0`" above) before `0x48DA40` reads `this+0xA860`: 60 `AddGold` records across the 20 trees read a variable (`belohnung203`'s `RG0203aGold`, `verkaufe_whiskey`'s `Belohnung_Whiskey` and `Exit65`'s `HQ65Gold`).
+  Neither `AddGold` (`0x48DA40`) nor `0x57FD80` emits an insufficient-gold notice (`0x57FD80` clamps negative deductions to `-gold` at `hero + 0x3EE`); insufficient-gold notices (`res:17751`) come from `InfoPlayer` mode 0 (`0x4AE350`) in the `ELSE` branch of a `0x93` (`HasGold:`) guard.
   Of the trees' records, 659 `AddGold` and 231 `AddExp` name `HERO`, and the others no one: the prices of services (`AddGold` of −100 to −2,000) among them.
   The 792 `AddExp` without a name, of −50 to −200 by the function's creature's type, stand in the functions `Strafe:<n>.<m>` of nine trees, the dynamic quests' failures (`Strafen`, 123), which no script calls by name and only a template reaches, so that none runs in the release ("The dynamic quests").
 - `Gewinn` (`0x4AC940`) reads up to three numbers from the tags `0x0B` and `0x9F` in their order: its flags, a value `v` and a step `s` held to 0 to 5.
@@ -477,7 +501,10 @@ The trees hold 1,023 `AddExp` (17), 1,473 `AddGold` (18) and 5,666 `Gewinn` (125
   - The flags 4, 8, `0x10` and `0x20` choose a type each, of a category at random among 7, 8, 9, 15, 16, 20, 29, 30 and 31, among 5 and 13, among 6, 13, 17, 18, 19 and 21 to 25, and of 8, by the drops' type (`0x5C7FA0`, of the hero's class, the weapon kind any) at `v + R(0, 3)`.
     Each replaces the one before, so at most one item is made through `0x5D5080` (**confirmed** by code; **seen**: docs/re/evidence/netscript.md, "Reward item, side-quest rune and floating lines").
   - Their quality (`0x4AD461`): `S` the step's number of 50, 100, 80, 200, 500 and 800, `F` the difficulty's items' factor of 1.0, 1.4, 1.9, 2.9 and 4.2; a key rolled on the drops' weights as a death's pass rolls it, with the bonus `⌊S·F/10⌋` (at most 700) and the factor `g = 10·((1 − ItemThrowFactor)·S/400 + ItemThrowFactor)`; the item maker's `16 − key` for the keys 2 to 15, else 0.
-  - The flag `0x40`, or no type made, takes a rune of the hero's class instead (`0x45F410`: one of a list of 12 to 21 runes of each hero type, drawn again up to five times while it is no rune), and counts it among the class's runes given (the player's `+0x5710`, `0x424690`).
+  - The flag `0x40`, or no type made, takes a rune of the hero's class instead (`0x45F410`) and counts it among the class's runes given (the player's `+0x5710`, `0x424690`).
+    `0x45F410` draws from a list of 12 to 21 runes per hero type (1 to 9; for any other type `5375 + rand() % 257`), retrying up to five times (six draws at most) when the drawn type fails any of three checks.
+    It retries when the type has a `wpmod.bin` template of word 38 `-1` (`0x42CA70`), lacks a `Weapon.pak` record or has `+0x84` bit `0x40` set (`0x4340B0`), or has `items.pak +0x6A` equal to 0 (`0x43AF10`), returning the sixth draw if all five retries fail.
+    Five entries in the per-class lists are disabled runes with `+0x84` bit `0x40` set and no hero class bits (`5622` for class 2, `5383` for class 3, `5564` for class 5, `5776` for class 8 and `5635` for class 9), so each is redrawn unless rolled six times in a row.
   - The item is made 40 units before the hero along its facing (`0x450680`), on its layer (`sdk_CREATE`), at rest: neither the reward nor the side quest's rune below calls the flight `0x44DED0` (**confirmed** by code).
     Its level (`0x4AD8CB`…`0x4ADA15`, **confirmed** by code): a bound of 1; where the hero's sector (`0x63CFC0` of its place) has a highest above 0, its lowest and highest are each raised by the difficulty's addition (`OffLevel`, `LevelKap`; column 5 on bronze, 0 to 3 from silver to niobium) and then by `OffLevelProz` %, truncated, as a container's items' bounds (docs/re/containers.md).
     The highest adds the global `0xAB4680`, which nothing writes, and the bound is the greater of the lowest and of the least of 1 and the highest (the compiler folds the bound's 1 into the test of the highest), scaled through the difficulty's level scaling with no time played (`0x552230(b, 0)`).
@@ -551,6 +578,42 @@ The start sets quest 45 up and its `TriggerQuest` enters it at once (`0x48F030`,
 - A pickup counts the item's type (`0x4AAAE0`, from `cCreature::pickupItem` at `0x558175`), but an item of `+0x14` bit `0x4000`: first every entry whose type is a creature's takes the item of that creature's `SetDrop` (`+0x762C`).
   Then the item's entry counts down as a kill's does, and an item counted is kept among the main quest's items and destroyed (docs/re/items.md, "What becomes of the item").
 - The Seraphim's tree has 13 `SetOnKill`s and 17 `SetOnCollect`s.
+
+## `GroupGoto`
+
+**Confirmed** by code (`0x49FC50`) and on all 20 trees unless marked otherwise.
+
+- **Operands** (`0x49FC78`–`0x49FD85`, switch `0x4A0200` over tags `0x04..=0x8A`): locals start at `group = -1`, `world_x = -1`, `world_y = -1`, `floor = -1`, teleport flag 0 and FX flag 0.
+  Only five tags are handled, and every other tag (including `0x66`, `0x37`, `0x0B`, `0x0C` and `0x0D`) is ignored:
+  - `0x11` (`0x49FCD3`) sets the raw script group number (without the `0x40000000` AI-group bit); a repeated `0x11` overwrites.
+  - `0x04` (`0x49FD02`) reads a cell or `DefPos` name through `0x472BC0`, drops the operand's floor in `sdk_BUILD_POS(0, x, y, 0)`, computes cell-centre world coordinates `trunc((c + 0.5) * 53.66563)` (`0x890670`, `0x890DC0`), and sets `floor = -1`.
+  - `0x20` (`0x49FCE2`) copies raw `(world_x, world_y, floor)` directly; when tag `0x04` holds `CPOS:HERO` or `CPOS:RES:...`, `0x472BC0` (`0x47427D`–`0x474445`) resolves the creature's world position and returns `0x20`, so `CPOS:` runs this case and keeps `floor`.
+  - `0x7B` (`0x49FD59`) sets the teleport flag; `0x8A` (`0x49FD60`) sets the FX flag.
+  - A repeated `0x04` or `0x20` overwrites the target; missing coordinates are not checked, leaving `world_x = -1` and `world_y = -1`.
+- **Immediate run and group walk** (`0x49FD89`–`0x49FE5F`): `GroupGoto` (74) never reads the anim-mode word (`0xAB73DC`) and always runs at once, outside or inside `SetAnimMode` and `SetCinemaMode` spans.
+  It returns immediately if `group <= 0`, looks up `group` in the interpreter's group map `+0x7510` (`0x4C4E40`), and returns if absent or empty.
+  If the group holds more than 1,000 ids (`0x49FDC8`–`0x49FDDE`), it empties the list (`0x6AFD20`) and returns without moving anyone.
+  It walks the stored object ids in vector order (`i = 0 .. count - 1`), resolving each via `cObjectManager::get` (`0x5FE000`) and `dynamic_cast<cCreature*>` (`0x84A961`).
+  It skips null or non-creature slots and does not filter dead, deaf, fighting, mounted or hero creatures itself.
+  In a network game (`DAT_0182EBEC != 0`), it claims ownership (`+0x39`) for non-player ids above 16 (`0x7DB090`).
+  It leaves each member's script queue (`+0x588`) and own home (`+0x2B9`) untouched.
+- **Walk mode** (`0x7B` absent, `0x49FF40`–`0x4A00FF`): index `i` is the raw vector index (counting skipped slots), and member `i == 0` targets `(world_x, world_y)` directly (`0x49FF86`).
+  For `i >= 1`, it chooses ring radius `r = 20` for `1 <= i <= 4`, `r = 40` for `5 <= i <= 12` and `r = 60` for `i >= 13` (`0x41A00000`, `0x42200000`, `0x42700000`).
+  It draws `deg = rand() % 360` (`0x849B40`) with `rad = deg * 3.1415 / 180` (`0x890E18`, `0x890E14`) and computes `tx = trunc(world_x + r * (cos(rad) - sin(rad)))` and `ty = trunc(world_y + r * (sin(rad) + cos(rad)))` (grid radius `r * sqrt(2)`, no walkability test).
+  When `floor < 0`, it reads the member's floor `*(u8*)(member + 0x24)` (`0x49FFED`) and stores it back into the shared local `floor` (`0x49FFF6`), so later members `i >= 1` inherit the first live member's floor rather than reading their own.
+  If the member's model is unloaded (`0x44C320 == 0`), it calls `vtable+0x28(1)` (`0x44C330(1)`, which loads only while timer bit `+8` bit 7 is set) and starts the standing clip `0x5467A0(0)` via `vtable+0x2C` (`0x49FFFA`–`0x4A0025`).
+  It posts `cEvent_creature` type 4 (`0x4A0070`–`0x4A00FF`) with gait `+0x14 = 2` (always running; `0x66` is ignored), `(tx, ty)`, `+0x20 = 0` and `floor`.
+  In `cCreature::receive` (`0x52E62B`, `0x52EE60`–`0x52F19A`), dead (`+0xFC == 9`), deaf (`+0x200 & 0x10`; docs/re/ai.md, "The bit `0x10` of `+0x200`") and heroes in dialogue (`+0xC <= 16`, `+0xFC == 10` or `+0x150 == 7`) drop event 4.
+  Mounted riders forward event 4 to their mount, and standing creatures within `|dx| < 30 && |dy| < 30` (60 for a horse) turn in place; otherwise it sets AI state `+0xFC = 2` and `+0xFE = 0` (interrupting idle or combat) with running target `(tx, ty, floor)`.
+- **Teleport mode** (`0x7B` present, `0x49FE64`–`0x49FF3B`): replaces `floor < 0` with `0`, converts `(world_x, world_y)` back to cell `(cx, cy)` via `0x6224E0` (`trunc(w / 53.66563)`), and computes a 3-wide grid cell `base_x = cx + (i % 3) - 1`, `base_y = cy + (i / 3) - 1`.
+  It calls `sdk_ENGINE_TP(base_x, base_y, f, 1)` (`0x54D9D0` at `0x49FEDD`); if that returns 0, it scans a 5 × 5 fallback (`dx = 0..4`, `dy = 0..4`) calling `sdk_ENGINE_TP(base_x + dx - 2, base_y + dy - 2, f, 1)` until the first non-zero return (`0x49FEEA`–`0x49FF33`).
+  This branch skips model preloading and does not filter dead or deaf members.
+  `sdk_ENGINE_TP` registers the timer listener (`0x640640`), forwards riders to their mount, checks walkability (`0x4EBCA0`) and horse-in-dungeon (`0x63D1C0`), moves to cell centre, stamps fog explored (`0x5997C0`), resets AI state and action to 0, and moves followers and slot-18 mounts (updating followers' `+0x2B9` home, not the member's own).
+- **Per-member FX** (`0x8A` present, `0x4A0107`–`0x4A01BD`): after walking or teleporting each member, tag `0x8A` spawns object 856 (`FX_GENERIC`, `0x4A0120`) at the member's current `cPos` (`+0x18`) and sends FX event `0x50` with `caster = target = member_id`, colour `+0x38 = 0x000080FF` and variant `+0x3C = 1` (docs/re/effects.md, "The generic system's flashes").
+- **Across the 20 trees**: there are 340 `GroupGoto` records (32 unique entries): 30 in `netscript` and `addon-netscript`, 19 in `type_npc_seraphim`, 18 in the other 8 Ancaria trees, and 13 in the 9 Underworld campaign trees.
+  Observed tags are `0x11` (340), `0x04` (340), `0x7B` (44, in quests 32, 34 and 35), `0x8A` (22, in quests 32 and 34) and `0x37` (11, ignored, in `Dialog:take403`); none uses `0x20`, `0x66`, negative coordinates or a floor above 0.
+  Of the 340 records, 285 stand outside anim/cinema mode, 33 inside `SetAnimMode` (`ding1002`, `ablehnen9010`, `belohnung1_9010`) and 22 inside `SetCinemaMode` (`QIS_OnEnter35`).
+  Destinations comprise 287 literal positive floor-0 cells, 42 `DefPos` names (4 floor-0 places: `pos_kuh403`, `pos_go2_703`, `pos_schergengo1111`, `posgehFeenbach`) and 11 `CPOS:HERO` (`spinnen1503`).
 
 ## Dialogues
 
@@ -642,6 +705,7 @@ The start sets quest 45 up and its `TriggerQuest` enters it at once (`0x48F030`,
   The world's mouse handler still takes such a click and sends the hero its order (`0x6172C0` calling `0x617030`; engine state `+0x54` lacks bit `0x4000`, on which, as on the cinema bit, the handler leaves at once): it is the hero in its talk that does not act on the order (where its handler drops it is not read).
   The window itself takes only presses inside its rectangle (docs/re/window.md, "The interface's controls"), and clicks inside it off its links do nothing (**seen**: docs/re/evidence/netscript.md, "World clicks, keys and saves while a dialogue is open").
 - Keys go on through a talk: Esc opens and closes the menu over a game, P pauses and resumes, and I opens the inventory (**seen**: docs/re/evidence/netscript.md, "World clicks, keys and saves while a dialogue is open").
+  `M` alone among in-game letters is blocked while a dialogue with buttons is shown (`0x758379`, `0x17EA2E4`), whereas clicking `UI_TB_MAP` outside the dialogue box opens the world map behind it and `M` still closes it (**seen**, docs/re/evidence/maps.md, "World map key and taskbar button over a dialogue"; docs/re/maps.md, "The window").
   While the menu over a game shows, the dialogue's window is not drawn, though the interface still lists it as shown, and it is drawn again as the menu closes; the dialogue's window takes none of the menu's presses.
   Under the key P's pause the window is drawn, darkened with the rest of the screen under the busy dialog.
 - No save is made while the window shows (**seen**: docs/re/evidence/netscript.md, "World clicks, keys and saves while a dialogue is open").
@@ -883,7 +947,7 @@ The first three pairs are in all 20 trees, the fourth in the ten Underworld tree
   Nothing else runs them: `0x416F00` is reached only from the clock's advance (`0x4176C0`), so the timers stand while the clock stands, at rates of 0 that only a write past the clock's setters makes (**confirmed** by code; docs/re/daynight.md, "The clock").
   The function runs by its name (`0x46BF40`), so only while its quest is set up (`0x46BA90`); an id of `0x10000000` or more names a creature, with which the function runs, after the quests' hook `0x471790` with the event 6.
 - `DelTimer` (57, `0x4985E0`, `0x4177E0`) takes the first timer of its id (`0B`) out, the list's last moved into its place.
-- So `38` is in minutes of the game's clock: 1,440 a day, 4,320 three days, 10,080 seven (a day of the game an hour of play is docs/re/daynight.md's **hypothesis**).
+- So `38` is in minutes of the game's clock: 1,440 a day, 4,320 three days, 10,080 seven (a game day lasts 1 hour of unpaused play at rate 1.0; docs/re/daynight.md, "The clock").
 - The count takes months of 30 days and years of 12, but the date's carry (`0x416DA0`) makes eleven months of 29 days and the fifth of 34.
   So the count leaps a day ahead at the end of each other month, falls four days behind at the end of the fifth, and 31 days ahead at the end of the year: a timer across such an end runs a day early, four days late, or at once (not yet seen in the running original).
 - The `IF` tags `0x49` and `0x4A` test that a variable's bit is set or clear, both false where the variable is missing (`0x4987B0`).
@@ -1404,6 +1468,14 @@ In the Seraphim's tree 65 functions hold 74 spans, 72 of `SetAnimMode` and 2 of 
   An unknown name's 255 enters AI state 6 (`0x51CFD0`), whose action 4 rejects any spell outside `1..=72` (`0x51D184`–`0x51D195`) and stops the creature (`0x54E6D0`), while all `Attack` records across the 20 trees name only `ECS_TELEPORT`, `ECS_FIRESTRIKE`, `ECS_METEOR`, `ECS_WINDSTRIKE` and `ECS_FLASH`.
   **Seen**: the captive Seraphim of quest 209 leaves via `Attack` `ECS_TELEPORT`, casting sights 774 and 775 (`0x522742`; docs/re/evidence/netscript.md, "Quest 209 captive Seraphim ECS_TELEPORT sights").
   The spell 1's executor makes the 775 at `0x522B28` and the 774 at `0x522C00` (**confirmed** by code).
+  For `ECS_TELEPORT` (`spell == 1`), an unqueued single-attacker `Attack` checks `0x6405D0` (`+8` bit 7, timer-listener registration for active 3 × 3 sectors within `6,900` world units, never screen visibility; `0x4A3E19`–`0x4A3E8B`).
+  When `0x6405D0` is 0, it takes `abs(wx)` and `abs(wy)` (`0x4A3E29`–`0x4A3E46`), converts back to cell via `0x6224E0` (shifting negative cell `-c` to `c - 1`), preserves `floor` unchanged, skips `0x522742` range and line-of-sight tests, and calls `sdk_ENGINE_TP(cx, cy, floor, 1)` (`0x4A3E75`).
+  That direct teleport moves followers and slot-18 mounts and stamps fog explored (`0x5997C0`), without spawning sights 774 or 775 or playing sound 2023.
+  When `0x6405D0` is 1, or on the queued kind-4 step (`0x59E5A6`, ticked only by `cCreature::update` `0x5375C0` while `+8` bit 7 is set and carrying no `sdk_ENGINE_TP` shortcut), it sends event `0x105` (`PHASEN`) regardless of screen visibility.
+  Both 774 and 775 spawn on the timer list, so 774 ticks off-screen (`0x771410`) and teleports the caster after `3.347 / s` seconds (`s = +0x3E6 * 0.01`), while `0x54D6E0(0)` keeps an active `PHASEN` caster on the timer list even if its sector deactivates.
+  In `0x522742` (`0x522742`–`0x52277F`), negative coordinates (`wx < 0 && wy < 0`) take `abs(wx)`, `abs(wy)` and `abs(floor)`, preserving non-zero floors such as `posMagierEnklaveShareefECS` floor 1 in `Init61` (docs/re/arts.md, "The Mage's other spells").
+  Across all 20 trees, 506 `Attack` records name `ECS_TELEPORT` (45 unique entries, all `[0x01, 0x04, 0x67]`): 484 unqueued and 22 queued under `SetAnimMode` (`ding1002` and `rg1_goodie2_addon_sieg`).
+  Their destinations are 230 literal negative floor-0 cells and 276 `DefPos` names across 20 definitions (19 negative, including floor-1 `posMagierEnklaveShareefECS`, and 1 positive, `pos_valor_hq_11` in `gd_1101`).
 - **The others, done at once**:
   - `SetPlayMode` naming a creature (kind 5, `0x59E926`) queued only while the bit holds and the creature is found, the mode then ended at its turn (none in the 20 trees, whose 1,160 name none);
   - `ActObj` (kind 6, `0x59E9D5`), a creature and an object, tags `0x07`, `0x0F`, `0x26` and `0x2D` opening (default) and `0x06`, `0x10`, `0x27` and `0x2C` closing, a mount (`0x4266F0`) mounted or left via event 7, a door's trigger set or cleared with slot 170 or 171 (quest 1602);

@@ -4,7 +4,7 @@
 //! absorbs (`souls`) swells them and lights a pale yellow glow that shrinks away
 //! (`opensacred_rules::particles::Soulcatcher`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, Soulcatcher};
 
@@ -313,8 +313,15 @@ impl Plugin for SoulcatchersPlugin {
             .init_resource::<Looks>()
             .add_systems(
                 Update,
-                (show, twirl)
-                    .chain()
+                show.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                twirl
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

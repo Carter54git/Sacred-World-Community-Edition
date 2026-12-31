@@ -128,6 +128,7 @@ pub struct Course {
     pub slows: f32,
     pub life: f32,
     pub strikes: Strikes,
+    #[serde(with = "crate::saves::fixed::index")]
     pub look: usize,
     /// How near it strikes a creature, with the creature's size: its own size (`items.pak
     /// +0x14`, 50 for 0).
@@ -799,7 +800,11 @@ fn fly(
         MessageReader<Pops>,
         Option<Res<fight::Experience>>,
         (
-            Query<(Option<&fight::Holding>, Option<&fight::Combat>)>,
+            Query<(
+                Option<&fight::Base>,
+                Option<&fight::Holding>,
+                Option<&fight::Combat>,
+            )>,
             ResMut<Dice>,
             Option<Res<fight::Rules>>,
             Query<(&ai::Mind, &Transform), Without<Flying>>,
@@ -1035,9 +1040,14 @@ fn fly(
                             .map_or(opensacred_rules::fight::RARE, |rules| {
                                 rules.rare(opensacred_rules::fight::STONEWALL)
                             });
-                        let refused = holdings.get(target).is_ok_and(|(holding, combat)| {
+                        let refused = holdings.get(target).is_ok_and(|(base, holding, combat)| {
                             let attributes = combat.map_or([0.0; 6], |combat| combat.attributes);
-                            crate::knock_down::refuses(holding, (attributes, params), &mut dice.0)
+                            crate::knock_down::refuses(
+                                base.map_or(0, |base| base.id),
+                                holding,
+                                (attributes, params),
+                                &mut dice.0,
+                            )
                         });
                         if refused {
                             debug!("bolts: the hero's set refuses {entity}'s knock-back");
@@ -1216,7 +1226,7 @@ impl Plugin for BoltsPlugin {
                 Update,
                 (fire, launch, fly)
                     .chain()
-                    .after(Step::Npcs)
+                    .after(Step::Models)
                     .in_set(Playing)
                     .in_set(Flown),
             );
@@ -1844,7 +1854,7 @@ mod tests {
             remaining: 0.0,
         };
         let mut hero_arts = crate::arts::HeroArts::new_game(
-            std::path::Path::new("no assets"),
+            &crate::tables::Tables::new(std::path::Path::new("no assets")),
             1,
             &[entry(1018, 3), entry(1019, 4)],
             Vec::new(),

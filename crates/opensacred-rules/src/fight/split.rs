@@ -1,7 +1,8 @@
 //! The split of a struck creature by its attacker's bonus 846 ([`SPLIT`]): who may be split
 //! ([`may_split`]), its roll ([`splits`]), the points tried for the new creature ([`places`],
 //! from [`screen_heading`]) and the two's health after it ([`halved`]) (`0x56F011`–`0x56F679`;
-//! docs/re/fight.md, "The rare effects").
+//! docs/re/fight.md, "The rare effects"; docs/decisions/fight.md, "The split places its new
+//! creature beside the struck one").
 
 use crate::minds::Spot;
 use crate::spawning::Dice;
@@ -12,7 +13,7 @@ pub const SPLIT: u32 = 846;
 /// The size from which a struck creature is spared the split (`0x56F0A1`).
 pub const SPARED_SIZE: u32 = 300;
 
-/// How many angles from the attacker's heading the split tries, a degree apart
+/// How many angles from the heading the split tries, a degree apart
 /// (`0x56F0B7`–`0x56F164`).
 pub const TRIES: i32 = 360;
 
@@ -54,10 +55,12 @@ fn whole_degrees(degrees: f64) -> i32 {
     degrees as i32
 }
 
-/// The points the split tries for the new creature, in turn (`0x56F0B7`–`0x56F164`): `reach` from
-/// the attacker's place `from` in whole units along each of the angles `heading`, `heading + 1`,
-/// … in whole degrees, [`TRIES`] of them, which the cosine and the sine take as radians, so that
-/// two tries lie some 57° apart; each coordinate cut toward 0 to whole units.
+/// The points the split tries for the new creature, in turn (`0x56F0B7`–`0x56F164`;
+/// docs/decisions/fight.md, "The split places its new creature beside the struck one"): `reach`
+/// from `from` (the struck creature's place in our game, where the original uses the attacker's)
+/// in whole units along each of the angles `heading`, `heading + 1`, … in whole degrees,
+/// [`TRIES`] of them, which the cosine and the sine take as radians, so that two tries lie some
+/// 57° apart; each coordinate cut toward 0 to whole units.
 pub fn places(from: Spot, heading: i32, reach: f32) -> impl Iterator<Item = Spot> {
     let (x, y) = (from.x.trunc(), from.y.trunc());
     (0..TRIES).map(move |step| {
@@ -138,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn the_split_tries_its_points_from_the_attackers_place_in_whole_units() {
+    fn the_split_tries_its_points_from_the_centre_in_whole_units() {
         // The place 100.9 cut to 100, then 100 + 26.9 = 126.9 cut to 126: not 127.
         let tried: Vec<Spot> = places(Spot::new(100.9, 200.9), 0, 26.9).take(1).collect();
         assert_eq!(tried[0], Spot::new(126.0, 200.0));

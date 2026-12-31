@@ -180,6 +180,15 @@ impl Steps {
     pub fn ran(&self) -> u64 {
         self.ran
     }
+
+    /// A [`Steps`] whose current frame is an active step (`this = true`), for tests.
+    #[cfg(test)]
+    pub(crate) fn active_for_test() -> Self {
+        Self {
+            this: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// What holds the next frame, as the end of this one found it.

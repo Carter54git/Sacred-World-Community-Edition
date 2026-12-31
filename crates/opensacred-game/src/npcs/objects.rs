@@ -13,7 +13,7 @@ use super::*;
 pub(super) const CHEST: u8 = 4;
 /// The category of the waters' crab and fish (163 to 166), which `0x434070` passes as it does an
 /// item's type: an object of it is drawn under a liquid's surface ([`models::Sinks`]).
-pub(super) const SINKING: u8 = 0x20;
+pub(super) const SINKING: u8 = minds::STILL_CATEGORY;
 /// The category of the doors (`items.pak` 5650 to 5766, `0x428130`).
 pub(super) const DOOR: u8 = 10;
 /// The category of the specials (`cSpecial3D`, `0x451300`): the signposts 4993 to 4999.

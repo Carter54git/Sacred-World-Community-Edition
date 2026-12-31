@@ -161,14 +161,17 @@ impl crate::doings::Saves for Makes {
 )]
 fn start(
     mut commands: Commands,
-    mut ordered: Query<(
-        Entity,
-        &Ordered,
-        &mut Mind,
-        Option<&fight::Ranked>,
-        Option<&npcs::Arms>,
-        Option<&mut Transform>,
-    )>,
+    mut ordered: Query<
+        (
+            Entity,
+            &Ordered,
+            &mut Mind,
+            Option<&fight::Ranked>,
+            Option<&npcs::Arms>,
+            Option<&mut Transform>,
+        ),
+        Without<npcs::Dies>,
+    >,
     places: Query<&GlobalTransform>,
     (arts_tables, rules, mut dice, mut lines, mut made): (
         Option<Res<crate::arts::HeroArts>>,
@@ -384,9 +387,16 @@ const BLADES: u16 = 1008;
 /// (`0x582D50`), the energy bolts' sights at its hands with 1019's; the art ends with them where
 /// it does so, the others' clips playing on to their ends (the Seraphim's 1018 and 1019,
 /// `0x503B52`, #4065).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system's queries carry their filters"
+)]
 fn give(
     mut commands: Commands,
-    mut makers: Query<(Entity, &Makes, Option<&mut Mind>), With<npcs::ClipActs>>,
+    mut makers: Query<
+        (Entity, &Makes, Option<&mut Mind>),
+        (With<npcs::ClipActs>, Without<npcs::Dies>),
+    >,
 ) {
     for (entity, makes, mind) in &mut makers {
         let Some((art, boon)) = &makes.boon else {
@@ -455,7 +465,7 @@ fn at_range(
 
 /// A creature that fights at range by the Seraphim's effect 16 or 17 ([`at_range`]).
 #[derive(Component, Debug)]
-struct Bolted;
+pub(crate) struct Bolted;
 
 /// The facing of a maker at `here` turned to its target at `there`, the line turned by `angle`
 /// in radians, a positive one clockwise on the screen (`opensacred_rules::casts::art_turn`); none
@@ -479,7 +489,10 @@ fn turned(here: Vec3, there: Vec3, angle: f32) -> Option<Quat> {
 )]
 fn strike(
     mut points: MessageReader<ArtHit>,
-    mut makers: Query<(&mut Makes, Option<&mut Transform>, &GlobalTransform, &Mind)>,
+    mut makers: Query<
+        (&mut Makes, Option<&mut Transform>, &GlobalTransform, &Mind),
+        Without<npcs::Dies>,
+    >,
     targets: Query<(
         Entity,
         &GlobalTransform,
@@ -594,7 +607,7 @@ struct KickDice(crate::spawning::Rng);
 )]
 fn kick(
     mut commands: Commands,
-    makers: Query<(Entity, &Makes), With<npcs::ClipActs>>,
+    makers: Query<(Entity, &Makes), (With<npcs::ClipActs>, Without<npcs::Dies>)>,
     mut targets: Query<(
         Option<&Health>,
         Option<&Mind>,
@@ -903,7 +916,7 @@ fn leaps(
             Has<npcs::ClipActs>,
             Has<crate::making::Leap>,
         ),
-        Without<crate::sectors::OffTimer>,
+        (Without<crate::sectors::OffTimer>, Without<npcs::Dies>),
     >,
 ) {
     for (entity, mut leap, transform, mut mind, clip, acts, flying) in &mut leapers {
@@ -1101,7 +1114,7 @@ fn volleys(
             Option<&fight::Ranked>,
             Option<&crate::crowd::InTheWay>,
         ),
-        Without<crate::sectors::OffTimer>,
+        (Without<crate::sectors::OffTimer>, Without<npcs::Dies>),
     >,
     targets: Query<&GlobalTransform, With<crate::hero::Body>>,
 ) {
@@ -1175,6 +1188,7 @@ fn volleys(
         if let Some(model) = model {
             flight.insert((
                 crate::models::scene(&assets, &model),
+                crate::model_effects::ItemType(dagger),
                 crate::models::Ordered::default(),
             ));
         }
@@ -1310,9 +1324,11 @@ fn daggers(
                 volley.more -= 1;
                 volley.wait = casts::DAGGER_THROWN_AFTER;
                 volley.flying = false;
+                // Minimummy volley dagger ninth argument `rand() % 4 + 1` (`0x4FEEC8`).
+                let kind = u8::try_from(dice.0.below(4) + 1).unwrap_or(1);
                 commands
                     .entity(flight.thrower)
-                    .insert(npcs::Rearms::dagger());
+                    .insert(npcs::Rearms::dagger(kind));
             }
         }
     }
@@ -1331,13 +1347,14 @@ impl Plugin for CreatureArtsPlugin {
                 Update,
                 (at_range, start, strike, kick, give, end)
                     .chain()
+                    .after(crate::frame::Step::Models)
                     .run_if(in_state(crate::game::AppState::InGame)),
             )
             .add_systems(
                 Update,
                 (volleys, daggers, leaps)
                     .chain()
-                    .after(crate::frame::Step::Npcs)
+                    .after(crate::frame::Step::Models)
                     .in_set(crate::frame::Playing)
                     .in_set(crate::frame::Unpaused),
             );
@@ -1502,10 +1519,10 @@ mod tests {
         let volley = app.world().get::<Volley>(thrower).unwrap();
         assert!(!volley.flying && volley.more == 0);
         assert!((volley.wait - casts::DAGGER_THROWN_AFTER).abs() < 1e-6);
-        assert_eq!(
-            app.world().get::<npcs::Rearms>(thrower),
-            Some(&npcs::Rearms::dagger())
-        );
+        let rearms = app.world().get::<npcs::Rearms>(thrower).unwrap();
+        let kind = rearms.damage_kind();
+        assert!((1..=4).contains(&kind), "{rearms:?}");
+        assert_eq!(rearms, &npcs::Rearms::dagger(kind));
         // The last flies off past a hero that is gone, and the volley ends at its arc's end.
         app.world_mut().entity_mut(thrower).remove::<npcs::Rearms>();
         app.world_mut().get_mut::<Volley>(thrower).unwrap().flying = true;

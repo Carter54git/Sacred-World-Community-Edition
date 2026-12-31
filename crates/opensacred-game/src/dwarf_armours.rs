@@ -7,12 +7,15 @@
 //! from its root (`fx::Orders::borne_by`, #3458); its light the same colour (`fx_lights`)
 //! (`opensacred_rules::particles::DwarfArmour`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{DWARF_ARMOUR_HALF, DWARF_ARMOUR_TEXTURES, DwarfArmour};
 
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture,
+};
 use crate::fx_lights::FxLight;
 use crate::game::{AppState, Data};
 use crate::iso;
@@ -164,6 +167,7 @@ fn make(
                 Transform::IDENTITY,
                 NoFrustumCulling,
                 RenderLayers::layer(iso::UNTINTED),
+                BoneMesh,
             ));
         }
     }
@@ -172,19 +176,30 @@ fn make(
 /// Runs each look a frame on (`0x7B78E0`) and draws it (`0x7B79A0`) at its bearer's feet: its
 /// rings flat, each turned by its turn (`0x7631E0`), and its light's colour; it goes once it has
 /// faded out, or with its bearer.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(Entity, &mut Shown, &mut Transform)>,
-    places: Query<&GlobalTransform>,
+    mut shown: Query<
+        (
+            Entity,
+            &mut Shown,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
     mut lights: Query<&mut FxLight>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
     let (across, depth) = iso::fx_axes();
-    for (entity, mut sight, mut transform) in &mut shown {
+    for (entity, mut sight, (mut transform, mut global), parts) in &mut shown {
         let sight = &mut *sight;
         sight.look.update(dt);
         let Ok(origin) = places.get(sight.bearer).map(GlobalTransform::translation) else {
@@ -195,7 +210,7 @@ fn run(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation = origin;
+        crate::fx::lay(origin, (&mut transform, &mut global), parts, &mut laid);
         let colour = sight.look.colour();
         if let Ok(mut light) = lights.get_mut(sight.light)
             && light.colour != colour
@@ -233,13 +248,20 @@ pub struct DwarfArmoursPlugin;
 
 impl Plugin for DwarfArmoursPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Looks>().add_systems(
-            Update,
-            (make, run)
-                .chain()
-                .in_set(Playing)
-                .in_set(Unpaused)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Looks>()
+            .add_systems(
+                Update,
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }

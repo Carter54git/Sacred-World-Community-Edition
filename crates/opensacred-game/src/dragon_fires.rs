@@ -59,8 +59,10 @@ impl Materials {
     }
 }
 
-/// A breath to make at its dragon's head.
+/// A breath to make at its dragon's head; ends as its sector leaves the 3 × 3 about the hero
+/// ([`crate::sectors::EndsIdle`]).
 #[derive(Component)]
+#[require(crate::sectors::EndsIdle)]
 struct Unmade {
     dragon: Entity,
     variant: u8,
@@ -217,8 +219,10 @@ pub fn breathe(
 }
 
 /// A breath that burns: its flames in the frame of its entity's place, the dragon and its head,
-/// and the mesh its flames go into.
+/// and the mesh its flames go into; ends as its sector leaves the 3 × 3 about the hero
+/// (`0x4954C0`, `0x5A6210`; [`crate::sectors::EndsIdle`]).
 #[derive(Component)]
+#[require(crate::sectors::EndsIdle)]
 struct Breath {
     fire: DragonFire,
     dragon: Entity,
@@ -228,8 +232,10 @@ struct Breath {
 }
 
 /// A fire on the ground: its flames in the frame of its place, their mesh, the dragon that laid
-/// it, its damages, and whether it has struck.
+/// it, its damages, and whether it has struck; ends as its sector leaves the 3 × 3 about the hero,
+/// as the original's 923 does (`0x4954C0`, `0x5A6210`; [`crate::sectors::EndsIdle`]).
 #[derive(Component)]
+#[require(crate::sectors::EndsIdle)]
 struct OnTheGround {
     fire: GroundFire,
     ramp: Ramp,
@@ -617,5 +623,69 @@ mod tests {
             (struck.attacker, struck.target, struck.fixed),
             (dragon, target, Some(damages))
         );
+    }
+
+    #[test]
+    fn dragon_fires_end_when_their_sector_leaves_the_active_3_by_3() {
+        use bevy::ecs::system::RunSystemOnce;
+        let size = iso::CELL * opensacred_data::world::SIDE as f32;
+        let at = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
+        let mut world = World::new();
+        let dragon = world.spawn_empty().id();
+        world.spawn((
+            Transform::from_translation(at(50.0, 50.0)),
+            crate::hero::Body::standing(),
+        ));
+        let unmade = world
+            .spawn((
+                Transform::from_translation(at(52.0, 50.0)),
+                Unmade { dragon, variant: 0 },
+            ))
+            .id();
+        let breath = world
+            .spawn((
+                Transform::from_translation(at(52.0, 50.0)),
+                Breath {
+                    fire: DragonFire::new(0, &mut Rng::of(1, 2, 3)),
+                    dragon,
+                    head: dragon,
+                    mesh: Handle::default(),
+                    lit: false,
+                },
+            ))
+            .id();
+        let ground = world
+            .spawn((
+                Transform::from_translation(at(52.0, 50.0)),
+                OnTheGround {
+                    fire: GroundFire::new(0),
+                    ramp: GroundFire::ramp(),
+                    mesh: Handle::default(),
+                    caster: dragon,
+                    damages: [10.0; 4],
+                    struck: false,
+                },
+            ))
+            .id();
+        let near = world
+            .spawn((
+                Transform::from_translation(at(50.0, 50.0)),
+                OnTheGround {
+                    fire: GroundFire::new(0),
+                    ramp: GroundFire::ramp(),
+                    mesh: Handle::default(),
+                    caster: dragon,
+                    damages: [10.0; 4],
+                    struck: false,
+                },
+            ))
+            .id();
+        world
+            .run_system_once(crate::sectors::end_idle)
+            .expect("end_idle runs");
+        for far in [unmade, breath, ground] {
+            assert!(world.get_entity(far).is_err());
+        }
+        assert!(world.get_entity(near).is_ok());
     }
 }

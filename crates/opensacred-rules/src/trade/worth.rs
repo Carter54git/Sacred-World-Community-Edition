@@ -146,7 +146,7 @@ impl Prices {
                 b.f32("RareSlotGold").unwrap_or(default.rare_slots[2]),
             ],
             promille: b.f32("PricePromille").unwrap_or(default.promille),
-            norms: drops::norms(&b.image),
+            norms: b.effect_norms_table(),
         }
     }
 }
@@ -163,8 +163,23 @@ pub struct Item<'a> {
     pub price: i64,
 }
 
-/// The worth of `item` (`0x5D3AB0`), its sockets' items left out: a potion's and a book's its
-/// record's price (a book of none 600); another's of its values:
+/// The fallback gold roll of a gold pile (`5132..=5135`) whose record price is 0 (`0x5D3BDF`–
+/// `0x5D3CCA`): `rand() % 47 + 8`, `% 437 + 98`, `% 4465 + 986`, and `% 44325 + 9430`, none for
+/// any other type.
+pub fn gold_roll(item: u32, dice: &mut impl crate::spawning::Dice) -> Option<i64> {
+    let (span, base) = match item {
+        5132 => (47, 8),
+        5133 => (437, 98),
+        5134 => (4_465, 986),
+        5135 => (44_325, 9_430),
+        _ => return None,
+    };
+    Some(i64::from(dice.below(span)) + base)
+}
+
+/// The worth of `item` (`0x5D3AB0`), its sockets' items left out: a potion's, a gold pile's
+/// (`5132..=5135`, see [`gold_roll`] when 0) and a book's its record's price (a book of none
+/// 600); another's of its values:
 ///
 /// 1. `d = (Σ wₖ·leastₖ + Σ wₖ·mostₖ)/2` by the damage's weights; where above 0, the worth
 ///    `⌊c2·d² + c1·d + c0⌋` by the row `PriceDmg:`, a single float before it is cut;
@@ -181,6 +196,9 @@ pub struct Item<'a> {
 /// 6. a rune's (not a ring's or an amulet's) a fiftieth; a worth of 0 its record's price; times
 ///    `PricePromille`.
 pub fn worth(prices: &Prices, item: &Item) -> i64 {
+    if drops::GOLD.contains(&item.item) {
+        return item.price;
+    }
     match item.category {
         POTIONS => return item.price,
         BOOKS if item.price != 0 => return item.price,
@@ -274,7 +292,7 @@ fn bonus_worth(
         0..200 => per(0),
         1000.. => per(1),
         600..799 => per(2),
-        840..870 => {
+        840..=867 => {
             // A special effect sets the factor back to 1 (`0x5D43A1`).
             *factor = 1.0;
             let index = usize::try_from(effect - FIRST_SPECIAL).unwrap_or(usize::MAX);
@@ -403,13 +421,17 @@ mod tests {
             effect,
             value,
         };
-        // 3 of an effect below 200, 2 of one above 999, 5 of the luck 840 at 20 each, the
-        // critical 859 at 150 whatever its value; no records, so all added.
+        // 3 of an effect below 200, 2 of one above 999, 4 of a skill 600..799 at 40 each, 5 of the
+        // luck 840 at 20 each, the critical 859 at 150 whatever its value; no records, so all added.
         ring.bonuses[0] = bonus(100, 3);
         ring.bonuses[1] = bonus(1005, 2);
-        ring.bonuses[2] = bonus(840, 5);
-        ring.bonuses[3] = bonus(859, 9);
-        assert_eq!(worth(&prices, &item(RINGS, &ring)), 300 + 180 + 100 + 150);
+        ring.bonuses[2] = bonus(605, 4);
+        ring.bonuses[3] = bonus(840, 5);
+        ring.bonuses[4] = bonus(859, 9);
+        assert_eq!(
+            worth(&prices, &item(RINGS, &ring)),
+            300 + 180 + 160 + 100 + 150
+        );
     }
 
     #[test]
@@ -465,5 +487,79 @@ mod tests {
             [0.0; KINDS],
         );
         assert_eq!(worth(&prices, &item(RUNES, &staff)), 48);
+    }
+
+    #[test]
+    fn gold_piles_bypass_promille_and_effects_868_869_keep_factor() {
+        // Gold piles 5132..=5135 return record price before PricePromille (`0x5D3BDF`).
+        let mut prices = Prices {
+            promille: 0.5,
+            norms: vec![[0.0; 6]; 74],
+            ..Prices::default()
+        };
+        let none = ItemValues::default();
+        for pile in 5132..=5135 {
+            let mut gold = item(15, &none);
+            gold.item = pile;
+            gold.price = 600;
+            assert_eq!(worth(&prices, &gold), 600);
+        }
+        // Fallback zero-price rolls for 5132..=5135 (`0x5D3BDF`–`0x5D3CCA`).
+        struct Record {
+            pick: u32,
+            last_span: u32,
+        }
+        impl crate::spawning::Dice for Record {
+            fn below(&mut self, n: u32) -> u32 {
+                self.last_span = n;
+                self.pick
+            }
+        }
+        for (pile, expected_span, lo, hi) in [
+            (5132, 47, 8, 54),
+            (5133, 437, 98, 534),
+            (5134, 4_465, 986, 5_450),
+            (5135, 44_325, 9_430, 53_754),
+        ] {
+            let mut d0 = Record {
+                pick: 0,
+                last_span: 0,
+            };
+            assert_eq!(gold_roll(pile, &mut d0), Some(lo));
+            assert_eq!(d0.last_span, expected_span);
+            let mut d_max = Record {
+                pick: expected_span - 1,
+                last_span: 0,
+            };
+            assert_eq!(gold_roll(pile, &mut d_max), Some(hi));
+            assert_eq!(d_max.last_span, expected_span);
+        }
+        let mut d = Record {
+            pick: 0,
+            last_span: 0,
+        };
+        assert_eq!(gold_roll(1712, &mut d), None);
+        assert_eq!(d.last_span, 0);
+
+        // Effects 868 and 869 are outside 840..=867: keep factor (1.5 from 811) and add value * 7.
+        prices.promille = 1.0;
+        prices.norms[11] = [0.0, 0.0, 0.0, 25.0, 2.5, 3.0];
+        let mut sword = values([[21.0, 23.0], [0.0; 2], [0.0; 2], [0.0; 2]], [0.0; KINDS]);
+        sword.attack = 5.0;
+        sword.defence = 2.0;
+        sword.bonuses[0] = Bonus {
+            condition: 0,
+            effect: 811,
+            value: 14,
+        };
+        for effect in [868, 869] {
+            sword.bonuses[1] = Bonus {
+                condition: 0,
+                effect,
+                value: 5,
+            };
+            // Base 747 + 5 * 7 = 782, then * factor 1.5 = 1173.
+            assert_eq!(worth(&prices, &item(5, &sword)), 1173, "effect {effect}");
+        }
     }
 }

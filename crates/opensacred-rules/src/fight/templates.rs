@@ -8,15 +8,14 @@ pub(super) type TemplateWords = [u32; 53];
 
 /// The templates of the items' values by the item types they serve, the first in the file's
 /// order for a type (`0x42CA70`), and the types' parents (`Weapon.pak +0x24`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Templates {
     pub(super) by_type: HashMap<u32, TemplateWords>,
     /// The entries of the magic bonus of each type's template (`magic::bonus`).
     pub(super) entries: HashMap<u32, Vec<[u32; 6]>>,
     pub(super) parents: HashMap<u32, u32>,
-    /// The types' families (`Weapon.pak +0x85`).
-    pub(super) families: HashMap<u32, u8>,
-    /// The effects' records of the balance's image (`crate::drops::norms`), which hold a magic
+    /// The effects' records of the balance (`opensacred_data::tables::Balance::effect_norms_table`),
+    /// which hold a magic
     /// bonus's value; none without the balance.
     pub(super) norms: Vec<[f32; 6]>,
     /// The types' records' words from `+4` (`Weapon.pak +0x84`), which an item that the maker
@@ -25,6 +24,27 @@ pub struct Templates {
     /// The level's factor's ends (`SpawnWeaponMin`, `SpawnWeaponMax`), which an item's own level
     /// takes ([`own_level`]).
     pub(super) spawn: [f32; 2],
+    /// `Balance.bin`'s `MinLevelFactor` (`0xAD55AC`, default `0.8`), which sets the item maker's
+    /// level cap (`216 / MinLevelFactor`) and word-39 floor (`0x5D5080`).
+    pub(super) min_level_factor: f32,
+    /// Item slots of category 16 (books/scrolls) or 28 (runes), which `0x5D5080` step 2 leaves
+    /// unchanged even when a template exists for them.
+    pub(super) unmade: std::collections::HashSet<u32>,
+}
+
+impl Default for Templates {
+    fn default() -> Self {
+        Self {
+            by_type: HashMap::new(),
+            entries: HashMap::new(),
+            parents: HashMap::new(),
+            norms: Vec::new(),
+            records: HashMap::new(),
+            spawn: [25.0, 275.0],
+            min_level_factor: crate::equipment::MIN_LEVEL_FACTOR,
+            unmade: std::collections::HashSet::new(),
+        }
+    }
 }
 
 /// The constant 0.01 of the item maker and of the skills (`0x890CB0`), a single-precision float a
@@ -94,34 +114,76 @@ impl Templates {
             .filter(|w| w.parent != 0)
             .map(|w| (w.id, w.parent))
             .collect();
-        let families = weapons
-            .iter()
-            .filter_map(|w| Some((w.id, u8::try_from(w.words_84.first()? >> 8).ok()?)))
-            .collect();
         let records = weapons.iter().map(|w| (w.id, w.words_84.clone())).collect();
         Self {
             by_type,
             entries,
             parents,
-            families,
             norms: Vec::new(),
             records,
             spawn: [25.0, 275.0],
+            min_level_factor: crate::equipment::MIN_LEVEL_FACTOR,
+            unmade: std::collections::HashSet::new(),
         }
     }
 
+    /// Marks item types of category 16 (books/scrolls) and 28 (runes) from `items.pak` so
+    /// [`Self::make`] and [`Self::make_or_kept`] leave them unchanged (`0x5D5080` step 2).
+    #[must_use]
+    pub fn with_items(mut self, items: &[opensacred_data::tables::Item]) -> Self {
+        self.unmade = items
+            .iter()
+            .filter(|item| matches!(item.words_14[6].to_le_bytes()[2], 16 | 28))
+            .map(|item| item.slot)
+            .collect();
+        self
+    }
+
     /// The templates with the effects' records of `balance`, which the magic bonus holds its
-    /// values by (#2265).
+    /// values by (#2265), `SpawnWeaponMin`/`SpawnWeaponMax`, and `MinLevelFactor` (`0xAD55AC`).
     #[must_use]
     pub fn with_balance(mut self, balance: Option<&Balance>) -> Self {
-        self.norms = balance.map_or_else(Vec::new, |b| crate::drops::norms(&b.image));
+        self.norms = balance.map_or_else(Vec::new, Balance::effect_norms_table);
         if let Some(b) = balance {
             self.spawn = [
                 b.f32("SpawnWeaponMin").unwrap_or(self.spawn[0]),
                 b.f32("SpawnWeaponMax").unwrap_or(self.spawn[1]),
             ];
+            self.min_level_factor = b
+                .f32("MinLevelFactor")
+                .filter(|&v| v > 0.0)
+                .unwrap_or(self.min_level_factor);
         }
         self
+    }
+
+    /// `Balance.bin`'s `MinLevelFactor` (`0xAD55AC`, default `0.8`).
+    pub fn min_level_factor(&self) -> f32 {
+        self.min_level_factor
+    }
+
+    /// Maximum item level in `0x5D5080` step 1 (`216 / MinLevelFactor`, 270 at default `0.8`).
+    pub fn level_cap(&self) -> u32 {
+        whole_f64(f64::from(216.0_f32 / self.min_level_factor)).max(1)
+    }
+
+    /// Effective item level for triples, magic bonus, and quality pass (`0x5D5080` steps 1 & 5;
+    /// docs/re/items.md, "The item maker `0x5D5080`"): clamps `level` to [`Self::level_cap`], then
+    /// raises any level below `word 39 * MinLevelFactor` to `word 39 / MinLevelFactor` (truncated,
+    /// capped at [`Self::level_cap`]).
+    pub fn effective_level(&self, item: u32, level: u32) -> u32 {
+        let cap = self.level_cap();
+        let clamped = level.min(cap);
+        let Some(words) = self.of(item) else {
+            return clamped;
+        };
+        if let Ok(min_level) = u32::try_from(signed(words[39])) {
+            let min_f = to_f32(min_level);
+            if to_f32(clamped) < min_f * self.min_level_factor {
+                return whole_f64(f64::from(min_f / self.min_level_factor)).min(cap);
+            }
+        }
+        clamped
     }
 
     /// The values of a unique's or a set piece's record `values` of the type `item` and its own
@@ -130,14 +192,15 @@ impl Templates {
     /// template (no parent taken), which leaves the record as it stands.
     /// The level is held at its own at least; its damage, resistances, `A` and `D` are each
     /// rescaled by `r = (S·f·0.01)/V₀`, the template's budget at the level (its scale `S`,
-    /// `f = 25 + 2.5·level`) over the record's own sum `V₀` (half the damage's ends and the
-    /// resistances; 1 where it is 0), `⌊v·r + 0.5⌋`; what the new sum falls short of the budget by
-    /// goes, rounded, to the first kind's most that has any, else to the first resistance; its
-    /// own level is then worked out anew ([`own_level`]). A bonus of no effect, of an attribute's
-    /// scaling or of a record's third float below `10⁻⁵` takes `⌊v·d + 0.5⌋` by the difficulty's
-    /// `d` (1.0, 1.33, 1.66, 2.0, 2.33); another, by its record's third and fifth floats `f₃`
-    /// and `f₅`, `min((ℓ₁ + 9)·f₃, (ℓ₁ + 9)·k·f₅)·d` of its steps `k = ⌊v/((ℓ₀ + 9)·f₅) + 0.5⌋`,
-    /// at least 1, truncated, where that is more.
+    /// `f = SpawnWeaponMin + (SpawnWeaponMax − SpawnWeaponMin)·level·0.01`) over the record's own
+    /// sum `V₀` (half the damage's ends and the resistances; 1 where it is 0), `⌊v·r + 0.5⌋`; what
+    /// the new sum falls short of the budget by goes, rounded, to the first kind's most that has
+    /// any, else to the first resistance; its own level is then worked out anew ([`own_level`])
+    /// and its difficulty nibble is set (`difficulty.index() + 1`). A bonus of no effect, of an
+    /// attribute's scaling or of a record's third float below `10⁻⁵` takes `⌊v·d + 0.5⌋` by the
+    /// difficulty's `d` (1.0, 1.33, 1.66, 2.0, 2.33); another, by its record's third and fifth
+    /// floats `f₃` and `f₅`, `min((ℓ₁ + 9)·f₃, (ℓ₁ + 9)·k·f₅)·d` of its steps
+    /// `k = ⌊v/((ℓ₀ + 9)·f₅) + 0.5⌋`, at least 1, truncated, where that is more.
     pub fn raise(
         &self,
         item: u32,
@@ -159,7 +222,10 @@ impl Templates {
         };
         let (half, resistances) = sum(&values);
         let before = half + resistances;
-        let f = single(25.0 + 250.0 * f64::from(level) * HUNDREDTH);
+        let f = single(
+            f64::from(self.spawn[0])
+                + f64::from(self.spawn[1] - self.spawn[0]) * f64::from(level) * HUNDREDTH,
+        );
         let budget = scale * f * HUNDREDTH;
         let r = if before > f64::from(2f32.powi(-23)) {
             budget / before
@@ -186,6 +252,7 @@ impl Templates {
             }
         }
         values.scale = words[6];
+        values.difficulty = u8::try_from(difficulty.index() + 1).unwrap_or(0);
         let raised = own_level(&values, self.spawn).max(1);
         let d = f64::from(match difficulty {
             Difficulty::Bronze => 1.0_f32,
@@ -225,9 +292,8 @@ impl Templates {
     /// The words 38 to 40 of the template of an item of type `item`, read as signed
     /// (docs/re/items.md, "The template"): a byte of the item's flags, 29 for "make nothing" and
     /// −1 for a type that the drops never make; the item's least level; and the least quality a
-    /// drop takes the type at. The template is the maker's, by the chain of parents, which on
-    /// file finds the same as the drops' own lookup `0x42CA70` (one parent) for every type they
-    /// choose from (#414).
+    /// drop takes the type at. The template is resolved through the maker's chain of parents
+    /// (`0x5D5080`; compare [`Self::looked_up`] for `0x42CA70`'s single-parent lookup).
     pub fn limits(&self, item: u32) -> Option<[i64; 3]> {
         self.of(item)
             .map(|words| [38, 39, 40].map(|i| signed(words[i])))
@@ -269,7 +335,8 @@ impl Templates {
 
     /// The words 38 to 40 of the template that the drops' lookup `0x42CA70` finds for an item of
     /// type `item` (#596): its parent's, once, for a type within 2001–2998 or 6501–7998, none
-    /// where that parent lies within 2000–2999 or 6500–7999 itself, else its own.
+    /// where that parent lies within 2000–2999 or 6500–7999 itself, else its own. Words 38 and 39
+    /// are signed; word 40 is unsigned (`u32`, as `0x5C7FA0` compares it unsigned).
     pub fn looked_up(&self, item: u32) -> Option<[i64; 3]> {
         let item = if matches!(item, 2001..=2998 | 6501..=7998) {
             match self.parents.get(&item) {
@@ -282,7 +349,7 @@ impl Templates {
         };
         self.by_type
             .get(&item)
-            .map(|words| [38, 39, 40].map(|i| signed(words[i])))
+            .map(|words| [signed(words[38]), signed(words[39]), i64::from(words[40])])
     }
 
     /// The scale of the template of an item of type `item` (its word 6), 0 without one: the
@@ -326,14 +393,15 @@ impl Templates {
 
     /// The values of an item of type `item` made at `level` on `difficulty` (`0x5D5080`,
     /// docs/re/items.md), none without a template or for its word 38 of 29: the level's factor
-    /// `f = 25 + 2.5·level`; the damage's budget `p = max(S·f/100 + 0.5, 1)` by the scale `S`,
-    /// its kinds rolled by their chances, the elements' shares moved by the difficulty's term
-    /// ([`Difficulty::term`]), normalised to `p` and split by the spread `w` into a least and a
-    /// most; the resistances likewise, unsplit and without the term; `A` and `D` by their
-    /// chances times `f`; then its three triples ([`triples`], #2266) and its magic bonus in its
-    /// first slot (`magic::bonus`, #2265), its class byte for an item of every class: its
-    /// record's class bits that the maker keeps, `kept` (0 for a weapon, a shield or a ring,
-    /// [`crate::drops::Catalogue::kept_classes`]), with the triples'; and the difficulty plus one
+    /// `f = SpawnWeaponMin + (SpawnWeaponMax − SpawnWeaponMin)·level·0.01`; the damage's budget
+    /// `p = max(S·f/100 + 0.5, 1)` by the scale `S`, its kinds rolled by their chances, the
+    /// elements' shares moved by the difficulty's term ([`Difficulty::term`]), normalised to `p`
+    /// and split by the spread `w` into a least and a most; the resistances likewise, unsplit and
+    /// without the term; `A` and `D` by their chances times `f`; then its three triples
+    /// ([`triples`], #2266) and its magic bonus in its first slot (`magic::bonus`, #2265), its
+    /// class byte for an item of every class: its record's class bits that the maker keeps, `kept`
+    /// (0 for a weapon, a shield or a ring, [`crate::drops::Catalogue::kept_classes`]), with the
+    /// triples'; its family from template word 38; and the difficulty plus one
     /// ([`ItemValues::difficulty`]).
     pub fn make<D: Dice>(
         &self,
@@ -342,14 +410,36 @@ impl Templates {
         (difficulty, kept): (Difficulty, u32),
         rng: &mut D,
     ) -> Option<ItemValues> {
+        self.make_with_kind(item, level, (difficulty, kept), 0, rng)
+    }
+
+    /// [`Self::make`] with `0x5D5080`'s ninth argument `damage_kind` (`0x5D5345`–`0x5D538E`):
+    /// when non-zero, sums all four most damages, zeroes all four, and writes the sum into one
+    /// kind's most damage (2 fire, 3 magic, 4 poison, else physical), leaving least damages and
+    /// resistances untouched (minimummies' thrown dagger 1712 at `0x4D9444`, `0x4FEEC8`).
+    pub fn make_with_kind<D: Dice>(
+        &self,
+        item: u32,
+        level: u32,
+        (difficulty, kept): (Difficulty, u32),
+        damage_kind: u8,
+        rng: &mut D,
+    ) -> Option<ItemValues> {
+        // `0x5D5080` step 2 leaves category 16 (books/scrolls) and 28 (runes) unchanged.
+        if self.unmade.contains(&item) || self.unmade.contains(&self.resolved(item)) {
+            return None;
+        }
         let words = self.of(item)?;
         if words[38] == 29 {
             return None;
         }
         let w = |i: usize| signed(words[i]);
-        let whole_level = level.min(270);
-        let level = f64::from(whole_level);
-        let f = single(25.0 + 250.0 * level * HUNDREDTH);
+        let clamped_level = level.min(self.level_cap());
+        let eff_level = self.effective_level(item, clamped_level);
+        let level = f64::from(clamped_level);
+        let f = single(
+            f64::from(self.spawn[0]) + f64::from(self.spawn[1] - self.spawn[0]) * level * HUNDREDTH,
+        );
         let p = single((f64::from(words[6]) * f * HUNDREDTH + 0.5).max(1.0));
         let chance = |i: usize, rng: &mut D| i64::from(rng.below(100)) < w(i);
         // A triple's least and most, the most above the least.
@@ -359,7 +449,7 @@ impl Templates {
         };
         let mut values = ItemValues {
             scale: words[6],
-            family: self.families.get(&item).copied().unwrap_or(0),
+            family: words[38].to_le_bytes()[0],
             difficulty: u8::try_from(difficulty.index() + 1).unwrap_or(0),
             ..ItemValues::default()
         };
@@ -398,6 +488,19 @@ impl Templates {
                 }
             }
         }
+        if damage_kind != 0 {
+            let sum: f32 = values.damage.iter().map(|&[_, most]| most).sum();
+            for [_, most] in &mut values.damage {
+                *most = 0.0;
+            }
+            let target = match damage_kind {
+                2 => 1,
+                3 => 2,
+                4 => 3,
+                _ => 0,
+            };
+            values.damage[target][1] = sum;
+        }
         // The resistances: 1, 2, 3 (unless both others), then 0.
         if [20, 23, 26, 29].iter().any(|&i| w(i) > 0) {
             let mut a = [0_u32; KINDS];
@@ -424,12 +527,12 @@ impl Templates {
                 *value = to_f32(whole_f64(roll_between(least, most, rng) * f * HUNDREDTH));
             }
         }
-        (values.classes, values.skill) = triples(words, whole_level, rng);
+        (values.classes, values.skill) = triples(words, eff_level, rng);
         let every =
             (kept | values.classes) & crate::equipment::CLASSES == crate::equipment::CLASSES;
         if let Some(entries) = self.entries.get(&self.resolved(item)) {
             values.bonuses[0] =
-                magic::bonus(entries, &self.norms, (whole_level, difficulty, every), rng)
+                magic::bonus(entries, &self.norms, (eff_level, difficulty, every), rng)
                     .unwrap_or_default();
         }
         Some(values)
@@ -447,11 +550,29 @@ impl Templates {
         (difficulty, kept): (Difficulty, u32),
         rng: &mut D,
     ) -> Option<ItemValues> {
-        self.make(item, level, (difficulty, kept), rng).or_else(|| {
-            self.records
-                .get(&item)
-                .map(|words| ItemValues::of_record(words))
-        })
+        self.make_or_kept_with_kind(item, level, (difficulty, kept), 0, rng)
+    }
+
+    /// The static `Weapon.pak` values of `item` (`ItemValues::of_record`), none for a type with
+    /// no record (`0x434030`).
+    pub fn record(&self, item: u32) -> Option<ItemValues> {
+        self.records
+            .get(&item)
+            .map(|words| ItemValues::of_record(words))
+    }
+
+    /// [`Self::make_or_kept`] passing `0x5D5080`'s ninth argument `damage_kind`
+    /// ([`Self::make_with_kind`]).
+    pub fn make_or_kept_with_kind<D: Dice>(
+        &self,
+        item: u32,
+        level: u32,
+        (difficulty, kept): (Difficulty, u32),
+        damage_kind: u8,
+        rng: &mut D,
+    ) -> Option<ItemValues> {
+        self.make_with_kind(item, level, (difficulty, kept), damage_kind, rng)
+            .or_else(|| self.record(item))
     }
 }
 

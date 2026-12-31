@@ -419,6 +419,7 @@ impl Plugin for IconsPlugin {
                 Update,
                 (show, place)
                     .chain()
+                    .after(crate::npcs::Updated)
                     .in_set(Step::Npcs)
                     .run_if(in_state(AppState::InGame)),
             );
@@ -472,5 +473,361 @@ mod tests {
             Some(4)
         );
         assert_eq!(icon_of(None, None, true, None), Some(4));
+    }
+
+    #[test]
+    fn step_npcs_peers_and_talk_listen_are_ordered_against_npc_despawns() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        use bevy::asset::AssetApp as _;
+        use bevy::ecs::schedule::{NodeId, SystemKey};
+        use bevy::state::app::AppExtStates as _;
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+            crate::frame::FramePlugin,
+            crate::npcs::NpcsPlugin,
+            IconsPlugin,
+            crate::lines::LinesPlugin,
+            crate::sectors::SectorsPlugin,
+            crate::backbreaker::BackbreakerPlugin,
+            crate::flight::FlightPlugin,
+            crate::spider_leaps::SpiderLeapsPlugin,
+            crate::talk::TalkPlugin,
+            crate::scripts::ScriptsPlugin,
+        ))
+        .init_state::<AppState>()
+        .init_asset::<Mesh>()
+        .init_asset::<Image>()
+        .init_asset::<Sorted>();
+
+        app.world_mut().schedule_scope(Update, |world, schedule| {
+            schedule.initialize(world).unwrap();
+            let find = |needle: &str| -> SystemKey {
+                schedule
+                    .systems()
+                    .unwrap()
+                    .find_map(|(key, system)| {
+                        system.name().as_string().ends_with(needle).then_some(key)
+                    })
+                    .unwrap_or_else(|| panic!("no system ending with {needle}"))
+            };
+            assert!(
+                schedule.get_build_settings().auto_insert_apply_deferred,
+                "Update schedule must auto-insert ApplyDeferred barriers along ordering edges"
+            );
+            let graph = schedule.graph();
+            // Ancestor sets of every node in the hierarchy graph, so `from` can follow outgoing
+            // dependency edges of its containing sets (even across empty intermediate sets such as
+            // `Step::Follow`) without falsely treating two peers in the same set as ordered.
+            let mut parents: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            for (parent, child) in graph.hierarchy().all_edges() {
+                parents.entry(child).or_default().push(parent);
+            }
+            let ancestors = |start: NodeId| -> Vec<NodeId> {
+                let mut out = Vec::new();
+                let mut seen = HashSet::from([start]);
+                let mut queue = VecDeque::from([start]);
+                while let Some(node) = queue.pop_front() {
+                    if let Some(ps) = parents.get(&node) {
+                        for &p in ps {
+                            if seen.insert(p) {
+                                out.push(p);
+                                queue.push_back(p);
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let reaches = |from: SystemKey, target: SystemKey| -> bool {
+                let mut seen = HashSet::new();
+                let mut queue = VecDeque::new();
+                for start in
+                    std::iter::once(NodeId::System(from)).chain(ancestors(NodeId::System(from)))
+                {
+                    if seen.insert((start, false)) {
+                        queue.push_back((start, false));
+                    }
+                }
+                while let Some((node, crossed_dep)) = queue.pop_front() {
+                    if crossed_dep && node == NodeId::System(target) {
+                        return true;
+                    }
+                    for next in graph.dependency().neighbors(node) {
+                        if seen.insert((next, true)) {
+                            queue.push_back((next, true));
+                        }
+                    }
+                    if crossed_dep {
+                        match node {
+                            NodeId::Set(_) => {
+                                for child in graph.hierarchy().neighbors(node) {
+                                    if seen.insert((child, true)) {
+                                        queue.push_back((child, true));
+                                    }
+                                }
+                            }
+                            NodeId::System(_) => {
+                                for anc in ancestors(node) {
+                                    if seen.insert((anc, false)) {
+                                        queue.push_back((anc, false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            };
+
+            let script_records = find("::npcs::running::script_records");
+            let region_changes = find("::npcs::added::region_changes");
+            let morph = find("::npcs::morphing::morph");
+            let carry_riders = find("::npcs::riders::carry_riders");
+            let die = find("::npcs::dying::die");
+            let stance = find("::npcs::walking::stance");
+            let icons_show = find("::icons::show");
+            let icons_place = find("::icons::place");
+            let lines_show = find("::lines::show");
+            let lines_lay_out = find("::lines::lay_out");
+            let sectors_stream = find("::sectors::stream");
+            let sectors_relink = find("::sectors::relink");
+            let bb_carry = find("::backbreaker::carry");
+            let bb_fling = find("::backbreaker::fling");
+            let bb_put_away = find("::backbreaker::put_away");
+            let flight_fly = find("::flight::fly");
+            let spider_hop = find("::spider_leaps::hop");
+            let talk_approach = find("::talk::approach");
+            let talk_listen = find("::talk::listen");
+
+            // Every Step::Npcs peer issuing commands on creatures must run after the NPC
+            // despawners and remakers so ApplyDeferred flushes despawns before peer commands run.
+            for despawner in [script_records, region_changes, morph, carry_riders] {
+                for peer in [
+                    icons_show,
+                    lines_show,
+                    sectors_relink,
+                    bb_carry,
+                    flight_fly,
+                    spider_hop,
+                ] {
+                    assert!(
+                        reaches(despawner, peer),
+                        "expected ordering edge from {despawner:?} to {peer:?}"
+                    );
+                }
+            }
+            assert!(reaches(icons_show, icons_place));
+            assert!(reaches(lines_show, lines_lay_out));
+            assert!(reaches(die, flight_fly));
+            assert!(reaches(flight_fly, stance));
+            assert!(reaches(stance, bb_carry));
+            assert!(reaches(bb_carry, bb_fling));
+            assert!(reaches(bb_fling, bb_put_away));
+            // `talk::listen` runs inside Step::HeroMove, after `approach` and before any sector or
+            // script despawn can run.
+            assert!(reaches(talk_approach, talk_listen));
+            assert!(reaches(talk_listen, sectors_stream));
+            assert!(reaches(talk_listen, script_records));
+            // Sanity check: unordered peers after `npcs::Updated` are not reported as ordered.
+            assert!(!reaches(icons_show, lines_show));
+            assert!(!reaches(lines_show, icons_show));
+        });
+    }
+
+    #[test]
+    fn a_script_despawn_and_reicon_in_the_same_frame_does_not_panic() {
+        use bevy::asset::AssetApp as _;
+        use bevy::state::app::AppExtStates as _;
+        use opensacred_data::netscript::{Body, Operand, Record, Value};
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+            crate::frame::FramePlugin,
+            crate::npcs::NpcsPlugin,
+            IconsPlugin,
+            crate::lines::LinesPlugin,
+            crate::backbreaker::BackbreakerPlugin,
+            crate::flight::FlightPlugin,
+            crate::spider_leaps::SpiderLeapsPlugin,
+        ))
+        .add_systems(
+            Update,
+            crate::sectors::relink
+                .after(crate::npcs::Updated)
+                .in_set(Step::Npcs),
+        )
+        .insert_state(AppState::InGame)
+        .init_asset::<Mesh>()
+        .init_asset::<Image>()
+        .init_asset::<Sorted>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<Gltf>()
+        .init_asset::<bevy::gltf::GltfNode>()
+        .init_asset::<AnimationClip>()
+        .init_asset::<AnimationGraph>()
+        .init_asset::<Font>()
+        .init_asset::<bevy::world_serialization::WorldAsset>()
+        .init_resource::<bevy::world_serialization::WorldInstanceSpawner>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<UiScale>()
+        .init_resource::<crate::terrain::Heights>()
+        .init_resource::<crate::buildings::Buildings>()
+        .init_resource::<crate::crowd::Crowd>()
+        .init_resource::<crate::crowd::Nearest>()
+        .init_resource::<crate::daynight::Dungeons>()
+        .init_resource::<crate::drops::Survival>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<crate::motions::Factors>()
+        .init_resource::<crate::motions::Releases>()
+        .init_resource::<crate::hero::GameSpeed>()
+        .init_resource::<crate::creature_casts::PendingCasts>()
+        .init_resource::<crate::fight::Experience>()
+        .init_resource::<crate::scripts::WorldRecords>()
+        .add_message::<crate::scripts::ScriptLine>()
+        .add_message::<crate::scripts::Partikel>()
+        .add_message::<crate::cast_sights::ScriptSights>()
+        .add_message::<crate::pickup::Taken>()
+        .add_message::<crate::pickup::TakenForQuest>()
+        .add_message::<crate::pickup::TakenPlaced>()
+        .add_message::<crate::forge_elements::Signal>()
+        .add_message::<crate::sfx::Play>()
+        .add_message::<crate::sfx::Blow>()
+        .add_message::<crate::sfx::Gunfire>()
+        .add_message::<crate::arrows::Loose>()
+        .add_message::<crate::bolts::Fire>()
+        .add_message::<crate::fight::Hit>()
+        .add_message::<crate::fight::DecidesAtRange>()
+        .add_message::<crate::fight::Kill>()
+        .add_message::<crate::voices::Speak>()
+        .add_message::<crate::events::Made>()
+        .insert_resource(crate::sectors::Streamer::empty(std::sync::Arc::new(
+            crate::sectors::Shared {
+                assets: std::path::PathBuf::new(),
+                world: opensacred_data::world::World {
+                    sectors: Vec::new(),
+                    sheets: Vec::new(),
+                    atlases: Vec::new(),
+                    assembled_from: Vec::new(),
+                },
+                sprites: opensacred_data::world::Sprites {
+                    sprites: Vec::new(),
+                },
+                tables: crate::tables::Tables::new(&std::path::PathBuf::new()),
+                shadows: None,
+            },
+        )))
+        .insert_resource(Npcs::with_icons(&[("auftrag503", 13)]))
+        .insert_resource(Files(HashMap::from([(
+            "npc_dialog_02",
+            "npc_dialog_02.png".to_owned(),
+        )])));
+
+        // Camera for `icons::place` and `lines::show` so both loops run.
+        app.world_mut().spawn((
+            Camera::default(),
+            Camera3d::default(),
+            GlobalTransform::default(),
+        ));
+
+        // Quest 503's `Dialog:ziel503` pattern: a soldier in Porto Draco holds dialogue
+        // `"auftrag503"` with hidden icon 13 (no `Icon` yet), plus components that peer
+        // `Step::Npcs` systems (`lines::show`, `sectors::relink`, `backbreaker::carry/fling`)
+        // remove via deferred commands, while the same script batch deletes that soldier
+        // (`DelNPC`) and changes `"auftrag503"`'s icon to 11 (visible).
+        let soldier = app
+            .world_mut()
+            .spawn((
+                crate::npcs::ScriptName("res:17105".into()),
+                Talk("auftrag503".into()),
+                Transform::default(),
+                GlobalTransform::default(),
+                crate::ai::Mind::new(Vec3::ZERO, 0, (false, true), None, [70.0, 180.0], (299, 7)),
+            ))
+            .id();
+        let survivor = app
+            .world_mut()
+            .spawn((
+                crate::npcs::ScriptName("res:17108".into()),
+                Talk("auftrag503".into()),
+                Transform::default(),
+                GlobalTransform::default(),
+                crate::ai::Mind::new(Vec3::ZERO, 0, (false, true), None, [70.0, 180.0], (288, 7)),
+            ))
+            .id();
+
+        // Warm up one frame so `Startup` (`make_square`) has created `Square` and both creatures
+        // have passed through `icons::show` with hidden icon 13 (neither has `Icon`).
+        app.update();
+        assert!(app.world().get::<Icon>(soldier).is_none());
+        assert!(app.world().get::<Icon>(survivor).is_none());
+
+        // Attach components that `lines::show`, `sectors::relink`, and `backbreaker` remove via
+        // deferred commands in `Step::Npcs`, on the exact frame `DelNPC` despawns `soldier`.
+        app.world_mut().entity_mut(soldier).insert((
+            crate::sectors::Unlinked,
+            crate::lines::Says::new("missing", Color::WHITE),
+            crate::backbreaker::TakenUp::for_test(Entity::PLACEHOLDER),
+            crate::backbreaker::Flung::new(opensacred_rules::arts::Flight::new([0.0, 0.0], 0.0)),
+        ));
+        app.world_mut()
+            .entity_mut(survivor)
+            .insert(crate::sectors::Unlinked);
+        app.world_mut()
+            .resource_mut::<crate::scripts::WorldRecords>()
+            .0 = vec![
+            Record {
+                kind: 55,
+                body: Body::Operands(vec![Operand {
+                    tag: 0x01,
+                    value: Value::Str("Res:17105".into()),
+                }]),
+            },
+            Record {
+                kind: 86,
+                body: Body::Operands(vec![
+                    Operand {
+                        tag: 0x01,
+                        value: Value::Str("auftrag503".into()),
+                    },
+                    Operand {
+                        tag: 0x0B,
+                        value: Value::I32(11),
+                    },
+                ]),
+            },
+        ];
+
+        app.update();
+
+        assert!(app.world().get_entity(soldier).is_err());
+        assert_eq!(app.world().resource::<Npcs>().icon("auftrag503"), Some(11));
+        assert!(
+            app.world()
+                .get::<crate::sectors::Unlinked>(survivor)
+                .is_none(),
+            "surviving creature is relinked in Step::Npcs"
+        );
+        let shown = app
+            .world()
+            .get::<Icon>(survivor)
+            .expect("surviving speaker receives the updated icon in the same frame");
+        assert_eq!(shown.icon, 11);
+        let squares = app
+            .world_mut()
+            .query::<&MeshMaterial3d<Sorted>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(
+            squares, 2,
+            "no orphan icon squares spawned for despawned NPC"
+        );
     }
 }

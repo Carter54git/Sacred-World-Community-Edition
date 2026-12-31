@@ -35,9 +35,9 @@ pub(crate) fn shows(holding: &Holding) -> bool {
     sets.worn.sets().next().is_some() || sets.dominance.contains(&true)
 }
 
-/// Puts the icon into the equipment window while the hero wears a set's piece, lit under the
-/// pointer, and takes it away as the hero takes its last piece off; the window's going takes it
-/// with it.
+/// Puts the icon into the equipment window while the hero wears a set's piece or reaches a
+/// dominance bonus, lit under the pointer, and takes it away when neither holds; the window's
+/// going takes it with it.
 fn icon(
     mut commands: Commands,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),

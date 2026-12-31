@@ -12,7 +12,7 @@
 //! #2220): the claws' glows at her place, each quad at its own depth from her root (#3458), the
 //! bats' sights and the ribbons at their places, where their objects stand.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     self, VAMP_CLAW_TEXTURE, VAMP_HEAD_GLOW_LOOK, VAMP_HEAD_SPARK, VAMP_HEAD_SPARK_LOOK,
@@ -353,6 +353,7 @@ pub struct SavedSights {
 pub struct SavedClaw {
     #[serde(with = "crate::names::required")]
     caster: Entity,
+    #[serde(with = "crate::saves::fixed::index")]
     claw: usize,
     look: VampClaw,
     place: Vec3,
@@ -803,16 +804,17 @@ impl Plugin for VampCastsPlugin {
             .init_resource::<RibbonModel>()
             .add_systems(
                 Update,
-                (
-                    claws,
-                    run_claws,
-                    make_bats,
-                    run_bats,
-                    change,
-                    play_paths,
-                    run_ribbons,
-                )
+                (claws, make_bats, run_bats, change, play_paths, run_ribbons)
                     .chain()
+                    .in_set(Running)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run_claws
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Running)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

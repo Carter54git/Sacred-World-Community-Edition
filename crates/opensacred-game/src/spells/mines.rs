@@ -4,7 +4,8 @@
 
 use super::*;
 
-/// The Dwarf's sign of his mines, going with him: its caster, the mines it still carries and
+/// The Dwarf's sign of his mines, going with him (docs/decisions/spawning.md, "Following effects
+/// go with their bearers"): its caster, the mines it still carries and
 /// all it carried, its cooldown, the mines' damages and its level; its look is `mines`'.
 #[derive(Component, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 // Named apart from the particles' mine sign (`opensacred_rules::particles::MineSign`), which the
@@ -62,7 +63,8 @@ pub(super) fn unlock_mines(commands: &mut Commands, caster: Entity) {
 pub(super) const MINE_LAID: u32 = 2110;
 pub(super) const MINE_BLAST: u32 = 2111;
 
-/// Each sign of mines goes with its Dwarf and lays a mine where it stands once a second, unless
+/// Each sign of mines goes with its Dwarf (docs/decisions/spawning.md, "Following effects go with
+/// their bearers") and lays a mine where it stands once a second, unless
 /// another lies within [`spells::MINES_APART`], until it carries none (`0x5B0719`); each mine goes
 /// off as a hostile creature comes within its reach while its Dwarf is gone or stands
 /// [`spells::MINE_SAFE`] or more off, or after [`spells::MINE_LIFE`] by itself, as a [`Blast`] of

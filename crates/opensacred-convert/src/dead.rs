@@ -107,9 +107,11 @@ mod tests {
         // The motions' files go by their own rule (#2647), the menus' tiles by theirs (#2646).
         assert!(all.iter().all(|path| !crate::models::is_motion(path)));
         assert!(all.iter().all(|path| !crate::ui::is_menu_tile(path)));
-        assert_eq!(all.len(), 5_043);
+        assert_eq!(all.len(), 3_224);
         assert!(is_dead("world/sprites/00467.png"));
         assert!(!is_dead("world/sprites/00001.png"));
+        assert!(!is_dead("world/sprites/06501.png"));
+        assert!(!is_dead("world/sprites/06999.png"));
     }
 
     /// The index and the name of a master's file (`00467`, `0005-name`), as its list names it.
@@ -181,7 +183,15 @@ mod tests {
         use opensacred_data::world::{INDEX, SPRITES_FILE, Sector, Sprites, StaticObject, World};
         fn drawn(statics: &[StaticObject], out: &mut HashSet<u32>) {
             for object in statics {
-                out.insert(object.sprite);
+                if object.sprite != 0 {
+                    let frames = object
+                        .animation
+                        .filter(|animation| animation.frames > 1 && animation.delay > 0)
+                        .map_or(1u32, |animation| u32::from(animation.frames));
+                    for offset in 0..frames {
+                        out.insert(object.sprite + offset);
+                    }
+                }
                 drawn(&object.children, out);
             }
         }

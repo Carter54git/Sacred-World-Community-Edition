@@ -4,12 +4,15 @@
 //! bars away (#2413; docs/decisions/interface.md, "Movies by their content"), where the original
 //! fills its 4:3 screen with the whole 640 × 480 frame; until the movie ends or Escape, Space (the
 //! controls' `skip` of `[movie]`) or either mouse button held stops it (`0x6A0EA0`).
-//! As the original's player (`0x6A16E0`), it waits half a second before a movie, and a quarter of
-//! a second after it and then while Escape or Space is still held; the keys and the clicks of the
-//! whole while are thrown away, and a movie whose file is not there is skipped.
-//! A game stands under a movie, its time and its sound, as under the pause without its menu
-//! (`pause::Still`; **hypothesis**: the player's event `(0xC, 8, 1)` stops the music); in the
-//! menus their music and sounds pause.
+//! Waits `BEFORE` before a request's first movie (`0x6A16E0`), waits on `Action::SkipMovie`
+//! release only after an early key skip (`0x6A0EA0`), and waits `AFTER` after every movie (even
+//! between queued movies of a request) without re-polling keys; overlapping `Show` requests queue
+//! in FIFO order preserving each request's `black` flag. Keys and mouse clicks are discarded
+//! throughout (docs/decisions/interface.md, "Movies swallow mouse clicks as well as keys"), and a
+//! movie whose file is not there is skipped.
+//! A game stands under a movie, its time and its sound paused and faded at request
+//! (`pause::Still`; docs/decisions/sound.md, "Movies pause and fade game audio at request"); in
+//! the menus their music and sounds pause.
 //! The movies play where the original's do (#1946): the start's logos before the main menu, the
 //! scripts' `InfoPlayer`s and `GameEnd`, unless the settings' `[movies] show` is off, and the
 //! Extras' and the console's `movie` whatever it says; an extro played is kept in the settings,
@@ -34,12 +37,14 @@ use bevy::math::DVec2;
 use bevy::prelude::{
     AlignItems, App, Assets, BackgroundColor, ButtonInput, ChildOf, Color, Commands, Component,
     Entity, GlobalZIndex, Handle, Image, ImageNode, IntoScheduleConfigs, JustifyContent, KeyCode,
-    Message, MessageReader, MessageWriter, MouseButton, NextState, Node, OnEnter, Plugin,
-    PositionType, PreUpdate, Query, Real, Res, ResMut, Resource, State, Time, UVec2, UiScale,
-    Update, Val, Vec2, Window, default, info, resource_exists, warn,
+    Message, MessageWriter, Messages, MouseButton, NextState, Node, OnEnter, Plugin, PositionType,
+    PreUpdate, Query, Real, Res, ResMut, Resource, State, Time, UVec2, UiScale, Update, Val, Vec2,
+    Window, default, info, resource_exists, warn,
 };
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy_kira_audio::prelude::{Audio, AudioApp, AudioChannel, AudioControl, AudioSource};
+use bevy_kira_audio::prelude::{
+    Audio, AudioApp, AudioChannel, AudioControl, AudioInstance, AudioSource, AudioTween,
+};
 use kira::sound::static_sound::StaticSoundData;
 use rav1d::pixel::{MatrixCoefficients, YUVRange};
 use rav1d::{Decoder, PixelLayout, PlanarImageComponent, Rav1dError};
@@ -59,7 +64,8 @@ use crate::{files, music, opus, scripts, talk};
 
 /// The directory of the movies in the assets.
 const DIR: &str = "video";
-/// How long the player waits before a movie and after it, in seconds (`0x6A16E0`).
+/// How long the player waits before a request's first movie (`0x6A16E0`) and after every movie
+/// once any early key-skip release finishes (`0x6A0EA0`), in seconds.
 const BEFORE: f64 = 0.5;
 const AFTER: f64 = 0.25;
 /// How many decoded frames wait for their time, ahead of the one shown.
@@ -67,15 +73,16 @@ const AHEAD: usize = 4;
 /// The decoder's threads: the movies are 854 × 480 at the most (#2413), at 25 frames a second,
 /// and the game stands.
 const THREADS: u32 = 2;
-/// The movies' layer of the interface: over the windows, the cursor's item (`held::OVER_ALL`) and
-/// the art slots' choice, under the tools (`journal`, `overlay`, `help`, `console`).
-const LAYER: i32 = i32::MAX - 3;
+/// The movies' layer of the interface: over the windows, the cursor's item (`held::OVER_ALL`),
+/// the fades (`fades::LAYER`), the script pictures (`pictures::LAYER`), and the art slots' choice,
+/// under the tools (`journal`, `overlay`, `help`, `console`).
+pub(crate) const LAYER: i32 = i32::MAX - 3;
 /// The buttons that stop a movie while held, beside the keys of `Action::SkipMovie`
 /// (`0x6A0EA0`).
 const STOP_BUTTONS: [MouseButton; 2] = [MouseButton::Left, MouseButton::Right];
 
 /// Movies asked for by their names (`intro`, `act1`, …), to play in turn, those not there
-/// skipped: played unless one plays already.
+/// skipped: queued in FIFO order when another movie is already playing (`0x6A16E0`).
 #[derive(Message, Debug, Clone, PartialEq)]
 pub struct Show {
     pub names: Vec<String>,
@@ -83,6 +90,29 @@ pub struct Show {
     /// before anything shows (`initApp`), and a new game's intro before its world, the others
     /// over what they stand, which shows through the wait before them.
     pub black: bool,
+}
+
+/// Incoming [`Show`] requests waiting for the current [`Movie`] to finish, in FIFO order
+/// (`0x6A16E0`).
+#[derive(Resource, Default, Debug)]
+pub(crate) struct Pending(VecDeque<Show>);
+
+#[cfg(test)]
+impl Pending {
+    /// A pending queue seeded with `shows`, for unit tests.
+    pub(crate) fn from_shows(shows: impl IntoIterator<Item = Show>) -> Self {
+        Self(shows.into_iter().collect())
+    }
+
+    /// Empties the pending queue, for unit tests.
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Whether a movie is currently playing or pending in [`Pending`].
+pub(crate) fn busy(movie: Option<&Movie>, pending: Option<&Pending>) -> bool {
+    movie.is_some() || pending.is_some_and(|pending| !pending.0.is_empty())
 }
 
 impl Show {
@@ -418,8 +448,10 @@ enum Stage {
     Before(f64),
     /// Its frames shown, its sound playing.
     Showing,
-    /// The wait after it, or for the request's next movie while a key that stopped it is held.
-    After,
+    /// The wait after every movie (`AFTER`): waits for `Action::SkipMovie` release first only
+    /// when `release` is set (an early key skip, `0x6A0EA0`), then waits `AFTER` without
+    /// re-polling keys.
+    After { release: bool },
 }
 
 /// A game's play and its change, while a game is played.
@@ -428,10 +460,12 @@ type Plays<'w> = (
     Option<ResMut<'w, NextState<Play>>>,
 );
 
-/// The channels that a movie pauses in the menus: the music's and the effects'.
+/// The channels that a movie pauses in the menus: the music's and the effects', with the live
+/// audio instances so any fading-out sound is finished before pausing or resuming.
 type Sounds<'w> = (
     Option<Res<'w, AudioChannel<music::Channel>>>,
     Option<Res<'w, Audio>>,
+    Option<ResMut<'w, Assets<AudioInstance>>>,
 );
 
 /// What a movie stood: a running game, or the menus' sound.
@@ -494,9 +528,10 @@ pub struct Movie {
 }
 
 impl Movie {
-    /// Ends the movie's frames and sound, if it shows, and begins the wait after it.
-    fn stop(&mut self, now: f64) {
-        self.stage = Stage::After;
+    /// Ends the movie's frames and sound, if it shows, and begins the wait after it; `release` is
+    /// true only on an early `Action::SkipMovie` key skip (`0x6A0EA0`).
+    fn stop(&mut self, now: f64, release: bool) {
+        self.stage = Stage::After { release };
         self.since = now;
     }
 
@@ -654,13 +689,14 @@ fn from_scripts(
 }
 
 /// Leaves the game for the main menu that the scripts asked for ([`LEAVES`]) once no movie
-/// plays: `GameEnd`'s extro to its end, or its skip.
+/// plays or waits in [`Pending`]: `GameEnd`'s extro to its end, or its skip.
 fn leave(
     mut commands: Commands,
     movie: Option<Res<Movie>>,
+    pending: Option<Res<Pending>>,
     mut state: ResMut<NextState<AppState>>,
 ) {
-    if movie.is_some() {
+    if busy(movie.as_deref(), pending.as_deref()) {
         return;
     }
     commands.remove_resource::<Leaving>();
@@ -680,73 +716,98 @@ fn from_start(
     }
 }
 
-/// Marks the campaigns' extros seen as their play is asked for, which the original writes into
+/// Moves incoming [`Show`] messages into [`Pending`] in FIFO order (`0x6A16E0`), before
+/// `talk::popups` runs so a start movie (`intro`) holds back `Pre_Tutorial` from frame 1.
+fn enqueue(mut shows: ResMut<Messages<Show>>, mut pending: ResMut<Pending>) {
+    for show in shows.drain() {
+        pending.0.push_back(show);
+    }
+}
+
+/// Marks the campaigns' extros seen as their play is reached, which the original writes into
 /// `Settings.cfg` before it looks for the file (`0x81A840`, `0x81AA90`): the Extras offer them
 /// from then on.
-fn extros_seen(
-    mut shows: MessageReader<Show>,
-    mut settings: ResMut<Settings>,
-    mut file: ResMut<SettingsFile>,
+fn mark_extros_seen(
+    names: &[String],
+    settings: Option<&mut Settings>,
+    file: Option<&mut SettingsFile>,
 ) {
+    let (Some(settings), Some(file)) = (settings, file) else {
+        return;
+    };
     let mut seen = Vec::new();
-    for Show { names, .. } in shows.read() {
-        for name in names {
-            let (flag, key) = match name.as_str() {
-                "extro" => (&mut settings.movies.extro, "movies.extro"),
-                "extrouw" => (
-                    &mut settings.movies.extro_underworld,
-                    "movies.extro_underworld",
-                ),
-                _ => continue,
-            };
-            if !*flag {
-                *flag = true;
-                seen.push(key);
-            }
+    for name in names {
+        let (flag, key) = match name.as_str() {
+            "extro" => (&mut settings.movies.extro, "movies.extro"),
+            "extrouw" => (
+                &mut settings.movies.extro_underworld,
+                "movies.extro_underworld",
+            ),
+            _ => continue,
+        };
+        if !*flag {
+            *flag = true;
+            seen.push(key);
         }
     }
     if !seen.is_empty()
-        && let Err(e) = file.save(&settings, &seen)
+        && let Err(e) = file.save(settings, &seen)
     {
         warn!("movies: keeping the extros seen: {e:#}");
     }
 }
 
-/// Starts the movies asked for, unless one plays: the first's thread, the others queued, its
-/// screen, and what it stands.
+/// Starts the next queued [`Show`] request in [`Pending`] once no movie plays: marks extros seen
+/// as each request is reached, starts the first playable movie's thread, queues the rest of that
+/// request, sets its screen, and stands the game or menu sound (docs/decisions/sound.md, "Movies
+/// pause and fade game audio at request").
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn start(
-    mut shows: MessageReader<Show>,
+    mut shows: ResMut<Messages<Show>>,
+    mut pending: ResMut<Pending>,
     movie: Option<Res<Movie>>,
     mut commands: Commands,
     time: Res<Time<Real>>,
     (app, mut still): (Res<State<AppState>>, Option<ResMut<Still>>),
     (play, mut next_play): Plays,
-    (music, effects): Sounds,
+    (music, effects, mut instances): Sounds,
+    (mut settings, mut file): (Option<ResMut<Settings>>, Option<ResMut<SettingsFile>>),
 ) {
-    let Some(Show { names, black }) = shows.read().last().cloned() else {
-        return;
-    };
+    for show in shows.drain() {
+        pending.0.push_back(show);
+    }
     if movie.is_some() {
         return;
     }
-    let mut queue: VecDeque<String> = names
-        .into_iter()
-        .filter(|name| {
-            let there = exists(name);
-            if !there {
-                info!("the movie {name}: not there, skipped");
+    let Some((name, reading, queue, black)) = (loop {
+        let Some(Show { names, black }) = pending.0.pop_front() else {
+            break None;
+        };
+        mark_extros_seen(&names, settings.as_deref_mut(), file.as_deref_mut());
+        let mut queue: VecDeque<String> = names
+            .into_iter()
+            .filter(|name| {
+                let there = exists(name);
+                if !there {
+                    info!("the movie {name}: not there, skipped");
+                }
+                there
+            })
+            .collect();
+        let mut first = None;
+        while let Some(name) = queue.pop_front() {
+            if let Some(reading) = reading(&name) {
+                first = Some((name, reading));
+                break;
             }
-            there
-        })
-        .collect();
-    let mut first = None;
-    while let Some(name) = queue.pop_front() {
-        if let Some(reading) = reading(&name) {
-            first = Some((name, reading));
-            break;
         }
-    }
-    let Some((name, reading)) = first else {
+        if let Some((name, reading)) = first {
+            break Some((name, reading, queue, black));
+        }
+    }) else {
         return;
     };
     let stood = match (app.get(), play.as_deref().map(State::get)) {
@@ -761,6 +822,9 @@ fn start(
         }
         (AppState::InGame, _) => Stood::Nothing,
         _ => {
+            if let Some(instances) = instances.as_deref_mut() {
+                crate::pause::finish_stopping(instances, AudioTween::default());
+            }
             if let Some(music) = &music {
                 music.pause();
             }
@@ -803,23 +867,24 @@ fn start(
 }
 
 /// Stops the movie that shows while a key of `Action::SkipMovie` or either button is held
-/// (`0x6A0EA0`).
+/// (`0x6A0EA0`). Only a keyboard skip latches waiting for key release.
 fn stop(
     movie: Option<ResMut<Movie>>,
     time: Res<Time<Real>>,
     keys: Keys,
     buttons: Res<ButtonInput<MouseButton>>,
 ) {
+    let keyed = keys.pressed(Action::SkipMovie);
     if let Some(mut movie) = movie
         && matches!(movie.stage, Stage::Showing)
-        && (keys.pressed(Action::SkipMovie) || buttons.any_pressed(STOP_BUTTONS))
+        && (keyed || buttons.any_pressed(STOP_BUTTONS))
     {
-        movie.stop(time.elapsed_secs_f64());
+        movie.stop(time.elapsed_secs_f64(), keyed);
     }
 }
 
-/// Takes the keys and the buttons pressed while a movie plays from the game and the menus, as
-/// the original's player throws their messages away.
+/// Takes the keys and the buttons pressed while a movie plays from the game and the menus
+/// (docs/decisions/interface.md, "Movies swallow mouse clicks as well as keys").
 fn swallow(
     movie: Option<Res<Movie>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
@@ -856,12 +921,12 @@ fn advance(
                     Ok(Ok(read)) => movie.read = Some(read),
                     Ok(Err(e)) => {
                         warn!("the movie {}: {e}", movie.name);
-                        movie.stop(now);
+                        movie.stop(now, false);
                         return;
                     }
                     Err(TryRecvError::Disconnected) => {
                         warn!("the movie {}: its thread ended", movie.name);
-                        movie.stop(now);
+                        movie.stop(now, false);
                         return;
                     }
                     Err(TryRecvError::Empty) => {}
@@ -935,10 +1000,10 @@ fn advance(
                 image.data = Some(picture.rgba);
             }
             if clock >= movie.length {
-                movie.stop(now);
+                movie.stop(now, false);
             }
         }
-        Stage::After => {
+        Stage::After { .. } => {
             if let Some((frame, _)) = movie.image.take() {
                 channel.stop();
                 commands.entity(frame).despawn();
@@ -989,29 +1054,39 @@ fn fit(windows: Query<&Window>, ui_scale: Res<UiScale>, mut frames: Query<(&Fram
     }
 }
 
-/// Once the keys of `Action::SkipMovie` are up after a movie and `advance` has taken its frame
-/// away: the request's next movie, or, a quarter of a second after the last, the end, its screen
-/// gone and what it stood going on. A movie that ends by itself does so in `advance` of the same
-/// frame, whose next frame takes its frame and its sound away (#2416).
+/// Once `advance` has taken the movie's frame away, waits for `Action::SkipMovie` release if the
+/// movie ended by an early key skip (`0x6A0EA0`), then waits `AFTER` (`0.25 s`) without
+/// re-polling keys before starting the request's next movie or ending the request and resuming
+/// what it stood (docs/decisions/sound.md, "Movies pause and fade game audio at request"). A movie
+/// that ends by itself does so in `advance` of the same frame, whose next frame takes its frame
+/// and its sound away.
 fn end(
     mut commands: Commands,
     mut movie: ResMut<Movie>,
     time: Res<Time<Real>>,
     keys: Keys,
     (play, mut next_play): Plays,
-    (music, effects): Sounds,
+    (music, effects, mut instances): Sounds,
 ) {
     let now = time.elapsed_secs_f64();
-    if !matches!(movie.stage, Stage::After)
-        || movie.image.is_some()
-        || keys.pressed(Action::SkipMovie)
-    {
+    let Stage::After { release } = movie.stage else {
+        return;
+    };
+    if movie.image.is_some() {
+        return;
+    }
+    if release {
+        if keys.pressed(Action::SkipMovie) {
+            movie.since = now;
+            return;
+        }
+        movie.stage = Stage::After { release: false };
+        movie.since = now;
+    }
+    if now - movie.since < AFTER {
         return;
     }
     if movie.next_movie(now) {
-        return;
-    }
-    if now - movie.since < AFTER {
         return;
     }
     commands.entity(movie.root).despawn();
@@ -1025,6 +1100,9 @@ fn end(
             }
         }
         Stood::Sound => {
+            if let Some(instances) = instances.as_deref_mut() {
+                crate::pause::finish_stopping(instances, AudioTween::default());
+            }
             if let Some(music) = &music {
                 music.resume();
             }
@@ -1045,6 +1123,7 @@ impl Plugin for MoviesPlugin {
         // The channel's track is the volumes': whole, the movies playing at no volume of the
         // settings', silent in a run muted, and the recording's tap after it (`sound_tap`, #1230).
         app.add_message::<Show>()
+            .init_resource::<Pending>()
             .add_audio_channel::<Channel>()
             .insert_resource(Automatic(true))
             .add_systems(OnEnter(AppState::Menu), logos)
@@ -1053,16 +1132,12 @@ impl Plugin for MoviesPlugin {
                 PreUpdate,
                 (stop, swallow).chain().after(InputSystems).before(Hold),
             )
+            .add_systems(Update, enqueue.before(talk::popups))
             .add_systems(
                 Update,
                 (
                     from_scripts.after(talk::popups).before(talk::notices),
-                    (
-                        extros_seen
-                            .run_if(resource_exists::<Settings>)
-                            .run_if(resource_exists::<SettingsFile>),
-                        start,
-                    ),
+                    start,
                     (advance, fit, end).chain().run_if(resource_exists::<Movie>),
                     leave.run_if(resource_exists::<Leaving>),
                 )
@@ -1070,11 +1145,14 @@ impl Plugin for MoviesPlugin {
             )
             .add_systems(
                 bevy::prelude::OnExit(AppState::InGame),
-                |mut commands: Commands| {
+                |mut commands: Commands, mut pending: ResMut<Pending>| {
                     commands.remove_resource::<Leaving>();
+                    pending.0.clear();
                 },
             )
-            .hold_control(|movie: Option<Res<Movie>>| movie.is_none());
+            .hold_control(|movie: Option<Res<Movie>>, pending: Option<Res<Pending>>| {
+                !busy(movie.as_deref(), pending.as_deref())
+            });
     }
 }
 
@@ -1310,7 +1388,7 @@ mod tests {
             let root = app.world_mut().spawn(BackgroundColor(Color::BLACK)).id();
             let frame = app.world_mut().spawn(ChildOf(root)).id();
             let mut movie = Movie::still(root, black);
-            movie.stage = Stage::After;
+            movie.stage = Stage::After { release: false };
             movie.image = Some((frame, Handle::default()));
             app.insert_resource(movie);
             app.update();
@@ -1362,13 +1440,255 @@ mod tests {
         let root = app.world_mut().spawn_empty().id();
         let frame = app.world_mut().spawn(ChildOf(root)).id();
         let mut movie = Movie::still(root, false);
-        movie.stage = Stage::After;
+        movie.stage = Stage::After { release: false };
         movie.image = Some((frame, Handle::default()));
         movie.queue.push_back("oem".to_owned());
         app.insert_resource(movie);
         app.update();
         let movie = app.world().resource::<Movie>();
         assert_eq!(movie.queue.len(), 1);
-        assert!(matches!(movie.stage, Stage::After));
+        assert!(matches!(movie.stage, Stage::After { .. }));
+    }
+
+    #[test]
+    fn overlapping_show_requests_queue_in_fifo_order_and_delay_extros_and_leave() {
+        use bevy::state::app::AppExtStates;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "opensacred_movies_test_{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let (file, settings) = SettingsFile::read(Some(tmp.clone()));
+        let mut app = App::new();
+        app.add_plugins((bevy::MinimalPlugins, bevy::state::app::StatesPlugin))
+            .init_state::<AppState>()
+            .add_message::<Show>()
+            .init_resource::<Pending>()
+            .insert_resource(settings)
+            .insert_resource(file)
+            .add_systems(
+                Update,
+                (enqueue, start, leave.run_if(resource_exists::<Leaving>)).chain(),
+            );
+
+        // While a movie is already playing, two incoming `Show` requests queue in FIFO order
+        // preserving each `black` flag, without marking the queued `extro` seen prematurely or
+        // letting `leave` exit to Menu.
+        let root = app.world_mut().spawn_empty().id();
+        app.insert_resource(Movie::still(root, true));
+        app.insert_resource(Leaving);
+        {
+            let mut shows = app.world_mut().resource_mut::<Messages<Show>>();
+            shows.write(Show {
+                names: vec!["intro".to_owned()],
+                black: true,
+            });
+            shows.write(Show {
+                names: vec!["act1".to_owned(), "extro".to_owned()],
+                black: false,
+            });
+        }
+        app.update();
+        let queued: Vec<_> = app
+            .world()
+            .resource::<Pending>()
+            .0
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                Show {
+                    names: vec!["intro".to_owned()],
+                    black: true,
+                },
+                Show {
+                    names: vec!["act1".to_owned(), "extro".to_owned()],
+                    black: false,
+                },
+            ]
+        );
+        assert!(!app.world().resource::<Settings>().movies.extro);
+        assert!(app.world().contains_resource::<Leaving>());
+
+        // Even after `Movie` ends, `leave` waits while `Pending` still holds queued requests.
+        app.world_mut().remove_resource::<Movie>();
+        app.world_mut().run_system_cached(leave).unwrap();
+        assert!(app.world().contains_resource::<Leaving>());
+
+        // Running `start` drains the queue in FIFO order, marks `extro` seen once reached, and
+        // then `leave` transitions to `AppState::Menu`.
+        app.update();
+        assert!(app.world().resource::<Pending>().0.is_empty());
+        assert!(app.world().resource::<Settings>().movies.extro);
+        assert!(!app.world().contains_resource::<Leaving>());
+        assert!(matches!(
+            app.world().resource::<NextState<AppState>>(),
+            NextState::Pending(AppState::Menu)
+        ));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn start_movie_holds_pre_tutorial_popup_veil_and_fade_in_until_clear() {
+        use bevy::state::app::AppExtStates;
+
+        let mut app = App::new();
+        app.add_plugins((bevy::MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(AppState::InGame)
+            .add_message::<Show>()
+            .init_resource::<Pending>()
+            .insert_resource(scripts::Popups(vec![scripts::Begins::Own(
+                "Pre_Tutorial".to_owned(),
+            )]))
+            .add_systems(Update, (enqueue, talk::popups, talk::veil).chain());
+        app.world_mut().spawn(crate::hero::Body::standing());
+        let dialogue_root = app
+            .world_mut()
+            .spawn(bevy::prelude::Visibility::Inherited)
+            .id();
+
+        // Same frame as `from_start` writes `intro`, `enqueue` runs before `talk::popups` so
+        // `Pre_Tutorial` stays queued while `intro` is pending or playing.
+        app.world_mut()
+            .resource_mut::<Messages<Show>>()
+            .write(Show {
+                names: vec!["intro".to_owned()],
+                black: true,
+            });
+        app.update();
+        assert_eq!(app.world().resource::<scripts::Popups>().0.len(), 1);
+
+        // Once `intro` clears, `talk::popups` pops `Pre_Tutorial`.
+        app.world_mut().resource_mut::<Pending>().0.clear();
+        app.update();
+        assert!(app.world().resource::<scripts::Popups>().0.is_empty());
+
+        // While `act1` is pending/playing, `talk::veil` hides an open dialogue window, and shows
+        // it again once `act1` clears.
+        app.insert_resource(talk::Shown::with_root(dialogue_root));
+        app.world_mut()
+            .resource_mut::<Pending>()
+            .0
+            .push_back(Show::one("act1"));
+        app.update();
+        assert_eq!(
+            app.world().get::<bevy::prelude::Visibility>(dialogue_root),
+            Some(&bevy::prelude::Visibility::Hidden)
+        );
+        app.world_mut().resource_mut::<Pending>().0.clear();
+        app.update();
+        assert_eq!(
+            app.world().get::<bevy::prelude::Visibility>(dialogue_root),
+            Some(&bevy::prelude::Visibility::Inherited)
+        );
+    }
+
+    #[test]
+    fn post_movie_wait_follows_skip_release_waits_between_queued_and_ignores_natural_hold() {
+        use std::time::Duration;
+
+        // 1. Early key skip held for 0.4 s waits full AFTER (0.25 s) AFTER release (0.65 s total),
+        //    and re-pressing SkipMovie during AFTER does not extend the wait.
+        let mut app = App::new();
+        app.add_plugins(bevy::MinimalPlugins)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, (stop, end).chain());
+        let root = app.world_mut().spawn_empty().id();
+        let mut movie = Movie::still(root, false);
+        movie.stage = Stage::Showing;
+        movie.length = 10.0;
+        app.insert_resource(movie);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert!(matches!(
+            app.world().resource::<Movie>().stage,
+            Stage::After { release: true }
+        ));
+        // Hold Escape for 0.4 s: movie stays.
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(400));
+        app.update();
+        assert!(app.world().contains_resource::<Movie>());
+        // Release Escape at 0.4 s: release latch clears and AFTER countdown begins at 0.4 s.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::Escape);
+        app.update();
+        assert!(app.world().contains_resource::<Movie>());
+        assert!(matches!(
+            app.world().resource::<Movie>().stage,
+            Stage::After { release: false }
+        ));
+        // Re-press Escape 0.1 s later during AFTER: still waiting, does NOT reset countdown.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(100));
+        app.update();
+        assert!(app.world().contains_resource::<Movie>());
+        // Advance another 0.16 s (0.26 s past release): exits even with Escape pressed.
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(160));
+        app.update();
+        assert!(!app.world().contains_resource::<Movie>());
+
+        // 2. Queued second movie waits AFTER (0.25 s) before `next_movie` triggers.
+        let mut qapp = App::new();
+        qapp.add_plugins(bevy::MinimalPlugins)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, end);
+        let qroot = qapp.world_mut().spawn_empty().id();
+        let mut qmovie = Movie::still(qroot, false);
+        qmovie.stage = Stage::After { release: false };
+        qmovie.since = 0.0;
+        qmovie.queue.push_back("oem".to_owned());
+        qapp.insert_resource(qmovie);
+        qapp.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(200));
+        qapp.update();
+        assert_eq!(qapp.world().resource::<Movie>().queue.len(), 1);
+        assert!(matches!(
+            qapp.world().resource::<Movie>().stage,
+            Stage::After { .. }
+        ));
+        qapp.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(60));
+        qapp.update();
+        // After 0.26 s (>= AFTER), `next_movie` triggers "oem" into `Stage::Before(0.0)`.
+        let qmovie = qapp.world().resource::<Movie>();
+        assert!(qmovie.queue.is_empty());
+        assert_eq!(qmovie.name, "oem");
+        assert!(matches!(qmovie.stage, Stage::Before(wait) if wait == 0.0));
+
+        // 3. Natural end with SkipMovie held waits AFTER without blocking on key release.
+        let mut napp = App::new();
+        napp.add_plugins(bevy::MinimalPlugins)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, end);
+        let nroot = napp.world_mut().spawn_empty().id();
+        let mut nmovie = Movie::still(nroot, false);
+        nmovie.stage = Stage::After { release: false };
+        nmovie.since = 0.0;
+        napp.insert_resource(nmovie);
+        napp.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        napp.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(260));
+        napp.update();
+        assert!(!napp.world().contains_resource::<Movie>());
     }
 }

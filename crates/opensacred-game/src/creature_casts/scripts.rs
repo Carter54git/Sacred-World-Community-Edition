@@ -70,9 +70,13 @@ pub(super) fn pending(
 
 /// Makes each script's cast a [`Casting`] at its target's place, or at its point where the target
 /// is gone or a place.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system's queries carry their filters"
+)]
 pub(super) fn ordered(
     mut commands: Commands,
-    casts: Query<(Entity, &ScriptCast), Without<Casting>>,
+    casts: Query<(Entity, &ScriptCast), (Without<Casting>, Without<Dies>)>,
     places: Query<&GlobalTransform>,
 ) {
     for (entity, cast) in &casts {

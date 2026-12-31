@@ -13,12 +13,13 @@
 
 use std::collections::HashMap;
 
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::prelude::*;
 use opensacred_rules::particles::{Blend, Burst, System, spark_trail};
 
 use crate::buildings::Layered;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Quads, empty, particle_texture};
+use crate::fx::{BoneMesh, BoneMeshes, LaidApart, Quads, empty, particle_texture};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::terrain::{Heights, Level};
@@ -411,6 +412,7 @@ fn make(
                         MeshMaterial3d(material),
                         Transform::default(),
                         bevy::camera::visibility::NoFrustumCulling,
+                        BoneMesh,
                     ))
                     .insert_if(
                         bevy::camera::visibility::RenderLayers::layer(iso::UNTINTED),
@@ -424,16 +426,27 @@ fn make(
 /// Ages each burst's particles a frame on by its layer, emits on those it streams while its time
 /// lasts, keeps it at the entity it follows, and lays its quads out facing the camera; a burst
 /// whose particles are all gone, its stream over, goes.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut puffs: Query<(Entity, &mut Puff, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: crate::fx::Orders,
+    mut puffs: Query<
+        (
+            Entity,
+            &mut Puff,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Puff>, Without<BoneMesh>)>,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, crate::fx::Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
-    for (entity, mut puff, mut transform) in &mut puffs {
+    for (entity, mut puff, (mut transform, mut global), parts) in &mut puffs {
         let Puff {
             burst,
             system,
@@ -444,7 +457,12 @@ fn run(
             dice,
         } = &mut *puff;
         if let Some(at) = follows.and_then(|follows| places.get(follows).ok()) {
-            transform.translation = at.translation();
+            crate::fx::lay(
+                at.translation(),
+                (&mut transform, &mut global),
+                parts,
+                &mut laid,
+            );
         }
         let layers = std::slice::from_ref(&burst.layer);
         if burst.layer.pull == 0.0 {
@@ -543,14 +561,21 @@ pub struct PuffsPlugin;
 
 impl Plugin for PuffsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Materials>().add_systems(
-            Update,
-            (make, run)
-                .chain()
-                .in_set(Playing)
-                .in_set(Unpaused)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Materials>()
+            .add_systems(
+                Update,
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 

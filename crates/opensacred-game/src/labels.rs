@@ -67,7 +67,7 @@ const STEPS: [Vec2; 4] = [
     Vec2::new(0.0, 2.0),
 ];
 /// The texts' colours: a creature hostile either way to the hero, a dead one, any other, and the
-/// text under the cursor (`0x55D444`, `0x5C13C0`, `0x62796D`).
+/// text under the cursor (`0x55D444`, `0x62796D`).
 const HOSTILE: u32 = 0xFFFF_A0A0;
 const DEAD: u32 = 0xFFA0_A0A0;
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -194,7 +194,8 @@ pub(crate) fn lay_out_in(order: &[usize], corners: &[Vec2], sizes: &[Vec2]) -> V
 }
 
 /// The creatures that may take a label: their place, their mind, their script's name, whether
-/// they die, and their visibility.
+/// they die, their visibility, and their mount seat, skipping the hero and ridden mounts (whose
+/// label is their rider's, `0x627303`, `0x6276D9`).
 type Creatures<'w, 's> = Query<
     'w,
     's,
@@ -208,9 +209,22 @@ type Creatures<'w, 's> = Query<
         ),
         Has<crate::npcs::Dies>,
         Option<&'static InheritedVisibility>,
+        Option<&'static crate::riding::Seat>,
     ),
-    Without<crate::hero::Body>,
+    (Without<crate::hero::Body>, Without<crate::riding::Ridden>),
 >;
+
+/// Where a potential rider's overhead label anchors (`0x5FC8B0`, `0x627303`, `0x6276D9`): on foot
+/// at its own box, on its visible on-screen mount's halved box, or omitted while mounted on a
+/// hidden or off-screen mount.
+enum RiderMount {
+    /// Not riding any mount: anchor on the creature's own box.
+    OnFoot,
+    /// Riding a visible mount within the view margin: anchor on the mount's halved box.
+    Shown(Entity, Vec2),
+    /// Riding a mount that is hidden, outside the view margin, or missing: emit no label.
+    Unshown,
+}
 
 /// Whether an entity is currently visible (skipping entities hidden on unseen building floors,
 /// `0x627180`).
@@ -299,6 +313,7 @@ fn label(
                 &GlobalTransform,
                 Has<crate::npcs::Dies>,
                 Option<&InheritedVisibility>,
+                Option<&crate::riding::Seat>,
             ),
             With<crate::hero::Body>,
         >,
@@ -308,13 +323,16 @@ fn label(
             &crate::containers::Container,
             Option<&InheritedVisibility>,
         )>,
-        Query<(
-            Entity,
-            &GlobalTransform,
-            &crate::npcs::Special,
-            Option<&TextName>,
-            Option<&InheritedVisibility>,
-        )>,
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                &crate::npcs::Special,
+                Option<&TextName>,
+                Option<&InheritedVisibility>,
+            ),
+            Without<Lying>,
+        >,
     ),
     (points, meshes, corpses): (
         crate::vertices::ModelPoints,
@@ -358,6 +376,7 @@ fn label(
         &mut Node,
         &mut Text,
         &mut TextColor,
+        &mut Visibility,
         &ComputedNode,
     )>,
     (mut shown, mut skipped): (ResMut<Shown>, Local<Option<HashSet<u32>>>),
@@ -397,35 +416,47 @@ fn label(
             });
         }
         // A rider's label is laid about its horse's halved box and names the horse, the horse's
-        // link giving the rider's text (`0x627303`, `0x6276D9`); unmounted horses and riding
-        // heroes reserve no invisible layout box (docs/decisions/interface.md, "No invisible
-        // layout box for unlabelled mounts or riders").
-        let mount = |rider: Entity| {
-            horses
+        // link giving the rider's text (`0x627303`, `0x6276D9`); unmounted bit-26 horses reserve
+        // no invisible layout box (docs/decisions/interface.md, "No invisible layout box for
+        // unlabelled mounts"). A mounted rider is out of the world (`0x5FC8B0`) and never falls
+        // back to its own box if its mount is hidden or outside the view margin.
+        let mount = |rider: Entity, seat: Option<&crate::riding::Seat>| {
+            if let Some((horse, at, _, mind, visible)) = horses
                 .iter()
-                .find(|(_, _, ridden, _, visible)| {
-                    ridden.rider == rider && visible_in_world(*visible)
+                .find(|(_, _, ridden, _, _)| ridden.rider == rider)
+            {
+                let corner = visible_in_world(visible)
+                    .then(|| {
+                        view.creature(at.translation(), mind.creature, true)
+                            .map(corner_of)
+                    })
+                    .flatten();
+                corner.map_or(RiderMount::Unshown, |corner| {
+                    RiderMount::Shown(horse, corner)
                 })
-                .and_then(|(horse, at, _, mind, _)| {
-                    let corner = view
-                        .creature(at.translation(), mind.creature, true)
-                        .map(corner_of)?;
-                    Some((horse, corner))
-                })
+            } else if seat.is_some_and(|seat| seat.ridden().is_some()) {
+                RiderMount::Unshown
+            } else {
+                RiderMount::OnFoot
+            }
         };
         let class = arts.as_deref().map_or(1, |arts| arts.kind);
-        if let (Some((entity, at, dies, visible)), Some(text)) = (
+        if let (Some((entity, at, dies, visible, seat)), Some(text)) = (
             heroes.iter().next(),
             hero_name(texts, request.as_deref(), class),
         ) && visible_in_world(visible)
-            && let Some((entity, corner)) = mount(entity).or_else(|| {
-                let corner = if dies {
-                    modelled(entity, at.translation()).or_else(|| tall(at.translation(), class))
-                } else {
-                    tall(at.translation(), class)
-                }?;
-                Some((entity, corner))
-            })
+            && let Some((entity, corner)) = match mount(entity, seat) {
+                RiderMount::Shown(horse, corner) => Some((horse, corner)),
+                RiderMount::Unshown => None,
+                RiderMount::OnFoot => {
+                    let corner = if dies {
+                        modelled(entity, at.translation()).or_else(|| tall(at.translation(), class))
+                    } else {
+                        tall(at.translation(), class)
+                    };
+                    corner.map(|corner| (entity, corner))
+                }
+            }
         {
             wanted.push(Wanted {
                 entity,
@@ -439,23 +470,26 @@ fn label(
             .iter()
             .next()
             .is_some_and(|holding| holding.0.sets.knows_enemies());
-        for (entity, at, mind, keys, dies, visible) in &creatures {
+        for (entity, at, mind, keys, dies, visible, seat) in &creatures {
             if !visible_in_world(visible) || skipped.contains(&mind.creature) {
                 continue;
             }
             // A dead creature's box of its model as it falls and lies (`+0xB0` bit 2, which its
             // death sets, `0x53FB4C`), a living one's of its type's size; a rider's its horse's.
-            let ridden = mount(entity);
-            let named = ridden.map_or(entity, |(horse, _)| horse);
-            let corner = if let Some((_, corner)) = ridden {
-                Some(corner)
-            } else if dies {
-                modelled(entity, at.translation()).or_else(|| tall(at.translation(), mind.creature))
-            } else {
-                tall(at.translation(), mind.creature)
-            };
-            let Some(corner) = corner else {
-                continue;
+            let (named, corner) = match mount(entity, seat) {
+                RiderMount::Shown(horse, corner) => (horse, corner),
+                RiderMount::Unshown => continue,
+                RiderMount::OnFoot => {
+                    let Some(corner) = (if dies {
+                        modelled(entity, at.translation())
+                            .or_else(|| tall(at.translation(), mind.creature))
+                    } else {
+                        tall(at.translation(), mind.creature)
+                    }) else {
+                        continue;
+                    };
+                    (entity, corner)
+                }
             };
             let Some(mut text) =
                 crate::npcs::name_of_creature(texts, keys, mind.creature).map(str::to_owned)
@@ -547,7 +581,7 @@ fn label(
         // The specials, the signposts: their script's name or their type's, in the records'
         // colour, about their models (`0x451300`, `0x5C13C0`).
         for (entity, at, special, name, visible) in &specials {
-            if !visible_in_world(visible) || skipped.contains(&special.0) {
+            if !visible_in_world(visible) || skipped.contains(&special.kind) {
                 continue;
             }
             let Some(corner) = modelled(entity, at.translation()) else {
@@ -555,7 +589,7 @@ fn label(
             };
             let named = name
                 .and_then(|name| texts.named(&name.0))
-                .or_else(|| texts.named(&special.0.to_string()))
+                .or_else(|| texts.named(&special.kind.to_string()))
                 .filter(|text| !text.is_empty());
             let Some(text) = named else {
                 continue;
@@ -563,7 +597,7 @@ fn label(
             let colour = tables
                 .as_deref()
                 .map_or(crate::tooltip::lines::PLAIN, |tables| {
-                    crate::tooltip::type_colour(tables, special.0)
+                    crate::tooltip::type_colour(tables, special.kind)
                 });
             wanted.push(Wanted {
                 entity,
@@ -575,14 +609,15 @@ fn label(
         }
     }
     // The sizes of the labels laid out before, in the original's pixels (the node's inverse scale
-    // takes the window's and `UiScale` both); a new one's estimated.
+    // takes the window's and `UiScale` both), read from `unrounded_size` so fractional-scale pixel
+    // snapping does not vary a label's width with its screen position; a new one's is estimated.
     // Each laid out a line high, a foe's lines of values below its name's line as they draw
     // (`0x627180` measures the text's width alone).
     let measured: HashMap<Entity, Vec2> = labels
         .iter()
-        .map(|(_, label, _, _, _, computed)| {
-            let size = computed.size() * computed.inverse_scale_factor();
-            (label.0, Vec2::new(size.x, size.y.min(HEIGHT)))
+        .map(|(_, label, .., computed)| {
+            let size = computed.unrounded_size * computed.inverse_scale_factor();
+            (label.0, Vec2::new(size.x, HEIGHT))
         })
         .collect();
     let corners: Vec<Vec2> = wanted.iter().map(|wanted| wanted.corner).collect();
@@ -601,13 +636,12 @@ fn label(
         })
         .collect();
     let rects = lay_out(&corners, &sizes);
+    // Keep nodes alive (hidden when unplaced) while their entity stays in `wanted`, so unplaced
+    // labels retain their measured width instead of falling back to `CHARACTER` and oscillating.
+    let wanted_entities: HashSet<Entity> = wanted.iter().map(|wanted| wanted.entity).collect();
     let mut nodes: HashMap<Entity, Entity> = HashMap::new();
     for (entity, label, ..) in &labels {
-        let kept = wanted
-            .iter()
-            .zip(&rects)
-            .any(|(wanted, rect)| wanted.entity == label.0 && rect.is_some());
-        if kept {
+        if wanted_entities.contains(&label.0) {
             nodes.insert(label.0, entity);
         } else {
             commands.entity(entity).despawn();
@@ -616,39 +650,56 @@ fn label(
     let cursor = pointer.0.map(|at| at / scale);
     shown.0.clear();
     for (wanted, rect) in wanted.iter().zip(&rects) {
-        let Some(rect) = *rect else {
-            continue;
-        };
-        shown.0.push((
-            wanted.entity,
-            Rect::from_corners(rect.min * scale, rect.max * scale),
-            wanted.item,
-        ));
-        let under = cursor.is_some_and(|at| at.cmpge(rect.min).all() && at.cmple(rect.max).all());
-        let colour = crate::tooltip::argb(if under { UNDER_CURSOR } else { wanted.colour });
         let name = &wanted.text;
+        let (place, visibility, colour) = match *rect {
+            Some(rect) => {
+                shown.0.push((
+                    wanted.entity,
+                    Rect::from_corners(rect.min * scale, rect.max * scale),
+                    wanted.item,
+                ));
+                let under =
+                    cursor.is_some_and(|at| at.cmpge(rect.min).all() && at.cmple(rect.max).all());
+                let colour = crate::tooltip::argb(if under { UNDER_CURSOR } else { wanted.colour });
+                (Some(rect.min), Visibility::Inherited, colour)
+            }
+            None => (
+                None,
+                Visibility::Hidden,
+                crate::tooltip::argb(wanted.colour),
+            ),
+        };
         if let Some(&node) = nodes.get(&wanted.entity)
-            && let Ok((_, _, mut at, mut words, mut tint, _)) = labels.get_mut(node)
+            && let Ok((_, _, mut at, mut words, mut tint, mut shown_vis, _)) = labels.get_mut(node)
         {
-            at.left = Val::Px(rect.min.x);
-            at.top = Val::Px(rect.min.y);
+            if let Some(place) = place {
+                if at.left != Val::Px(place.x) {
+                    at.left = Val::Px(place.x);
+                }
+                if at.top != Val::Px(place.y) {
+                    at.top = Val::Px(place.y);
+                }
+            }
             if words.0 != *name {
                 name.clone_into(&mut words.0);
             }
             if tint.0 != colour {
                 tint.0 = colour;
             }
+            shown_vis.set_if_neq(visibility);
             continue;
         }
+        let place = place.unwrap_or(wanted.corner);
         commands.spawn((
             Label(wanted.entity),
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(rect.min.x),
-                top: Val::Px(rect.min.y),
+                left: Val::Px(place.x),
+                top: Val::Px(place.y),
                 padding: UiRect::axes(Val::Px(MARGIN.x), Val::Px(MARGIN.y)),
                 ..default()
             },
+            visibility,
             BackgroundColor(PANEL),
             Text::new(name.clone()),
             TextFont {
@@ -658,6 +709,7 @@ fn label(
             },
             bevy::text::LineHeight::Px(LINE),
             TextColor(colour),
+            TextLayout::no_wrap(),
             // Below every interface window (-1 and up) and above the weather layer (`skies::LAYER_Z`).
             GlobalZIndex(-2),
             Pickable::IGNORE,
@@ -715,8 +767,11 @@ mod tests {
             spells: [1.0; 4],
             cast: opensacred_rules::fight::CAST_SPEED,
             attributes: [0.0; 6],
+            attribute_blue: 0,
             attack_factor: 1.0,
             defence_factor: 1.0,
+            attack_base: 16.5,
+            defence_base: 20.4,
         };
         assert_eq!(
             foe_values(57, (&combat, 1.0), [0.65; 2]),
@@ -958,6 +1013,7 @@ mod tests {
                         script: None,
                     },
                     resting: true,
+                    level: None,
                 },
                 GlobalTransform::from_xyz(50.0, 0.0, 0.0),
                 InheritedVisibility::HIDDEN,
@@ -1071,5 +1127,776 @@ mod tests {
             .iter(app.world())
             .find_map(|(label, colour)| (label.0 == hero).then_some(colour.0));
         assert_eq!(colour, Some(crate::tooltip::argb(DEAD)));
+    }
+
+    #[test]
+    fn a_lying_item_with_special_shows_one_label_while_a_signpost_still_shows_its_own() {
+        use bevy::camera::CameraProjection as _;
+        use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
+
+        let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+        let ftl = format!(
+            "id-{} = Quest Herb\nid-{} = Signpost\n",
+            hash("ZIELOBJEKT_15045"),
+            hash("4998"),
+        );
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .insert_state(AppState::InGame)
+        .insert_resource(UiScale(1.0))
+        .insert_resource(Texts::of(&ftl))
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::cursors::Foe>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<Shown>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_systems(Update, label);
+
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            VertexAttributeValues::Float32x3(vec![[-20.0, 0.0, -20.0], [20.0, 80.0, 20.0]]),
+        );
+        let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1024.0, 768.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1024, 768),
+            scale_factor: 1.0,
+        });
+        let world = app.world_mut();
+        world.spawn((
+            camera,
+            Projection::Orthographic(projection),
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let herb = world
+            .spawn((
+                Lying {
+                    dropped: opensacred_rules::drops::Dropped {
+                        kind: opensacred_rules::drops::Kind::Other,
+                        item: 6001,
+                        level: 0,
+                        key: 16,
+                        quality: 0,
+                        amount: 1,
+                        values: None,
+                        named: None,
+                        socketed: Vec::new(),
+                        name_key: 0,
+                        script: None,
+                    },
+                    resting: true,
+                    level: None,
+                },
+                crate::npcs::Special {
+                    kind: 6001,
+                    take: Some("od_15045".into()),
+                },
+                TextName("ZIELOBJEKT_15045".into()),
+                Mesh3d(mesh.clone()),
+                GlobalTransform::from_xyz(-80.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let signpost = world
+            .spawn((
+                crate::npcs::Special {
+                    kind: 4998,
+                    take: Some("Kopfgeldquest".into()),
+                },
+                Mesh3d(mesh),
+                GlobalTransform::from_xyz(80.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+
+        app.update();
+
+        let labels: Vec<(Entity, String)> = app
+            .world_mut()
+            .query::<(&Label, &Text)>()
+            .iter(app.world())
+            .map(|(label, text)| (label.0, text.0.clone()))
+            .collect();
+        assert_eq!(
+            labels.iter().filter(|&&(e, _)| e == herb).count(),
+            1,
+            "lying item must produce a single label: {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|&&(e, _)| e == signpost).count(),
+            1,
+            "untakeable signpost must keep its label: {labels:?}"
+        );
+        let shown = &app.world().resource::<Shown>().0;
+        assert_eq!(shown.iter().filter(|&&(e, ..)| e == herb).count(), 1);
+        assert_eq!(shown.iter().filter(|&&(e, ..)| e == signpost).count(), 1);
+    }
+
+    #[test]
+    fn a_ridden_mount_without_no_label_bit_shows_only_its_riders_single_label() {
+        use bevy::camera::CameraProjection as _;
+        let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+        let ftl = format!(
+            "id-{} = Rider\nid-{} = Steed\nid-{} = Mount\n",
+            hash("256"),
+            hash("261"),
+            hash("201"),
+        );
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .insert_state(AppState::InGame)
+        .insert_resource(UiScale(1.0))
+        .insert_resource(Texts::of(&ftl))
+        .insert_resource(crate::game::Request(crate::game::NewGame {
+            name: Some("Borsch".into()),
+            ..default()
+        }))
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::cursors::Foe>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<Shown>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_systems(Update, label);
+
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1024.0, 768.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1024, 768),
+            scale_factor: 1.0,
+        });
+        let world = app.world_mut();
+        world.spawn((
+            camera,
+            Projection::Orthographic(projection),
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        // Mounted hero on a mount without bit 26 (`201`).
+        let hero = world
+            .spawn((
+                crate::hero::Body::standing(),
+                GlobalTransform::from_xyz(-120.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let hero_mount = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(-120.0, 0.0, 0.0),
+                    0,
+                    (false, false),
+                    None,
+                    [1.0, 1.0],
+                    (201, opensacred_rules::horses::CLASS),
+                ),
+                crate::riding::Ridden::by(hero, None),
+                GlobalTransform::from_xyz(-120.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        // Mounted hostile NPC (`BLACK_RIDER` 256 on `BLACK_HORSE` 261).
+        let rider = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(0.0, 0.0, 0.0),
+                    0x80001,
+                    (true, false),
+                    None,
+                    [1.0, 1.0],
+                    (opensacred_rules::minds::BLACK_RIDER, 5),
+                ),
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let ridden_horse = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(0.0, 0.0, 0.0),
+                    0,
+                    (true, false),
+                    None,
+                    [1.0, 1.0],
+                    (
+                        opensacred_rules::minds::BLACK_HORSE,
+                        opensacred_rules::horses::CLASS,
+                    ),
+                ),
+                crate::riding::Ridden::by(rider, None),
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        // Unmounted mount without bit 26 (`261`) keeps its own single label.
+        let loose_horse = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(120.0, 0.0, 0.0),
+                    1,
+                    (true, false),
+                    None,
+                    [1.0, 1.0],
+                    (
+                        opensacred_rules::minds::BLACK_HORSE,
+                        opensacred_rules::horses::CLASS,
+                    ),
+                ),
+                GlobalTransform::from_xyz(120.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+
+        app.update();
+        app.update();
+
+        let labels: Vec<(Entity, String, Color)> = app
+            .world_mut()
+            .query::<(&Label, &Text, &TextColor)>()
+            .iter(app.world())
+            .map(|(label, text, colour)| (label.0, text.0.clone(), colour.0))
+            .collect();
+        let hero_mount_labels: Vec<_> = labels.iter().filter(|(e, ..)| *e == hero_mount).collect();
+        assert_eq!(
+            hero_mount_labels.len(),
+            1,
+            "hero's ridden mount must produce one label: {labels:?}"
+        );
+        assert_eq!(hero_mount_labels[0].1, "Borsch");
+        assert_eq!(hero_mount_labels[0].2, crate::tooltip::argb(WHITE));
+        assert!(!labels.iter().any(|(e, ..)| *e == hero));
+
+        let ridden_horse_labels: Vec<_> =
+            labels.iter().filter(|(e, ..)| *e == ridden_horse).collect();
+        assert_eq!(
+            ridden_horse_labels.len(),
+            1,
+            "ridden black horse must produce one label: {labels:?}"
+        );
+        assert_eq!(ridden_horse_labels[0].1, "Rider");
+        assert_eq!(ridden_horse_labels[0].2, crate::tooltip::argb(HOSTILE));
+        assert!(!labels.iter().any(|(e, ..)| *e == rider));
+
+        let loose_horse_labels: Vec<_> =
+            labels.iter().filter(|(e, ..)| *e == loose_horse).collect();
+        assert_eq!(
+            loose_horse_labels.len(),
+            1,
+            "unmounted mount without bit 26 keeps its own label: {labels:?}"
+        );
+        assert_eq!(loose_horse_labels[0].1, "Steed");
+        assert_eq!(loose_horse_labels[0].2, crate::tooltip::argb(HOSTILE));
+
+        let shown = &app.world().resource::<Shown>().0;
+        assert_eq!(shown.iter().filter(|&&(e, ..)| e == hero_mount).count(), 1);
+        assert_eq!(
+            shown.iter().filter(|&&(e, ..)| e == ridden_horse).count(),
+            1
+        );
+        assert_eq!(shown.iter().filter(|&&(e, ..)| e == loose_horse).count(), 1);
+    }
+
+    #[test]
+    fn mounted_rider_does_not_fall_back_to_own_box_when_mount_is_hidden_or_off_screen() {
+        use bevy::camera::CameraProjection as _;
+        let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+        let ftl = format!(
+            "id-{} = Rider\nid-{} = Steed\nid-{} = Guard\n",
+            hash("256"),
+            hash("261"),
+            hash("279"),
+        );
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .insert_state(AppState::InGame)
+        .insert_resource(UiScale(1.0))
+        .insert_resource(Texts::of(&ftl))
+        .insert_resource(crate::game::Request(crate::game::NewGame {
+            name: Some("Borsch".into()),
+            ..default()
+        }))
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::cursors::Foe>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<Shown>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_systems(Update, label);
+
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1024.0, 768.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1024, 768),
+            scale_factor: 1.0,
+        });
+        let world = app.world_mut();
+        world.spawn((
+            camera,
+            Projection::Orthographic(projection),
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        // 1. Mounted hero whose horse is hidden: must emit no fallback label on the hero.
+        let hidden_horse = world.spawn_empty().id();
+        let hero = world
+            .spawn((
+                crate::hero::Body::standing(),
+                crate::riding::Seat::Riding {
+                    horse: hidden_horse,
+                    speeds: [1.0, 1.0],
+                    offset: Vec3::ZERO,
+                },
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world.entity_mut(hidden_horse).insert((
+            crate::ai::Mind::new(
+                Vec3::new(0.0, 0.0, 0.0),
+                0,
+                (false, false),
+                None,
+                [1.0, 1.0],
+                (551, opensacred_rules::horses::CLASS),
+            ),
+            crate::riding::Ridden::by(hero, None),
+            GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+            InheritedVisibility::HIDDEN,
+        ));
+        // 2. Mounted NPC on screen whose mount is far outside the viewport margin.
+        let offscreen_rider = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(40.0, 0.0, 0.0),
+                    0x80001,
+                    (true, false),
+                    None,
+                    [1.0, 1.0],
+                    (opensacred_rules::minds::BLACK_RIDER, 5),
+                ),
+                GlobalTransform::from_xyz(40.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let offscreen_horse = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(10_000.0, 0.0, 0.0),
+                    0,
+                    (true, false),
+                    None,
+                    [1.0, 1.0],
+                    (
+                        opensacred_rules::minds::BLACK_HORSE,
+                        opensacred_rules::horses::CLASS,
+                    ),
+                ),
+                crate::riding::Ridden::by(offscreen_rider, None),
+                GlobalTransform::from_xyz(10_000.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        // 3. Mounted NPC whose `Seat::Riding` points at an absent mount entity.
+        let missing_horse = Entity::from_raw_u32(99_999).expect("valid entity");
+        let orphan_rider = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(-40.0, 0.0, 0.0),
+                    0x80001,
+                    (true, false),
+                    None,
+                    [1.0, 1.0],
+                    (opensacred_rules::minds::BLACK_RIDER, 5),
+                ),
+                crate::riding::Seat::Riding {
+                    horse: missing_horse,
+                    speeds: [1.0, 1.0],
+                    offset: Vec3::ZERO,
+                },
+                GlobalTransform::from_xyz(-40.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        // 4. Creature approaching a horse (`Seat::Approaching`, still on foot) keeps its label.
+        let approaching = world
+            .spawn((
+                crate::ai::Mind::new(
+                    Vec3::new(100.0, 0.0, 0.0),
+                    0x100,
+                    (false, true),
+                    None,
+                    [1.0, 1.0],
+                    (279, 0),
+                ),
+                crate::riding::Seat::Approaching {
+                    horse: hidden_horse,
+                    point: Vec3::ZERO,
+                    heading: Vec3::X,
+                    tries: 0,
+                },
+                GlobalTransform::from_xyz(100.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+
+        app.update();
+
+        let labelled: Vec<Entity> = app
+            .world_mut()
+            .query::<&Label>()
+            .iter(app.world())
+            .map(|label| label.0)
+            .collect();
+        assert!(
+            !labelled.contains(&hero) && !labelled.contains(&hidden_horse),
+            "hero with hidden mount must emit no label: {labelled:?}"
+        );
+        assert!(
+            !labelled.contains(&offscreen_rider) && !labelled.contains(&offscreen_horse),
+            "rider with off-screen mount must emit no label: {labelled:?}"
+        );
+        assert!(
+            !labelled.contains(&orphan_rider),
+            "rider with Seat::Riding and missing mount must emit no label: {labelled:?}"
+        );
+        assert_eq!(
+            labelled,
+            vec![approaching],
+            "only the approaching on-foot creature should be labelled"
+        );
+    }
+
+    #[test]
+    fn unplaced_labels_keep_measured_width_instead_of_flickering_in_dense_piles() {
+        use bevy::camera::CameraProjection as _;
+        let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+        // Short 6-char name (`W_est = 54 px`) whose measured width is `300 px`: all 14 fit on
+        // frame 1 under `W_est`, then only 11 fit vertically in `TRIES = 128` (`±126 px`, while
+        // `±248 px < 300 px` leaves no horizontal slot). Without keeping hidden nodes alive, the 3
+        // unplaced labels would despawn, revert to `W_est = 54 px`, and re-spawn every other frame.
+        // Separately, a 40-char name (`W_est = 326 px`) whose measured width is `40 px` fails on
+        // frame 1 once 11 wide slots are full, spawns `Visibility::Hidden`, and appears on frame 2
+        // once measured.
+        let ftl = format!(
+            "id-{} = Hammer\nid-{} = Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            hash("1711"),
+            hash("1764"),
+        );
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .insert_state(AppState::InGame)
+        .insert_resource(UiScale(1.0))
+        .insert_resource(Texts::of(&ftl))
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::cursors::Foe>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<Shown>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_systems(Update, label);
+
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1024.0, 768.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1024, 768),
+            scale_factor: 1.0,
+        });
+        let world = app.world_mut();
+        world.spawn((
+            camera,
+            Projection::Orthographic(projection),
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let lying = |item| Lying {
+            dropped: opensacred_rules::drops::Dropped {
+                kind: opensacred_rules::drops::Kind::Weapon,
+                item,
+                level: 1,
+                key: 0,
+                quality: 0,
+                amount: 1,
+                values: None,
+                named: None,
+                socketed: Vec::new(),
+                name_key: 0,
+                script: None,
+            },
+            resting: true,
+            level: None,
+        };
+        for _ in 0..14 {
+            world.spawn((
+                lying(1711),
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ));
+        }
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+
+        let vis_counts = |app: &mut App| {
+            let mut visible = 0;
+            let mut hidden = 0;
+            for vis in app
+                .world_mut()
+                .query_filtered::<&Visibility, With<Label>>()
+                .iter(app.world())
+            {
+                match *vis {
+                    Visibility::Inherited | Visibility::Visible => visible += 1,
+                    Visibility::Hidden => hidden += 1,
+                }
+            }
+            (visible, hidden)
+        };
+
+        // Frame 1: all 14 short-named items fit under `W_est = 54 px`; then measure at `300 px`.
+        app.update();
+        assert_eq!(vis_counts(&mut app), (14, 0));
+        let spawned: Vec<Entity> = app
+            .world_mut()
+            .query_filtered::<Entity, With<Label>>()
+            .iter(app.world())
+            .collect();
+        for node in spawned {
+            app.world_mut().entity_mut(node).insert(ComputedNode {
+                unrounded_size: Vec2::new(300.0, HEIGHT),
+                size: Vec2::new(300.0, HEIGHT),
+                inverse_scale_factor: 1.0,
+                ..ComputedNode::DEFAULT
+            });
+        }
+
+        // Frame 2: only 11 wide items fit; 3 stay alive as `Visibility::Hidden`, outside `Shown`.
+        app.update();
+        let frame2_shown = app.world().resource::<Shown>().0.clone();
+        assert_eq!(frame2_shown.len(), 11);
+        assert_eq!(vis_counts(&mut app), (11, 3));
+
+        // Frames 3..5: hidden nodes retain their measured width, so `Shown` never flickers.
+        for _ in 0..3 {
+            app.update();
+            assert_eq!(app.world().resource::<Shown>().0, frame2_shown);
+            assert_eq!(vis_counts(&mut app), (11, 3));
+        }
+
+        // Now add a 15th item with a long unmeasured estimate (`W_est = 326 px`): it fails on its
+        // first frame (spawning `Visibility::Hidden`), then appears once measured at `40 px`.
+        let long_item = app
+            .world_mut()
+            .spawn((
+                lying(1764),
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        app.update();
+        assert_eq!(vis_counts(&mut app), (11, 4));
+        assert!(
+            !app.world()
+                .resource::<Shown>()
+                .0
+                .iter()
+                .any(|&(e, ..)| e == long_item)
+        );
+        let long_node = app
+            .world_mut()
+            .query::<(Entity, &Label)>()
+            .iter(app.world())
+            .find_map(|(node, lbl)| (lbl.0 == long_item).then_some(node))
+            .expect("initially unplaced label must still spawn hidden for measurement");
+        app.world_mut().entity_mut(long_node).insert(ComputedNode {
+            unrounded_size: Vec2::new(40.0, HEIGHT),
+            size: Vec2::new(40.0, HEIGHT),
+            inverse_scale_factor: 1.0,
+            ..ComputedNode::DEFAULT
+        });
+        app.update();
+        assert_eq!(vis_counts(&mut app), (12, 3));
+        assert!(
+            app.world()
+                .resource::<Shown>()
+                .0
+                .iter()
+                .any(|&(e, ..)| e == long_item)
+        );
+
+        // Releasing Alt despawns all label nodes, including hidden ones.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::AltLeft);
+        app.update();
+        assert!(
+            app.world_mut()
+                .query::<&Label>()
+                .iter(app.world())
+                .next()
+                .is_none()
+        );
+        assert!(app.world().resource::<Shown>().0.is_empty());
+    }
+
+    #[test]
+    fn labels_disable_wrapping_and_measure_unrounded_size() {
+        use bevy::camera::CameraProjection as _;
+        let hash = |name: &str| opensacred_data::text::sacred_hash(name.as_bytes());
+        let ftl = format!("id-{} = Broad Sword\n", hash("1711"));
+        let scale = 1080.0 / 768.0;
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .init_asset::<Font>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .insert_state(AppState::InGame)
+        .insert_resource(UiScale(scale))
+        .insert_resource(Texts::of(&ftl))
+        .init_resource::<crate::hud::Pointer>()
+        .init_resource::<crate::cursors::Foe>()
+        .init_resource::<crate::fight::Rules>()
+        .init_resource::<Shown>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_systems(Update, label);
+
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1920.0, 1080.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1920, 1080),
+            scale_factor: 1.0,
+        });
+        let world = app.world_mut();
+        world.spawn((
+            camera,
+            Projection::Orthographic(projection),
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let item = world
+            .spawn((
+                Lying {
+                    dropped: opensacred_rules::drops::Dropped {
+                        kind: opensacred_rules::drops::Kind::Weapon,
+                        item: 1711,
+                        level: 1,
+                        key: 0,
+                        quality: 0,
+                        amount: 1,
+                        values: None,
+                        named: None,
+                        socketed: Vec::new(),
+                        name_key: 0,
+                        script: None,
+                    },
+                    resting: true,
+                    level: None,
+                },
+                GlobalTransform::from_xyz(0.0, 0.0, 0.0),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+
+        app.update();
+
+        let (node, layout) = app
+            .world_mut()
+            .query::<(Entity, &TextLayout)>()
+            .single(app.world())
+            .expect("one spawned label");
+        assert_eq!(layout.linebreak, bevy::text::LineBreak::NoWrap);
+
+        // Provide distinct `unrounded_size` (100 logical px) vs rounded `size` (180 logical px):
+        // layout must use `unrounded_size`, ignoring pixel-snapped `size`.
+        app.world_mut().entity_mut(node).insert(ComputedNode {
+            unrounded_size: Vec2::new(100.0 * scale, HEIGHT * scale),
+            size: Vec2::new(180.0 * scale, HEIGHT * scale),
+            inverse_scale_factor: 1.0 / scale,
+            ..ComputedNode::DEFAULT
+        });
+        app.update();
+
+        let &(_, rect, _) = app
+            .world()
+            .resource::<Shown>()
+            .0
+            .iter()
+            .find(|&&(e, ..)| e == item)
+            .expect("shown item rect");
+        assert!((rect.width() / scale - 100.0).abs() < 1e-3, "{rect:?}");
     }
 }

@@ -295,6 +295,47 @@ fn the_variables_hold_what_the_scripts_set_and_the_tests_read_them() {
 }
 
 #[test]
+fn underworld_tree_prefix_matches_hero_type_test_52() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             if test { _52 = \"TYPE_NPC_ZWERG\" } then def_pos { _01 = \"dwarf\", _0B = { 1, 1 } } end\n\
+             if test { _52 = \"TYPE_NPC_SERAPHIM\" } then def_pos { _01 = \"seraphim\", _0B = { 1, 1 } } end\n\
+             if test { _52 = \"TYPE_NPC_DAEMONIN\" } then def_pos { _01 = \"daemon\", _0B = { 1, 1 } } end\n\
+             if test { _52 = \"TYPE_NPC_GLADIATOR\" } then def_pos { _01 = \"gladiator\", _0B = { 1, 1 } } end\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let names_for = |tree: &str| -> Vec<String> {
+        let mut state = quests::Scripts::default();
+        let mut rng = Rng::of(0, 0, SEED);
+        records(
+            &runtime,
+            (tree, &HashSet::new()),
+            (START, 0),
+            &mut state,
+            &mut rng,
+            &mut Vec::new(),
+        )
+        .iter()
+        .filter(|r| r.kind == 23)
+        .filter_map(|r| match &r.body {
+            Body::Operands(ops) => ops.iter().find_map(|o| match &o.value {
+                opensacred_data::netscript::Value::Str(name) => Some(name.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect()
+    };
+    assert_eq!(names_for("addon-type_npc_zwerg"), ["dwarf"]);
+    assert_eq!(names_for("ADDON-TYPE_NPC_DAEMONIN"), ["daemon"]);
+    assert_eq!(names_for("type_npc_gladiator"), ["gladiator"]);
+}
+
+#[test]
 fn the_tests_read_the_difficulty_and_the_heros_quest_bits() {
     let runtime = runtime(&[(
         "start.luau",
@@ -395,9 +436,9 @@ fn the_follower_test_holds_for_the_heros_followers_and_its_horse() {
     live.party = HashSet::from(["res:18103".to_owned()]);
     assert_eq!(healed(live.run_named("follows")), [Some("res:1".into())]);
     assert!(
-        live.runtime.unknown().is_empty(),
+        live.vm.runtime.unknown().is_empty(),
         "{:?}",
-        live.runtime.unknown()
+        live.vm.runtime.unknown()
     );
 
     // The party: the hero's followers, not another's, and its own horse.
@@ -731,9 +772,9 @@ fn the_kills_and_the_items_collected_run_their_functions_once_counted() {
     assert!(live.collect(6006).is_none());
 }
 
-/// `scripts::collect` counts `TakenForCollect`, records it in `live.state.items` (using `"-1"`
-/// when unnamed so `QuestItems` does not lock up), runs `SetOnCollect` before `Take:`, and syncs
-/// `pickup::Wanted`; `take_for_quest` likewise uses `"-1"` for unnamed `0x8E` items.
+/// `scripts::collect` counts `TakenForCollect`, records it in `state.state.items` (using `"-1"`
+/// when unnamed so `QuestItems` does not lock up), runs `SetOnCollect` before `Take:`, and leaves
+/// `wanted_collect()` empty; `take_for_quest` likewise uses `"-1"` for unnamed `0x8E` items.
 #[test]
 fn collect_and_take_for_quest_record_items_and_order_take_after_collect() {
     let runtime = runtime(&[(
@@ -758,9 +799,9 @@ fn collect_and_take_for_quest_record_items_and_order_take_after_collect() {
     )]);
     let mut live = live(runtime);
     live.run_named("gather");
-    let initial_wanted = live.wanted_collect();
+    assert!(live.wants_collect(6005));
     let mut app = bevy::app::App::new();
-    app.world_mut().insert_non_send(live);
+    live.insert_into(app.world_mut());
     app.init_resource::<ObjStates>()
         .init_resource::<BuildingStates>()
         .init_resource::<Healths>()
@@ -768,7 +809,6 @@ fn collect_and_take_for_quest_record_items_and_order_take_after_collect() {
         .init_resource::<HeroHome>()
         .init_resource::<Infos>()
         .init_resource::<Popups>()
-        .insert_resource(crate::pickup::Wanted(initial_wanted))
         .add_message::<ScriptSound>()
         .add_message::<ScriptLine>()
         .add_message::<Partikel>()
@@ -801,10 +841,11 @@ fn collect_and_take_for_quest_record_items_and_order_take_after_collect() {
         name: Some("res:6049".into()),
     });
     app.update();
-    let live = app.world().non_send::<Live>();
-    // `oc_1` ran before `take_1` (setting `order` 1 -> 2), and `Wanted` is now empty.
+    let live = app.world().resource::<ScriptState>();
+    // `oc_1` ran before `take_1` (setting `order` 1 -> 2), and `wanted_collect` is now empty.
     assert_eq!(live.variable("order"), 2);
-    assert!(app.world().resource::<crate::pickup::Wanted>().0.is_empty());
+    assert!(live.wanted_collect().is_empty());
+    assert!(!live.wants_collect(6005));
     // Unnamed items use `"-1"` (no key-0 lockup, so subsequent items still enter the list).
     assert_eq!(
         live.quests_items(),
@@ -814,6 +855,65 @@ fn collect_and_take_for_quest_record_items_and_order_take_after_collect() {
             (6049, "res:6049".to_owned()),
         ]
     );
+}
+
+#[test]
+fn taken_for_quest_does_not_trigger_set_on_collect_and_chains_after_collect() {
+    let runtime = runtime(&[(
+        "start.luau",
+        "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+             return true\n\
+             end\n\
+             F[\"gather\"] = function()\n\
+             set_on_collect { _02 = 6048, _0B = 1, _41 = \"oc_6048\" }\n\
+             set_var { _01 = \"oc_ran\", _0B = 0 }\n\
+             return true\n\
+             end\n\
+             F[\"oc_6048\"] = function()\n\
+             set_var { _01 = \"oc_ran\", _0B = 1 }\n\
+             return true\n\
+             end\n\
+             return F",
+    )]);
+    let mut live = live(runtime);
+    live.run_named("gather");
+    assert!(live.wants_collect(6048));
+    let mut app = bevy::app::App::new();
+    live.insert_into(app.world_mut());
+    app.init_resource::<ObjStates>()
+        .init_resource::<BuildingStates>()
+        .init_resource::<Healths>()
+        .init_resource::<WorldRecords>()
+        .init_resource::<HeroHome>()
+        .init_resource::<Infos>()
+        .init_resource::<Popups>()
+        .add_message::<ScriptSound>()
+        .add_message::<ScriptLine>()
+        .add_message::<Partikel>()
+        .add_message::<crate::knockouts::KnockOut>()
+        .add_message::<crate::effects::ScriptBleeding>()
+        .add_message::<crate::compass::GroupAsked>()
+        .add_message::<Remark>()
+        .add_message::<crate::pickup::Given>()
+        .add_message::<crate::stashes::RandomItem>()
+        .add_message::<crate::rewards::QuestWon>()
+        .add_message::<crate::pickup::TakenForCollect>()
+        .add_message::<crate::pickup::TakenForQuest>()
+        .add_systems(Update, (collect, take_for_quest).chain());
+    // Branch 2 (`TakenForQuest`) adds the item to `state.items` without running `SetOnCollect`.
+    app.world_mut().write_message(crate::pickup::TakenForQuest {
+        item: 6048,
+        take: None,
+        index: Some(0),
+        name: Some("res:6048".into()),
+    });
+    app.update();
+    let live = app.world().resource::<ScriptState>();
+    assert_eq!(live.variable("oc_ran"), 0);
+    assert_eq!(live.quests_items(), [(6048, "res:6048".to_owned())]);
+    assert!(!live.wanted_collect().is_empty());
+    assert!(live.wants_collect(6048));
 }
 
 #[test]
@@ -862,7 +962,7 @@ fn a_creature_that_its_deaths_function_heals_rises() {
     let mut live = live(runtime);
     live.run_named(START);
     let mut app = bevy::app::App::new();
-    app.world_mut().insert_non_send(live);
+    live.insert_into(app.world_mut());
     app.init_resource::<ObjStates>()
         .init_resource::<BuildingStates>()
         .init_resource::<Healths>()
@@ -887,6 +987,15 @@ fn a_creature_that_its_deaths_function_heals_rises() {
     effects_with_bleed.add(opensacred_rules::fight::Effect::new(7, 10.0), 5.0);
     let mut target_fns = quests::DeathFunctions::default();
     target_fns.add("tot2203");
+    let mut target_mind = Mind::new(
+        bevy::math::Vec3::ZERO,
+        0,
+        (false, true),
+        None,
+        [70.0, 180.0],
+        (691, 2),
+    );
+    assert!(target_mind.send_at_hero());
     let target = app
         .world_mut()
         .spawn((
@@ -898,15 +1007,18 @@ fn a_creature_that_its_deaths_function_heals_rises() {
                 level: 10,
             },
             Dies::default(),
-            Mind::new(
-                bevy::math::Vec3::ZERO,
-                0,
-                (false, true),
-                None,
-                [70.0, 180.0],
-                (691, 2),
-            ),
+            target_mind,
             effects_with_bleed,
+            npcs::Walk::run(bevy::math::Vec3::X * 100.0, None, 180.0),
+            npcs::Strikes::for_test(bevy::ecs::entity::Entity::PLACEHOLDER),
+            npcs::ShotEnded::default(),
+            npcs::StrikeEnded,
+            crate::creature_casts::Casting::new(
+                5,
+                0,
+                bevy::ecs::entity::Entity::PLACEHOLDER,
+                bevy::math::Vec3::ZERO,
+            ),
         ))
         .id();
     let mut low_fns = quests::DeathFunctions::default();
@@ -963,18 +1075,30 @@ fn a_creature_that_its_deaths_function_heals_rises() {
     app.update();
     let world = app.world();
     // `target` rose through `0x53E460(1)`: 100% HP (300, not 150), `Dies` gone, effect 23 cleared
-    // while effect 7 stays, `SetOnKill` still counted 1 of 2, and its `SetHP` entries consumed.
+    // while effect 7 stays, AI and actions reset to idle, `SetOnKill` still counted 1 of 2, and
+    // its `SetHP` entries consumed.
     assert!(!world.entity(target).contains::<Dies>());
     assert_eq!(world.get::<Health>(target).map(|h| h.current), Some(300));
     assert!(world.get::<OnDeath>(target).is_some_and(|d| d.0.is_empty()));
     let kept_effects = world.get::<crate::effects::Effects>(target).unwrap();
     assert!(!kept_effects.holds(23) && kept_effects.holds(7));
+    let target_mind = world.get::<Mind>(target).unwrap();
+    assert!(!target_mind.fighting() && target_mind.foe().is_none());
+    assert!(!world.entity(target).contains::<npcs::Walk>());
+    assert!(!world.entity(target).contains::<npcs::Strikes>());
+    assert!(!world.entity(target).contains::<npcs::ShotEnded>());
+    assert!(!world.entity(target).contains::<npcs::StrikeEnded>());
+    assert!(
+        !world
+            .entity(target)
+            .contains::<crate::creature_casts::Casting>()
+    );
     // `low` has `50 * 1 / 100 == 0`: stays dead and does not rise-then-die in `script_healths`.
     assert!(world.entity(low).contains::<Dies>());
     assert_eq!(world.get::<Health>(low).map(|h| h.current), Some(0));
     // Class-5 rising undead skipped `SetOnKill`, yet still ran its `0x05` death function.
     assert!(world.entity(undead).contains::<Dies>());
-    assert_eq!(world.non_send::<Live>().variable("undead_ran"), 1);
+    assert_eq!(world.resource::<ScriptState>().variable("undead_ran"), 1);
     assert_eq!(
         world.resource::<Infos>().0,
         [(COUNT_MODE, "count:691:1:2".to_owned())]
@@ -999,7 +1123,7 @@ fn a_call_whose_turn_came_runs_its_function_into_the_world() {
              return F",
     )]);
     let mut app = bevy::app::App::new();
-    app.world_mut().insert_non_send(live(runtime));
+    live(runtime).insert_into(app.world_mut());
     app.init_resource::<ObjStates>()
         .init_resource::<BuildingStates>()
         .init_resource::<Healths>()
@@ -1310,9 +1434,9 @@ fn a_set_trigger_state_gives_its_trigger_a_whole_state() {
     // The buildings' by their cells, whatever the layer, with their words (#2888).
     assert_eq!(effects.buildings, [((1, 2), 2), ((3, 4), 1)]);
     assert!(
-        live.runtime.unknown().is_empty(),
+        live.vm.runtime.unknown().is_empty(),
         "{:?}",
-        live.runtime.unknown()
+        live.vm.runtime.unknown()
     );
 }
 
@@ -1491,7 +1615,8 @@ fn the_stashes_take_their_places_from_the_pools_and_make_random_items() {
             .all(|stash| stash.function == "VERSTECK" && stash.text == "VERSTECKMOUSEOVER")
     );
     let cell = stashes[0].cell;
-    assert!(live.search_stash(cell).is_some());
+    let floor = stashes[0].floor;
+    assert!(live.search_stash(cell, floor).is_some());
     assert_eq!(live.stashes().len(), 1);
     let effects = live.run_named("VERSTECK");
     assert_eq!(effects.random_items, 1);
@@ -1529,10 +1654,10 @@ fn the_mouse_events_lay_the_well_and_the_gravestones() {
         ]
     );
     assert_eq!(live.stashes()[0].text, "BRUNNENMOUSEOVER");
-    assert!(live.search_stash((3252, 2524)).is_some());
-    assert!(live.search_stash((3252, 2524)).is_none());
-    assert!(live.search_stash((3217, 2593)).is_some());
-    assert!(live.search_stash((3217, 2593)).is_some());
+    assert!(live.search_stash((3252, 2524), 0).is_some());
+    assert!(live.search_stash((3252, 2524), 0).is_none());
+    assert!(live.search_stash((3217, 2593), 0).is_some());
+    assert!(live.search_stash((3217, 2593), 0).is_some());
 }
 
 #[test]
@@ -1838,7 +1963,6 @@ fn the_hero_on_a_base_trigger_runs_its_functions_and_is_teleported() {
         tree: "TEST".into(),
         index: runtime.index().clone(),
         state,
-        done: runtime.done(),
         rng,
         creatures: HashSet::new(),
         begins: Vec::new(),
@@ -1847,7 +1971,7 @@ fn the_hero_on_a_base_trigger_runs_its_functions_and_is_teleported() {
         resumed: false,
         ran: Vec::new(),
     };
-    let mut live = Live::new(runtime, started);
+    let mut live = TestLive::new(runtime, started);
     // The cave's entrance puts the hero at its target, on the ground.
     assert_eq!(
         live.step_on((3047, 2893), 1).teleports,
@@ -1898,7 +2022,7 @@ fn the_hero_on_a_base_trigger_runs_its_functions_and_is_teleported() {
 
 /// The scripts of a tree whose regions 1 and 21 have an `Enter` and an `Exit`, the region 21's
 /// `Enter` written twice, taken on by the play as a new game's, or a loaded save's.
-fn regions_live(resumed: bool) -> Live {
+fn regions_live(resumed: bool) -> TestLive {
     let runtime = runtime(&[
         (
             "start.luau",
@@ -1941,7 +2065,6 @@ fn regions_live(resumed: bool) -> Live {
         tree: "TEST".into(),
         index: runtime.index().clone(),
         state: quests::Scripts::default(),
-        done: runtime.done(),
         rng: Rng::of(0, 0, SEED),
         creatures: HashSet::new(),
         begins: Vec::new(),
@@ -1950,7 +2073,7 @@ fn regions_live(resumed: bool) -> Live {
         resumed,
         ran: Vec::new(),
     };
-    Live::new(runtime, started)
+    TestLive::new(runtime, started)
 }
 
 #[test]
@@ -2032,7 +2155,7 @@ fn a_base_triggers_popup_and_notice_reach_the_play() {
         .add_message::<crate::compass::GroupAsked>()
         .add_message::<crate::rewards::QuestWon>()
         .add_systems(Update, step_on);
-    app.world_mut().insert_non_send(live);
+    live.insert_into(app.world_mut());
     let at = crate::paths::centre((10, 10));
     app.world_mut().spawn((
         crate::hero::Body::standing(),
@@ -2072,7 +2195,6 @@ fn a_loaded_start_takes_the_saves_scripts_and_none_of_its_windows() {
         tree: "TEST".into(),
         index: runtime.index().clone(),
         state,
-        done: runtime.done(),
         rng,
         creatures: HashSet::new(),
         // The new game's first window and a text, as the start leaves them.
@@ -2082,30 +2204,45 @@ fn a_loaded_start_takes_the_saves_scripts_and_none_of_its_windows() {
         resumed: false,
         ran: Vec::new(),
     };
-    // The save's: a variable and a quest of its play, a function done, its `rand()` on.
+    // The save's: a variable and a quest of its play, a function done (in legacy `Saved::done`),
+    // its `rand()` on.
     let mut played = quests::Scripts::default();
     played.variables.set("played", 3);
     played.quests.set_up(1202, &mut |_| true);
     played.timers.set(7, "zeit1202", 4320);
+    let legacy_done = ("start.luau".into(), "Region3Init".into());
     let saved = Saved {
-        state: played,
-        done: vec![("start.luau".into(), "Region3Init".into())],
+        state: played.clone(),
+        done: vec![legacy_done.clone()],
         rng: Rng::of(1, 2, 3),
         mode: Mode {
             anim: true,
             cinema: false,
         },
     };
-    started.resume(saved.clone());
+    started.resume(saved);
     assert!(started.begins.is_empty());
     // The modes that a run left on come back with it (#2890).
     assert!(started.mode.anim && !started.mode.cinema);
     assert!(started.infos.is_empty());
-    // The play takes it on whole, and a save of it keeps it as it was.
-    let live = Live::new(runtime, started);
+    // The play takes it on whole, migrating legacy `Saved::done` into `quests::Scripts::done`.
+    let live = TestLive::new(runtime, started);
     assert_eq!(live.variable("started"), 0);
     assert_eq!(live.variable("played"), 3);
-    assert_eq!(live.saved(), saved);
+    let mut expected_state = played;
+    expected_state.done.insert(legacy_done);
+    assert_eq!(
+        live.saved(),
+        Saved {
+            state: expected_state,
+            done: Vec::new(),
+            rng: Rng::of(1, 2, 3),
+            mode: Mode {
+                anim: true,
+                cinema: false,
+            },
+        }
+    );
 }
 
 #[test]
@@ -2143,7 +2280,6 @@ fn a_place_that_a_function_not_run_defines_is_known_from_the_start() {
         tree: "TEST".into(),
         index: runtime.index().clone(),
         state,
-        done: runtime.done(),
         rng: Rng::of(0, 0, SEED),
         creatures: HashSet::new(),
         begins: Vec::new(),
@@ -2152,7 +2288,7 @@ fn a_place_that_a_function_not_run_defines_is_known_from_the_start() {
         resumed: false,
         ran: Vec::new(),
     };
-    let mut live = Live::new(runtime, started);
+    let mut live = TestLive::new(runtime, started);
     assert_eq!(
         live.run_named("monster2_2002").teleports,
         [Teleport {
@@ -2186,7 +2322,6 @@ fn a_saves_places_lie_over_those_that_the_trees_load_knows() {
         tree: "TEST".into(),
         index: runtime.index().clone(),
         state: quests::Scripts::default(),
-        done: runtime.done(),
         rng: Rng::of(0, 0, SEED),
         creatures: HashSet::new(),
         begins: Vec::new(),
@@ -2209,13 +2344,109 @@ fn a_saves_places_lie_over_those_that_the_trees_load_knows() {
     assert_eq!(loaded.get("moved"), Some(&[1, 2][..]));
 }
 
+/// Test pair bundling [`ScriptState`] and [`ScriptVm`] with forwarding helpers for unit tests in
+/// `scripts::tests`.
+struct TestLive {
+    inner: ScriptState,
+    vm: ScriptVm,
+}
+
+impl std::ops::Deref for TestLive {
+    type Target = ScriptState;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for TestLive {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl TestLive {
+    fn new(runtime: Runtime, started: Started) -> Self {
+        Self {
+            inner: ScriptState::new(started),
+            vm: ScriptVm::new(runtime),
+        }
+    }
+
+    fn insert_into(self, world: &mut World) {
+        world.insert_resource(self.inner);
+        world.insert_non_send(self.vm);
+    }
+
+    fn run(&mut self, function: &str, entry: usize) -> Effects {
+        self.inner.run(&self.vm, function, entry)
+    }
+
+    fn run_named(&mut self, function: &str) -> Effects {
+        self.inner.run_named(&self.vm, function)
+    }
+
+    fn talk(&mut self, dialogue: &str) -> Option<Effects> {
+        self.inner.talk(&self.vm, dialogue)
+    }
+
+    fn talk_as(&mut self, dialogue: &str, speaker: Option<&str>) -> Option<Effects> {
+        self.inner.talk_as(&self.vm, dialogue, speaker)
+    }
+
+    fn answer(&mut self, function: &str) -> Effects {
+        self.inner.answer(&self.vm, function)
+    }
+
+    fn kill(&mut self, creature: u32) -> Effects {
+        self.inner.kill(&self.vm, creature)
+    }
+
+    fn collect(&mut self, item: u32) -> Option<Effects> {
+        self.inner.collect(&self.vm, item)
+    }
+
+    fn transition(&mut self, transition: Transition, quest: u32) -> Effects {
+        self.inner.transition(&self.vm, transition, quest)
+    }
+
+    fn clock(&mut self, now: u16) -> Effects {
+        self.inner.clock(&self.vm, now)
+    }
+
+    fn step_on(&mut self, cell: (i32, i32), layer: u8) -> Effects {
+        self.inner.step_on(&self.vm, cell, layer)
+    }
+
+    fn walk(&mut self, sector: (u32, u32), region: u16) -> Effects {
+        self.inner.walk(&self.vm, sector, region)
+    }
+}
+
 /// The scripts of `sources` after their start script ran, for tests in sibling modules.
-pub(crate) fn live_of(sources: &[(&str, &str)]) -> Live {
+pub(crate) fn scripts_of(sources: &[(&str, &str)]) -> (ScriptState, ScriptVm) {
+    let pair = live(runtime(sources));
+    (pair.inner, pair.vm)
+}
+
+/// The scripts of `sources` with a pre-populated `index`, for tests in sibling modules.
+pub(crate) fn scripts_of_index(sources: &[(&str, &str)], index: Index) -> (ScriptState, ScriptVm) {
+    let pair = live(runtime_of(sources, index));
+    (pair.inner, pair.vm)
+}
+
+/// Inserts [`ScriptState`] and [`ScriptVm`] built from `sources` into `world`, for tests in
+/// sibling modules.
+pub(crate) fn insert_test_scripts(world: &mut World, sources: &[(&str, &str)]) {
+    live(runtime(sources)).insert_into(world);
+}
+
+/// The scripts of `sources` after their start script ran, for local unit tests.
+fn live_of(sources: &[(&str, &str)]) -> TestLive {
     live(runtime(sources))
 }
 
 /// The scripts of `runtime` as they go on after its start script ran.
-fn live(runtime: Runtime) -> Live {
+fn live(runtime: Runtime) -> TestLive {
     let mut state = quests::Scripts::default();
     let mut rng = Rng::of(0, 0, SEED);
     records(
@@ -2231,7 +2462,6 @@ fn live(runtime: Runtime) -> Live {
         tree: "TEST".into(),
         index: runtime.index().clone(),
         state,
-        done: runtime.done(),
         rng,
         creatures: HashSet::new(),
         begins: Vec::new(),
@@ -2240,7 +2470,7 @@ fn live(runtime: Runtime) -> Live {
         resumed: false,
         ran: Vec::new(),
     };
-    Live::new(runtime, started)
+    TestLive::new(runtime, started)
 }
 
 #[test]
@@ -2610,7 +2840,7 @@ fn a_bare_games_scripts_run_nothing_as_the_hero_walks_and_the_clock_turns() {
         panic!("{file} read");
     })
     .expect("a runtime over an empty index");
-    let mut live = Live::new(runtime, started);
+    let mut live = TestLive::new(runtime, started);
     assert_eq!(live.walk((50, 50), 0), Effects::default());
     assert_eq!(live.walk((51, 50), 3), Effects::default());
     assert_eq!(live.clock(720), Effects::default());
@@ -2738,8 +2968,8 @@ fn step_on_runs_base_triggers_queued_by_cell_trigger_while_hero_stands() {
         .add_message::<crate::rewards::QuestWon>()
         .add_message::<CellTrigger>()
         .insert_resource(Heights::row(&[0x40; 8]))
-        .insert_non_send(live)
         .add_systems(Update, step_on);
+    live.insert_into(app.world_mut());
     let here = paths::centre((1, 0));
     app.world_mut().spawn((
         Transform::from_translation(Vec3::new(here.x, 0.0, here.y)),
@@ -2749,7 +2979,7 @@ fn step_on_runs_base_triggers_queued_by_cell_trigger_while_hero_stands() {
     app.update();
     assert_eq!(
         app.world()
-            .non_send::<Live>()
+            .resource::<ScriptState>()
             .state
             .variables
             .get("tripped"),
@@ -2763,7 +2993,7 @@ fn step_on_runs_base_triggers_queued_by_cell_trigger_while_hero_stands() {
     app.update();
     assert_eq!(
         app.world()
-            .non_send::<Live>()
+            .resource::<ScriptState>()
             .state
             .variables
             .get("tripped"),
@@ -2852,10 +3082,10 @@ fn case_mismatched_and_nested_calls_obey_quest_guards_and_timer_limits() {
     world.init_resource::<HeroHome>();
     world.init_resource::<Infos>();
     world.init_resource::<Popups>();
-    world.insert_non_send(live);
+    live.insert_into(&mut world);
     let lines = run_function(&mut world, "AUFTRAG22").expect("canonicalizes");
     assert!(lines[0].contains("waits for its quest 22"), "{lines:?}");
-    assert_eq!(world.non_send::<Live>().variable("q22"), 0);
+    assert_eq!(world.resource::<ScriptState>().variable("q22"), 0);
 }
 
 #[test]
@@ -3441,16 +3671,19 @@ fn tags_spot_resolves_cpos_for_hero_creatures_and_non_creature_objects() {
         .add_message::<crate::pickup::Given>()
         .add_message::<crate::stashes::RandomItem>()
         .add_message::<crate::rewards::QuestWon>();
-    app.world_mut().insert_non_send(live_of(&[(
-        "cpos.luau",
-        "local F = {}\n\
-         F[\"use_cpos\"] = function()\n\
-           set_base_trigger { _01 = \"tr_cpos\", _0C = \"CPOS:crate_obj\", _0D = \"CPOS:npc_one\" }\n\
-           teleport { _01 = \"HERO\", _04 = \"CPOS:crate_obj\" }\n\
-           return true\n\
-         end\n\
-         return F",
-    )]));
+    insert_test_scripts(
+        app.world_mut(),
+        &[(
+            "cpos.luau",
+            "local F = {}\n\
+             F[\"use_cpos\"] = function()\n\
+               set_base_trigger { _01 = \"tr_cpos\", _0C = \"CPOS:crate_obj\", _0D = \"CPOS:npc_one\" }\n\
+               teleport { _01 = \"HERO\", _04 = \"CPOS:crate_obj\" }\n\
+               return true\n\
+             end\n\
+             return F",
+        )],
+    );
     let hero = app
         .world_mut()
         .spawn((
@@ -3472,7 +3705,7 @@ fn tags_spot_resolves_cpos_for_hero_creatures_and_non_creature_objects() {
         },
     ));
     run_function(app.world_mut(), "use_cpos").unwrap();
-    let live = app.world().get_non_send::<Live>().unwrap();
+    let live = app.world().get_resource::<ScriptState>().unwrap();
     assert_eq!(live.state.triggers.at((22, 32), 2), Some("tr_cpos"));
     let hero_pos = app.world().get::<Transform>(hero).unwrap().translation;
     assert_eq!(paths::cell_of(hero_pos.x, hero_pos.z), (20, 30));
@@ -3743,4 +3976,380 @@ fn teleporter_record_unlocks_bits_and_picks_dialog_mode() {
             mode: None,
         }]
     );
+}
+
+#[test]
+fn if_test_0x81_checks_locked_objects_and_ands_repeated_operands() {
+    let mut live = live_of(&[(
+        "locks.luau",
+        "local F = {}\n\
+         F[\"check_single\"] = function()\n\
+           if test { _81 = \"Gate_A\" } then\n\
+             set_var { _01 = \"a_locked\", _0B = 1 }\n\
+           end\n\
+           if test { _81 = \"Gate_B\" } then\n\
+             set_var { _01 = \"b_locked\", _0B = 1 }\n\
+           end\n\
+           if test { _81 = \"Missing\" } then\n\
+             set_var { _01 = \"missing_locked\", _0B = 1 }\n\
+           end\n\
+           if test { _81 = { \"Gate_A\", \"BareObj\" } } then\n\
+             set_var { _01 = \"both_locked\", _0B = 1 }\n\
+           end\n\
+           if test { _81 = { \"Gate_A\", \"Gate_B\" } } then\n\
+             set_var { _01 = \"mixed_locked\", _0B = 1 }\n\
+           end\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    live.locked_objects = ["gate_a".to_owned(), "bareobj".to_owned()].into();
+    live.run_named("check_single");
+    assert_eq!(live.state.variables.get("a_locked"), Some(1));
+    assert_eq!(live.state.variables.get("b_locked"), None);
+    assert_eq!(live.state.variables.get("missing_locked"), None);
+    assert_eq!(live.state.variables.get("both_locked"), Some(1));
+    assert_eq!(live.state.variables.get("mixed_locked"), None);
+}
+
+#[test]
+fn make_hiding_place_accepts_1d_1e_slots_and_var_fallback_count() {
+    let mut live = live_of(&[(
+        "stashes.luau",
+        "local F = {}\n\
+         F[\"setup\"] = function()\n\
+           add_pool_pos { _01 = \"Pool_A\", _0B = { 10, 20 } }\n\
+           add_pool_pos { _01 = \"Pool_B\", _0B = { 30, 40 } }\n\
+           set_var { _01 = \"VCount\", _0B = 1 }\n\
+           -- 3 names across `_1E`, `_01`, `_1D` in `order` (`[text, pool, fn]`), explicit `_0B = 1`:\n\
+           make_hiding_place { _1E = \"res:label_one\", _01 = \"Pool_A\", _1D = \"Fn_One\", _0B = 1, order = { 30, 1, 29, 11 } }\n\
+           -- 4 names with missing `_0B` (`-1`): reads 4th name as variable `VCount` (= 1):\n\
+           make_hiding_place { _1E = \"res:label_two\", _01 = { \"Pool_B\", \"VCount\" }, _1D = \"Fn_Two\", order = { 30, 1, 29, 1 } }\n\
+           -- 4 names with explicit positive `_0B` fails `0x4B0C00`'s `name_count == 3` guard:\n\
+           make_hiding_place { _01 = { \"res:bad\", \"Pool_A\", \"Fn_Bad\", \"Extra\" }, _0B = 1, order = { 1, 1, 1, 1, 11 } }\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    live.run_named("setup");
+    let fns: Vec<&str> = live
+        .state
+        .stashes
+        .0
+        .iter()
+        .map(|s| s.function.as_str())
+        .collect();
+    assert_eq!(fns, vec!["Fn_One", "Fn_Two"]);
+    assert_eq!(live.state.stashes.0[0].text, "label_one");
+    assert_eq!(live.state.stashes.0[1].text, "label_two");
+}
+
+#[test]
+fn balance_spawn_item_updates_live_weights_and_survives_save_round_trip() {
+    let mut live = live_of(&[(
+        "balance.luau",
+        "local F = {}\n\
+         F[\"set\"] = function()\n\
+           balance_spawn_item { _0B = { 15, 82, 20, 1, 40, 40, 1, 1 } }\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    assert_eq!(
+        live.spawn_item(),
+        opensacred_rules::containers::DEFAULT_SPAWN_ITEM
+    );
+    live.run_named("set");
+    assert_eq!(live.spawn_item(), [15, 82, 20, 1, 40, 40, 1, 1]);
+
+    let saved = live.saved();
+    let text = crate::saves::text_of(&saved).expect("serialize Saved");
+    let loaded: Saved = ron::from_str(&text).expect("deserialize Saved");
+    assert_eq!(loaded.state.spawn_item.0, [15, 82, 20, 1, 40, 40, 1, 1]);
+}
+
+#[test]
+fn end_clears_all_queued_script_command_resources() {
+    let mut world = World::new();
+    world.insert_resource(Mode {
+        anim: true,
+        cinema: true,
+    });
+    world.insert_resource(ScriptState::for_test_collect(&[(1, 2)]));
+    world.insert_resource(ObjStates(vec![ObjState {
+        name: "chest".into(),
+        barred: Some(true),
+        open: None,
+        signal: false,
+        trigger: false,
+    }]));
+    world.insert_resource(BuildingStates(vec![((1, 2), 3)]));
+    world.insert_resource(Healths(vec![SetHealth {
+        name: Some("hero".into()),
+        share: 50,
+    }]));
+    world.insert_resource(WorldRecords(vec![Record {
+        kind: 1,
+        body: opensacred_data::netscript::Body::Operands(Vec::new()),
+    }]));
+    world.insert_resource(HeroHome(Some(Teleport {
+        cell: (10, 20),
+        layer: 0,
+        heading: None,
+    })));
+    world.insert_resource(Infos(vec![(1, "hello".into())]));
+    world.insert_resource(Popups(vec![Begins::Own("hi".into())]));
+    world.insert_resource(Due(vec!["fn_a".into()]));
+
+    end(&mut world);
+
+    assert!(!world.resource::<Mode>().anim);
+    assert!(!world.resource::<Mode>().cinema);
+    assert!(world.get_resource::<ScriptState>().is_none());
+    assert!(world.get_non_send::<ScriptVm>().is_none());
+    assert!(world.resource::<ObjStates>().0.is_empty());
+    assert!(world.resource::<BuildingStates>().0.is_empty());
+    assert!(world.resource::<Healths>().0.is_empty());
+    assert!(world.resource::<WorldRecords>().0.is_empty());
+    assert_eq!(world.resource::<HeroHome>().0, None);
+    assert!(world.resource::<Infos>().0.is_empty());
+    assert!(world.resource::<Popups>().0.is_empty());
+    assert!(world.resource::<Due>().0.is_empty());
+}
+
+#[test]
+fn script_state_serves_read_consumers_without_vm_and_tracks_collect_claims_and_done() {
+    let sources = [(
+        "split.luau",
+        "local F = {}\n\
+         F[\"setup\"] = function()\n\
+           set_drop { _02 = { 38, 6005 }, _0B = 75 }\n\
+           set_on_collect { _02 = 38, _0B = 2, _41 = \"finished\" }\n\
+           replace_spawn { _02 = { 10, 20 }, _69 = \"1\" }\n\
+           region_change { _02 = { 10, 21 }, _69 = \"2\" }\n\
+           return true\n\
+         end\n\
+         F[\"once\"] = function()\n\
+           inc_var { _01 = \"once_count\", _0B = 1 }\n\
+           return \"done\"\n\
+         end\n\
+         F[\"finished\"] = function()\n\
+           set_var { _01 = \"all_collected\", _0B = 1 }\n\
+           return true\n\
+         end\n\
+         return F",
+    )];
+    let (mut state, vm) = scripts_of(&sources);
+    state.creatures.insert(38);
+    state.run_named(&vm, "setup");
+    state.run_named(&vm, "once");
+    assert_eq!(state.variable("once_count"), 1);
+
+    // `DeleteFunktionBlock` state lives in `quests::Scripts::done`, so a brand-new `ScriptVm`
+    // skips `once` without copying state out of the previous VM.
+    let fresh_vm = ScriptVm::new(runtime(&sources));
+    state.run_named(&fresh_vm, "once");
+    assert_eq!(state.variable("once_count"), 1);
+    assert!(
+        state
+            .state
+            .done
+            .contains(&("split.luau".to_owned(), "once".to_owned()))
+    );
+
+    // Multi-claim within one frame stops at the active count, and `collect` brings state in sync.
+    assert!(state.wants_collect(6005));
+    assert!(!state.wants_collect(9999));
+    assert!(state.claim_collect(6005));
+    assert!(state.wants_collect(6005));
+    assert!(state.claim_collect(6005));
+    assert!(!state.wants_collect(6005));
+    assert!(!state.claim_collect(6005));
+    assert!(state.collect(&fresh_vm, 6005).is_some());
+    assert!(state.wants_collect(6005));
+    assert!(state.collect(&fresh_vm, 6005).is_some());
+    assert!(!state.wants_collect(6005));
+    assert_eq!(state.variable("all_collected"), 1);
+
+    // Read-only consumers read `ScriptState` as a normal `Res` without `ScriptVm` in the World.
+    use bevy::ecs::system::RunSystemOnce as _;
+    let mut world = World::new();
+    world.insert_resource(state);
+    let (drops, replacements, area_turn) = world
+        .run_system_once(|scripts: Res<ScriptState>| {
+            (
+                scripts.drops().of(38).collect::<Vec<_>>(),
+                !scripts.replacements().is_empty(),
+                scripts.area_types().turn(2, 10).map(|t| t.to),
+            )
+        })
+        .unwrap();
+    assert_eq!(drops, [(6005, 75)]);
+    assert!(replacements);
+    assert_eq!(area_turn, Some(21));
+}
+
+#[test]
+fn has_gold_gates_dialogue_reward_and_resolves_named_add_gold() {
+    let mut app = App::new();
+    app.add_plugins(bevy::prelude::MinimalPlugins)
+        .init_resource::<ObjStates>()
+        .init_resource::<BuildingStates>()
+        .init_resource::<Healths>()
+        .init_resource::<WorldRecords>()
+        .init_resource::<HeroHome>()
+        .init_resource::<Infos>()
+        .init_resource::<Popups>()
+        .init_resource::<crate::pickup::Pack>()
+        .init_resource::<crate::rewards::Owed>()
+        .add_message::<ScriptSound>()
+        .add_message::<ScriptLine>()
+        .add_message::<Partikel>()
+        .add_message::<crate::knockouts::KnockOut>()
+        .add_message::<crate::effects::ScriptBleeding>()
+        .add_message::<crate::compass::GroupAsked>()
+        .add_message::<Remark>()
+        .add_message::<crate::pickup::Given>()
+        .add_message::<crate::stashes::RandomItem>()
+        .add_message::<crate::rewards::QuestWon>()
+        .add_systems(PreUpdate, carried);
+    insert_test_scripts(
+        app.world_mut(),
+        &[(
+            "quest203.luau",
+            "local F = {}\n\
+             F[\"StartCode\"] = function()\n\
+               set_var { _01 = \"RG0203aGold\", _0B = -500 }\n\
+               set_var { _01 = \"203\", _0B = 0 }\n\
+               set_var_bit { _01 = \"203\", _0B = 3 }\n\
+               return true\n\
+             end\n\
+             F[\"Dialog:Auftrag203\"] = function()\n\
+               if test { _49 = { 2, \"203\" } } then\n\
+                 text { _1E = \"Qpostsieg\" }\n\
+                 set_button { _01 = { \"Res:1024\", \"ok200\" } }\n\
+               elseif test { _49 = { 3, \"203\" } } then\n\
+                 text { _1E = \"Qsieg\" }\n\
+                 set_button { _01 = { \"Res:1024\", \"belohnung203\" } }\n\
+               end\n\
+               return true\n\
+             end\n\
+             F[\"belohnung203\"] = function()\n\
+               if test { _93 = 500 } then\n\
+                 add_gold { _01 = \"HERO\", _0B = \"RG0203aGold\" }\n\
+                 prize { _0B = { 2, 10, 3 } }\n\
+                 set_var_bit { _01 = \"203\", _0B = 2 }\n\
+               else\n\
+                 info_player { _01 = \"res:17751\", _0B = 0 }\n\
+               end\n\
+               return true\n\
+             end\n\
+             F[\"check_cached\"] = function()\n\
+               if test { _93 = 500 } then\n\
+                 set_var { _01 = \"rich\", _0B = 1 }\n\
+               end\n\
+               return true\n\
+             end\n\
+             return F",
+        )],
+    );
+
+    // Below 500 gold: `HasGold` fails, showing `res:17751` and leaving bit 2 clear.
+    app.world_mut().resource_mut::<crate::pickup::Pack>().gold = 499;
+    let first = speak(app.world_mut(), "Auftrag203", None).unwrap();
+    assert_eq!(first.texts, ["Qsieg"]);
+    assert_eq!(
+        first.buttons,
+        [("Res:1024".to_owned(), "belohnung203".to_owned())]
+    );
+    answer(app.world_mut(), "belohnung203");
+    assert_eq!(
+        app.world().resource::<Infos>().0,
+        [(0, "res:17751".to_owned())]
+    );
+    assert!(app.world().resource::<crate::rewards::Owed>().0.is_empty());
+    let repeat = speak(app.world_mut(), "Auftrag203", None).unwrap();
+    assert_eq!(repeat.texts, ["Qsieg"]);
+
+    // At 500 gold: `HasGold` passes, `AddGold` resolves `RG0203aGold` to `-500`, and bit 2 locks
+    // `Dialog:Auftrag203` onto the post-reward branch.
+    app.world_mut().resource_mut::<Infos>().0.clear();
+    app.world_mut().resource_mut::<crate::pickup::Pack>().gold = 500;
+    answer(app.world_mut(), "belohnung203");
+    assert!(app.world().resource::<Infos>().0.is_empty());
+    let owed = &app.world().resource::<crate::rewards::Owed>().0;
+    assert_eq!(kinds(owed), [18, 125]);
+    assert_eq!(
+        owed[0].body,
+        Body::Operands(vec![
+            opensacred_data::netscript::Operand {
+                tag: 0x01,
+                value: Value::Str("HERO".into()),
+            },
+            opensacred_data::netscript::Operand {
+                tag: 0x0B,
+                value: Value::I32(-500),
+            },
+        ])
+    );
+    let after = speak(app.world_mut(), "Auftrag203", None).unwrap();
+    assert_eq!(after.texts, ["Qpostsieg"]);
+    assert_eq!(after.buttons, [("Res:1024".to_owned(), "ok200".to_owned())]);
+
+    // `PreUpdate`'s `carried` also keeps `ScriptState.gold` in sync for non-`World` runs.
+    app.world_mut().resource_mut::<crate::pickup::Pack>().gold = 600;
+    app.update();
+    app.world_mut()
+        .resource_scope(|world, mut state: Mut<ScriptState>| {
+            let vm = world.non_send::<ScriptVm>();
+            state.run_named(vm, "check_cached");
+            assert_eq!(state.variable("rich"), 1);
+        });
+}
+
+#[test]
+fn add_gold_resolves_named_0b_variables_and_load_time_has_gold_is_false() {
+    let runtime = runtime(&[(
+        "gold_vars.luau",
+        "local F = {}\n\
+         F[\"StartCode\"] = function()\n\
+           set_var { _01 = \"Belohnung_Whiskey\", _0B = 800 }\n\
+           set_var { _01 = \"k\", _0B = 1 }\n\
+           set_var { _01 = \"a1\", _0B = 999 }\n\
+           if test { _93 = 0 } then\n\
+             set_var { _01 = \"load_gold_passed\", _0B = 1 }\n\
+           end\n\
+           add_gold { _01 = \"hero\", _0B = \"belohnung_whiskey\" }\n\
+           add_gold { _01 = \"HERO\", _0B = \"missing_gold\" }\n\
+           add_gold { _01 = \"HERO\", _0B = \"a+Var(k)\" }\n\
+           return true\n\
+         end\n\
+         return F",
+    )]);
+    let mut state = quests::Scripts::default();
+    let mut rng = Rng::of(0, 0, SEED);
+    let ran = records(
+        &runtime,
+        ("TEST", &HashSet::new()),
+        (START, 0),
+        &mut state,
+        &mut rng,
+        &mut Vec::new(),
+    );
+    // Load-time `IF 0x93` fails without a hero (`WorldFacts.gold == None`).
+    assert_eq!(state.variables.value("load_gold_passed"), 0);
+    // `AddGold` `0x0B` `Value::Name` resolves case-insensitively without `+Var(...)` expansion
+    // (`0x47487C`–`0x4749A7`), yielding 0 when unset.
+    let amounts: Vec<Value> = ran
+        .iter()
+        .filter(|r| r.kind == 18)
+        .filter_map(|r| match &r.body {
+            Body::Operands(ops) => ops
+                .iter()
+                .find(|op| op.tag == 0x0B)
+                .map(|op| op.value.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(amounts, [Value::I32(800), Value::I32(0), Value::I32(0)]);
 }

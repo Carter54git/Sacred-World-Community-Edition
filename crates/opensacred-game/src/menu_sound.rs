@@ -159,6 +159,19 @@ fn stop(mut idle: ResMut<Idle>, channel: Res<AudioChannel<music::Channel>>) {
     idle.music = None;
 }
 
+/// Whether water drops sound: in the menus (`AppState::Menu`) or during the in-game Export screen
+/// (`Exporting::Shown`), where `cConsoleFX` plays cave water drips (`docs/re/menus.md`, "The sound").
+fn dripping(
+    app: Option<Res<State<AppState>>>,
+    exporting: Option<Res<State<crate::pause::Exporting>>>,
+) -> bool {
+    app.is_some_and(|app| {
+        *app.get() == AppState::Menu
+            || (*app.get() == AppState::InGame
+                && exporting.is_some_and(|export| *export.get() == crate::pause::Exporting::Shown))
+    })
+}
+
 /// The menus' music, the drops' and the idle sounds.
 pub struct MenuSoundPlugin;
 
@@ -171,11 +184,84 @@ impl Plugin for MenuSoundPlugin {
             .add_systems(OnExit(AppState::Menu), stop)
             .add_systems(
                 Update,
-                (drip, murmur)
-                    .run_if(in_state(AppState::Menu))
+                drip.run_if(dripping)
                     .run_if(resource_exists::<Sfx>)
                     // None under a movie, whose channels stand (`movies`).
                     .run_if(not(resource_exists::<crate::movies::Movie>)),
+            )
+            .add_systems(
+                Update,
+                murmur
+                    .run_if(in_state(AppState::Menu))
+                    .run_if(resource_exists::<Sfx>)
+                    .run_if(not(resource_exists::<crate::movies::Movie>)),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pause::Exporting;
+    use bevy_kira_audio::prelude::MainTrack;
+    use std::time::Duration;
+
+    #[test]
+    fn in_game_export_plays_cave_water_drips_without_running_menu_murmur() {
+        let mut samples = vec![7017, 7018];
+        samples.extend(GLOBAL.0..GLOBAL.0 + GLOBAL.1);
+        samples.extend(DUNGEON.0..DUNGEON.0 + DUNGEON.1);
+        samples.extend(WOOD.0..WOOD.0 + WOOD.1);
+        let sound = opensacred_data::sound::Sound {
+            samples,
+            profiles: Vec::new(),
+            music: Vec::new(),
+            names: Vec::new(),
+        };
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<AudioSource>()
+        .insert_state(AppState::InGame)
+        .insert_state(Exporting::Shown)
+        .init_resource::<crate::events::Played>()
+        .init_resource::<Idle>()
+        .insert_resource(AudioChannel::<MainTrack>::default())
+        .insert_resource(AudioChannel::<music::Channel>::default())
+        .insert_resource(Sfx::new(&sound))
+        .add_message::<Fallen>()
+        .add_systems(
+            Update,
+            (
+                drip.run_if(dripping)
+                    .run_if(resource_exists::<Sfx>)
+                    .run_if(not(resource_exists::<crate::movies::Movie>)),
+                murmur
+                    .run_if(in_state(AppState::Menu))
+                    .run_if(resource_exists::<Sfx>)
+                    .run_if(not(resource_exists::<crate::movies::Movie>)),
+            ),
+        );
+
+        app.world_mut().resource_mut::<Idle>().since = IDLE_EVERY + 1.0;
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs(1));
+        app.world_mut().write_message(Fallen { cave: true });
+        app.update();
+
+        let played = app.world().resource::<crate::events::Played>();
+        assert_eq!(
+            played.count(),
+            1,
+            "Exporting::Shown must play the cave drip alone without running menu murmur"
+        );
+        assert!(
+            app.world().resource::<Idle>().since > IDLE_EVERY,
+            "menu idle murmur must not run during InGame Export"
+        );
     }
 }

@@ -20,10 +20,24 @@ pub(super) const OGRE: &str = "_OGRE";
 pub(super) const GUARDS_WEAPONS: [u32; 5] = [3651, 3652, 3655, 3656, 3657];
 /// The creature type that holds [`GUARDS_WEAPONS`] as any weapon (`0x555868`'s test of `+0x10`).
 pub(super) const GUARDS_BY_HAND: u32 = 207;
-/// The categories of the items that a creature does not wear on its skeleton but holds or carries
-/// on a bone of its own: the weapons and the shields, the rings, the amulets and the back's
-/// (docs/re/equipment.md, "The bones").
-pub(super) const ATTACHED: [u8; 5] = [WEAPON, SHIELD, 8, 20, 25];
+/// The categories of rings and wings (`items.pak +0x2E`).
+const RING: u8 = 8;
+pub(super) const BACK_CATEGORY: u8 = 25;
+/// The categories of items never worn on the skeleton or attached on the back by `worn_gear`,
+/// `Makers::worn_model` and `fills::arm_by_rules`: weapons, shields, and rings (rings are not
+/// drawn: docs/decisions/items.md, "Rings not drawn on hands"; docs/re/equipment.md, "The bones").
+pub(super) const ATTACHED: [u8; 3] = [WEAPON, SHIELD, RING];
+
+/// Where a non-hand item of `category` mounts (`0x401A70`, `0x44C980`, `0x555300`): wings
+/// (`25`) attach on the back (`Bip01 Spine2`), while worn slots including amulets (`20`) merge
+/// onto the skeleton.
+pub(super) fn non_hand_mount(category: u8) -> Mount {
+    if category == BACK_CATEGORY {
+        Mount::Back
+    } else {
+        Mount::Worn
+    }
+}
 /// The flag of a creature that casts no shadow (`Creature.pak +0x06`, `0x426D30`).
 pub(super) const NO_SHADOW: u8 = 0x10;
 pub(super) use opensacred_rules::equipment::{BOW, CROSSBOW, GUNS, RANGED};
@@ -66,6 +80,10 @@ pub(super) enum Mount {
     Hand,
     /// On its hand's forearm: a shield.
     Forearm,
+    /// Worn on its skeleton as a held weapon (fist weapons `4067..=4072` and their derived types;
+    /// `0x43EE30`, `0x44C980`, `0x6F3E90`): skinned meshes bind to the wearer's bones
+    /// ([`bind_worn`]) while the item stays a [`Wielded`] hand item.
+    HandWorn,
     /// On its back, by the item's socket `Bone_spine` on its `Bip01 Spine2`, as the choice of the
     /// hero's figures carry their slot 17 (the Seraphim's wings; `0x6F3E90`, #1130).
     Back,
@@ -76,11 +94,14 @@ pub(super) enum Mount {
 }
 
 impl Mount {
-    /// Where an item of the category `category` goes that its holder holds: a shield on the
-    /// forearm, the rest in the hand.
-    pub(super) fn held(category: u8) -> Self {
+    /// Where an item of type `item` (with `Weapon.pak` parent `parent`, 0 for none) and category
+    /// `category` goes that its holder holds: a shield on the forearm, a fist weapon worn on the
+    /// skeleton (`0x43EE30`), the rest in the hand.
+    pub(super) fn held(item: u32, parent: u32, category: u8) -> Self {
         if category == SHIELD {
             Self::Forearm
+        } else if category == WEAPON && opensacred_rules::sets::is_fist(item, parent) {
+            Self::HandWorn
         } else {
             Self::Hand
         }
@@ -88,7 +109,7 @@ impl Mount {
 
     /// Whether it goes in or on a hand, which putting the hand's items away takes off.
     pub(super) fn handed(self) -> bool {
-        matches!(self, Self::Hand | Self::Forearm)
+        matches!(self, Self::Hand | Self::Forearm | Self::HandWorn)
     }
 }
 
@@ -206,10 +227,9 @@ impl InHand {
     /// The items of `items`, each of its type, category and kind, that go in a hand (`hands`).
     pub(super) fn of(items: impl IntoIterator<Item = (u32, u8, Option<u8>)>) -> Vec<Self> {
         let items: Vec<(u32, u8, Option<u8>)> = items.into_iter().collect();
-        let categories: Vec<(u8, Option<u8>)> = items.iter().map(|&(_, c, k)| (c, k)).collect();
         items
             .iter()
-            .zip(hands(&categories))
+            .zip(hands(&items))
             .filter_map(|(&(item, category, kind), hand)| {
                 Some(Self {
                     item,
@@ -245,12 +265,15 @@ pub(super) fn two_weapons_of(holding: &[InHand], class: u8) -> bool {
 
 /// Whether an `EquipNPC` takes the item `item` (whose `Weapon.pak` parent is `parent`, 0 for
 /// none) of the category `category` and the kind `kind` out of a hand before it equips another
-/// (`0x5CECD0`): a weapon of the kinds 2, 3, 4, 7 or 12, or of the fist types 4067 to 4072 by its
-/// parent or its own type (`opensacred_rules::sets::grip_type`; docs/re/inventory.md §5).
+/// (`0x5CECD0`; `opensacred_rules::sets::two_handed`; docs/re/inventory.md §5;
+/// docs/decisions/items.md, "Muskets held in both hands"): a weapon of the kinds 2, 3, 4, 7, 12
+/// or 14 (muskets), or of the fist types 4067 to 4072 by its parent or its own type.
 pub(super) fn taken_out(item: u32, parent: u32, category: u8, kind: Option<u8>) -> bool {
     category == WEAPON
-        && (kind.is_some_and(|kind| matches!(kind, 2 | 3 | 4 | 7 | 12))
-            || (4067..=4072).contains(&opensacred_rules::sets::grip_type(item, parent)))
+        && opensacred_rules::sets::two_handed(
+            kind.unwrap_or(0),
+            opensacred_rules::sets::grip_type(item, parent),
+        )
 }
 
 /// The values of the items of a creature's hands `holding`, its left's (slot 12) and its right's
@@ -301,19 +324,19 @@ pub(super) fn holds_kind(holding: &[InHand], kinds: &[u8]) -> bool {
         .any(|held| held.category == WEAPON && held.kind.is_some_and(|kind| kinds.contains(&kind)))
 }
 
-/// The hand each of an NPC's items goes in, as the client equips them in order (`0x54ACC0`,
-/// `0x54B130`), from each item's category and, for a weapon, its kind: a shield, a bow or a
-/// crossbow goes in the left hand, any other weapon in the right, or in the left when the right
-/// is taken. An item whose hand is taken, or that goes in no hand, is not held.
-pub(super) fn hands(items: &[(u8, Option<u8>)]) -> Vec<Option<Hand>> {
+/// The hand each of an NPC's items `(item, category, kind)` goes in, as the client equips them in
+/// order (`0x54ACC0`, `0x54B130`), via [`opensacred_rules::equipment::equip_hand`]: a torch
+/// (`5632`, `5633`), a shield, a bow or a crossbow goes in the left hand, any other weapon in the
+/// right, or in the left when the right is taken. An item whose hand is taken, or that goes in no
+/// hand, is not held.
+pub(super) fn hands(items: &[(u32, u8, Option<u8>)]) -> Vec<Option<Hand>> {
     let (mut left, mut right) = (false, false);
     items
         .iter()
-        .map(|&(category, kind)| {
-            let wanted = match (category, kind) {
-                (SHIELD, _) | (WEAPON, Some(BOW | CROSSBOW)) => Hand::Left,
-                (WEAPON, _) => Hand::Right,
-                _ => return None,
+        .map(|&(item, category, kind)| {
+            let wanted = match opensacred_rules::equipment::equip_hand(item, category, kind)? {
+                opensacred_rules::equipment::LEFT_HAND => Hand::Left,
+                _ => Hand::Right,
             };
             if wanted == Hand::Right && !right {
                 right = true;
@@ -347,20 +370,20 @@ pub(super) fn in_halves(worn: &[Worn], gear: &HashMap<u32, Gear>) -> Vec<InHand>
 
 /// Whether an NPC holds a ranged weapon in a hand (`hands`): a weapon of one of the kinds
 /// [`RANGED`] (`0x54A2A0`).
-pub(super) fn ranged(items: &[(u8, Option<u8>)]) -> bool {
+pub(super) fn ranged(items: &[(u32, u8, Option<u8>)]) -> bool {
     items
         .iter()
         .zip(hands(items))
-        .any(|(&(category, kind), hand)| {
+        .any(|(&(_, category, kind), hand)| {
             hand.is_some() && category == WEAPON && kind.is_some_and(|kind| RANGED.contains(&kind))
         })
 }
 
 /// The class of what an NPC holds (`motions::class`): its items' categories and kinds in the
 /// hands they go in (`hands`), a weapon without a kind of class 0.
-pub(super) fn held_class(items: &[(u8, Option<u8>)]) -> u8 {
+pub(super) fn held_class(items: &[(u32, u8, Option<u8>)]) -> u8 {
     let (mut left, mut right) = (None, None);
-    for (&(category, kind), hand) in items.iter().zip(hands(items)) {
+    for (&(_, category, kind), hand) in items.iter().zip(hands(items)) {
         match hand {
             Some(Hand::Left) => left = Some((category == SHIELD, kind.unwrap_or(0))),
             Some(Hand::Right) => right = Some(kind.unwrap_or(0)),
@@ -413,31 +436,27 @@ pub(super) fn by_family(
     items.get(&choice[pick]).map_or(0, |item| item.sound())
 }
 
-/// The gear of the items of the types `slots`, which are their `items.pak` slots: a fixed item,
-/// a record of `Weapon.pak` without an `items.pak` slot of its own, as the heroes' templates' are,
-/// takes its parent's (`+0x24`), its model and its category, as the client copies the parent's
-/// definition into the child (docs/02 §6.2; #488).
+/// The gear of the items of the types `slots`, resolved through `Weapon.pak` in load order as
+/// `0x4257A0` copies each parent's entry onto its child's
+/// (`opensacred_rules::drops::resolve_item_slots`; docs/re/equipment.md, "The item's model").
 pub(super) fn gear_table<'a>(
     items: &HashMap<u32, &Item>,
     weapons: &[opensacred_data::tables::Weapon],
     kinds: &HashMap<u32, u8>,
+    switches: &[opensacred_data::tables::ArmourSwitch],
     (models, textures): (&HashMap<String, String>, &HashMap<u32, String>),
     slots: impl IntoIterator<Item = &'a u32>,
 ) -> HashMap<u32, Gear> {
+    let switch_of = switch_map(switches);
     let parents: HashMap<u32, u32> = weapons.iter().map(|w| (w.id, w.parent)).collect();
     let records: HashMap<u32, &opensacred_data::tables::Weapon> =
         weapons.iter().map(|w| (w.id, w)).collect();
-    let record = |slot: u32| {
-        std::iter::successors(Some(slot), |slot| {
-            parents.get(slot).copied().filter(|&parent| parent != 0)
-        })
-        .take(8)
-        .find_map(|slot| items.get(&slot).copied())
-    };
+    let resolved = opensacred_rules::drops::resolve_item_slots(items.keys().copied(), weapons);
     slots
         .into_iter()
         .filter_map(|&slot| {
-            let item = record(slot)?;
+            let root = resolved.get(&slot)?;
+            let item = items.get(root).copied()?;
             let gear = Gear {
                 category: category(item),
                 kind: kinds.get(&slot).copied(),
@@ -458,7 +477,7 @@ pub(super) fn gear_table<'a>(
                     sound => sound,
                 },
                 size: arrows::size(item.words_14[0]),
-                group: switch_group(item),
+                group: switch_of.get(&slot).copied().unwrap_or(0),
                 ogre: false,
             };
             Some((slot, gear))
@@ -485,7 +504,8 @@ pub fn figure_gear(
     let weapons = tables.weapons()?;
     let kinds: HashMap<u32, u8> = weapons.iter().map(|w| (w.id, w.bytes_1c[2])).collect();
     let types: Vec<u32> = slots.iter().map(|&(_, item)| item).collect();
-    let gear = gear_table(&items, weapons, &kinds, files, &types);
+    let switches = tables.armour_switches().unwrap_or(&[]);
+    let gear = gear_table(&items, weapons, &kinds, switches, files, &types);
     Ok(showcase(&gear, slots))
 }
 
@@ -501,9 +521,17 @@ pub(super) fn showcase(gear: &HashMap<u32, Gear>, slots: &[(u8, u32)]) -> (u8, V
         let Some(gear) = gear.get(&item) else {
             continue;
         };
+        // Rings (slots 8 to 11) are omitted (docs/decisions/items.md, "Rings not drawn on hands").
         let (hand, mount) = match slot {
-            RIGHT_HAND => (Hand::Right, Mount::Hand),
-            LEFT_HAND => (Hand::Left, Mount::held(gear.category)),
+            RIGHT_HAND => (
+                Hand::Right,
+                if gear.category == WEAPON && opensacred_rules::sets::is_fist(item, gear.parent) {
+                    Mount::HandWorn
+                } else {
+                    Mount::Hand
+                },
+            ),
+            LEFT_HAND => (Hand::Left, Mount::held(item, gear.parent, gear.category)),
             BACK => (Hand::Right, Mount::Back),
             0..=7 | 14..=16 => (Hand::Right, Mount::Worn),
             _ => continue,
@@ -530,12 +558,12 @@ pub(super) fn showcase(gear: &HashMap<u32, Gear>, slots: &[(u8, u32)]) -> (u8, V
     (class_of(&holding), held)
 }
 
-/// The items of `worn` that their wearer wears on its skeleton: those not in its hands
-/// (`holding`) whose categories it does not carry on a bone ([`ATTACHED`]), each with its model
-/// and texture (#1131), in the first slot that takes its category (#1307). A template's are the
-/// class's own cosmetic items, which its default
-/// (`0x426580`) also gives: the Seraphim's hair, the Gladiator's belt, the Battle Mage's hood, the
-/// Vampiress's hair and the Dwarf's goggles (docs/re/equipment.md).
+/// The items of `worn` that their wearer wears on its skeleton or carries on its back: those not
+/// in its hands (`holding`) whose categories are not in [`ATTACHED`] (`0x401A70`, `0x44C980`,
+/// `0x555300`), each with its model and texture in the first slot that takes its category. A
+/// template's are the class's own cosmetic items, which its default (`0x426580`) also gives: the
+/// Seraphim's hair, the Gladiator's belt, the Battle Mage's hood, the Vampiress's hair and the
+/// Dwarf's goggles (docs/re/equipment.md).
 pub(super) fn worn_gear(gear: &HashMap<u32, Gear>, worn: &[Worn], holding: &[InHand]) -> Vec<Held> {
     worn.iter()
         .filter(|worn| !holding.iter().any(|held| held.item == worn.item))
@@ -549,7 +577,7 @@ pub(super) fn worn_gear(gear: &HashMap<u32, Gear>, worn: &[Worn], holding: &[InH
                 model: gear.model.clone()?,
                 texture: gear.texture.clone(),
                 hand: Hand::Right,
-                mount: Mount::Worn,
+                mount: non_hand_mount(gear.category),
                 slot: opensacred_rules::equipment::slot_for(gear.category, |_| false),
             })
         })

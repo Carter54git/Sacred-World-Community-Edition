@@ -520,6 +520,7 @@ pub struct Stargate {
     growth: f32,
     pub(super) state: u8,
     /// The pictures shown and next, of [`STARGATE_SLOTS`] (`+0x20C4`, `+0x20C8`).
+    #[serde(with = "crate::fixed::array2")]
     pub pictures: [usize; 2],
     /// Their levels, 0 to [`STARGATE_WHOLE`] (`+0x20CC`, `+0x20D0`).
     pub levels: [u8; 2],

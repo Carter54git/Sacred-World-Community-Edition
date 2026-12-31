@@ -12,7 +12,7 @@
 //! (`fight`, #2945); the mana's spring of the set 32's seventh piece stands about its Mage for as
 //! long as he wears the set (`spells::set_spring`, #3634).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     HOLY_SHIELD_GROUND, HOLY_SHIELD_HEIGHT, HOLY_SHIELD_TEXTURES, HOLY_SHIELD_U, HolyShield,
@@ -25,13 +25,14 @@ use opensacred_rules::spells::{HOLY_SHIELD, SHIELD_WALL};
 use crate::frame::{Playing, Unpaused};
 
 use crate::fx::{
-    Effect, Orders, Quads, empty, particle_material, particle_texture, repeated_texture,
-    whole_material,
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture, repeated_texture, whole_material,
 };
 use crate::game::{AppState, Data};
 use crate::{daynight, iso};
 
-/// Which sight a spell shows about its bearer.
+/// Which sight a spell shows about its bearer (docs/decisions/spawning.md, "Following effects go
+/// with their bearers").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// The holy shield (819).
@@ -272,6 +273,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -307,20 +309,32 @@ fn flash(mut flashes: MessageReader<Flash>, mut shown: Query<&mut Shown>) {
 /// Runs each sight a frame on (`0x785970`, `0x78AAF0`, `0x78B200` and their draws): at its
 /// bearer's place, which is its root's, drawn at its bearer's place in the order, each quad at its
 /// own depth from the root, as the original draws the system after the creature it follows
-/// (`fx::Orders::borne_by`, #3458); it goes once it is over, or with its bearer.
+/// (`fx::Orders::borne_by`, #3458); it goes once it is over, or with its bearer
+/// (docs/decisions/spawning.md, "Following effects go with their bearers").
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(Entity, &mut Shown, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    mut shown: Query<
+        (
+            Entity,
+            &mut Shown,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs();
     let s = iso::MODEL_SCALE;
     let (across, depth) = iso::fx_axes();
     let frame = |[x, y, z]: [f32; 3]| (across * x + depth * y + Vec3::Y * z) * s;
-    for (entity, mut sight, mut transform) in &mut shown {
+    for (entity, mut sight, (mut transform, mut global), parts) in &mut shown {
         let sight = &mut *sight;
         sight.look.update(dt);
         let place = places.get(sight.bearer).map(GlobalTransform::translation);
@@ -332,7 +346,7 @@ fn run(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation = place;
+        crate::fx::lay(place, (&mut transform, &mut global), parts, &mut laid);
         let quads = match &sight.look {
             Look::Holy(shield) => holy(shield, &frame),
             Look::Wall(wall) => walls(wall, &frame),
@@ -520,8 +534,16 @@ impl Plugin for ShieldsPlugin {
             .add_message::<Flash>()
             .add_systems(
                 Update,
-                (make, flash, run)
+                (make, flash)
                     .chain()
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

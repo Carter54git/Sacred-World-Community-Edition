@@ -12,6 +12,8 @@
 //! - `opensacred/exec {"line": …, "format": "text"}`: runs a command (`command`) and gives its
 //!   output lines, or with `"format": "json"` its output as one JSON value where the command makes
 //!   one (`command::Outcome::json`), else its lines as an array;
+//! - `opensacred/exec-batch {"lines": […], "format": "text", "stop_on_error": false}`: runs a
+//!   sequence of commands in one round-trip and returns each command's `ok`, `output` or `error`;
 //! - `opensacred/state`: the overlay's values (`overlay::Snapshot`);
 //! - `opensacred/input {…}`: the player's input as if from the system, one of `{"key": "F11"}`
 //!   (or keys held together, `{"key": "Control+V"}`, held `hold` frames, 1 by default),
@@ -113,6 +115,70 @@ fn exec(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
     }
 }
 
+#[derive(Deserialize)]
+struct Batch {
+    /// Commands to run sequentially in one RPC round-trip.
+    lines: Vec<String>,
+    /// Output format for every command in the batch (`text` or `json`).
+    #[serde(default)]
+    format: Format,
+    /// Stop executing remaining commands after the first error when true.
+    #[serde(default)]
+    stop_on_error: bool,
+}
+
+/// `opensacred/exec-batch`: runs multiple commands sequentially in one HTTP round-trip.
+fn exec_batch(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let Batch {
+        lines,
+        format,
+        stop_on_error,
+    } = parameters(params)?;
+    let mut results = Vec::with_capacity(lines.len());
+    for line in lines {
+        info!(target: "remote", "> {line}");
+        let result = command::run(world, &line);
+        command::record(world, &line, &result);
+        match result {
+            Ok(outcome) if outcome.wait.is_some() => {
+                results.push(json!({
+                    "line": line,
+                    "ok": false,
+                    "error": "wait is for scripts: poll opensacred/state instead",
+                }));
+                if stop_on_error {
+                    break;
+                }
+            }
+            Ok(outcome) => {
+                for out_line in &outcome.lines {
+                    info!(target: "remote", "{out_line}");
+                }
+                let output = match (format, outcome.json) {
+                    (Format::Json, Some(value)) => value,
+                    _ => json!(outcome.lines),
+                };
+                results.push(json!({
+                    "line": line,
+                    "ok": true,
+                    "output": output,
+                }));
+            }
+            Err(error) => {
+                results.push(json!({
+                    "line": line,
+                    "ok": false,
+                    "error": error,
+                }));
+                if stop_on_error {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(json!({ "results": results }))
+}
+
 /// `opensacred/state`.
 fn state(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
     let snapshot = world
@@ -195,8 +261,8 @@ fn events(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
 }
 
 /// `world.mutate_components`, Bevy's own once its entity is found: `bevy_remote` 0.20 takes the
-/// entity with `World::entity_mut`, which panics on one despawned (a sector unloaded under the
-/// client), where its other methods answer `ENTITY_NOT_FOUND`, as this does.
+/// entity with `bevy_ecs::world::World::entity_mut`, which panics on one despawned (a sector
+/// unloaded under the client), where its other methods answer `ENTITY_NOT_FOUND`, as this does.
 /// Bevy's fix, bevyengine/bevy#26438, makes this redundant: the test
 /// `bevys_own_mutate_components_still_panics_on_an_entity_that_is_gone` fails once a release
 /// carries it.
@@ -554,9 +620,12 @@ impl RemoteControlPlugin {
         if let Some(port) = port {
             return Ok(Self::on(port));
         }
+        #[cfg(not(feature = "packaged"))]
         let worktree = std::env::current_dir()
             .ok()
-            .and_then(|dir| opensacred_locate::worktree_root(&dir));
+            .and_then(|dir| crate::worktree::worktree_root(&dir));
+        #[cfg(feature = "packaged")]
+        let worktree: Option<PathBuf> = None;
         match worktree {
             None => Ok(Self::on(PORT)),
             Some(worktree) => {
@@ -588,6 +657,7 @@ impl Plugin for RemoteControlPlugin {
         app.add_plugins((
             RemotePlugin::default()
                 .with_method_main("opensacred/exec", exec)
+                .with_method_main("opensacred/exec-batch", exec_batch)
                 .with_method_main("opensacred/state", state)
                 .with_method_main("opensacred/input", input)
                 .with_method_main("opensacred/screenshot", save)
@@ -855,6 +925,24 @@ mod tests {
                         "opensacred/exec",
                         json!({ "line": "zoom 1", "format": "xml" }),
                     ),
+                    call(
+                        port,
+                        "opensacred/exec-batch",
+                        json!({
+                            "lines": ["zoom 1.5", "wait ready", "zoom 1.25"],
+                            "format": "json",
+                            "stop_on_error": false
+                        }),
+                    ),
+                    call(
+                        port,
+                        "opensacred/exec-batch",
+                        json!({
+                            "lines": ["wait ready", "zoom 1.0"],
+                            "format": "json",
+                            "stop_on_error": true
+                        }),
+                    ),
                 ),
                 call(port, "opensacred/state", Value::Null),
                 call(port, "opensacred/exec", json!({ "line": "wait ready" })),
@@ -875,7 +963,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         let (
-            (zoom, as_json, creatures, xml),
+            (zoom, as_json, creatures, xml, batch_all, batch_stop),
             state,
             wait,
             logs,
@@ -892,6 +980,16 @@ mod tests {
             xml["error"]["message"].as_str().unwrap().contains("xml"),
             "{xml}"
         );
+        let all_results = batch_all["result"]["results"].as_array().unwrap();
+        assert_eq!(all_results.len(), 3, "{batch_all}");
+        assert_eq!(all_results[0]["ok"], true);
+        assert_eq!(all_results[0]["output"], json!(["zoom 1.50"]));
+        assert_eq!(all_results[1]["ok"], false);
+        assert_eq!(all_results[2]["ok"], true);
+        assert_eq!(all_results[2]["output"], json!(["zoom 1.25"]));
+        let stop_results = batch_stop["result"]["results"].as_array().unwrap();
+        assert_eq!(stop_results.len(), 1, "{batch_stop}");
+        assert_eq!(stop_results[0]["ok"], false);
         assert_eq!(state["result"]["state"], "menu");
         assert!(state["result"]["version"].is_string());
         assert!(

@@ -52,8 +52,11 @@ pub struct Fire {
 
 /// A breath on its way: its fire, where it left, its direction, its step's share along the
 /// ground, how far it flies, its time, its level, the creatures it has burned, how many times it
-/// has bounced, and once stopped how many pairs of fires it has laid.
+/// has bounced, and once stopped how many pairs of fires it has laid; ends as its sector leaves
+/// the 3 × 3 about the hero, as the original's 1006 does (`0x4954C0`, `0x5A6210`;
+/// [`crate::sectors::EndsIdle`]).
 #[derive(Component, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[require(crate::sectors::EndsIdle)]
 #[serde(rename = "DaemonBreath")]
 pub struct Breath {
     fire: Fire,
@@ -68,7 +71,9 @@ pub struct Breath {
     level: Level,
     #[serde(with = "crate::names::many")]
     touched: Vec<Entity>,
+    #[serde(with = "crate::saves::fixed::index")]
     bounces: usize,
+    #[serde(with = "crate::saves::fixed::opt_index")]
     laid: Option<usize>,
 }
 
@@ -265,8 +270,11 @@ impl Breath {
 }
 
 /// A fire of a breath's wall: its fire, its place and its ground's height, its level, how long it
-/// burns on, the creatures it has burned, and its look: its flames, their dice and their mesh.
+/// burns on, the creatures it has burned, and its look: its flames, their dice and their mesh;
+/// ends as its sector leaves the 3 × 3 about the hero, as the original's 1007 does (`0x4954C0`,
+/// `0x5A6210`; [`crate::sectors::EndsIdle`]).
 #[derive(Component)]
+#[require(crate::sectors::EndsIdle)]
 struct WallFire {
     fire: Fire,
     at: Vec2,
@@ -1100,5 +1108,69 @@ mod tests {
                 at
             )]
         );
+    }
+
+    #[test]
+    fn breaths_and_wall_fires_end_outside_the_active_3_by_3() {
+        use bevy::ecs::system::RunSystemOnce;
+        let size = iso::CELL * opensacred_data::world::SIDE as f32;
+        let at = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
+        let mut world = World::new();
+        let daemon = world.spawn_empty().id();
+        world.spawn((
+            Transform::from_translation(at(50.0, 50.0)),
+            crate::hero::Body::standing(),
+        ));
+        let fire = Fire {
+            by: daemon,
+            damage: 10.0,
+            seconds: 3.0,
+        };
+        let far_at = at(52.0, 50.0);
+        let near_at = at(50.0, 50.0);
+        let far_breath = world
+            .spawn((
+                Transform::from_translation(far_at),
+                Breath::new(fire, far_at, far_at + Vec3::X * 100.0, None),
+            ))
+            .id();
+        let far_wall = world
+            .spawn((
+                Transform::from_translation(far_at),
+                WallFire {
+                    fire,
+                    at: far_at.xz(),
+                    ground: 0.0,
+                    level: None,
+                    left: 3.0,
+                    touched: Vec::new(),
+                    flames: System::new(4),
+                    dice: Rng::of(1, 2, 3),
+                    mesh: Handle::default(),
+                },
+            ))
+            .id();
+        let near_wall = world
+            .spawn((
+                Transform::from_translation(near_at),
+                WallFire {
+                    fire,
+                    at: near_at.xz(),
+                    ground: 0.0,
+                    level: None,
+                    left: 3.0,
+                    touched: Vec::new(),
+                    flames: System::new(4),
+                    dice: Rng::of(1, 2, 3),
+                    mesh: Handle::default(),
+                },
+            ))
+            .id();
+        world
+            .run_system_once(crate::sectors::end_idle)
+            .expect("end_idle runs");
+        assert!(world.get_entity(far_breath).is_err());
+        assert!(world.get_entity(far_wall).is_err());
+        assert!(world.get_entity(near_wall).is_ok());
     }
 }

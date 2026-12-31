@@ -74,8 +74,8 @@ use bevy::prelude::{
     AnimationTransitions, App, AssetId, AssetServer, Assets, ChildOf, Children, Commands,
     Component, DetectChangesMut, Entity, GlobalTransform, Handle, Has, Image, In,
     IntoScheduleConfigs, MeshMaterial3d, MessageReader, MessageWriter, Name, On, Plugin, Query,
-    Remove, Res, ResMut, Resource, StandardMaterial, Time, Transform, Update, Vec2, Vec3, With,
-    Without, WorldAssetRoot,
+    Remove, Res, ResMut, Resource, StandardMaterial, SystemSet, Time, Transform, Update, Vec2,
+    Vec3, With, Without, WorldAssetRoot,
 };
 use bevy::world_serialization::{
     WorldAsset, WorldInstance, WorldInstanceReady, WorldInstanceSpawner,
@@ -126,6 +126,7 @@ mod striking;
 mod walking;
 
 pub use added::*;
+pub(crate) use added::{Remakes, ensure_finale_shaddar};
 pub use animating::*;
 pub use arms::*;
 pub use doors::*;
@@ -161,6 +162,10 @@ struct Placement {
     model: String,
     /// Whether its type is a woman's (`minds::Mind::woman`).
     woman: bool,
+    /// Whether its `items.pak` category is `minds::STILL_CATEGORY` (`0x20`), keeping it still
+    /// (`minds::Mind::still`) and drawn under water (`models::Sinks`).
+    #[serde(default)]
+    still: bool,
     /// The global cell, its logical position.
     cell: (u32, u32),
     /// Where an object's model is drawn, if its record gives it ([`drawn_at`]): world units on
@@ -183,6 +188,15 @@ struct Placement {
     /// on bronze's scale (`FillSector`'s `0x5522D0` at `0x47EAFE`, #4322).
     #[serde(default)]
     bronze_arms: bool,
+    /// A `FillSector` run's shared level (at most 300), at which `0x47F8E0` makes the fill's
+    /// held and worn items before per-creature dungeon/sector/rank levelling (`0x47D34B`).
+    #[serde(default)]
+    fill_items_level: Option<u32>,
+    /// Whether this `CreateNPC` carried tag `0x7B` ([`KEEP_ITEMS`], `0x482A8C`, `0x484D1F`),
+    /// skipping remaking of its weapons (docs/re/items.md, "A creature's items"). Not saved: only
+    /// fill creatures are serialised as placements, and scripts reconstruct `CreateNPC`s.
+    #[serde(skip)]
+    keep_items: bool,
     /// The texture its item names (`+0x08`), relative to the asset directory.
     texture: Option<String>,
     /// The position's layer: a cell's third number, a `DefPos`'s fourth.
@@ -212,7 +226,7 @@ struct Placement {
     worn: Vec<(u32, u8)>,
     /// A fill's boss or champion, or a script's boss (`fight::Rank`).
     rank: fight::Rank,
-    /// An NPC's `CreateNPC` level tag ([`LEVEL`]), its last, or the last `SetNPCState`'s that
+    /// An NPC's `CreateNPC` level tag ([`opensacred_rules::quests::npcs::LEVEL`]), its last, or the last `SetNPCState`'s that
     /// names it ([`set_states`]), 0 for none, by which it takes its level and may be a boss
     /// (`fight::tagged_level`, `fight::Rank::of_tag`).
     tag: u32,
@@ -224,8 +238,8 @@ struct Placement {
     /// Whether it is a door, an object of category 10, which the townsfolk go in and out by
     /// (`0x428130`; `ai`).
     door: bool,
-    /// Whether it is a special, an object of category 15 (`cSpecial3D`: the signposts), which takes
-    /// a label while Alt is held (`labels`, #1425).
+    /// Whether it is an untakeable special, an object of category 15 (`cSpecial3D`: the signposts)
+    /// that [`takeable`] refuses, which takes a label while Alt is held (`labels`, #1425).
     special: bool,
     /// The trigger that a door or a container names (`CreateObj`'s `0x29`), whose cells a door
     /// opens and closes (#372).
@@ -274,7 +288,7 @@ struct Placement {
     /// An NPC's side (`+0x1F0`), by which it is hostile to the hero or not
     /// (`opensacred_rules::minds::hostile_to_heroes`; #580).
     side: u8,
-    /// Whether its `CreateNPC` carries a `0x6B` other than 0 ([`RISES`]), which keeps it from
+    /// Whether its `CreateNPC` carries a `0x6B` other than 0 ([`opensacred_rules::quests::npcs::RISES`]), which keeps it from
     /// `RegionChange` ([`Placement::changes`]), whether it carries one of 0, which lets the list
     /// of its area turn its type ([`Placement::turns`]), and its record's hostility
     /// (`minds::created_hostility`), by which a turned type takes its side ([`Makers::retype`]).
@@ -333,7 +347,7 @@ struct Placement {
     /// Whether it has a dialogue, a `CreateNPC` with one (the operand `0x09`; `0x483AFA`;
     /// `ai::Mind`).
     dialogue: bool,
-    /// Its trades, by its tags ([`TRADES`]; `opensacred_rules::minds::Mind::trader`), and whether
+    /// Its trades, by its tags (`opensacred_rules::quests::npcs::TRADES`; `opensacred_rules::minds::Mind::trader`), and whether
     /// its tags keep it out of its first update's flags ([`KEEPS`]).
     trades: u32,
     kept: bool,
@@ -406,7 +420,8 @@ struct Placement {
     /// An NPC's script's spell, its `CreateNPC`'s last [`ART`] ([`script_spell`], `+0x2B6`), which
     /// a magician's chooser takes first (`0x4D31C0`, #1869); 0 for none.
     spell: u8,
-    /// Whether the spell given it cleared its mark ([`records::Given::Unmarked`]), so that it runs
+    /// Whether the spell given it cleared its mark
+    /// (`opensacred_rules::quests::npcs::Given::Unmarked`), so that it runs
     /// no specials.
     #[serde(default)]
     unmarked: bool,
@@ -483,6 +498,13 @@ pub struct Npcs {
     marked: HashSet<String>,
     /// The triggers locked (`0x8000` of their state, #1006), whose doors open to nobody.
     locked: HashSet<String>,
+    /// Triggers whose flag `0x44` (`0x04` or `0x40`) is set (`0x48B079`: palisade gates
+    /// `5676..=5679` touched by `SetObjState`), causing `0x415F00` / `0x416280` to arm the
+    /// 1,000 ms `0x4000` latch on bit-0 state changes.
+    latching: HashSet<String>,
+    /// Triggers currently holding state bit `0x4000` with remaining cooldown in seconds
+    /// (`0x415F00`, `0x416280`, `cEvent_trigger` mode 2 `0x8092F0`), counted down by [`tick`].
+    latched: HashMap<String, f32>,
     /// All trigger names registered in the script interpreter's trigger list (`+0x765C`,
     /// `0x464760`), lower-cased: populated by `CreateTrigger` (`0x496520`), `CreateObj` (`0x29`,
     /// `0x487FA5`) and sector `Enter` (`0x495155`), gating `SetTriggerState` (`0x4968A0`).
@@ -538,14 +560,15 @@ pub struct Npcs {
     /// region 0 (`0x465280`, #1028).
     region_talks: HashMap<u32, String>,
     /// The sectors' values, which their creatures' levels take, and their fills ([`sectors()`]),
-    /// the clipped `FillRegion` records (`0x47C610`) by sector, which sectors have run their
-    /// one-shot `FillRegion`s, and runtime `FillRegion`s waiting for already-loaded sectors, and
-    /// what each type they make is placed as.
+    /// the whole-box `FillRegion` records (`0x47C610`) from start/init scripts, which of them have
+    /// already run, runtime `FillRegion` records queued to run on the next placing tick, the
+    /// monotone counter of runtime runs, and what each type they make is placed as.
     values: HashMap<(u32, u32), spawning::SpawnValues>,
     fills: HashMap<(u32, u32), Vec<spawning::Fill>>,
-    region_fills: HashMap<(u32, u32), Vec<RegionFill>>,
-    region_filled: HashSet<(u32, u32)>,
-    pending_fills: Vec<((u32, u32), RegionFill)>,
+    region_fills: Vec<(FillTrigger, RegionFill)>,
+    region_fills_done: HashSet<usize>,
+    pending_fills: Vec<RegionFill>,
+    region_fill_runs: usize,
     templates: HashMap<u32, Placement>,
     /// What each creature type with a model is made of, from which a template of a type that no
     /// fill makes is made when a command spawns one ([`Npcs::template`]).
@@ -557,9 +580,11 @@ pub struct Npcs {
     type_names: HashMap<u32, String>,
     factors: spawning::Factors,
     respawns: Respawns,
-    /// The balance's values of the creatures' fight, and the templates of the items' values.
+    /// The balance's values of the creatures' fight, the templates of the items' values, and the
+    /// quality-pass tables used when `CreateNPC` remakes weapons (`0x484DEE`).
     fight: fight::Rules,
     items: fight::Templates,
+    sockets: opensacred_rules::drops::Sockets,
     /// The weapon pools, the sectors' `MakeGroup` rules, what each pool's item and each weapon of
     /// the archers' switch is in a hand, and the templates' models' clips by slot, which give the
     /// fills' creatures their items and the clips of what they hold ([`gear_of`], [`rearm`]).
@@ -606,9 +631,25 @@ pub struct Npcs {
     /// eighth of which a horse that `CreateNPC` makes takes ([`Self::scripted_level`]),
     /// [`hero_riding`] keeping it.
     riding: u32,
+    /// The hero's starting `(level, played, riding)` when the game began (`(1, 0, 0)` for a new
+    /// game, or the imported hero's values after `saves::import`; `0x60DB60` → `0x6058A0` before
+    /// `0x46F9B0`, docs/re/underworld.md, "The engine's start").
+    start_hero: (u32, fight::Played, u32),
+    /// Whether `saves::import` just loaded an imported hero whose post-equipment `(level, played,
+    /// riding)` should refresh `start_hero` and `default_view_near` before the first `place` pass.
+    pending_start_hero: bool,
     /// The seed of the game being played, which the roll of a `CreateNPC`'s level takes with its
     /// cell ([`level_dice`], #3875).
     game: crate::seed::Game,
+    /// Random headings for `CreateNPC` records without an explicit heading (`0x482510`;
+    /// docs/re/drawing.md, "The models' turn").
+    headings: spawning::Rng,
+}
+
+pub(crate) use placing::RIDING;
+/// The hero's starting `(level, played, riding)` for a fresh level-1 new game.
+pub(super) fn default_start_hero() -> (u32, fight::Played, u32) {
+    (fight::HERO_LEVEL, fight::Played::default(), 0)
 }
 
 /// Where a creature came from, which decides what becomes of it when its sector goes, as the
@@ -627,7 +668,29 @@ impl Placed {
     pub(crate) fn kept(&self) -> Option<usize> {
         match self.source {
             Source::Kept(index) => Some(index),
-            Source::Filled(_) => None,
+            Source::Filled(_) | Source::RegionFilled(_) => None,
+        }
+    }
+
+    /// Whether its creature persists across sector exits and area changes (`Source::Kept` or
+    /// `Source::RegionFilled`, lacking the `Enter` fill mark `+0x2B8` bit `0x80`).
+    pub(crate) fn persistent(&self) -> bool {
+        matches!(self.source, Source::Kept(_) | Source::RegionFilled(_))
+    }
+
+    /// Records the stable class and trader on a fill-backed horse placement so it respawns as
+    /// [`crate::stables::Stabled`] if its sector reloads within the same area.
+    pub(crate) fn set_stabled(&mut self, class: u8, trader: &str) {
+        if let Source::Filled(placement) | Source::RegionFilled(placement) = &mut self.source {
+            placement.horse_class = class;
+            placement.stock = Some(trader.to_owned());
+        }
+    }
+
+    /// Clears stable ownership on a fill-backed horse placement once bought or stolen.
+    pub(crate) fn clear_stabled(&mut self) {
+        if let Source::Filled(placement) | Source::RegionFilled(placement) = &mut self.source {
+            placement.stock = None;
         }
     }
 
@@ -657,10 +720,28 @@ pub(crate) fn brought_back_with(
     Some((placement.cell.0 / side, placement.cell.1 / side))
 }
 
-/// A special of the type, an object of category 15 (`cSpecial3D`: the signposts), which takes a
-/// label while Alt is held (`labels`, #1425).
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Special(pub u32);
+/// An untakeable special of the type, an object of category 15 without [`takeable`] (`cSpecial3D`:
+/// the signposts 4993 to 4999), which takes a label while Alt is held (`labels`, #1425) and, for
+/// signposts, shows the open hand (`cursors`) and runs its `Take:` function when clicked
+/// (`0x43F6C0`, `0x53C6B2`; `signposts`).
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct Special {
+    /// Its `items.pak` type id (`0x451300`).
+    pub kind: u32,
+    /// The `Take:` script function attached by `CreateObj`'s `0x41` (`0x4862C3`, `0x4A71F0`).
+    pub take: Option<String>,
+}
+
+impl Special {
+    /// Signpost and bounty-board types recognised by `0x43F6C0` (`0x1381..=0x1387`, 4993 to 4999):
+    /// `items.pak` bit 5 set (`0x4263C0`) and AI state 1 sub-state 8 (`0x53C6B2`).
+    pub const SIGNPOSTS: std::ops::RangeInclusive<u32> = 4993..=4999;
+
+    /// Whether this special is one of the interactive signposts or bounty boards (`0x43F6C0`).
+    pub fn is_signpost(&self) -> bool {
+        Self::SIGNPOSTS.contains(&self.kind)
+    }
+}
 
 /// The placement a creature was placed of, by its index, which a loaded save's start makes again
 /// at the same index (#1958): by it the merchants' stock knows its merchant again after a load
@@ -675,13 +756,19 @@ pub struct ObjectName(pub String);
 
 #[derive(Clone)]
 enum Source {
-    /// A `CreateNPC` of the start script or of a sector's `Init`, the placement of that index:
-    /// placed once, it keeps where it stands and its health, and a killed one does not come back.
+    /// Any non-sector-`Enter` `CreateNPC` (the start script, a sector's `Init`, a region's `Init`
+    /// or `Enter`, or a quest or play-time script), the placement of that index: placed once, it
+    /// keeps where it stands and its health, and a killed one does not come back.
     Kept(usize),
-    /// A creature that a sector's fill made: the sector it stands in keeps it as that goes, while
-    /// it lives, and puts it back at its next coming in while the area that filled last is its
-    /// own (`0x4954C0`, `0x4939F0`, [`Kept::enter`]).
+    /// A creature that a sector's fill (`FillSector`) made: the sector it stands in keeps it as
+    /// that goes, while it lives, and puts it back at its next coming in while the area that
+    /// filled last is its own (`0x4954C0`, `0x4939F0`, [`Kept::enter`]).
     Filled(Box<Placement>),
+    /// A creature that a `FillRegion` (`0x47C610`, outside an `Enter`) made: lacks the `Enter`
+    /// fill mark (`+0x2B8` bit `0x80`, `0x4811B7`), so the sector it stands in keeps it across
+    /// sector exits, area changes and saves (`Kept::region_kept`), never evicted by `FillSector`
+    /// and never respawned once killed.
+    RegionFilled(Box<Placement>),
 }
 
 /// A global cell and a floor (or a layer), as the scripts give a position: `(x, y, floor)`.
@@ -754,6 +841,27 @@ pub(crate) struct GivenUp {
 }
 
 impl Npc {
+    /// A bare [`Npc`] marker for unit tests that check creature filters.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            gltf: Handle::default(),
+            model: String::new(),
+            names: ClipNames::default(),
+            graph: None,
+            player: None,
+            hands_empty: true,
+            instrument: None,
+            hits: Hits {
+                class: 0,
+                share: 1.0,
+            },
+            pace: 1.0,
+            time: 1.0,
+            stilled: None,
+        }
+    }
+
     /// Its hits' share of a strike: a half with two weapons ([`Hits`]).
     pub(crate) fn share(&self) -> f32 {
         self.hits.share
@@ -797,6 +905,16 @@ impl Npc {
             pace: 1.0,
             time: 1.0,
             stilled: None,
+        }
+    }
+
+    /// An NPC of no model whose clip names come from `slots` for `class` and `creature`, for the
+    /// tests of other modules.
+    #[cfg(test)]
+    pub(crate) fn with_slots(slots: &motions::Slots, class: u8, creature: u32) -> Self {
+        Self {
+            names: ClipNames::of(slots, class).of_creature(creature),
+            ..Self::with_player(Entity::PLACEHOLDER)
         }
     }
 
@@ -990,6 +1108,26 @@ fn taken_items(
     }
 }
 
+/// Clears queued script NPC command resources when leaving a game so they cannot leak into the
+/// next game or load.
+fn clear_queues(
+    mut area_changes: ResMut<AreaChanges>,
+    mut morphs: ResMut<Morphs>,
+    mut script_attacks: ResMut<ScriptAttacks>,
+    mut group_gotos: ResMut<PendingGroupGotos>,
+) {
+    area_changes.0.clear();
+    morphs.0.clear();
+    script_attacks.0.clear();
+    group_gotos.0.clear();
+}
+
+/// The NPCs' chained systems in [`Step::Npcs`], from script records and remakes through rider
+/// dismounts, death, stances, and equipping: peer systems in [`Step::Npcs`] that issue deferred
+/// commands on creatures run after this set so they never touch an entity despawned here.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Updated;
+
 /// The NPCs and objects that the scripts and the fills place: placed as their sectors come in,
 /// animated, walked, retextured and equipped.
 pub struct NpcsPlugin;
@@ -1004,6 +1142,11 @@ impl Plugin for NpcsPlugin {
             .init_resource::<AreaChanges>()
             .init_resource::<Morphs>()
             .init_resource::<ScriptAttacks>()
+            .init_resource::<PendingGroupGotos>()
+            .add_systems(
+                bevy::prelude::OnExit(crate::game::AppState::InGame),
+                clear_queues,
+            )
             .add_observer(retexture)
             .add_observer(equipment_ready)
             .add_observer(keep)
@@ -1019,7 +1162,7 @@ impl Plugin for NpcsPlugin {
             .add_systems(
                 Update,
                 (
-                    script_records,
+                    (script_records, finale_shaddar).chain(),
                     taken_items,
                     (region_changes, morph).chain(),
                     script_states,
@@ -1027,8 +1170,16 @@ impl Plugin for NpcsPlugin {
                     // The building's: the sectors' NPCs placed, their items given their models.
                     (
                         hero_riding,
-                        place.in_set(crate::fixed_step::Builds),
+                        place
+                            .in_set(crate::fixed_step::Builds)
+                            .run_if(bevy::prelude::not(
+                                bevy::prelude::resource_exists::<crate::saves::Chosen>,
+                            ))
+                            .run_if(bevy::prelude::not(
+                                bevy::prelude::resource_exists::<crate::saves::Restore>,
+                            )),
                         take_up,
+                        group_gotos,
                     )
                         .chain(),
                     rearm,
@@ -1054,17 +1205,32 @@ impl Plugin for NpcsPlugin {
                     bind_worn.in_set(crate::fixed_step::Builds),
                 )
                     .chain()
+                    .in_set(Updated)
                     .in_set(Step::Npcs),
             )
-            .add_systems(Update, first_fight.before(fight::resolve))
-            .add_systems(Update, earn.after(fight::resolve));
+            .add_systems(
+                Update,
+                first_fight
+                    .after(Step::HeroMove)
+                    .before(fight::resolve)
+                    .in_set(crate::frame::Playing)
+                    .in_set(crate::frame::Unpaused),
+            )
+            .add_systems(
+                Update,
+                earn.after(fight::resolve)
+                    .before(Step::Sectors)
+                    .in_set(crate::frame::Playing)
+                    .in_set(crate::frame::Unpaused),
+            );
     }
 }
 
 impl Npcs {
-    /// The clip name of motion slot `slot` on `model`, none where the model lacks the slot.
-    pub(crate) fn slot_name(&self, model: &str, slot: u16) -> Option<&str> {
-        self.slots.get(model)?.slot(slot)
+    /// Resolves motion slot `slot` on `model` (`motions::Slots::resolve_slot`), returning its clip
+    /// name and whether it is an `0x4118B0` stand-in (timed by `LACKING` record 0, factor `1.0`).
+    pub(crate) fn resolve_slot(&self, model: &str, slot: u16) -> Option<(&str, bool)> {
+        self.slots.get(model)?.resolve_slot(slot)
     }
 }
 
@@ -1081,13 +1247,41 @@ impl Npcs {
         npcs
     }
 
-    /// Bare tables holding only the given dialogue `(name, icon)` entries, for the other modules'
-    /// tests.
+    /// Bare tables holding only the given dialogue `(name, icon)` entries (with the empty
+    /// sentinel at index 0, matching `0x46F9B0`), for the other modules' tests.
     pub(crate) fn with_icons(entries: &[(&str, i32)]) -> Self {
         let mut npcs = tests::bare_npcs();
+        if !entries.is_empty() {
+            npcs.dialogues.push(String::new());
+            npcs.icons.push(0);
+        }
         for &(name, icon) in entries {
             npcs.dialogues.push(name.to_owned());
             npcs.icons.push(icon);
+        }
+        npcs
+    }
+
+    /// Bare tables holding only the given `(item, kind, model)` weapon entries, for the other
+    /// modules' tests.
+    pub(crate) fn with_test_weapons(weapons: &[(u32, u8, &str)]) -> Self {
+        let mut npcs = tests::bare_npcs();
+        for &(item, kind, model) in weapons {
+            npcs.gear.insert(
+                item,
+                Gear {
+                    category: WEAPON,
+                    kind: Some(kind),
+                    parent: 0,
+                    model: Some(model.to_owned()),
+                    texture: None,
+                    counts: true,
+                    sound: 0,
+                    size: 50.0,
+                    group: 0,
+                    ogre: false,
+                },
+            );
         }
         npcs
     }

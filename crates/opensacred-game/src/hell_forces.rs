@@ -12,13 +12,16 @@
 //! detail each spark
 //! draws its trail back along its way (`ForceOfHell::trail`, `0x7C4000`, #3168).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{FORCE_COLOUR, FORCE_LINE, FORCE_TEXTURE, ForceOfHell};
 
 use crate::bolt_looks::{models, world};
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::spawning::Rng;
@@ -174,6 +177,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
             blade.insert(Blade {
@@ -204,28 +208,37 @@ fn make(
 fn run(
     mut commands: Commands,
     (time, settings): (Res<Time>, Option<Res<crate::settings::Settings>>),
-    mut blades: Query<(Entity, &mut Blade, &mut Transform)>,
+    mut blades: Query<(Entity, &mut Blade, (&mut Transform, &mut GlobalTransform)), LaidApart>,
     weapons: Query<(Entity, &crate::models::OrderedWith, &crate::npcs::Wielded)>,
     (places, children, bones, worn): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, (Without<Blade>, Without<BoneMesh>)>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
-    (mut dice, mut meshes): (ResMut<Dice>, ResMut<Assets<Mesh>>),
-    orders: Orders,
+    (mut dice, mut meshes, orders, mut laid): (
+        ResMut<Dice>,
+        ResMut<Assets<Mesh>>,
+        Orders,
+        BoneMeshes,
+    ),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
     // The sparks' trails at the top detail alone (`DETAILLEVEL` 2).
     let trails = crate::settings::detail(settings.as_deref()) == 2;
-    for (entity, mut blade, mut transform) in &mut blades {
+    for (entity, mut blade, (mut transform, mut global)) in &mut blades {
         let blade = &mut *blade;
         let Ok(origin) = places.get(blade.bearer).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
             continue;
         };
-        transform.translation = origin;
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         let held = weapons
             .iter()
             .find(|(_, with, wielded)| with.0 == blade.bearer && wielded.half() == blade.hand)
@@ -302,8 +315,14 @@ impl Plugin for HellForcesPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

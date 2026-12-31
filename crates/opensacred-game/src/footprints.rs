@@ -1,17 +1,13 @@
-//! The footprints (#3066; docs/re/drawing.md, "The footprints"): at each step of a creature on the
-//! ground, the hero's and every other's whose type lays them
-//! (`opensacred_rules::particles::lays_footprints`), a square of 26.9 world units lies flat at the
-//! height it stands at, its middle 19 ahead of it, turned by its facing leaning toward the
-//! screen's level (`footprint_axes`): the desert's print on `DESERT`, the snow's on `ARCTIC`, laid
-//! over by their alpha for 8.3 s and gone at once, and on either water the ripples, their five
-//! frames added at 7 a second; none on any other ground, the swamp's among them. At most 64 lie at
-//! once, the oldest giving way, and one to a cell: a step into a cell where one lies lays none
-//! (docs/decisions/drawing.md, "One footprint a cell, none waiting"). They lie in list 0 under
-//! every sprite and model, tinted by the night as the ground (`marks`' order). None for a creature
-//! aloft, the hero in a winged form, the Big Demon or the hero of six pieces of set 23, whose
-//! steps leave fires (`fx`).
-//!
-//! On a building's floor a print takes the ground's nature, as the original's does.
+//! The footprints (#3066; docs/re/drawing.md, "The footprints"): at each step on the ground of a
+//! creature whose type lays them (`opensacred_rules::particles::lays_footprints`), a 26.9-unit
+//! square lies flat at its height, 19 units ahead, turned by its facing leaning toward the
+//! screen's level (`footprint_axes`): desert print on `DESERT` and snow on `ARCTIC` (alpha-laid
+//! for 8.3 s, then gone), ripples on water (five frames added at 7/s), none on other ground
+//! (swamp included). At most 64 lie at once, oldest giving way, one per cell
+//! (docs/decisions/drawing.md, "One footprint a cell, none waiting"). Drawn before list 0, over
+//! ground and liquids and under sprites and models (`blended::Layer::Footprints`,
+//! `fx::FOOTPRINTS_BACK`), tinted by night. None aloft, in a winged form, for the Big Demon, or
+//! with six pieces of set 23 (`fx`). On a building's floor a print takes the ground's nature.
 
 use std::collections::VecDeque;
 
@@ -66,7 +62,7 @@ fn find_looks(looks: &mut Looks, data: &Data, server: &AssetServer, effects: &mu
         if image.is_none() {
             warn!("footprints: no texture {name}; its footprints are not drawn");
         }
-        image.map(|image| effects.add(layered(particle_material(image, alpha), Layer::Underlays)))
+        image.map(|image| effects.add(layered(particle_material(image, alpha), Layer::Footprints)))
     };
     looks.prints = PRINT_TEXTURES.map(|name| material(name, AlphaMode::Blend, effects));
     looks.ripples = RIPPLE_TEXTURES
@@ -148,7 +144,7 @@ fn lay(
             commands.entity(oldest).try_despawn();
         }
         // Its square about its middle ahead of the creature, the texture's top its far edge and
-        // its `u` from the creature's left, built once in local list-0 order.
+        // its `u` from the creature's left, built once before list 0.
         let forward = Vec3::new(forward[0], 0.0, forward[1]);
         let right = Vec3::new(right[0], 0.0, right[1]);
         let middle = step.at + forward * FOOTPRINT_AHEAD;
@@ -161,7 +157,7 @@ fn lay(
         ];
         let mut quads = Quads::default();
         quads.push_corners(corners, [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y], [1.0; 4]);
-        quads.at_order(Some(InOrder::in_list_0_local(middle)), middle);
+        quads.at_order(Some(InOrder::in_footprints_local(middle)), middle);
         let mut built = empty();
         quads.into_mesh(&mut built);
         let mesh = meshes.add(built);
@@ -192,7 +188,7 @@ fn lay(
 }
 
 /// Ages each footprint (`0x41EC49`): a print goes after its 8.3 s, the ripples turn their frames
-/// at 7 a second and go after the last; each lies in list 0 at its cell's place
+/// at 7 a second and go after the last; each lies before list 0 at its cell's place
 /// (`fx::Orders::list_0_shift`), updating only its child transform when the camera pans.
 fn age(
     mut commands: Commands,
@@ -278,12 +274,18 @@ mod tests {
     }
 
     #[test]
-    fn static_list_0_mesh_plus_shift_matches_per_frame_order() {
+    fn static_footprint_mesh_plus_shift_matches_per_frame_order_and_sorts_between_liquids_and_list_0()
+     {
+        // docs/re/drawing.md, "The rows" & "The footprints" (`0x62FF60`, `0x639B50`): footprints
+        // sort strictly after liquids and strictly before list-0 statics (index 0).
+        assert!(Layer::Liquids.bias() < Layer::Footprints.bias());
+        assert!(Layer::Footprints.bias() < Layer::Underlays.bias());
+
         let origin = Vec3::new(12_345.0, 20.0, 9_876.0);
         let looked = Vec3::new(11_900.0, 0.0, 10_250.0);
-        let local = InOrder::in_list_0_local(origin);
+        let local = InOrder::in_footprints_local(origin);
         let shift = InOrder::list_0_shift(origin, looked);
-        let dynamic = InOrder::in_list_0(origin, looked);
+        let dynamic = InOrder::in_footprints(origin, looked);
         for corner in [
             Vec3::new(13.0, 0.0, -13.0),
             Vec3::new(13.0, 0.0, 13.0),
@@ -294,5 +296,26 @@ mod tests {
             let b = dynamic.on(corner, origin);
             assert!((a - b).length() < 1e-3, "a={a:?}, b={b:?}");
         }
+
+        let back = -crate::iso::forward();
+        let fp_depth = (origin + dynamic.on(Vec3::ZERO, origin) - looked).dot(back);
+        let cell_place = crate::models::place_of(origin);
+        let list0_index0 = (Vec3::new(cell_place.x, 0.0, cell_place.z)
+            - back * crate::statics::LIST_0_BACK
+            - looked)
+            .dot(back)
+            + 0.002
+                * (Vec3::new(cell_place.x, 0.0, cell_place.z) - looked).dot(crate::iso::right());
+        let liquid_depth =
+            (Vec3::new(cell_place.x, 0.0, cell_place.z) - back * crate::liquids::BACK - looked)
+                .dot(back);
+        assert!(
+            fp_depth > liquid_depth + 100.0,
+            "footprint ({fp_depth}) must lie over liquid surfaces ({liquid_depth})"
+        );
+        assert!(
+            fp_depth < list0_index0 - 100.0,
+            "footprint ({fp_depth}) must lie strictly behind list-0 index 0 ({list0_index0})"
+        );
     }
 }

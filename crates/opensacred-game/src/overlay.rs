@@ -141,8 +141,7 @@ pub struct Snapshot {
     /// The weather's rain drops, fog alpha and snow flakes now, while one is on (`weather`,
     /// #1072).
     pub weather: Option<(u32, u32, u32)>,
-    /// The cursor's look in a game (`cursors`, #1147): `arrow`, `hand`, `sword`, `bow`, `gun`,
-    /// `talk`, `merchant`, `combo`, `smith`, `horse-trader` or `pushpin`.
+    /// The cursor's look name in a game ([`crate::cursors::Look::name`]).
     pub cursor: Option<&'static str>,
     /// Whether the cursor glows, its right button's art ready for what lies under it (#1461).
     pub glowing: bool,

@@ -2,14 +2,14 @@
 //! elements"): a burning arrow sets the head of what it hits burning for half a second
 //! (`opensacred_rules::particles::BurningBone`), one arrow's at a time on a creature ([`Gates`]),
 //! and the fire skin the head of each one it strikes (`spells`); a burn of the effect 62 in fire
-//! (`burns`) sets about a
-//! third of its target's bones burning in grey flames for its seconds and half a second more
-//! (#4098; docs/re/arts.md, "The Daemon's"): flames rising from each, added whole and untinted by
-//! the night, lighting it.
+//! (`burns`) sets about a third of its target's bones burning in grey flames for its seconds and
+//! half a second more (#4098; docs/re/arts.md, "The Daemon's"), and sets 27 and 31's effect 38
+//! ignites every existing bone (`0x583379`–`0x58346E`; docs/re/sets.md, "Sets 27 and 31's burn
+//! (effect 38)"): flames rising from each, added whole and untinted by the night, lighting it.
 
 use std::collections::HashSet;
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, BurningBone};
 
@@ -58,12 +58,14 @@ struct Unmade {
 
 /// What an [`Unmade`] burning starts: an arrow's at the head, with its sound, unless an arrow's
 /// holds its target's [`Gates`] (`0x5FA150`); the fire skin's at the head, whatever burns there
-/// (`0x5AD4F0`); a blaze of its seconds, on its target's bones that its roll burns; or a saved
-/// one at its bone of the table, going on as it went.
+/// (`0x5AD4F0`); a blaze of its seconds, on its target's bones that its roll burns; an all-bones
+/// blaze for effect 38 on every existing bone `0..50` (`0x583379`–`0x58346E`); or a saved one at
+/// its bone of the table, going on as it went.
 enum Kind {
     Arrow,
     Head,
     Blaze(f32),
+    BlazeAll(f32),
     Again(usize, BurningBone),
 }
 
@@ -86,6 +88,7 @@ struct Burning {
 pub struct SavedLook {
     #[serde(with = "crate::names::required")]
     target: Entity,
+    #[serde(with = "crate::saves::fixed::index")]
     index: usize,
     bone: BurningBone,
 }
@@ -152,6 +155,16 @@ pub fn blaze(commands: &mut Commands, target: Entity, seconds: f32) {
     });
 }
 
+/// Sets every existing bone `0..50` of `target` ablaze for sets 27 and 31's effect 38 of `seconds`
+/// (`0x583379`–`0x58346E`; docs/re/sets.md, "Sets 27 and 31's burn (effect 38)"), with no random
+/// roll.
+pub fn blaze_all_in(world: &mut World, target: Entity, seconds: f32) {
+    world.spawn(Unmade {
+        target,
+        kind: Kind::BlazeAll(seconds),
+    });
+}
+
 /// `target`'s bone of the table's `index` ([`BONES`]), but its worn items'.
 fn joint(
     target: Entity,
@@ -203,6 +216,12 @@ fn make(
             Kind::Head => vec![(HEAD, None, BurningBone::new(0.0, 0))],
             Kind::Blaze(seconds) => particles::blaze_bones(&mut dice.0)
                 .into_iter()
+                .filter_map(|index| {
+                    let joint = joint(target, index, &children, (&bones, &worn))?;
+                    Some((index, Some(joint), BurningBone::blaze(*seconds)))
+                })
+                .collect(),
+            Kind::BlazeAll(seconds) => (0..particles::BLAZE_BONES)
                 .filter_map(|index| {
                     let joint = joint(target, index, &children, (&bones, &worn))?;
                     Some((index, Some(joint), BurningBone::blaze(*seconds)))
@@ -340,8 +359,14 @@ impl Plugin for BurningBonesPlugin {
             .init_resource::<Gates>()
             .add_systems(
                 Update,
-                (make, run)
-                    .chain()
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
@@ -440,5 +465,41 @@ mod tests {
             assert_eq!(world.resource::<Gates>().0.contains(&target), held);
             assert!(world.get_entity(entity).is_err());
         }
+    }
+
+    #[test]
+    fn blaze_all_ignites_every_existing_bone_without_rolling() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .add_message::<crate::sfx::Play>()
+            .init_resource::<Dice>()
+            .init_resource::<Material>()
+            .init_resource::<Gates>()
+            .init_resource::<Assets<Effect>>()
+            .init_resource::<Assets<Mesh>>();
+        let world = app.world_mut();
+        let bones = [0_usize, 1, 2, HEAD, 24, 49];
+        let names: Vec<&str> = bones.iter().map(|&i| BONES[i]).collect();
+        let target = world
+            .spawn(GlobalTransform::default())
+            .with_children(|children| {
+                for &name in &names {
+                    children.spawn((Name::new(name), GlobalTransform::default()));
+                }
+            })
+            .id();
+        blaze_all_in(world, target, 4.2);
+        world.run_system_once(make).unwrap();
+        let mut lit: Vec<usize> = world
+            .query::<&Burning>()
+            .iter(world)
+            .filter(|fire| fire.target == target)
+            .map(|fire| fire.index)
+            .collect();
+        lit.sort_unstable();
+        let expected: Vec<usize> = (0..BONES.len())
+            .filter(|&i| names.contains(&BONES[i]))
+            .collect();
+        assert_eq!(lit, expected);
     }
 }

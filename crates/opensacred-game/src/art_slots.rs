@@ -42,6 +42,7 @@ pub struct ArtSlots {
     pub arts: [Option<u16>; SLOTS],
     other: [Option<u16>; SLOTS],
     night: bool,
+    #[serde(with = "crate::saves::fixed::index")]
     pub selected: usize,
     seeded: bool,
 }
@@ -149,8 +150,10 @@ fn sync(mut slots: ResMut<ArtSlots>, mut selected: ResMut<Selected>, arts: Optio
     } else if selected.is_changed() && !slots.is_changed() {
         // The console's `arts select` names an art: it goes into the selected slot.
         let slot = slots.selected;
-        if slots.arts[slot] != selected.0 {
-            slots.arts[slot] = selected.0;
+        if let Some(entry) = slots.arts.get_mut(slot)
+            && *entry != selected.0
+        {
+            *entry = selected.0;
         }
     }
     // A combo's slot runs it (`combos`, #1531).
@@ -160,7 +163,8 @@ fn sync(mut slots: ResMut<ArtSlots>, mut selected: ResMut<Selected>, arts: Optio
     }
 }
 
-/// The clicks on the art slots and their keys.
+/// The clicks on the art slots and their keys (`0x6E1BC0`, `0x757840`, `0x75893C`–`0x758A9D`;
+/// docs/re/maps.md, "The window"; docs/re/window.md, "A press's way through the windows").
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments, grouped"
@@ -173,8 +177,16 @@ fn choose(
         Option<Res<Shown>>,
         Option<Res<crate::console::Console>>,
     ),
+    modals: crate::inventory::Modals,
+    map: Option<Res<crate::world_map::Map>>,
     (mut slots, mut held): (ResMut<ArtSlots>, ResMut<HeldArt>),
 ) {
+    if modals.blocks()
+        || map.is_some_and(|map| map.shown)
+        || console.is_some_and(|console| console.is_open())
+    {
+        return;
+    }
     let count = shown.map_or(0, |shown| shown.0);
     let editing = inventory.is_some_and(|inventory| inventory.0);
     let pressed = if buttons.just_pressed(MouseButton::Right) {
@@ -200,9 +212,6 @@ fn choose(
             );
             *slots = after;
         }
-        return;
-    }
-    if console.is_some_and(|console| console.is_open()) {
         return;
     }
     if let Some(slot) = keyed(|action| keys.just_pressed(action)).filter(|&slot| slot < count)
@@ -446,5 +455,152 @@ mod tests {
             assert_eq!(keyed(|action| action == set), None);
             assert_eq!(keyed(|action| action == art), Some(slot));
         }
+    }
+
+    #[test]
+    fn clicks_and_hotkeys_do_not_act_through_world_map_modals_portals_or_console() {
+        let slot1_point = bar::art_slot(1) + Vec2::splat(32.0);
+        let initial = ArtSlots {
+            arts: [Some(1071), None, None, None, None],
+            selected: 0,
+            seeded: true,
+            ..ArtSlots::default()
+        };
+        let run_case = |setup: fn(&mut App),
+                        button: Option<MouseButton>,
+                        key: Option<KeyCode>|
+         -> (ArtSlots, HeldArt) {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+                .init_state::<AppState>()
+                .add_sub_state::<crate::pause::Play>()
+                .add_sub_state::<crate::pause::Exporting>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .insert_resource(crate::controls::Controls::default())
+                .insert_resource(Pointer(Some(slot1_point)))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(bar::Shown(SLOTS))
+                .insert_resource(Shown(true))
+                .insert_resource(initial.clone())
+                .insert_resource(HeldArt(Some(20)))
+                .add_systems(Update, choose);
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            app.world_mut()
+                .resource_mut::<NextState<AppState>>()
+                .set(AppState::InGame);
+            app.update();
+            setup(&mut app);
+            if let Some(button) = button {
+                app.world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .press(button);
+            }
+            if let Some(key) = key {
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .press(key);
+            }
+            app.update();
+            (
+                app.world().resource::<ArtSlots>().clone(),
+                *app.world().resource::<HeldArt>(),
+            )
+        };
+
+        type Setup = fn(&mut App);
+        let blockers: [(&str, Setup); 10] = [
+            ("Play::Paused", |app| {
+                app.world_mut()
+                    .resource_mut::<NextState<crate::pause::Play>>()
+                    .set(crate::pause::Play::Paused);
+                app.update();
+            }),
+            ("Map::shown", |app| {
+                let mut map = crate::world_map::Map::default();
+                map.shown = true;
+                app.insert_resource(map);
+            }),
+            ("Busy", |app| {
+                app.insert_resource(crate::pause::Busy(true));
+            }),
+            ("Exporting::Shown", |app| {
+                app.world_mut()
+                    .resource_mut::<NextState<crate::pause::Play>>()
+                    .set(crate::pause::Play::Paused);
+                app.update();
+                app.world_mut()
+                    .resource_mut::<NextState<crate::pause::Exporting>>()
+                    .set(crate::pause::Exporting::Shown);
+                app.update();
+            }),
+            ("purchase::Asking", |app| {
+                app.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Buy,
+                    price: 100,
+                });
+            }),
+            ("stables::Opened", |app| {
+                let opened = crate::stables::opened(app.world_mut(), None, None);
+                app.insert_resource(opened);
+            }),
+            ("Halt", |app| {
+                app.insert_resource(crate::pause::Halt::for_test_held());
+            }),
+            ("portals::Menu", |app| {
+                app.insert_resource(crate::portals::Menu(Some(
+                    opensacred_rules::portals::Mode::Ancaria,
+                )));
+            }),
+            ("Console", |app| {
+                let mut console = crate::console::Console::default();
+                console.set_open(true);
+                app.insert_resource(console);
+            }),
+            ("EscMenu", |app| {
+                app.world_mut().spawn(crate::esc_menu::Window);
+            }),
+        ];
+
+        for (label, setup) in blockers {
+            for (input, button, key) in [
+                ("left-click", Some(MouseButton::Left), None),
+                ("right-click", Some(MouseButton::Right), None),
+                ("hotkey", None, Some(KeyCode::Digit7)),
+            ] {
+                let (slots, held) = run_case(setup, button, key);
+                assert_eq!(slots, initial, "{label} must block {input}");
+                assert_eq!(
+                    held,
+                    HeldArt(Some(20)),
+                    "{label} must keep HeldArt on {input}"
+                );
+            }
+        }
+
+        // Control: with no blocker, left-click drops HeldArt into slot 1 and selects it.
+        let (slots, held) = run_case(|_| {}, Some(MouseButton::Left), None);
+        assert_eq!(slots.selected, 1);
+        assert_eq!(slots.arts[1], Some(20));
+        assert_eq!(held, HeldArt(None));
+    }
+
+    #[test]
+    fn sync_ignores_out_of_range_selected_slot() {
+        let mut app = App::new();
+        let mut slots = ArtSlots::carried([Some(13), None, None, None, None], [None; SLOTS], 0);
+        slots.selected = SLOTS + 3;
+        app.insert_resource(slots);
+        app.insert_resource(Selected(Some(20)));
+        app.add_systems(Update, sync);
+
+        app.update();
+        app.world_mut().resource_mut::<Selected>().0 = Some(25);
+        app.update();
+
+        assert_eq!(app.world().resource::<Selected>().0, None);
     }
 }

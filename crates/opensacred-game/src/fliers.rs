@@ -78,7 +78,7 @@ impl Looks {
 /// lives and to its next call, and whether it calls no more.
 #[derive(Component)]
 pub(crate) struct Flier {
-    kind: u32,
+    pub(crate) kind: u32,
     velocity: Vec3,
     life: f32,
     call: f32,
@@ -86,6 +86,22 @@ pub(crate) struct Flier {
     /// Its glTF until its scene is given, and its fly's clip.
     gltf: Option<Handle<Gltf>>,
     clip: String,
+}
+
+#[cfg(test)]
+impl Flier {
+    /// Constructs a minimal flier of creature type `kind`, for tests.
+    pub(crate) fn for_test(kind: u32) -> Self {
+        Self {
+            kind,
+            velocity: Vec3::ZERO,
+            life: LIFE,
+            call: 0.0,
+            silent: true,
+            gltf: None,
+            clip: String::new(),
+        }
+    }
 }
 
 /// Its fly's clip, which its animation player plays as it comes.
@@ -121,8 +137,8 @@ fn begin(mut commands: Commands, data: Option<Res<Data>>) {
     });
 }
 
-/// Sends each flier due, but by night and while the pool has room, over the camera, which follows
-/// the hero.
+/// Sends each flier due, except by night and while the pool has room, over the camera, which
+/// follows the hero (docs/decisions/weather.md, "Fliers are not throttled by low frame rate").
 fn send(
     mut commands: Commands,
     mut due: MessageReader<Due>,

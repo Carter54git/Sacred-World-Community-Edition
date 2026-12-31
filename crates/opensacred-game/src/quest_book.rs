@@ -56,7 +56,7 @@ use crate::inventory::screen_point;
 use crate::lines::Texts;
 use crate::menu::MENU_FONT;
 use crate::sfx;
-use crate::tooltip::{Rest, TipRoot, argb, spawn_tip};
+use crate::tooltip::{Rest, TipRoot, argb};
 
 /// The book's picture: six pieces of 256 × 256 from (128, 128), three across (`GUI_BOOK_BASE1` to
 /// `6`), and the rectangle that takes the pointer (`0x6AF1B0`).
@@ -76,8 +76,9 @@ const TAKES: Rect = Rect {
 };
 /// The pages' parchment: four images of a set (`GUI_BOOK_SHEET1A` …, the images `0x5A7` on, four
 /// a set), at (0, 0) and (0, 256) of each page, 256 wide, and at (256, 0) and (256, 256), 128
-/// wide; the left page from x 128, the right from 512 (`0x6AF440`). A page's set is rolled once:
-/// one of the first three (`rand() / 32767 · 3`).
+/// wide; the left page from x 128, the right from 512 (`0x6AF440`). A page's set is rolled once,
+/// uniformly from the first three (docs/decisions/interface.md, "Quest book parchment and bookmark
+/// rolls uniform").
 const SHEETS_FROM: u32 = 0x5A7;
 const SHEET_SETS: u32 = 3;
 const SHEET_AT: [Vec2; 4] = [
@@ -109,8 +110,9 @@ const TAB_TIPS: [&str; TABS] = [
 const CLOSE: (u32, Vec2) = (0x167, Vec2::new(861.0, 129.0));
 const CLOSE_SIDE: f32 = 34.0;
 /// The chapters' bookmarks (`0x6B3F90`): the first five down the left edge from (86, 184), the
-/// last two down the right from (866, 184), 80 apart, each moved left by a roll of 0 to 3
-/// (`rand() / 32767 · 4`); their images and lit images (`0x9E075C`).
+/// last two down the right from (866, 184), 80 apart, each moved left by a uniform roll of 0 to 3
+/// (docs/decisions/interface.md, "Quest book parchment and bookmark rolls uniform"); their images
+/// and lit images (`0x9E075C`).
 const CHAPTERS: usize = 7;
 const LEFT_MARKS: usize = 5;
 const MARKS: [(u32, u32); CHAPTERS] = [
@@ -153,12 +155,12 @@ const STATS_FIRST: f32 = -8.0;
 const STATS_ROW: f32 = 24.0;
 const STATS_WIDTH: f32 = 250.0;
 const STATS_TITLE: &str = "UI_STATS_STATS_TITLE";
-/// The statistics tab's latest foes (`0x6DDCC0`, #1612): the title at (550, 168), the header's
-/// rows at y 192 each centred in 80, the rows 24 apart from y 211, each the foe's portrait of 24
+/// The statistics tab's latest foes (`0x6DDCC0`, #1612): the title at (550, 167), the header's
+/// rows at y 191 each centred in 80, the rows 24 apart from y 210, each the foe's portrait of 24
 /// × 24 from (550, its row's top less 2) and its values at the right of their rectangles: the
 /// level, the health, the hit chances, the damage and the resistances (**measured** on the
 /// original's frame).
-const LATEST_TITLE: (&str, Vec2) = ("UI_STATS_GEGNER_TITLE", Vec2::new(550.0, 168.0));
+const LATEST_TITLE: (&str, Vec2) = ("UI_STATS_GEGNER_TITLE", Vec2::new(550.0, 167.0));
 const LATEST_HEADER: [(&str, f32); 5] = [
     ("LOG_1070", 615.0),
     ("LOG_1073", 670.0),
@@ -166,9 +168,9 @@ const LATEST_HEADER: [(&str, f32); 5] = [
     ("LOG_1076", 780.0),
     ("LOG_1077", 830.0),
 ];
-const LATEST_HEADER_Y: f32 = 192.0;
+const LATEST_HEADER_Y: f32 = 191.0;
 const LATEST_RIGHTS: [f32; 5] = [625.0, 680.0, 750.0, 790.0, 840.0];
-const LATEST_ROWS: f32 = 211.0;
+const LATEST_ROWS: f32 = 210.0;
 /// A latest foe's portrait's tooltip (`0x6DDCC0`, `0x6DE1F4`–`0x6DE21A`, #3109): shown while the
 /// pointer stands within x 550 to 574 and its row's y − 2 to y + 14, the edges in (the portrait's
 /// upper 16 rows), its top left at (598, y + 6).
@@ -309,10 +311,10 @@ const TURNS: u32 = 7106;
 /// glyphs"): 6, Carolingia 18, for the titles and the counts; 5, Carolingia 16, for a main
 /// quest's row; 1, AntiquaSSK 13, for a side quest's row and the text. Their sizes here, at which
 /// their words are about the original's width, their lines, the height of an 'A' of the
-/// original's (**measured**: the text's lines 20 apart, the right page's one line of title making
-/// its text start 8 lower), and how much lower than Bevy sets them the original sets its letters
-/// in their lines. And 7, AntiquaSSK 8, for the game history's legend and labels, at the same
-/// scale.
+/// original's (**measured**: the text's lines 20 apart, an empty or one-line title starting the
+/// right page's picture and text at y 204), and how much lower than Bevy sets them the original
+/// sets its letters in their lines. And 7, AntiquaSSK 8, for the game history's legend (and
+/// fallback labels when `FONT_SYSTEM` is absent), at the same scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Style {
     Title,
@@ -367,6 +369,9 @@ impl Style {
     }
 }
 
+/// Selected row index per `(chapter, page)` in a book (`cUI_Book`).
+type Selection = HashMap<(usize, usize), usize>;
+
 /// The quest book: whether it shows, its tab, the quests' book's chapter, its list's page and the
 /// row selected on each page, the right page's page, the sets of the pages' parchment and the
 /// bookmarks' shifts rolled as the game began, and the log's entries as the last build took them,
@@ -377,7 +382,7 @@ pub struct Book {
     tab: usize,
     chapter: usize,
     page: usize,
-    selected: HashMap<usize, usize>,
+    selected: Selection,
     text_page: usize,
     sheets: [u32; 2],
     shifts: [f32; CHAPTERS],
@@ -387,13 +392,16 @@ pub struct Book {
     others: [Vec<Chapter>; 2],
     /// The chapter, the list's page, its rows' selection and the right page's page kept by each
     /// book while another tab shows: each book keeps its own (`cUI_Book`).
-    kept: [(usize, usize, HashMap<usize, usize>, usize); TABS],
+    kept: [(usize, usize, Selection, usize); TABS],
     /// Whether the book is to be built again from the log.
     stale: bool,
+    /// Hero creature type when `others` was last built (`0x17EA060`, `0x6B3E20`).
+    built_creature: Option<u32>,
 }
 
 impl Book {
-    /// A game's book, its rolls made by `dice` (`0x6AF440`, `0x6B3F90`).
+    /// A game's book, its rolls made uniformly by `dice` (`0x6AF440`, `0x6B3F90`;
+    /// docs/decisions/interface.md, "Quest book parchment and bookmark rolls uniform").
     fn rolled(dice: &mut Rng) -> Self {
         let sheets = [dice.below(SHEET_SETS), dice.below(SHEET_SETS)];
         let shifts =
@@ -412,14 +420,37 @@ impl Book {
         self.stale = true;
     }
 
-    /// The row selected on the list's page `page`, 0 its ornament.
+    /// The row selected on the current chapter's list page `page`, 0 its ornament.
     fn selected(&self, page: usize) -> usize {
-        self.selected.get(&page).copied().unwrap_or(0)
+        self.selected
+            .get(&(self.chapter, page))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Clamps the active chapter's list page and row selection to the rebuilt entries and resets
+    /// the right-page offset (`0x6B1990`, `0x6B1880`).
+    fn clamp(&mut self, texts: Option<&Texts>, measures: &Measures, images: Option<&UiImages>) {
+        let model = Model::of(self, texts, measures, images);
+        let max_page = model.pages.len().saturating_sub(1);
+        let prev_page = self.page;
+        self.page = self.page.min(max_page);
+        let kept = if self.page == prev_page {
+            let row = self.selected(self.page);
+            if row < model.rows.len() { row } else { 0 }
+        } else {
+            0
+        };
+        self.selected.clear();
+        if kept > 0 {
+            self.selected.insert((self.chapter, self.page), kept);
+        }
+        self.text_page = 0;
     }
 }
 
-/// The hero's book's chapters' titles (`0x9E07CC`, the fifth written by its builder) and the
-/// information's.
+/// The hero's book's chapters' titles (`0x9E07CC`, chapter 0 filled from the hero's class by
+/// [`class_title`] at `0x6AF250`, the fifth written by its builder) and the information's.
 const OTHER_TITLES: [[Option<&str>; CHAPTERS]; 2] = [
     [
         None,
@@ -472,7 +503,6 @@ const CIRCLE_SIDE: f32 = 290.0;
 const CIRCLE_CELL: f32 = 32.0;
 const CIRCLE_BELOW: f32 = 16.0;
 const ICON_BELOW: f32 = 8.0;
-const ICON_SIDE: f32 = 64.0;
 const CLASS_PICTURE: f32 = 256.0;
 /// The middle of the right page's pictures, across (the book's 492 + 128).
 const PICTURE_MIDDLE: f32 = 684.0;
@@ -499,8 +529,7 @@ const ROCK: f32 = 0.2;
 const ROCK_X: f32 = 1.035_41;
 const ROCK_UP: f32 = 0.914_2;
 
-/// The circle's model's picture: its camera, its light and the model, taken away with the book's
-/// page.
+/// The circle's model's picture: its camera and the model, taken away with the book's page.
 #[derive(Component, Clone)]
 struct BookScene;
 
@@ -526,17 +555,53 @@ struct Leaf {
     picture: Picture,
 }
 
+/// A non-list chapter's own page (the hero's class chapter, `0x6B0E00`): its title on both pages
+/// (`0x6B0E71`, `0x6B0F0F`), its left-page text and its right-page picture.
+#[derive(Clone, Debug, PartialEq)]
+struct OwnPage {
+    /// The class title shown on the right page (`0x6B0F0F`).
+    title: String,
+    /// The class description shown on the left page (`0x6B0E00`).
+    text: String,
+    /// The right-page picture image index (`0x6B0E00`).
+    picture: u32,
+}
+
 /// A chapter of the hero's or the information's book: its leaves, or a page of its own text with
 /// a picture, the class's.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Chapter {
     leaves: Vec<Leaf>,
-    own: Option<(String, u32)>,
+    own: Option<OwnPage>,
 }
 
 impl Chapter {
     fn holds(&self) -> bool {
         !self.leaves.is_empty() || self.own.is_some()
+    }
+}
+
+/// The hero's chapter 0's title key by its type (`0x6AF250`, written to `0x9E07DA`).
+fn class_title(creature: u32) -> &'static str {
+    match creature {
+        1 => "9010",
+        2 => "9011",
+        3 => "9012",
+        4 => "9013",
+        5 => "9014",
+        6 | 7 => "9015",
+        8 => "9017",
+        _ => "9016",
+    }
+}
+
+/// The left-page chapter title key of `tab` and `chapter` for a hero of type `creature`
+/// (`0x9E07CC`, `0x6AF250`).
+fn chapter_title(tab: usize, chapter: usize, creature: u32) -> Option<&'static str> {
+    match tab {
+        0 => CHAPTER_TITLES[chapter],
+        1 if chapter == 0 => Some(class_title(creature)),
+        tab => OTHER_TITLES[tab - 1][chapter],
     }
 }
 
@@ -607,7 +672,15 @@ fn other_books(
 ) -> [Vec<Chapter>; 2] {
     let mut heros: Vec<Chapter> = vec![Chapter::default(); CHAPTERS];
     let (text, picture) = class_page(hero.creature);
-    heros[0].own = Some((indexed(texts, text), picture));
+    let title = texts
+        .and_then(|texts| texts.named(class_title(hero.creature)))
+        .map(crate::talk::shown_text)
+        .unwrap_or_default();
+    heros[0].own = Some(OwnPage {
+        title,
+        text: indexed(texts, text),
+        picture,
+    });
     if let Some(arts) = hero.arts {
         for &(skill, _) in &arts.skills {
             let skill = u32::from(skill);
@@ -989,7 +1062,7 @@ struct Model {
     later: usize,
     /// The leaf whose page the right page shows, and the chapter's page of its own text.
     leaf: Option<Leaf>,
-    own: Option<(String, u32)>,
+    own: Option<OwnPage>,
 }
 
 /// The text of the id `id`, its line breaks (`<n>`) broken and its colours' tags left out.
@@ -1019,7 +1092,12 @@ fn item_text(entry: &Entry, texts: Option<&Texts>) -> String {
 }
 
 impl Model {
-    fn of(book: &Book, texts: Option<&Texts>, measures: &Measures) -> Self {
+    fn of(
+        book: &Book,
+        texts: Option<&Texts>,
+        measures: &Measures,
+        images: Option<&UiImages>,
+    ) -> Self {
         let entries = &book.entries;
         let row_lines = |entry: &Entry| {
             let title = entry.title.map(|id| said(texts, id)).unwrap_or_default();
@@ -1077,11 +1155,14 @@ impl Model {
             };
             chapter.leaves.get(index).cloned()
         });
+        // A non-list chapter shows its own picture directly rather than indexing by `book + 0x160`
+        // (docs/decisions/interface.md, "Non-list quest-book chapter shows its own picture").
         let own = other.and_then(|chapter| chapter.own.clone());
         let entry = item.and_then(|index| entries.get(index));
-        let title = match &leaf {
-            Some(leaf) => leaf.title.clone(),
-            None => entry
+        let title = match (&leaf, &own) {
+            (Some(leaf), _) => leaf.title.clone(),
+            (None, Some(own)) => own.title.clone(),
+            (None, None) => entry
                 .and_then(|entry| entry.title)
                 .map(|id| said(texts, id))
                 .unwrap_or_default(),
@@ -1117,7 +1198,10 @@ impl Model {
         };
         let later = fits(height).max(1);
         let first = match leaf.as_ref().map(|leaf| &leaf.picture) {
-            Some(Picture::Icon(_)) => fits(height - ICON_SIDE - ICON_BELOW),
+            Some(Picture::Icon(icon)) => {
+                let icon_height = images.map_or(0.0, |images| images.size(*icon).y);
+                fits(height - icon_height - ICON_BELOW)
+            }
             Some(Picture::Circle { cells, .. }) => {
                 fits(height - CIRCLE_CELL * f32::from(*cells) - CIRCLE_BELOW)
             }
@@ -1232,9 +1316,15 @@ fn over(book: &Book, model: &Model, at: Vec2) -> Option<Over> {
 /// the text's likewise.
 fn arrow_shown(book: &Book, model: &Model, arrow: usize) -> bool {
     let (page, pages) = if arrow < 2 {
-        (book.page, model.pages.len())
+        (
+            book.page.min(model.pages.len().saturating_sub(1)),
+            model.pages.len(),
+        )
     } else {
-        (book.text_page, model.text_pages)
+        (
+            book.text_page.min(model.text_pages.saturating_sub(1)),
+            model.text_pages,
+        )
     };
     if arrow.is_multiple_of(2) {
         page > 0
@@ -1257,7 +1347,7 @@ fn play(sounds: &mut MessageWriter<sfx::Play>, sound: u32) {
 /// they still stand.
 fn rebuild(
     book: &mut Book,
-    live: Option<&crate::scripts::Live>,
+    live: Option<&crate::scripts::ScriptState>,
     place: impl Fn(u32, &opensacred_rules::quests::Compass) -> Option<Vec2>,
     sounds: &mut MessageWriter<sfx::Play>,
 ) {
@@ -1280,15 +1370,12 @@ fn rebuild(
         book.entries.len(),
         book.places
     );
-    let kept = book.selected(book.page);
-    book.selected.clear();
-    book.selected.insert(book.page, kept);
     play(sounds, TURNS);
 }
 
 /// `L`, the bar's book button and Esc show and hide the book, with their sounds, the button with
 /// its click; the book's show hides the inventory, and the inventory's show the book; neither
-/// while the world map shows (`0x757840`).
+/// while the world map or a covering modal shows (`0x757840`, `0x7572C0`).
 #[expect(
     clippy::too_many_arguments,
     reason = "the keys, the click, the windows it hides and its sounds"
@@ -1301,9 +1388,9 @@ pub(crate) fn toggle(
     mut book: ResMut<Book>,
     mut inventory: ResMut<crate::inventory::Shown>,
     mut sounds: MessageWriter<sfx::Play>,
-    map: Res<crate::world_map::Map>,
+    (map, modals): (Res<crate::world_map::Map>, crate::inventory::Modals),
 ) {
-    if map.shown {
+    if map.shown || modals.blocks() {
         return;
     }
     let pressed = keys.take(crate::controls::Action::QuestBook);
@@ -1353,22 +1440,25 @@ fn hide_under_inventory(
 )]
 fn build(
     mut book: ResMut<Book>,
-    live: Option<NonSend<crate::scripts::Live>>,
+    live: Option<Res<crate::scripts::ScriptState>>,
     seek: crate::compass::Seek,
     mut sounds: MessageWriter<sfx::Play>,
     hero: Option<Res<crate::hero::Hero>>,
     arts: Option<Res<crate::arts::HeroArts>>,
     pack: Option<Res<crate::pickup::Pack>>,
-    texts: Option<Res<Texts>>,
+    (texts, measures, images): (Option<Res<Texts>>, Res<Measures>, Option<Res<UiImages>>),
     (data, drops): (
         Option<Res<crate::game::Data>>,
         Option<Res<crate::drops::Tables>>,
     ),
 ) {
-    if !book.stale {
+    let creature = hero.as_deref().map_or(1, |hero| hero.creature);
+    let hero_changed = book.shown && book.tab == 1 && book.built_creature != Some(creature);
+    if !book.stale && !hero_changed {
         return;
     }
     book.stale = false;
+    book.built_creature = Some(creature);
     // The compass's cell (`0x497540`), the way into a hidden sector for a target there (#3419),
     // its middle on the iso plane, moved by (−2248, 420) and truncated (`0x6B0C33`).
     let place = |quest, compass: &opensacred_rules::quests::Compass| {
@@ -1385,7 +1475,7 @@ fn build(
         .map(|live| live.quests_items().to_vec())
         .unwrap_or_default();
     let reader = Reader {
-        creature: hero.as_deref().map_or(1, |hero| hero.creature),
+        creature,
         arts: arts.as_deref(),
         quest_items: &quest_items,
         books: pack.as_deref().map_or(&[], |pack| pack.books.as_slice()),
@@ -1395,6 +1485,7 @@ fn build(
         .and_then(|data| data.0.tables.items().ok())
         .unwrap_or_default();
     book.others = other_books(&reader, (texts.as_deref(), items, drops.as_deref()));
+    book.clamp(texts.as_deref(), &measures, images.as_deref());
 }
 
 /// The clicks on the book: its tabs, its close button, its bookmarks, its arrows and its rows.
@@ -1402,42 +1493,43 @@ fn click(
     buttons: Res<ButtonInput<MouseButton>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     mut book: ResMut<Book>,
-    (texts, measures): (Option<Res<Texts>>, Res<Measures>),
-    mut live: Option<NonSendMut<crate::scripts::Live>>,
+    (texts, measures, images): (Option<Res<Texts>>, Res<Measures>, Option<Res<UiImages>>),
+    mut live: Option<ResMut<crate::scripts::ScriptState>>,
     mut sounds: MessageWriter<sfx::Play>,
+    modals: crate::inventory::Modals,
 ) {
     let (left, right) = (
         buttons.just_pressed(MouseButton::Left),
         buttons.just_pressed(MouseButton::Right),
     );
-    if !book.shown || !(left || right) {
+    if !book.shown || modals.blocks() || !(left || right) {
         return;
     }
     let Some(at) = screen_point(&pointer, &ui_scale, &windows) else {
         return;
     };
-    let model = Model::of(&book, texts.as_deref(), &measures);
+    let model = Model::of(&book, texts.as_deref(), &measures, images.as_deref());
     let Some(over) = over(&book, &model, at) else {
         return;
     };
     match (over, left) {
         (Over::Tab(tab), true) => {
             let old = book.tab;
-            let state = (
-                book.chapter,
-                book.page,
-                std::mem::take(&mut book.selected),
-                book.text_page,
-            );
-            book.kept[old] = state;
-            let (chapter, page, selected, text_page) = std::mem::take(&mut book.kept[tab]);
-            (book.chapter, book.page, book.selected, book.text_page) =
-                (chapter, page, selected, text_page);
-            book.tab = tab;
-            play(&mut sounds, TURNS);
-            if tab < TABS - 1 {
-                book.stale = true;
+            if tab != old {
+                let state = (
+                    book.chapter,
+                    book.page,
+                    std::mem::take(&mut book.selected),
+                    book.text_page,
+                );
+                book.kept[old] = state;
+                let (chapter, page, selected, text_page) = std::mem::take(&mut book.kept[tab]);
+                (book.chapter, book.page, book.selected, book.text_page) =
+                    (chapter, page, selected, text_page);
+                book.tab = tab;
+                play(&mut sounds, TURNS);
             }
+            book.stale = true;
         }
         (Over::Close, true) => {
             book.shown = false;
@@ -1472,8 +1564,8 @@ fn click(
         (Over::Row(i, beside), _) => {
             if let Some((_, Row::Leaf(_), _)) = model.rows.get(i).copied() {
                 if left && beside {
-                    let page = book.page;
-                    book.selected.insert(page, i);
+                    let (chapter, page) = (book.chapter, book.page);
+                    book.selected.insert((chapter, page), i);
                     book.text_page = 0;
                 }
                 return;
@@ -1499,8 +1591,8 @@ fn click(
                 book.stale = true;
             }
             if (left && beside) || tracked {
-                let page = book.page;
-                book.selected.insert(page, i);
+                let (chapter, page) = (book.chapter, book.page);
+                book.selected.insert((chapter, page), i);
                 book.text_page = 0;
             }
         }
@@ -1512,7 +1604,7 @@ fn click(
 fn measure(
     mut commands: Commands,
     book: Res<Book>,
-    (texts, mut measures): (Option<Res<Texts>>, ResMut<Measures>),
+    (texts, mut measures, images): (Option<Res<Texts>>, ResMut<Measures>, Option<Res<UiImages>>),
     assets: Res<AssetServer>,
     measuring: Query<(Entity, &Measuring, &ComputedNode)>,
     roots: Query<Entity, With<MeasureRoot>>,
@@ -1534,7 +1626,7 @@ fn measure(
     if !book.shown {
         return;
     }
-    let model = Model::of(&book, texts.as_deref(), &measures);
+    let model = Model::of(&book, texts.as_deref(), &measures, images.as_deref());
     let wanted = model.unmeasured(&book, texts.as_deref(), &measures);
     let pending: Vec<(Style, String)> = measuring
         .iter()
@@ -1590,11 +1682,12 @@ fn lettering(assets: &AssetServer, style: Style) -> (TextFont, LineHeight) {
     )
 }
 
-/// The values of the statistics block (`0x6DEE60`): the hero's class's name, the time played,
-/// the share of the world discovered, the foes defeated and the resurrections.
+/// The values of the statistics block (`0x6DEE60`): the hero's class's name (when a local hero
+/// exists), the time played, the share of the world discovered, the foes defeated and the
+/// resurrections.
 #[derive(Clone, Debug, PartialEq)]
 struct Stats {
-    class: String,
+    class: Option<String>,
     played: String,
     world: String,
     kills: u32,
@@ -1602,13 +1695,13 @@ struct Stats {
 }
 
 impl Stats {
-    /// The values of the hero of the type `creature` by the game's counters `tally`, the
-    /// sectors entered `entered` of the world's `sectors` (`0x4249D0`: their share, held between
-    /// 0 and 1, `%.2f` of it times 100).
+    /// The values of the local hero of type `creature` (none when no local hero exists) by the
+    /// game's counters `tally`, the sectors entered `entered` of the world's `sectors`
+    /// (`0x4249D0`: their share, held between 0 and 1, `%.2f` of it times 100).
     fn of(
         texts: Option<&Texts>,
-        creature: u32,
-        tally: &crate::statistics::Tally,
+        creature: Option<u32>,
+        tally: &opensacred_rules::statistics::Tally,
         (entered, sectors): (usize, usize),
     ) -> Self {
         let share = if sectors == 0 {
@@ -1618,10 +1711,12 @@ impl Stats {
             (count(entered) / count(sectors)).clamp(0.0, 1.0)
         };
         Self {
-            class: texts
-                .and_then(|texts| texts.named(&creature.to_string()))
-                .unwrap_or_default()
-                .to_owned(),
+            class: creature.map(|creature| {
+                texts
+                    .and_then(|texts| texts.named(&creature.to_string()))
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
             played: tally.played(),
             world: format!("{:.2}", share * 100.0),
             kills: tally.kills,
@@ -1638,15 +1733,18 @@ impl Stats {
         }
     }
 
-    /// Each row's value, as the block writes it.
-    fn values(&self) -> [String; 5] {
-        [
-            self.class.clone(),
-            self.played.clone(),
-            self.world.clone(),
-            self.kills.to_string(),
-            self.rises.to_string(),
-        ]
+    /// Each row's label key and value, as the block writes it (`0x6DEE60`: omitting
+    /// `UI_STATS_CHARACTER` and shifting the other four rows up when no local hero exists).
+    fn rows(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::with_capacity(STATS_LABELS.len());
+        if let Some(class) = &self.class {
+            out.push((STATS_LABELS[0], class.clone()));
+        }
+        out.push((STATS_LABELS[1], self.played.clone()));
+        out.push((STATS_LABELS[2], self.world.clone()));
+        out.push((STATS_LABELS[3], self.kills.to_string()));
+        out.push((STATS_LABELS[4], self.rises.to_string()));
+        out
     }
 }
 
@@ -1683,9 +1781,6 @@ fn write_in(
 /// The statistics block's time played, which [`tick_played`] writes as it changes.
 #[derive(Component)]
 struct Played;
-
-/// The row of the time played among the block's rows ([`Stats::values`]).
-const PLAYED_ROW: usize = 1;
 
 /// Keeps the statistics block's time played at the game's, in place.
 fn tick_played(
@@ -1729,17 +1824,17 @@ fn stats_block(
         Style::Title,
         (TITLE_RED, Justify::Left),
     );
-    let values = stats.values();
+    let rows = stats.rows();
     let mut played = None;
-    for (i, (label, value)) in STATS_LABELS.iter().zip(&values).enumerate() {
+    for (i, (label, value)) in rows.into_iter().enumerate() {
         let row = f32::from(u8::try_from(i).unwrap_or(0));
         let at = STATS_AT + Vec2::new(0.0, STATS_FIRST + STATS_ROW * row);
         write(named(label), at, Style::Body, (ROW, Justify::Left));
-        let written = write(value, at, Style::Body, (ROW, Justify::Right));
-        if i == PLAYED_ROW {
+        let written = write(&value, at, Style::Body, (ROW, Justify::Right));
+        if label == "UI_STATS_PLAYTIME" {
             played = Some(written);
         }
-        if *label == "UI_STATS_WELT" {
+        if label == "UI_STATS_WELT" {
             write(
                 "%",
                 at + Vec2::new(STATS_WIDTH, 0.0),
@@ -1770,7 +1865,7 @@ fn chances(hit: u32, its_hit: u32) -> String {
 /// highest kept and the values now, and that level.
 #[derive(Clone, Debug, PartialEq)]
 struct Graph {
-    points: Vec<crate::statistics::LevelRecord>,
+    points: Vec<opensacred_rules::statistics::LevelRecord>,
 }
 
 impl Graph {
@@ -1819,7 +1914,7 @@ impl Graph {
                 (
                     damage,
                     HISTORY_RED,
-                    (|p: &crate::statistics::LevelRecord| p.damage()) as fn(&_) -> u32,
+                    (|p: &opensacred_rules::statistics::LevelRecord| p.damage()) as fn(&_) -> u32,
                 ),
                 (resistance, HISTORY_BLUE, |p| p.resistance()),
             ] {
@@ -2085,7 +2180,7 @@ fn history_panel(
 /// The latest foes' rows (`0x6DDCC0`): each record's level, health, the hit chances between it
 /// and the hero now (`0x424700` makes them again at each draw), its damage and its resistances.
 fn latest_rows(
-    kills: &crate::statistics::Kills,
+    kills: &opensacred_rules::statistics::Kills,
     hero: Option<&opensacred_rules::fight::Combat>,
 ) -> Vec<FoeRow> {
     kills
@@ -2093,8 +2188,8 @@ fn latest_rows(
         .map(|foe| {
             let (hit, its_hit) = hero.map_or((0, 0), |hero| {
                 (
-                    crate::statistics::chance(hero.attack, foe.defence),
-                    crate::statistics::chance(foe.attack, hero.defence),
+                    opensacred_rules::statistics::chance(hero.attack, foe.defence),
+                    opensacred_rules::statistics::chance(foe.attack, hero.defence),
                 )
             });
             FoeRow {
@@ -2113,7 +2208,7 @@ fn latest_rows(
 
 /// The most frequent foes' rows (`0x6DE2B0`): each type's highest level, the hit chances at its
 /// first kill and its count.
-fn frequent_rows(kills: &crate::statistics::Kills) -> Vec<FoeRow> {
+fn frequent_rows(kills: &opensacred_rules::statistics::Kills) -> Vec<FoeRow> {
     kills
         .frequent()
         .into_iter()
@@ -2174,16 +2269,29 @@ fn foes_panel(
     );
     const HEADER_WIDTH: f32 = 80.0;
     for &(key, centre) in header {
-        write_in(
-            commands,
-            (root, assets),
-            &named(key),
-            (
-                Vec2::new(centre - HEADER_WIDTH / 2.0, header_y),
-                HEADER_WIDTH,
-            ),
-            (Style::Body, ROW, Justify::Center),
+        // Drawn single-line centred without wrapping (`0x64E9C0` flags `1`, no `0x100` wrap):
+        // centre a `NoWrap` label inside a `JustifyContent::Center` container so wider headers
+        // (such as `UI_STATS_MAX_LEVEL`) overhang symmetrically around `centre`.
+        let mut container = bar::placed(
+            Vec2::new(centre - HEADER_WIDTH / 2.0, header_y + Style::Body.drop()),
+            Vec2::new(HEADER_WIDTH, Style::Body.line()),
         );
+        container.justify_content = JustifyContent::Center;
+        container.align_items = AlignItems::FlexStart;
+        let child = commands
+            .spawn((
+                container,
+                Pickable::IGNORE,
+                children![(
+                    Text::new(named(key)),
+                    lettering(assets, Style::Body),
+                    TextColor(argb(ROW)),
+                    TextLayout::new(Justify::Center, LineBreak::NoWrap),
+                    Pickable::IGNORE,
+                )],
+            ))
+            .id();
+        commands.entity(root).add_child(child);
     }
     const VALUE_WIDTH: f32 = 60.0;
     for (i, row) in rows.iter().enumerate() {
@@ -2268,6 +2376,18 @@ struct Look {
     graph: Option<Graph>,
 }
 
+/// The circle model's pose at [`MODEL_SCALE`] (`0x434270`, `0x6B2586`): leaves `scale == 0.0` as
+/// the unscaled identity `1.0`, otherwise scales both linear scale and offsets by `2.5`.
+fn circle_pose(pose: crate::drops::Pose) -> Transform {
+    if pose.scale == 0.0 {
+        return Transform::IDENTITY;
+    }
+    let mut posed = crate::backpack::posed(Vec3::ZERO, pose);
+    posed.translation *= MODEL_SCALE;
+    posed.scale *= MODEL_SCALE;
+    posed
+}
+
 /// Spawns the circle's model of the type `item` into the book's `root`, a picture over the
 /// original's screen at the window's pixels' `scale` that its own camera draws
 /// (`backpack::spawn_picture`): the type's model, unlit (`backpack::Matte`, the draw's flags 0
@@ -2296,11 +2416,11 @@ fn circle_model(
         (MODEL_LAYER, BookScene),
     );
     let centre = Vec3::new(MODEL_AT.x, -MODEL_AT.y, 0.0);
-    let mut posed = crate::backpack::posed(Vec3::ZERO, pose);
-    posed.scale *= MODEL_SCALE;
+    let posed = circle_pose(pose);
     let mut entity = commands.spawn((
         BookScene,
         crate::backpack::Matte,
+        crate::model_effects::ItemType(item),
         crate::models::scene(assets, model),
         Transform::from_translation(centre) * posed,
         Rocks {
@@ -2315,13 +2435,13 @@ fn circle_model(
     }
 }
 
-/// The rocking at `t` seconds drawn (`0x6B2586`: `Rx(0.2·sin(1.03541·t))·Rz(0.2·sin(0.9142·t))`
-/// after the pose, row vectors), about the screen's x and its up axis in the models' frame, the
-/// original's frame's y mirrored (`backpack::posed`) turning each the other way.
+/// The rocking at `t` seconds drawn (`0x6B2586`: `Rz(0.2·sin(0.9142·t))·Rx(0.2·sin(1.03541·t))`
+/// after the pose, row vectors; `0x653790` clockwise about D3D z then `0x653910` about x), mapped
+/// through `backpack::posed`'s frame to `Rx(-about_x)·Ry(+about_up)` in column vectors.
 fn rocked(t: f32) -> Quat {
     let about_x = ROCK * (ROCK_X * t).sin();
     let about_up = ROCK * (ROCK_UP * t).sin();
-    Quat::from_rotation_y(-about_up) * Quat::from_rotation_x(-about_x)
+    Quat::from_rotation_x(-about_x) * Quat::from_rotation_y(about_up)
 }
 
 /// Turns the circle's model by its rocking after its pose, about its origin, and adds the frame's
@@ -2355,7 +2475,7 @@ fn show(
     (images, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
     (measures, minimaps): (Res<Measures>, Res<crate::minimap::Minimaps>),
     hero: Option<Res<crate::hero::Hero>>,
-    live: Option<NonSend<crate::scripts::Live>>,
+    live: Option<Res<crate::scripts::ScriptState>>,
     roots: Query<Entity, Or<(With<BookRoot>, With<BookScene>)>>,
     mut was: Local<Option<Look>>,
     (tally, sectors, data): (
@@ -2368,14 +2488,22 @@ fn show(
     mut pointed: ResMut<Pointed>,
 ) {
     let texts = texts.as_deref();
-    let model = book.shown.then(|| Model::of(&book, texts, &measures));
-    let creature = hero.as_deref().map_or(1, |hero| hero.creature);
+    let model = book
+        .shown
+        .then(|| Model::of(&book, texts, &measures, Some(&images)));
+    let hero_creature = hero.as_deref().map(|hero| hero.creature);
+    let creature = hero_creature.unwrap_or(1);
     let stats = (book.shown && book.tab == TABS - 1)
         .then(|| {
             let world = data.as_deref().map_or(0, |data| data.0.world.sectors.len());
-            tally
-                .as_deref()
-                .map(|tally| Stats::of(texts, creature, tally, (sectors.0.entered_count(), world)))
+            tally.as_deref().map(|tally| {
+                Stats::of(
+                    texts,
+                    hero_creature,
+                    tally,
+                    (sectors.0.entered_count(), world),
+                )
+            })
         })
         .flatten();
     let graph = (book.shown && book.tab == TABS - 1)
@@ -2383,7 +2511,12 @@ fn show(
             let (hero, holding) = heroes.iter().next()?;
             let gold = pack.as_deref().map_or(0, |pack| pack.gold);
             let share = holding.map_or(1.0, |holding| holding.0.share());
-            let now = crate::statistics::LevelRecord::of(hero.damage, hero.resistance, gold, share);
+            let now = opensacred_rules::statistics::LevelRecord::of(
+                hero.damage,
+                hero.resistance,
+                gold,
+                share,
+            );
             Some(Graph {
                 points: history.as_deref()?.points(now),
             })
@@ -2401,20 +2534,23 @@ fn show(
         screen_point(&pointer, &ui_scale, &windows).and_then(|at| over(&book, model, at))
     });
     pointed.0 = pointing;
-    let now = model.as_ref().map(|_| Look {
-        tab: book.tab,
-        chapter: book.chapter,
-        page: book.page,
-        selected: book.selected(book.page),
-        text_page: book.text_page,
-        creature,
-        entries: book.entries.clone(),
-        tracked: live.as_deref().and_then(|live| live.quests().tracked()),
-        measured: measures.0.len(),
-        others: book.others.clone(),
-        stats: stats.as_ref().map(Stats::timeless),
-        foes,
-        graph,
+    let now = model.as_ref().map(|model| {
+        let page = book.page.min(model.pages.len().saturating_sub(1));
+        Look {
+            tab: book.tab,
+            chapter: book.chapter,
+            page,
+            selected: book.selected(page),
+            text_page: book.text_page.min(model.text_pages.saturating_sub(1)),
+            creature,
+            entries: book.entries.clone(),
+            tracked: live.as_deref().and_then(|live| live.quests().tracked()),
+            measured: measures.0.len(),
+            others: book.others.clone(),
+            stats: stats.as_ref().map(Stats::timeless),
+            foes,
+            graph,
+        }
     });
     if *was == now {
         return;
@@ -2548,7 +2684,7 @@ fn show(
     }
     let write = |commands: &mut Commands,
                  (text, rect): (&str, Rect),
-                 (style, colour, centred): (Style, u32, bool)| {
+                 (style, colour, justify): (Style, u32, Justify)| {
         let mut node = bar::placed(rect.min + Vec2::new(0.0, style.drop()), rect.size());
         node.height = Val::Auto;
         let child = commands
@@ -2558,11 +2694,7 @@ fn show(
                 lettering(&assets, style),
                 TextColor(argb(colour)),
                 TextLayout {
-                    justify: if centred {
-                        Justify::Center
-                    } else {
-                        Justify::Left
-                    },
+                    justify,
                     ..default()
                 },
                 Pickable::IGNORE,
@@ -2572,16 +2704,12 @@ fn show(
         child
     };
     // The left page: the chapter's title, the list's rows, its arrows and its count.
-    let chapter_title = match look.tab {
-        0 => CHAPTER_TITLES[look.chapter],
-        tab => OTHER_TITLES[tab - 1][look.chapter],
-    };
-    if let Some(key) = chapter_title {
+    if let Some(key) = chapter_title(look.tab, look.chapter, look.creature) {
         let title = texts.and_then(|texts| texts.named(key)).unwrap_or(key);
         write(
             &mut commands,
             (title, LEFT_TITLE),
-            (Style::Title, TITLE_RED, true),
+            (Style::Title, TITLE_RED, Justify::Center),
         );
     }
     let tracked = look.tracked;
@@ -2617,7 +2745,7 @@ fn show(
                 let words = write(
                     &mut commands,
                     (&title, Rect::new(x, top, x + LIST_WIDTH, top)),
-                    (style, lit_by(spot, (plain, lit), pointing), false),
+                    (style, lit_by(spot, (plain, lit), pointing), Justify::Left),
                 );
                 commands
                     .entity(words)
@@ -2637,7 +2765,11 @@ fn show(
                 let words = write(
                     &mut commands,
                     (&leaf.title, Rect::new(x, top, x + LIST_WIDTH, top)),
-                    (Style::Side, lit_by(spot, (plain, HOVERED), pointing), false),
+                    (
+                        Style::Side,
+                        lit_by(spot, (plain, HOVERED), pointing),
+                        Justify::Left,
+                    ),
                 );
                 commands.entity(words).insert(LitColour {
                     spot,
@@ -2647,19 +2779,23 @@ fn show(
             }
         }
     }
-    // A chapter's page of its own text (the class's): its text in the list's rectangle, its
-    // picture on the right page from the text's top, 256 × 256.
-    if let Some((text, picture)) = &model.own {
+    // A chapter's page of its own text (the class's): its text justified in the list's rectangle
+    // (`0x500`, `0x6B2B10`), its picture on the right page under its title, 256 × 256
+    // (docs/decisions/interface.md, "Non-list quest-book chapter shows its own picture").
+    if let Some(own) = &model.own {
         write(
             &mut commands,
-            (text, Rect::new(LIST.x, LIST.y, LIST.x + LIST_WIDTH, LIST.y)),
-            (Style::Body, BLUE, false),
+            (
+                &own.text,
+                Rect::new(LIST.x, LIST.y, LIST.x + LIST_WIDTH, LIST.y),
+            ),
+            (Style::Body, BLUE, Justify::Justified),
         );
-        let (top, _) = body(0);
+        let (top, _) = body(model.title_lines);
         let (mut image, mut node) = bar::piece(
             &images,
             &assets,
-            *picture,
+            own.picture,
             Vec2::new(PICTURE_MIDDLE - CLASS_PICTURE / 2.0, top),
             Vec2::ZERO,
         );
@@ -2672,7 +2808,7 @@ fn show(
     write(
         &mut commands,
         (&count(look.page, model.pages.len()), COUNTS[0]),
-        (Style::Title, BLUE, true),
+        (Style::Title, BLUE, Justify::Center),
     );
     // The right page: its title, its picture, its text's page and its count.
     if !model.title.is_empty() {
@@ -2685,7 +2821,7 @@ fn show(
         write(
             &mut commands,
             (&model.title, rect),
-            (Style::Title, TITLE_RED, true),
+            (Style::Title, TITLE_RED, Justify::Center),
         );
     }
     let (top, _) = body(model.title_lines);
@@ -2784,7 +2920,7 @@ fn show(
     write(
         &mut commands,
         (&count(text_page, model.text_pages), COUNTS[1]),
-        (Style::Title, BLUE, true),
+        (Style::Title, BLUE, Justify::Center),
     );
     for (arrow, at) in ARROWS.into_iter().enumerate() {
         if !arrow_shown(&book, &model, arrow) {
@@ -2832,18 +2968,19 @@ fn foe_tip(
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     (images, assets, texts): (Option<Res<UiImages>>, Res<AssetServer>, Option<Res<Texts>>),
     tips: Query<Entity, With<FoeTip>>,
-    mut shown: Local<Option<usize>>,
+    mut shown: Local<Option<(usize, u32, u32)>>,
 ) {
-    let foes: Vec<u32> = kills
+    let foes: Vec<crate::statistics::Foe> = kills
         .as_deref()
         .filter(|_| book.shown && book.tab == TABS - 1)
-        .map(|kills| kills.latest().map(|foe| foe.creature).collect())
+        .map(|kills| kills.latest().copied().collect())
         .unwrap_or_default();
     let over = screen_point(&pointer, &ui_scale, &windows).and_then(|at| foe_under(at, foes.len()));
-    if over.map(|(row, _)| row) == *shown {
+    let current = over.and_then(|(row, _)| foes.get(row).map(|foe| (row, foe.creature, foe.name)));
+    if current == *shown {
         return;
     }
-    *shown = over.map(|(row, _)| row);
+    *shown = current;
     for tip in &tips {
         commands.entity(tip).try_despawn();
     }
@@ -2853,7 +2990,7 @@ fn foe_tip(
     let Some(name) = texts
         .as_deref()
         .zip(foes.get(row))
-        .and_then(|(texts, creature)| texts.named(&creature.to_string()))
+        .and_then(|(texts, foe)| crate::statistics::foe_display_name(foe, texts))
     else {
         return;
     };
@@ -2869,7 +3006,8 @@ fn foe_tip(
     }
 }
 
-/// The tabs' tooltips (the style `0x20B`), at the tab's top, 32 along.
+/// The tabs' tooltips (the style `0x20B`, `0x6AED40`): borderless, anchored top-left at the tab's
+/// top, 32 along (`(tab.x + 32, tab.y)`).
 fn tooltip(
     mut commands: Commands,
     time: Res<Time<Real>>,
@@ -2906,11 +3044,11 @@ fn tooltip(
         .and_then(|texts| texts.named(TAB_TIPS[tab]))
     {
         let corner = tab_at(tab, book.tab);
-        spawn_tip(
+        crate::tooltip::spawn_tip_left_in(
             &mut commands,
             &assets,
-            text,
-            corner + Vec2::new(TAB_SIZE.x / 2.0, 0.0),
+            (text, corner + Vec2::new(TAB_SIZE.x / 2.0, 0.0)),
+            crate::tooltip::Frame::Screen,
         );
     }
 }

@@ -75,9 +75,17 @@ fn a_heros_own_case_takes_its_clip_only_where_its_model_has_it() {
         Some("H_IDLE_2H")
     );
     // The Vampiress by day: bare hands' stance of the slot 15, the idle of the slot 1 with the
-    // set 1.
-    slots.extend([(2, "H_IDLE_1H"), (14, "H_FIDLE_BH"), (15, "H_FIDLE_1H")]);
-    let vampiress = listing(Class::Vampiress, &Slots::of(slots));
+    // set 1. Wood Elf (type 5) with crossbow (set 12) redirects stance to standing (no stance
+    // clip even when slot 26 is filled).
+    slots.extend([
+        (2, "H_IDLE_1H"),
+        (13, "H_IDLE_XBOW"),
+        (14, "H_FIDLE_BH"),
+        (15, "H_FIDLE_1H"),
+        (26, "H_FIDLE_XBOW"),
+    ]);
+    let all = Slots::of(slots);
+    let vampiress = listing(Class::Vampiress, &all);
     assert_eq!(
         vampiress.set(0).unwrap().stance.as_deref(),
         Some("H_FIDLE_1H")
@@ -85,6 +93,17 @@ fn a_heros_own_case_takes_its_clip_only_where_its_model_has_it() {
     assert_eq!(
         vampiress.set(1).unwrap().stand.as_deref(),
         Some("H_IDLE_BH")
+    );
+    let wood_elf = listing(Class::WoodElf, &all);
+    assert_eq!(wood_elf.set(12).unwrap().stance, None);
+    assert_eq!(
+        wood_elf.set(12).unwrap().stand.as_deref(),
+        Some("H_IDLE_XBOW")
+    );
+    let seraphim = listing(Class::Seraphim, &all);
+    assert_eq!(
+        seraphim.set(12).unwrap().stance.as_deref(),
+        Some("H_FIDLE_XBOW")
     );
 }
 

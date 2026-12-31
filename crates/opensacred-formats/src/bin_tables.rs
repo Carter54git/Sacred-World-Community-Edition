@@ -26,7 +26,8 @@ pub struct Balance {
 pub struct Tail {
     /// 1: lists of records of three words by a key, 0 to 32, into the map at `0xAD57B0`: the item
     /// maker's by the family, the first `(−1, −1, n)` with the family's most sockets `n`, the
-    /// others effects, not traced further.
+    /// others weapon skill and special-effect ranges read by `0x5D1750` (docs/re/items.md, "The
+    /// quality pass (`0x5D2E40`)").
     pub lists: Vec<(u32, Vec<[u32; 3]>)>,
     /// 2: the drops' weight of each quality key, 0 to 17, in the order of the keys.
     pub weights: Vec<(u32, u32)>,
@@ -66,18 +67,78 @@ pub enum Kind {
 }
 
 /// A key of the balance text, and the variable it names: its offset in the image, in bytes,
-/// and its kind.
+/// its kind, and how many consecutive words it stores (1 for scalars, >1 for rows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BalanceKey {
     pub name: &'static str,
     pub offset: u16,
     pub kind: Kind,
+    pub count: u8,
 }
 
 impl Balance {
-    /// The word that `key` names; `None` past the image.
+    /// Byte offset of the 9 × 3 horse base price floats in the image (`0xAD4CC0`).
+    pub const HORSE_PRICES_OFFSET: usize = 0x830 / 4;
+    /// Number of horse classes with base prices (classes 1 to 9).
+    pub const HORSE_PRICES_COUNT: usize = 9;
+    /// Byte offset of the 74 × 6 item effect norm floats in the image (`0x5E22B0`).
+    pub const EFFECT_NORMS_OFFSET: usize = 0x9DC / 4;
+    /// Number of active item effect norm records (slots 0..=73).
+    pub const EFFECT_NORMS_COUNT: usize = 74;
+    /// Word index of the unnamed boss drop bonus (`+0x1248`, `0xAD56D8`: slime-worm and
+    /// insect-larva queens).
+    pub const QUEEN_BOSS_BONUS_WORD: usize = 0x1248 / 4;
+
+    /// The first word that `key` names; `None` past the image.
     pub fn word(&self, key: &BalanceKey) -> Option<u32> {
         self.image.get(usize::from(key.offset / 4)).copied()
+    }
+
+    /// All words stored for `key` (`key.count` consecutive words); `None` past the image.
+    pub fn words(&self, key: &BalanceKey) -> Option<&[u32]> {
+        let start = usize::from(key.offset / 4);
+        let end = start.checked_add(usize::from(key.count))?;
+        self.image.get(start..end)
+    }
+
+    /// The 9 horse-class base price coefficient triples (`+0x830`, classes 1 to 9), or `None` if
+    /// the image is too short.
+    pub fn horse_prices(&self) -> Option<[(u8, [f32; 3]); Self::HORSE_PRICES_COUNT]> {
+        let words = self.image.get(
+            Self::HORSE_PRICES_OFFSET..Self::HORSE_PRICES_OFFSET + 3 * Self::HORSE_PRICES_COUNT,
+        )?;
+        let (chunks, _) = words.as_chunks::<3>();
+        Some(std::array::from_fn(|i| {
+            let class = u8::try_from(i + 1).unwrap_or(u8::MAX);
+            (class, chunks[i].map(f32::from_bits))
+        }))
+    }
+
+    /// The 74 item effect normalization records (`+0x9DC`, slots 0 to 73), or `None` if the image
+    /// is too short.
+    pub fn effect_norms(&self) -> Option<Vec<(u8, [f32; 6])>> {
+        let words = self.image.get(
+            Self::EFFECT_NORMS_OFFSET..Self::EFFECT_NORMS_OFFSET + 6 * Self::EFFECT_NORMS_COUNT,
+        )?;
+        let (chunks, _) = words.as_chunks::<6>();
+        Some(
+            chunks
+                .iter()
+                .enumerate()
+                .map(|(slot, record)| {
+                    let slot = u8::try_from(slot).unwrap_or(u8::MAX);
+                    (slot, record.map(f32::from_bits))
+                })
+                .collect(),
+        )
+    }
+
+    /// The unnamed queen boss drop bonus (`+0x1248`, `0xAD56D8`), or `None` if the image is too
+    /// short.
+    pub fn queen_boss_bonus(&self) -> Option<i32> {
+        self.image
+            .get(Self::QUEEN_BOSS_BONUS_WORD)
+            .map(|&word| i32::from_le_bytes(word.to_le_bytes()))
     }
 }
 
@@ -574,6 +635,66 @@ mod tests {
                 .to_string()
                 .contains("`file size` is 15")
         );
+    }
+
+    #[test]
+    fn balance_typed_extractors_read_rows_horse_prices_norms_and_queen_bonus() {
+        let mut image = vec![0u32; 0x1320 / 4];
+        // Multi-column float row (`ProzAW` at +0x710, count 6).
+        let proz_aw = BALANCE_KEYS.iter().find(|k| k.name == "ProzAW").unwrap();
+        assert_eq!(proz_aw.count, 6);
+        for (i, v) in [1.0_f32, 1.5, 2.5, 4.5, 1.04, 0.65].into_iter().enumerate() {
+            image[usize::from(proz_aw.offset / 4) + i] = v.to_bits();
+        }
+        // Horse base prices at +0x830 (word 0x20C = 524; 9 classes × 3 floats).
+        assert_eq!(Balance::HORSE_PRICES_OFFSET, 524);
+        for class in 0..Balance::HORSE_PRICES_COUNT {
+            let base = 524 + class * 3;
+            let n = f32::from(u8::try_from(class + 1).unwrap());
+            image[base] = (1000.0 * n).to_bits();
+            image[base + 1] = 100.0_f32.to_bits();
+            image[base + 2] = 2.0_f32.to_bits();
+        }
+        // Item effect norms at +0x9DC (word 0x277 = 631; 74 × 6 floats).
+        assert_eq!(Balance::EFFECT_NORMS_OFFSET, 631);
+        for slot in 0..Balance::EFFECT_NORMS_COUNT {
+            let base = 631 + slot * 6;
+            let s = f32::from(u8::try_from(slot).unwrap());
+            image[base] = s.to_bits();
+            image[base + 5] = 3.0_f32.to_bits();
+        }
+        // Unnamed queen boss bonus at +0x1248 (word 0x492 = 1170).
+        assert_eq!(Balance::QUEEN_BOSS_BONUS_WORD, 1170);
+        image[1170] = 25u32;
+
+        let b = Balance {
+            image,
+            tail: Tail::default(),
+        };
+        let words = b.words(proz_aw).unwrap();
+        assert_eq!(words.len(), 6);
+        assert_eq!(f32::from_bits(words[5]), 0.65);
+
+        let horses = b.horse_prices().unwrap();
+        assert_eq!(horses[0], (1, [1000.0, 100.0, 2.0]));
+        assert_eq!(horses[8], (9, [9000.0, 100.0, 2.0]));
+
+        let norms = b.effect_norms().unwrap();
+        assert_eq!(norms.len(), 74);
+        assert_eq!(norms[0], (0, [0.0, 0.0, 0.0, 0.0, 0.0, 3.0]));
+        assert_eq!(norms[73], (73, [73.0, 0.0, 0.0, 0.0, 0.0, 3.0]));
+
+        assert_eq!(b.queen_boss_bonus(), Some(25));
+
+        // Short image returns None for all extractors.
+        let short = Balance {
+            image: vec![0; 4],
+            tail: Tail::default(),
+        };
+        assert_eq!(short.words(proz_aw), None);
+        assert_eq!(short.horse_prices(), None);
+        assert_eq!(short.effect_norms(), None);
+        assert_eq!(short.queen_boss_bonus(), None);
     }
 }
 

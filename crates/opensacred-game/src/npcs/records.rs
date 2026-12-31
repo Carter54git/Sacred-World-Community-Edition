@@ -24,6 +24,8 @@ pub(super) const SET_HP: u16 = 52;
 pub(super) const SET_CV: u16 = 103;
 pub(super) const DEL_NPC: u16 = 55;
 pub(super) const SET_GROUP_STATE: u16 = 73;
+/// `GroupGoto` (`0x49FC50`): moves or teleports a script group's members immediately.
+pub(super) const GROUP_GOTO: u16 = 74;
 pub(super) const SET_ICON: u16 = 86;
 pub(super) const SET_RGN_DIALOG: u16 = 106;
 pub(super) const TELEPORT: u16 = 46;
@@ -32,45 +34,27 @@ pub(super) const REGION_CHANGE: u16 = 116;
 pub(super) const CREATURE_POSITION: &str = "cpos:";
 /// The operand of a `SetGroupState` that removes its group's living creatures (`0x49E760`).
 pub(super) const REMOVES: u8 = 0x51;
-/// The operand of a `CreateNPC` or a `SetNPCState` that names its dialogue, and that of a
-/// `SetNPCState` that gives its number (`0x48BB40`).
-pub(super) const DIALOGUE: u8 = 0x09;
-pub(super) const DIALOGUE_NUMBER: u8 = 0x0A;
-/// The operand of a `SetNPCState` that gives its creature's home, a global cell and its floor
-/// (`0x461540`, `+0x2B9`).
-pub(super) const HOME: u8 = 0x4D;
-/// The tags of `CreateNPC` that make a trader, and its bits of `+0x200`: the smiths, the
-/// merchants, the wizards and one with a dialogue stamped (`0x484326`…; docs/re/ai.md, "The
-/// roll").
-pub(super) const TRADES: [(u8, u32); 4] = [
-    (0x23, quests::SMITH),
-    (0x24, quests::MERCHANT),
-    (0x25, quests::WIZARD),
-    (0x64, quests::TRADER),
-];
-/// The tag of a trader whose dialogue `CreateNPC` stamps (`0x4843AF`).
-pub(super) const STAMPED: u8 = 0x64;
-/// The tag of `CreateNPC` and `SetNPCState` whose number above 0 lets a dead follower rise
-/// (`+0x2B7` bit `0x08`), and whose 0 alone lets a `CreateNPC`'s type take its area's
-/// `RegionChange` list, the value −1 where the record has no such tag (`0x482F41`, #1102).
-pub(super) const RISES: u8 = 0x6B;
+pub(super) use opensacred_rules::quests::npcs::{
+    ART, DIALOGUE, DIALOGUE_NUMBER, GROUP_GOTO_CAP, GROUP_GOTO_FX_COLOUR, Given, GroupGoto,
+    GroupGotoTarget, NO_SPELL, ON_DEATH, ON_SIGHT, STAMPED, STOCK, TELEPORTS, UNKNOWN_SPELL,
+    VISION, created_spell, group_goto_close_turn, group_goto_teleport_cell, group_goto_walk_point,
+    level_tag, ruled_spell, script_group, script_spell, trader_of,
+};
+#[cfg(test)]
+pub(super) use opensacred_rules::quests::npcs::{BUTTERFLIES, GROUP, HOME, LEVEL, RELEASES, RISES};
+pub(crate) use opensacred_rules::quests::npcs::{SCRIPT_GROUP, world_to_cell};
 /// The tag of `CreateNPC` that makes its creature peaceful whatever comes before and plays its
 /// clip of [`EMERGING`] once (`0x4827EA`, `0x4833CE`: the standing action's sub-state `0x65`, and
 /// the event `0x109` of the state 13, its glow; #2461), and gives it `+0x200` bit `0x10`
 /// (`opensacred_rules::minds::Mind::emerges`).
 pub(super) const EMERGES: u8 = 0x8D;
-/// The tag of `CreateNPC` and `SetNPCState` that marks its creature a vision, as the creature
-/// maker marks the types of `opensacred_rules::spells::VISIONS` (the object's `+0x14` bit
-/// `0x200000`, `0x48290F`, `0x4836BE`; docs/re/drawing.md, "The visions"; #3064).
-pub(super) const VISION: u8 = 0xA1;
-/// The tag of `SetNPCState` that lets its creature's body go (`0x46224D`–`0x4622B6`, #3445).
-pub(super) const RELEASES: u8 = 0x80;
-/// The tag of `SetNPCState` that shows white butterflies over its creature's head for its seconds
-/// (`0x462180`, #3446).
-pub(super) const BUTTERFLIES: u8 = 0x7F;
 /// The operand of `CreateNPC` whose value of 0 or more arms its creature by the `MakeGroup` rules
 /// that the last `Enter` left, as a fill's (`sdk_CREATENPC` at `0x48488E`, `0x47F8E0`; #3072).
 pub(super) const BY_RULES: u8 = 0x54;
+/// The tag of `CreateNPC` that sets the flag (`0x482A8C`, tested at `0x484D1F`) skipping the
+/// remaking of the record's category-5 weapons and of `BY_RULES`'s first item (docs/re/items.md,
+/// "A creature's items"; docs/re/spawning.md, "`CreateNPC`'s second making").
+pub(super) const KEEP_ITEMS: u8 = 0x7B;
 /// The clip's slot that [`EMERGES`] plays, at the rate 1.0, once.
 pub(super) const EMERGING: u16 = 154;
 /// The big demon (`TYPE_NPC_BIG_DEMON`), which turns hostile as its clip of [`EMERGING`] ends
@@ -83,32 +67,6 @@ pub(crate) const AREA_TURN: u8 = 0xF0;
 /// The tags of `CreateNPC` that set `+0x200` bit `0x200` (`0x482510`), which keeps a creature
 /// out of its first update's flags (`opensacred_rules::minds::Mind::first_update`).
 pub(super) const KEEPS: [u8; 4] = [0x1A, 0x70, 0x71, 0x72];
-/// The tag of a `CreateNPC` whose number puts its creature in that group (`+0x249`, through
-/// `0x4A9EF0`, at `0x483A46`), and the bit that keeps the scripts' groups apart from the fills'
-/// packs' numbers ([`script_group`]).
-pub(super) const GROUP: u8 = 0x11;
-pub(crate) const SCRIPT_GROUP: u32 = 0x8000_0000;
-/// The tags of a creature's death's function (`CreateNPC`, `SetNPCState`; #656), `0x05`, and of
-/// its sight function, `0x60`, kept as `See:` and its name (#1025), which also sets the flags
-/// word's bit `0x400000`, by which the creature's first sight of the hero runs it
-/// ([`minds::SIGHT`], #2475).
-pub(super) const ON_DEATH: u8 = 0x05;
-pub(super) const ON_SIGHT: u8 = 0x60;
-/// The tags of `CreateNPC` and `SetNPCState` that hire their creature as the hero's follower or
-/// let it go, and the bits of their record's that each sets and clears, which add up (the reader
-/// `0x48BB40`; #657): `0x100` hires, `0x200` keeps the follower fighting, `0x400` lets it go.
-pub(super) const HIRES: [(u8, u32, u32); 5] = [
-    (0x37, 0x100, 0),
-    (0x4B, 0x300, 0),
-    (0x71, 0x900, 0),
-    (0x39, 0x400, 0x300),
-    (0x65, 0x400, 0x200),
-];
-/// The tag of the trader whose stock of horses a `SetNPCState`'s creature joins (#658).
-pub(super) const STOCK: u8 = 0x63;
-/// The operand of a `CreateNPC` that gives its creature's level, or makes it a boss
-/// (`0x482510`, `fight::tagged_level`).
-pub(super) const LEVEL: u8 = 0x1F;
 pub(super) const DEF_POS: u16 = 23;
 /// `FillRegion` (`0x47C610`, sharing its handler with [`FILL_SECTOR`]).
 pub(super) const FILL_REGION: u16 = 35;
@@ -151,122 +109,9 @@ pub(super) const MORPH: u16 = 79;
 pub(super) const PARTIKEL: u16 = 99;
 /// `Attack` (`0x4A2B40`): a creature or a group sent at a creature, the hero or a group (#1830).
 pub(super) const ATTACK: u16 = 92;
-/// `Attack`'s art or spell by name (`+0xA880`), which #1831 follows; `ECS_NOSPELL` is none.
-pub(super) const ART: u8 = 0x67;
 /// `CreateNPC`'s name of the one weapon whose strikes its creature takes (`0x482D48`; the effect
 /// 54, `fight::QuestWeapon`).
 pub(super) const QUEST_WEAPON: u8 = 0x9D;
-pub(super) const NO_SPELL: &str = "ecs_nospell";
-/// The art of an `Attack` that teleports its creature, `PHASEN` (the reader's 1, #1831).
-pub(super) const TELEPORTS: &str = "ecs_teleport";
-
-/// The spells that the records' reader gives the names of [`ART`] (`0x473306` on), each name
-/// whole and case aside; [`NO_SPELL`] is [`NO_SPELL_VALUE`] (#1869).
-pub(super) const SPELL_NAMES: [(&str, u8); 26] = [
-    ("ecs_teleport", 1),
-    ("ecs_superfluid", 4),
-    ("ecs_firestrike", 5),
-    ("ecs_pentagrammkiller", 6),
-    ("ecs_kugelblitz", 8),
-    ("ecs_firecircle", 11),
-    ("ecs_groundpoison", 12),
-    ("ecs_lightning_strike", 13),
-    ("ecs_freeze", 14),
-    ("ecs_holylight", 15),
-    ("ecs_holyshield", 22),
-    ("ecs_meteor", 26),
-    ("ecs_twister", 28),
-    ("ecs_windstrike", 29),
-    ("ecs_flash", 33),
-    ("ecs_icebullets", 34),
-    ("ecs_circleofice", 35),
-    ("ecs_changeling", 36),
-    ("ecs_bubbletrap", 38),
-    ("ecs_killerplants", 39),
-    ("ecs_plantcage", 40),
-    ("ecs_lostsouls", 41),
-    ("ecs_naturehealing", 42),
-    ("ecs_reanimate", 43),
-    ("ecs_healing", 7),
-    ("ecs_fireskin", 24),
-];
-/// The value that the records' reader gives [`NO_SPELL`] (`0x473306` on).
-pub(super) const NO_SPELL_VALUE: i32 = -1;
-/// The summon's name, which the reader takes by its first 13 letters, a type after a space
-/// kept apart (`+0x261`): the spell 3.
-pub(super) const SUMMONS: &str = "ecs_bigsummon";
-/// What the reader gives a name it does not know, which it starts from (`0x4732B0`).
-pub(super) const UNKNOWN_SPELL: u8 = 0xFF;
-
-/// The value that the records' reader gives an [`ART`] named `name` (`0x473306` on): the summon's
-/// 3, [`SPELL_NAMES`]', [`NO_SPELL_VALUE`] for [`NO_SPELL`], else [`UNKNOWN_SPELL`].
-pub(super) fn script_spell(name: &str) -> i32 {
-    if name
-        .get(..SUMMONS.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(SUMMONS))
-    {
-        return 3;
-    }
-    if name.eq_ignore_ascii_case(NO_SPELL) {
-        return NO_SPELL_VALUE;
-    }
-    SPELL_NAMES
-        .iter()
-        .find(|(known, _)| name.eq_ignore_ascii_case(known))
-        .map_or(i32::from(UNKNOWN_SPELL), |&(_, spell)| i32::from(spell))
-}
-
-/// What a creature keeps of the spell given it (docs/re/ai.md, "The creatures' spells").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Given {
-    /// Its spell (`+0x2B6`), the low byte of the reader's value: 255 a magician's chooser takes
-    /// for a spell of none (`casts::mage_spell`).
-    Spell(u8),
-    /// Its mark cleared (`+0x25F` 0): it runs no specials and fights hand to hand.
-    Unmarked,
-}
-
-/// What a creature keeps of a `CreateNPC`'s [`ART`] of the reader's value `value`: the mark
-/// cleared for [`NO_SPELL_VALUE`] (`0x483D01`), else the value's low byte (`0x483D0A`).
-pub(super) fn created_spell(value: i32) -> Given {
-    if value == NO_SPELL_VALUE {
-        Given::Unmarked
-    } else {
-        Given::Spell(low_byte(value))
-    }
-}
-
-/// What a creature that a `MakeGroup` rule equips keeps of the rule's spell of the reader's value
-/// `value`, which the rule keeps whole (`0x4AB940`): the mark cleared for [`UNKNOWN_SPELL`]
-/// (`0x47F08A`), else the value's low byte, 255 for [`NO_SPELL_VALUE`] (`0x47F09B`).
-pub(super) fn ruled_spell(value: i32) -> Given {
-    if value == i32::from(UNKNOWN_SPELL) {
-        Given::Unmarked
-    } else {
-        Given::Spell(low_byte(value))
-    }
-}
-
-/// What a creature keeps of a `SetNPCState`'s [`ART`] of the reader's value `value`
-/// (`0x461F23`–`0x461F83`): [`NO_SPELL_VALUE`] clears `+0x25F` and `+0x2B6`, `0` writes nothing,
-/// and any other value writes its low byte to `+0x2B6` before the unconditional `val & 1` guard
-/// (`0x461F72`–`0x461F7C`) zeroes `+0x2B6` for odd values.
-pub(super) fn stated_spell(value: i32) -> Option<Given> {
-    if value == NO_SPELL_VALUE {
-        Some(Given::Unmarked)
-    } else if value == 0 {
-        None
-    } else if value & 1 != 0 {
-        Some(Given::Spell(0))
-    } else {
-        Some(Given::Spell(low_byte(value)))
-    }
-}
-
-/// The low byte of a reader's value.
-fn low_byte(value: i32) -> u8 {
-    value.to_le_bytes()[0]
-}
 /// The operand that `npcs` adds to a `Morph` that waited its turn in its creature's queue as it
 /// hands it to the world's records ([`take_steps`]): its level and health kept (the step
 /// `0x59F266`); past the scripts' last tag, beside [`AREA_TURN`].
@@ -326,12 +171,19 @@ pub(crate) fn heading_of(rotation: Quat) -> f32 {
 
 /// The heading a placement faces: an object's when above 0, else its item's own angle, which
 /// it takes as it is made (`CreateObj`'s handler `0x485C10` turns it only for a heading above
-/// 0); an NPC's, or 0 without one, where the client takes a random one (`0x482510`).
-pub(super) fn facing_degrees(object: bool, heading: Option<f32>, angle: f32) -> f32 {
+/// 0); an NPC's, or a random heading in `[0, 360)` without one (`0x482510`;
+/// docs/re/drawing.md, "The models' turn").
+pub(super) fn facing_degrees(
+    object: bool,
+    heading: Option<f32>,
+    angle: f32,
+    rng: &mut spawning::Rng,
+) -> f32 {
     match (object, heading) {
         (true, Some(heading)) if heading > 0.0 => heading,
         (true, _) => angle,
-        (false, heading) => heading.unwrap_or(0.0),
+        (false, Some(heading)) => heading,
+        (false, None) => rng.unit() * 360.0,
     }
 }
 
@@ -348,17 +200,6 @@ pub(super) fn drawn_at(ops: &[opensacred_data::netscript::Operand]) -> Option<Ve
         (WORLD_POSITION, Value::I32x3([x, y, _])) => Some(Vec2::new(*x as f32, *y as f32)),
         _ => None,
     })
-}
-
-/// Converts raw tag `0x20` world coordinates `(x, y, layer)` into `(cell_x, cell_y, layer)` by
-/// the `Teleport`/`Attack` formula `__ftol(coord / 53.66563 + 0.5)` (`0x491E3B`, `0x4A2D1A`).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "world coordinate divided by CELL fits easily in i32"
-)]
-pub(crate) fn world_to_cell(x: i32, y: i32, layer: i32) -> (i32, i32, i32) {
-    let cell = |coord: i32| ((f64::from(coord) / f64::from(iso::CELL)) + 0.5).trunc() as i32;
-    (cell(x), cell(y), layer)
 }
 
 /// The destination cell of a record's raw world-coordinate tag `0x20` ([`WORLD_POSITION`]),
@@ -392,7 +233,8 @@ pub(super) fn world_cell(ops: &[opensacred_data::netscript::Operand]) -> Option<
 /// the line of sight to `at`'s height, as the client draws it: `0x485C10` moves `0x20` by its
 /// object's height `h` at its cell's centre on its level (`0x449950`), `1.92 · h` world units
 /// along x and y for a unit of the models' height, into the floats `+0xCC…+0xD4`, the model's
-/// position (`0x44B230`), never reading the ground's height at `0x20` (docs/02 §7.3). So a raised
+/// position (`0x44B230`), never reading the ground's height at `0x20` (docs/02 §7.3;
+/// docs/decisions/drawing.md, "Script objects' models without the offset limit"). So a raised
 /// doorway's `0x20`, on the ground up the screen from it by its height, shows its leaf in it.
 pub(super) fn model_position(at: Vec3, drawn: Option<Vec2>) -> Vec3 {
     drawn.map_or(at, |drawn| {
@@ -436,7 +278,7 @@ pub(super) fn all_records(tree: &Tree) -> Vec<&Record> {
 /// `0x48F7F0`, `0x46C160`), then the sectors' `Init` and `Enter` functions' and the regions'
 /// `Init` functions', all run at the load (`0x492880`; docs/decisions/netscript.md, "Sectors' and
 /// regions' functions run at the load"); each record's NPC or object is placed as the sector of
-/// its cell comes in.
+/// its cell comes in (docs/decisions/spawning.md, "Sectors' creatures kept and seeded").
 pub(super) fn start_records(tree: &Tree) -> Vec<&Record> {
     let mut records: Vec<&Record> = tree.start.iter().collect();
     for sector in tree.functions.iter().filter(|f| of_sectors(&f.name)) {
@@ -445,7 +287,18 @@ pub(super) fn start_records(tree: &Tree) -> Vec<&Record> {
     records
 }
 
-/// A `FillRegion` (35, `0x47C610`) record clipped to a cell rectangle: its inclusive origin
+/// When a `FillRegion` (35, `0x47C610`) record collected at load runs once over its whole box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FillTrigger {
+    /// From `StartCode`: runs once at start (hero level 1, survival 0).
+    Start,
+    /// From `Region<n>Init`: runs once when region `n` first comes near (`Npcs::near`).
+    Region(u16),
+    /// From `Sector<x,y>Init` or `Sector<x,y>Enter`: runs once when sector `(x, y)` enters.
+    Sector((u32, u32)),
+}
+
+/// A `FillRegion` (35, `0x47C610`) record's whole cell rectangle: its inclusive origin
 /// `(x0, y0)`, dimensions `(width, height)`, optional `0x33` level range `(lowest, highest)`, and
 /// its [`spawning::Fill`].
 #[derive(Clone, Debug, PartialEq)]
@@ -571,27 +424,6 @@ pub(super) fn deleted(ops: &[opensacred_data::netscript::Operand]) -> Option<(St
     name_of(ops).map(|name| (name, bursts))
 }
 
-/// The group of a `CreateNPC` of the operands `ops` (#669): its last tag [`GROUP`]'s number, if
-/// it is not 0, kept apart from the fills' packs, whose numbers stay below [`SCRIPT_GROUP`]
-/// (docs/decisions/ai.md, "A fill's group numbered by its sector, record and leader").
-pub(super) fn script_group(ops: &[opensacred_data::netscript::Operand]) -> Option<u32> {
-    ops.iter()
-        .rev()
-        .find_map(|o| match (o.tag, &o.value) {
-            (GROUP, Value::I32(v)) => Some(u32::try_from(*v).unwrap_or(0)),
-            _ => None,
-        })
-        .filter(|&n| n != 0)
-        .map(|n| SCRIPT_GROUP | (n & !SCRIPT_GROUP))
-}
-
-/// The trader of a stable's horse named by `name` (`0x63`, `SetOwner:`; `0x4624FC`): none for
-/// an empty name, nor for `hero` (docs/re/horses.md, "The stables and the horse traders";
-/// docs/decisions/netscript.md, "SetNPCState 0x84, 0x8C and 0x63 hero branches omitted").
-pub(super) fn trader_of(name: &str) -> Option<String> {
-    (!name.is_empty() && !name.eq_ignore_ascii_case("hero")).then(|| name.to_owned())
-}
-
 /// The trader that a `CreateNPC`'s `0x63` makes its horse a stable's of ([`trader_of`],
 /// `0x484E52`).
 pub(super) fn stock_of(ops: &[opensacred_data::netscript::Operand]) -> Option<String> {
@@ -624,17 +456,3 @@ pub(super) fn quest_weapon(ops: &[opensacred_data::netscript::Operand]) -> Optio
 
 /// The tag of a horse's class (`SetHorseClass:`, docs/re/horses.md).
 pub(super) const HORSE_CLASS: u8 = 0x90;
-
-/// A `CreateNPC`'s level tag ([`LEVEL`]), the last of its operands', as `CreateNPC` keeps the
-/// last (`0x482510`); 0 for none, or for a variable or a number below 0 in its place, which no
-/// `CreateNPC` of the scripts carries.
-pub(super) fn level_tag(ops: &[opensacred_data::netscript::Operand]) -> u32 {
-    ops.iter()
-        .rev()
-        .find_map(|o| match (o.tag, &o.value) {
-            (LEVEL, Value::I32(v)) => Some(u32::try_from(*v).unwrap_or(0)),
-            (LEVEL, _) => Some(0),
-            _ => None,
-        })
-        .unwrap_or(0)
-}

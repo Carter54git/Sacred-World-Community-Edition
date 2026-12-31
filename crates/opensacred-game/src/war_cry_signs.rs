@@ -6,7 +6,7 @@
 //! quad at its own depth from its root (`fx::Orders::borne_by`, #3458)
 //! (`opensacred_rules::particles::WarCrySign`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     WAR_CRY_BLUE, WAR_CRY_RAY_FROM, WAR_CRY_RAY_HALF, WAR_CRY_SIGN_TEXTURES, WarCrySign,
@@ -15,7 +15,8 @@ use opensacred_rules::particles::{
 use crate::bolt_looks::world;
 use crate::frame::{Playing, Unpaused};
 use crate::fx::{
-    Effect, Orders, Quads, empty, particle_material, particle_texture, whole_material,
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture, whole_material,
 };
 use crate::game::{AppState, Data};
 use crate::iso;
@@ -193,6 +194,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 ));
             }
         }
@@ -203,18 +205,29 @@ fn make(
 /// flat, then each ray flat from 20 out to its end, 8 wide, turned about the upright (the
 /// ray's `(x, y)` to `(x·cos a − y·sin a, x·sin a + y·cos a)`), at each of its alphas; it goes
 /// once it has faded out, or with its bearer.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(Entity, &mut Shown, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    mut shown: Query<
+        (
+            Entity,
+            &mut Shown,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
     let [r, g, b] = WAR_CRY_BLUE;
     let uvs = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
-    for (entity, mut sign, mut transform) in &mut shown {
+    for (entity, mut sign, (mut transform, mut global), parts) in &mut shown {
         let sign = &mut *sign;
         let Ok(origin) = places.get(sign.bearer).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
@@ -225,7 +238,7 @@ fn run(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation = origin;
+        crate::fx::lay(origin, (&mut transform, &mut global), parts, &mut laid);
         let half = sign.look.glow_half();
         let mut glow = Quads::default();
         glow.push_corners(
@@ -273,14 +286,21 @@ pub struct WarCrySignsPlugin;
 
 impl Plugin for WarCrySignsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Looks>().add_systems(
-            Update,
-            (make, run)
-                .chain()
-                .in_set(Playing)
-                .in_set(Unpaused)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Looks>()
+            .add_systems(
+                Update,
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 

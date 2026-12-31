@@ -19,7 +19,7 @@ struct Case {
 
 enum Bonus {
     Key(&'static str),
-    Offset(u32),
+    Queen,
 }
 
 /// The cases in the order of their code.
@@ -145,26 +145,28 @@ const CASES: &[Case] = &[
     },
     Case {
         types: &[247, 354],
-        bonus: Some(Bonus::Offset(0x1248)),
+        bonus: Some(Bonus::Queen),
         more: Some([1, 2]),
         treasure: None,
         special: None,
     },
 ];
 
-/// The bosses' drops, a record a case.
+/// The bosses' drops, one record per boss creature type.
 pub fn boss_drops() -> Vec<BossDrop> {
     CASES
         .iter()
-        .map(|case| BossDrop {
-            types: case.types.to_vec(),
-            bonus: case.bonus.as_ref().map(|bonus| match bonus {
-                Bonus::Key(key) => BossBonus::Key((*key).to_owned()),
-                Bonus::Offset(offset) => BossBonus::Offset(*offset),
-            }),
-            more: case.more,
-            treasure: case.treasure,
-            special: case.special,
+        .flat_map(|case| {
+            case.types.iter().map(move |&creature| BossDrop {
+                creature,
+                bonus: case.bonus.as_ref().map(|bonus| match bonus {
+                    Bonus::Key(key) => BossBonus::Key((*key).to_owned()),
+                    Bonus::Queen => BossBonus::Queen,
+                }),
+                more: case.more,
+                treasure: case.treasure,
+                special: case.special,
+            })
         })
         .collect()
 }
@@ -175,7 +177,8 @@ mod tests {
 
     #[test]
     fn each_boss_type_takes_one_case() {
-        let mut types: Vec<u16> = CASES.iter().flat_map(|case| case.types.to_vec()).collect();
+        let drops = boss_drops();
+        let mut types: Vec<u16> = drops.iter().map(|drop| drop.creature).collect();
         let count = types.len();
         types.sort_unstable();
         types.dedup();

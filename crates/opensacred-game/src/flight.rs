@@ -65,7 +65,7 @@ impl Plugin for FlightPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            fly.after(crate::npcs::walk)
+            fly.after(crate::npcs::die)
                 .before(crate::npcs::stance)
                 .in_set(Step::Npcs),
         )

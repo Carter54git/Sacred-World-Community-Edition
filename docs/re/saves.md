@@ -3,7 +3,7 @@
 What the original's save holds, and when it saves and loads (**confirmed** by code unless marked otherwise).
 The saves' window is in docs/re/menus.md, "The saves' window"; the driver's view of it and the keys are in docs/re/window.md ("The menus that the driver clicks", the keys of `cEngine_receiveEvent`).
 The exported heroes `save/hero*.pax` are not saves (docs/02 §9, docs/re/menus.md).
-Implemented in `opensacred-game` (`ai`, `arrows`, `attack`, `blood_fountains`, `blood_stains`, `bolts`, `doings`, `names`, `npcs/saves`, `npcs/striking`, `npcs/walking`, `pickup`, `puffs`, `riding`, `save_picture`, `saves`, `scripts`, `shaddar_slaves`, `shipped_heroes`, `spells/saves`) and `opensacred-rules` (`arts`, `minds`, `quests`) (generated from the code's citations of this note).
+Implemented in `opensacred-game` (`ai`, `arrows`, `attack`, `blood_fountains`, `blood_stains`, `bolts`, `doings`, `names`, `npcs/saves`, `npcs/striking`, `npcs/walking`, `puffs`, `riding`, `save_notice`, `save_picture`, `saves`, `scripts`, `shaddar_slaves`, `shipped_heroes`, `spells/saves`) and `opensacred-rules` (`arts`, `inventory/pack`, `minds`, `quests`) (generated from the code's citations of this note).
 
 ## The file
 

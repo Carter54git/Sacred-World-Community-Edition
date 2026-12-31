@@ -21,6 +21,12 @@ impl ScriptQueue {
         self.0.is_empty()
     }
 
+    /// A non-empty script queue for unit tests.
+    #[cfg(test)]
+    pub(crate) fn non_empty() -> Self {
+        Self(std::collections::VecDeque::from([Queued::Other(0)]))
+    }
+
     /// Its steps as a save keeps them ([`SavedQueue`]), the real clock at `now` seconds.
     pub fn saved(&self, now: f64) -> SavedQueue {
         SavedQueue(self.0.iter().map(|step| step.saved(now)).collect())
@@ -274,6 +280,7 @@ pub struct SavedScriptClip {
     pub(super) parry: bool,
     pub(super) hits: Option<Vec<f32>>,
     pub(super) half: bool,
+    #[serde(with = "crate::saves::fixed::index")]
     pub(super) passed: usize,
     #[serde(default)]
     pub(super) fidget: bool,
@@ -318,6 +325,8 @@ impl crate::doings::Saves for ScriptClip {
             ticks: saved.ticks,
             held_shift: 0.0,
             unblended: false,
+            blend: CLIP_IN.as_secs_f32(),
+            blended_in: 0.0,
             played_rate: 1.0,
         })
     }
@@ -351,6 +360,13 @@ pub struct ScriptClip {
     /// Whether the clip cuts in without a blend (`Duration::ZERO`; `0x5930B0` for carried slot
     /// 175).
     pub(super) unblended: bool,
+    /// Wanted blend passed to `opensacred_rules::arts::clip_blend` (`0x593320`): `0.25` by
+    /// default (`CLIP_IN`), `0.2` (`RIDER_BLEND`) for creature spells `1..=72` and teleports
+    /// (`0x521C14`).
+    pub(super) blend: f32,
+    /// Actual blend duration in seconds computed when this clip started playing (`0.0` when
+    /// unblended), used to gate [`ClipActs`] and [`ArtHit`] until blend-in finishes (`0x51D472`).
+    pub(super) blended_in: f32,
     /// The clip speed factor (before `GameSpeed`) applied when this clip started playing, used to
     /// convert defending cutoff and remaining-time caps between clip seconds and game seconds
     /// (`0x544C58`).
@@ -417,6 +433,8 @@ impl ScriptClip {
             ticks: false,
             held_shift: 0.0,
             unblended: false,
+            blend: CLIP_IN.as_secs_f32(),
+            blended_in: 0.0,
             played_rate: 1.0,
         }
     }
@@ -554,17 +572,36 @@ impl ScriptClip {
         }
     }
 
-    /// A creature's cast's clip of the slot `slot`, once, its spell acting by its own timer: a
-    /// script's teleport's (`script_attacks`, #2753).
-    pub(crate) fn cast(slot: u16) -> Self {
-        Self::new(slot, 1)
+    /// A creature's cast's clip of the slot `slot`, once at its cast speed `rate` and wanted
+    /// blend `0.2`, its spell acting by its own timer: a script's teleport's (`script_attacks`,
+    /// `0x521C14`).
+    pub(crate) fn cast(slot: u16, rate: f32) -> Self {
+        Self {
+            rate: Some(rate),
+            blend: opensacred_rules::arts::RIDER_BLEND,
+            ..Self::new(slot, 1)
+        }
     }
 
-    /// A creature's cast's clip of the slot `slot`, once, its spell acting once the share `played`
-    /// of the clip has played (`creature_casts`, #1852).
-    pub(crate) fn casting(slot: u16, played: f32) -> Self {
+    /// A creature's spell cast clip (`1..=72`) of the slot `slot`, once at its cast speed `rate`
+    /// (`+0x3E / 100`) and wanted blend `0.2` (`0x51E110`, `0x521C14`), its spell acting once the
+    /// share `played` of the clip has played (`creature_casts`).
+    pub(crate) fn casting(slot: u16, played: f32, rate: f32) -> Self {
         Self {
             acts_at: Some(played),
+            rate: Some(rate),
+            blend: opensacred_rules::arts::RIDER_BLEND,
+            ..Self::new(slot, 1)
+        }
+    }
+
+    /// A creature's state-9 coming-on pseudo-spell clip (`SPIDER_SHOT`, `DRAGON_FIRE`,
+    /// `GHOUL_FIREBALL`, `SPIT`) of the slot `slot`, once at rate `1.0` and wanted blend `0.25`
+    /// (`0x4E3464`), acting once the share `played` of the clip has played (`creature_casts`).
+    pub(crate) fn special_cast(slot: u16, played: f32) -> Self {
+        Self {
+            acts_at: Some(played),
+            rate: Some(1.0),
             ..Self::new(slot, 1)
         }
     }
@@ -747,8 +784,10 @@ fn move_followers(
 }
 
 /// Syncs a teleported NPC's followers, its slot-18 mount, and the mount's own followers after
-/// queued `Teleport` kind 9 (`0x59F11B`–`0x59F264`, `0x51CE60`, `0x556F50(0x12)`, `0x4B4ED0`).
-fn sync_teleported_party(
+/// queued `Teleport` kind 9 (`0x59F11B`–`0x59F264`, `0x51CE60`, `0x556F50(0x12)`, `0x4B4ED0`),
+/// `GroupGoto` teleport (`0x7B`, `0x54D9D0`), or an off-timer `Attack` `ECS_TELEPORT`
+/// (`0x4A3E75`, `0x54D9D0`).
+pub(crate) fn sync_teleported_party(
     world: &mut bevy::prelude::World,
     leader: Entity,
     at: Vec3,
@@ -798,7 +837,11 @@ fn sync_teleported_party(
 pub(super) fn take_steps(
     mut commands: Commands,
     tick: Res<WorldTick>,
-    (heights, real): (Res<Heights>, Res<Time<bevy::time::Real>>),
+    (heights, real, dungeons): (
+        Res<Heights>,
+        Res<Time<bevy::time::Real>>,
+        Option<Res<crate::daynight::Dungeons>>,
+    ),
     (mut due, mut sounds, mut made, mut states, mut particles): (
         Option<ResMut<crate::scripts::Due>>,
         MessageWriter<sfx::Play>,
@@ -842,7 +885,12 @@ pub(super) fn take_steps(
                     Has<crate::creature_arts::Makes>,
                 ),
             ),
-            (Option<&mut Stashed>, Has<Dies>),
+            (
+                Option<&mut Stashed>,
+                Has<Dies>,
+                Has<crate::riding::OwnHorse>,
+                Option<&crate::riding::Ridden>,
+            ),
         ),
         (Without<hero::Body>, Without<crate::sectors::OffTimer>),
     >,
@@ -867,7 +915,7 @@ pub(super) fn take_steps(
         layered,
         mut walk,
         (clip, plays, striking, phasing, (ordered, casting, makes)),
-        (mut stashed, dead),
+        (mut stashed, dead, own_horse, ridden),
     ) in &mut creatures
     {
         let walking = walk.is_some();
@@ -931,29 +979,44 @@ pub(super) fn take_steps(
                 level,
                 heading: turn,
             }) => {
-                let mut at = to;
-                if let Some(y) = heights.standing(at.x, at.z, level) {
-                    at.y = y;
+                // `0x4921BE`–`0x49225B` (docs/re/horses.md, "Saves, loads and teleports"):
+                // script `Teleport` refuses dungeon cells for a player-owned or hero-ridden horse.
+                let player_horse =
+                    own_horse || ridden.is_some_and(|ridden| heroes.contains(ridden.rider));
+                if player_horse
+                    && dungeons
+                        .as_deref()
+                        .is_some_and(|dungeons| dungeons.holds(to.x, to.z))
+                {
+                    bevy::log::info!(
+                        "npcs: queued Teleport of {entity} refused: dungeon cell for player horse"
+                    );
+                    true
+                } else {
+                    let mut at = to;
+                    if let Some(y) = heights.standing(at.x, at.z, level) {
+                        at.y = y;
+                    }
+                    transform.translation = at;
+                    if let Some(degrees) = turn {
+                        transform.rotation = hero::facing(heading(f32::from(degrees)));
+                    }
+                    if let Some(mut way) = way {
+                        way.level = level;
+                    } else if let Some(stashed) = stashed.as_deref_mut() {
+                        stashed.way.level = level;
+                    }
+                    if let Some(mut layered) = layered {
+                        *layered = buildings::Layered::at(&heights, at.x, at.z, level);
+                    }
+                    let facing = transform.rotation;
+                    commands.queue(move |world: &mut bevy::prelude::World| {
+                        sync_teleported_party(world, entity, at, facing, level);
+                    });
+                    // Its next step tested (`0x492267`).
+                    commands.entity(entity).remove::<Walk>().insert(JustPlaced);
+                    true
                 }
-                transform.translation = at;
-                if let Some(degrees) = turn {
-                    transform.rotation = hero::facing(heading(f32::from(degrees)));
-                }
-                if let Some(mut way) = way {
-                    way.level = level;
-                } else if let Some(stashed) = stashed.as_deref_mut() {
-                    stashed.way.level = level;
-                }
-                if let Some(mut layered) = layered {
-                    *layered = buildings::Layered::at(&heights, at.x, at.z, level);
-                }
-                let facing = transform.rotation;
-                commands.queue(move |world: &mut bevy::prelude::World| {
-                    sync_teleported_party(world, entity, at, facing, level);
-                });
-                // Its next step tested (`0x492267`).
-                commands.entity(entity).remove::<Walk>().insert(JustPlaced);
-                true
             }
             // A one-off clip ordered or playing, the scripts' or an instrument's, makes it wait
             // (`0x59E151`); a walk does not, its walk overwritten. A dead creature plays the clip
@@ -1473,7 +1536,7 @@ pub(super) fn take_hero_steps(
                                 .is_some_and(|s| s.area((x / side, y / side)).is_some())
                         });
                 let missing_building = heights.is_building_cell(cell)
-                    && heights.building_on_floor(cell, usize::from(floor)).is_none();
+                    && heights.on_floor(cell, usize::from(floor)).is_none();
                 unloaded_sector || missing_building
             });
             !waiting

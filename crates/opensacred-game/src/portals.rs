@@ -1,6 +1,7 @@
 //! Quick-travel waypoint portals (docs/re/netscript.md, "Quick-travel portals (`Teleporter`,
 //! `EE_USEPORTAL`)"; docs/re/menus.md, "Portal selection (modes 5 and 6)"; docs/re/cursor.md,
-//! "The stargates"): tracks the hero's unlocked portal bitmask ([`Unlocked`], `cCreature +0x578`),
+//! "The stargates"; docs/decisions/interface.md, "Action buttons fire on pointer release"): tracks
+//! the hero's unlocked portal bitmask ([`Unlocked`], `cCreature +0x578`),
 //! consumes NetScript `Teleporter` (130) triggers ([`Pending`]) to unlock bits, stop movement, and
 //! open `DEFAULT_BUSYDLG` in mode 5 (Ancaria) or mode 6 (Underworld) ([`Menu`]), handles active
 //! stargate clicks (docs/decisions/interface.md, "Clicking an active stargate walks to its portal
@@ -37,19 +38,25 @@ const SHADE: Color = Color::linear_rgba(0.0, 0.0, 0.0, 175.0 / 255.0);
 const PANEL: Rect = Rect::from_corners(Vec2::new(352.0, 132.0), Vec2::new(672.0, 636.0));
 /// Framed content box surrounded by the style-1 `UI_STATIC_FRAME` (`(384, 164)`, `256 × 440`).
 const FRAMED: Rect = Rect::from_corners(Vec2::new(384.0, 164.0), Vec2::new(640.0, 604.0));
-/// Title box (`UI_PORTAL_TITLE`, `(384, 144)`, `256 × 26`).
-const TITLE_RECT: Rect = Rect::from_corners(Vec2::new(384.0, 144.0), Vec2::new(640.0, 170.0));
+/// Title box (`UI_PORTAL_TITLE`, `(384, 144)`, `256 × 25`, font 3 `tmHeight = 25`).
+const TITLE_RECT: Rect = Rect::from_corners(Vec2::new(384.0, 144.0), Vec2::new(640.0, 169.0));
 /// Horizontal `UI_STATIC_TEXTBAR` rule (`(364, 174)`, `296 × 17`).
 const RULE_AT: Vec2 = Vec2::new(364.0, 174.0);
 const RULE_WIDTH: f32 = 296.0;
-/// First portal row top (`y = 190`), row height (`26`), and vertical pitch (`30`) (`0x721B10`).
-const ROW_TOP: f32 = 190.0;
-const ROW_HEIGHT: f32 = 26.0;
-const ROW_STEP: f32 = 30.0;
+/// First portal row top (`y = 189`), row height (`25`, font 3 `tmHeight`), and vertical pitch
+/// (`29`, `H + 4`) (`0x721B10`, `0x721380`).
+const ROW_TOP: f32 = 189.0;
+const ROW_HEIGHT: f32 = 25.0;
+const ROW_STEP: f32 = 29.0;
 /// Font 3 size (`AntiquaSSK 16`, 24 px em matching `overview` and `choice`).
 const ROW_FONT: f32 = 24.0;
-/// Cancel button rectangle in single-player mode (`(474, 580)`, `76 × 37`, `0x7208F0`).
-const CANCEL_RECT: Rect = Rect::from_corners(Vec2::new(474.0, 580.0), Vec2::new(550.0, 617.0));
+/// Cancel button rectangle in single-player mode (`y = FRAMED.max.y - 24`, centred on `FRAMED`,
+/// size `2 × w(281) × h(281)`, `0x7208F0`).
+fn cancel_rect(ui: &bar::UiImages) -> Rect {
+    let size = busy_dialog::button_size(ui, 2.0);
+    let min = Vec2::new(FRAMED.center().x - size.x / 2.0, FRAMED.max.y - 24.0);
+    Rect::from_corners(min, min + size)
+}
 /// Cancel button text size and vertical raise (`0x722500`, matching `busy_dialog`).
 const BUTTON_FONT: f32 = 20.0;
 const BUTTON_RISE: f32 = 4.0;
@@ -267,8 +274,8 @@ fn show(
                         let row = f32::from(u8::try_from(index).unwrap_or(u8::MAX));
                         let top = ROW_TOP + ROW_STEP * row;
                         let rect = Rect::from_corners(
-                            Vec2::new(PANEL.min.x, top),
-                            Vec2::new(PANEL.max.x, top + ROW_HEIGHT),
+                            Vec2::new(FRAMED.min.x, top),
+                            Vec2::new(FRAMED.max.x, top + ROW_HEIGHT),
                         );
                         let is_unlocked = portals::unlocked(mask, portal.id);
                         let colour = if is_unlocked { Color::WHITE } else { LOCKED };
@@ -301,15 +308,13 @@ fn show(
                                 .observe(click_row);
                         }
                     }
-                    let whole = choice::button_pieces(picture, &atlases, CANCEL_RECT);
+                    let cancel = cancel_rect(&ui);
+                    choice::button_pieces(picture, &atlases, cancel);
                     picture
                         .spawn((
                             CancelButton,
                             UiName::new("UI_NET_CANCEL"),
-                            word_node(Rect::from_corners(
-                                whole.min - Vec2::new(0.0, BUTTON_RISE),
-                                whole.max - Vec2::new(0.0, BUTTON_RISE),
-                            )),
+                            word_node(cancel, BUTTON_RISE),
                             Pickable::default(),
                             children![(
                                 Text::new(word(texts, CANCEL_TEXT)),
@@ -380,12 +385,12 @@ fn paint_label(
 /// Carries out `EE_USEPORTAL` (`0x618090` event `0x16`): teleports the hero synchronously to the
 /// portal's ground cell (floor 0, heading unchanged, no fade, no sound), keeps a ridden mount
 /// seated via [`CarryMount`] (`0x54DBAC`–`0x54DC34`), and suppresses re-triggering the arrival
-/// cell via `scripts::Live::set_at` (`+0x14` bit `0x40000000`).
+/// cell via `scripts::ScriptState::set_at` (`+0x14` bit `0x40000000`).
 fn travel(
     mut commands: Commands,
     mut requests: MessageReader<Travel>,
     mut heroes: Query<(Entity, &mut Transform, &mut Body, Has<Seat>)>,
-    mut live: Option<NonSendMut<crate::scripts::Live>>,
+    mut live: Option<ResMut<crate::scripts::ScriptState>>,
 ) {
     let Some((id, cell)) = requests
         .read()
@@ -694,5 +699,68 @@ mod tests {
         assert_eq!(app.world().resource::<Unlocked>().0, 1 << 0);
         assert_eq!(app.world().resource::<Menu>().0, Some(Mode::Ancaria));
         assert!(!app.world().get::<Body>(hero).unwrap().ordered());
+    }
+
+    #[test]
+    fn portal_cancel_excludes_side_caps_and_rows_span_384_to_640() {
+        let mut app = test_app();
+        app.insert_resource(bar::UiImages::for_test_entries(&[
+            (280, [0, 0, 45, 37], [false; 2]),
+            (281, [0, 0, 38, 37], [false; 2]),
+            (282, [0, 0, 46, 37], [false; 2]),
+        ]));
+        app.world_mut().resource_mut::<Unlocked>().0 = 1 << 0;
+        app.world_mut().resource_mut::<Menu>().0 = Some(Mode::Ancaria);
+        app.update();
+
+        let cancel_node = app
+            .world_mut()
+            .query_filtered::<&Node, With<CancelButton>>()
+            .single(app.world())
+            .expect("Cancel button spawned");
+        let default_cancel = cancel_rect(&bar::UiImages::default());
+        assert_eq!(default_cancel, Rect::new(474.0, 580.0, 550.0, 617.0));
+        assert_eq!(cancel_node.left, Val::Px(default_cancel.min.x));
+        assert_eq!(cancel_node.top, Val::Px(default_cancel.min.y));
+        assert_eq!(cancel_node.height, Val::Px(default_cancel.height()));
+        assert_eq!(cancel_node.width, Val::Px(76.0));
+        let custom_ui = bar::UiImages::for_test_entries(&[(281, [0, 0, 50, 44], [false; 2])]);
+        assert_eq!(
+            cancel_rect(&custom_ui),
+            Rect::new(462.0, 580.0, 562.0, 624.0)
+        );
+
+        assert_eq!(TITLE_RECT, Rect::new(384.0, 144.0, 640.0, 169.0));
+
+        let unlocked_rows: Vec<&Node> = app
+            .world_mut()
+            .query_filtered::<&Node, With<Row>>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(unlocked_rows.len(), 1);
+        assert_eq!(unlocked_rows[0].left, Val::Px(384.0));
+        assert_eq!(unlocked_rows[0].width, Val::Px(256.0));
+        assert_eq!(unlocked_rows[0].top, Val::Px(189.0));
+        assert_eq!(unlocked_rows[0].height, Val::Px(25.0));
+
+        let all_rows: Vec<(&str, &Node)> = app
+            .world_mut()
+            .query::<(&UiName, &Node)>()
+            .iter(app.world())
+            .filter(|(name, _)| portals::ANCARIA.iter().any(|p| p.key == name.name))
+            .map(|(name, node)| (name.name, node))
+            .collect();
+        assert_eq!(all_rows.len(), portals::ANCARIA.len());
+        for (index, portal) in portals::ANCARIA.iter().enumerate() {
+            let (_, node) = all_rows
+                .iter()
+                .find(|(name, _)| *name == portal.key)
+                .expect("portal row UiName spawned");
+            let expected_top = 189.0 + 29.0 * f32::from(u8::try_from(index).unwrap());
+            assert_eq!(node.left, Val::Px(384.0), "row {index}");
+            assert_eq!(node.width, Val::Px(256.0), "row {index}");
+            assert_eq!(node.top, Val::Px(expected_top), "row {index}");
+            assert_eq!(node.height, Val::Px(25.0), "row {index}");
+        }
     }
 }

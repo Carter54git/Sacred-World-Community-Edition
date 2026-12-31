@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::packed::{DecodeError, decode, encode};
 
 /// Version of the sector and sprite encodings; a file of another version does not load.
-pub const SECTOR_VERSION: u32 = 9;
+pub const SECTOR_VERSION: u32 = 10;
 /// The index file under the world directory.
 pub const INDEX: &str = "world.ron";
 /// The sprite table under the world directory.
@@ -247,6 +247,9 @@ pub struct StaticObject {
     /// The type's sprite in [`Sprites`], drawn with its top left corner at the position; 0 for
     /// none.
     pub sprite: u32,
+    /// For an animated regular static sprite (`Items.pak +0x2C > 1`): its frame count and delay
+    /// (`0x630290`, `0x62E672`; docs/re/drawing.md, "Animated sprites").
+    pub animation: Option<SpriteAnimation>,
     /// For a miniature (flag `0x20`): what it cuts from its type's atlas instead of a sprite.
     pub miniature: Option<Miniature>,
     /// The type's shadow, for a type that casts one (bit `0x10000` of [`type_flags`]).
@@ -285,7 +288,20 @@ pub struct Shadow {
     pub leaning: bool,
 }
 
-/// A miniature: a square of an atlas, still or animated (community-reported, openheilig).
+/// An animated regular static sprite's cycle (`Items.pak +0x2C`, `+0x30`; `0x630290`,
+/// `0x62E672`; docs/re/drawing.md, "Animated sprites"): `frames` consecutive sprites of
+/// [`Sprites`] starting at [`StaticObject::sprite`], each held for `delay * 10` ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct SpriteAnimation {
+    /// Number of consecutive frames (`Items.pak +0x2C`), 2 or more.
+    pub frames: u16,
+    /// Delay per frame in 10 ms units (`Items.pak +0x30`), 1 or more.
+    pub delay: u8,
+}
+
+/// A miniature: a square of an atlas, still or animated (`Static.PAK +0x2E..+0x32`;
+/// docs/re/drawing.md, "The miniatures").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct Miniature {
@@ -358,7 +374,7 @@ impl Sector {
             let cy = i64::from(self.y) * side + row;
             let (centre_x, centre_y) = (48 * (cx - cy), 24 * (cx + cy + 1));
             let (x, y) = (i64::from(object.x), i64::from(object.y));
-            let [x0, y0, x1, y1] = if object.flags & MINIATURE != 0 {
+            if object.flags & MINIATURE != 0 {
                 let Some(miniature) = object.miniature else {
                     continue;
                 };
@@ -374,20 +390,36 @@ impl Sector {
                 };
                 // Twice the diagonal, rounded up.
                 let around = side * 29 / 10;
-                [x - around, y - around, x + around, y + around]
+                let [x0, y0, x1, y1] = [x - around, y - around, x + around, y + around];
+                let reach = [centre_y - y0, y1 - centre_y, centre_x - x0, x1 - centre_x];
+                for (most, reach) in most.iter_mut().zip(reach) {
+                    *most = (*most).max(reach);
+                }
             } else {
-                let Some(Some(sprite)) = usize::try_from(object.sprite)
-                    .ok()
-                    .and_then(|index| sprites.sprites.get(index))
-                else {
-                    continue;
-                };
-                let [x0, y0, x1, y1] = sprite.rect.map(i64::from);
-                [x + x0, y + y0, x + x1, y + y1]
-            };
-            let reach = [centre_y - y0, y1 - centre_y, centre_x - x0, x1 - centre_x];
-            for (most, reach) in most.iter_mut().zip(reach) {
-                *most = (*most).max(reach);
+                let frames = object
+                    .animation
+                    .filter(|animation| animation.delay > 0)
+                    .map_or(1u32, |animation| u32::from(animation.frames).max(1));
+                for offset in 0..frames {
+                    let Some(Some(sprite)) = object
+                        .sprite
+                        .checked_add(offset)
+                        .and_then(|id| usize::try_from(id).ok())
+                        .and_then(|index| sprites.sprites.get(index))
+                    else {
+                        continue;
+                    };
+                    let [x0, y0, x1, y1] = sprite.rect.map(i64::from);
+                    let reach = [
+                        centre_y - (y + y0),
+                        (y + y1) - centre_y,
+                        centre_x - (x + x0),
+                        (x + x1) - centre_x,
+                    ];
+                    for (most, reach) in most.iter_mut().zip(reach) {
+                        *most = (*most).max(reach);
+                    }
+                }
             }
         }
         most.map(|pixels| u16::try_from(pixels.max(0)).unwrap_or(u16::MAX))
@@ -449,6 +481,10 @@ mod tests {
                 type_flags: 0x1_0009,
                 mask: 1,
                 sprite: 812,
+                animation: Some(SpriteAnimation {
+                    frames: 50,
+                    delay: 10,
+                }),
                 miniature: None,
                 shadow: Some(Shadow {
                     cell: 74,
@@ -467,6 +503,7 @@ mod tests {
                     type_flags: 12,
                     mask: 0,
                     sprite: 0,
+                    animation: None,
                     miniature: Some(Miniature {
                         atlas: 3,
                         params: [64, 0, 64, 0, 0],
@@ -521,6 +558,7 @@ mod tests {
             type_flags: 9,
             mask: 0,
             sprite,
+            animation: None,
             miniature,
             shadow: None,
             floor: None,
@@ -576,6 +614,49 @@ mod tests {
             miniature(0x40, [2, 0, 64, 0, 0]),
         ];
         assert_eq!(sector.reach(&sprites), [125, 5, 0, 0]);
+        // An animated regular sprite encloses every frame's rectangle, not just frame 0; a
+        // degenerate delay of 0 or frame count of 1 falls back to frame 0 alone.
+        let mut anim = object(0, (x - 40, y - 300), 1, None);
+        anim.animation = Some(SpriteAnimation {
+            frames: 3,
+            delay: 10,
+        });
+        let anim_sprites = Sprites {
+            sprites: vec![
+                None,
+                Some(Sprite {
+                    width: 80,
+                    height: 320,
+                    rect: [0, 0, 80, 320],
+                }),
+                None,
+                Some(Sprite {
+                    width: 200,
+                    height: 450,
+                    rect: [10, 50, 200, 450],
+                }),
+            ],
+        };
+        sector.statics = vec![anim.clone()];
+        assert_eq!(sector.reach(&anim_sprites), [300, 150, 40, 160]);
+        anim.animation = Some(SpriteAnimation {
+            frames: 3,
+            delay: 0,
+        });
+        sector.statics = vec![anim.clone()];
+        assert_eq!(sector.reach(&anim_sprites), [300, 20, 40, 40]);
+        anim.animation = Some(SpriteAnimation {
+            frames: 0,
+            delay: 10,
+        });
+        sector.statics = vec![anim.clone()];
+        assert_eq!(sector.reach(&anim_sprites), [300, 20, 40, 40]);
+        anim.animation = Some(SpriteAnimation {
+            frames: 1,
+            delay: 10,
+        });
+        sector.statics = vec![anim];
+        assert_eq!(sector.reach(&anim_sprites), [300, 20, 40, 40]);
     }
 
     #[test]

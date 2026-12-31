@@ -223,11 +223,19 @@ fn lay(
 
 /// Runs each field a frame on (`0x5A6680`, `0x5AA7E0`): its ghosts' walk, the hero's touch of a
 /// pill, which gives its experience, or of a ghost, which strikes him; and draws its pieces
-/// (`0x7A21A0`, `0x7A24A0`).
+/// (`0x7A21A0`, `0x7A24A0`). Fields standing outside the active 3 × 3 about the hero stand off
+/// the timer (`0x4954C0`, `0x5FE930`; [`crate::sectors::active`]).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments, grouped"
+)]
 fn run(
     time: Res<Time>,
     mut fields: Query<(&mut Laid, &Transform)>,
-    heroes: Query<(Entity, &Transform), With<crate::hero::Body>>,
+    (heroes, hero_start): (
+        Query<(Entity, &Transform), With<crate::hero::Body>>,
+        Option<Res<crate::hero::Hero>>,
+    ),
     (heights, mut dice, orders): (Option<Res<Heights>>, ResMut<Dice>, Orders),
     (mut experience, rules, mut burns, mut meshes): (
         ResMut<crate::fight::Experience>,
@@ -241,9 +249,16 @@ fn run(
     };
     let dt = time.delta_secs().min(0.1);
     let hero = heroes.iter().next();
+    let hero_at = crate::sectors::hero_point(
+        heroes.iter().map(|(_, at)| at.translation),
+        hero_start.as_deref(),
+    );
     let s = iso::MODEL_SCALE;
     let lift = world([0.0, 0.0, GLOW_LIFT]);
     for (mut laid, at) in &mut fields {
+        if hero_at.is_some_and(|hero| !crate::sectors::active(hero, at.translation)) {
+            continue;
+        }
         let laid = &mut *laid;
         laid.field
             .update(dt, |at| walkable(&heights, at), &mut dice.0);
@@ -367,5 +382,45 @@ mod tests {
         assert!(fields.contains(&field([100.0, 200.0], true)));
         assert!(fields.contains(&field([900.0, 50.0], true)));
         assert!(!fields.contains(&field([100.0, 200.0], false)));
+    }
+
+    #[test]
+    fn pill_fields_outside_the_active_3_by_3_do_not_advance_ghosts() {
+        use std::time::Duration;
+        let size = iso::CELL * opensacred_data::world::SIDE as f32;
+        let at = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
+        let far_at = at(52.0, 50.0);
+        let initial = field([far_at.x, far_at.z], false);
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<bevy::render::storage::ShaderBuffer>()
+            .init_resource::<crate::models::Anchors>()
+            .init_resource::<Heights>()
+            .init_resource::<Dice>()
+            .init_resource::<crate::fight::Experience>()
+            .init_resource::<crate::fight::Rules>()
+            .add_message::<crate::fight::Burn>()
+            .add_systems(Update, run);
+        app.world_mut().spawn((
+            Transform::from_translation(at(50.0, 50.0)),
+            crate::hero::Body::standing(),
+        ));
+        let laid = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(far_at),
+                Laid {
+                    field: initial.clone(),
+                    grounds: vec![0.0; initial.pieces.len()],
+                    meshes: [Handle::default(), Handle::default()],
+                },
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(50));
+        app.update();
+        assert_eq!(app.world().get::<Laid>(laid).unwrap().field, initial);
     }
 }

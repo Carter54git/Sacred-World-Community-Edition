@@ -73,19 +73,35 @@ pub fn clips(
     .into_iter()
     .filter_map(|style| {
         let action = arts::action(kind, style, class)?;
-        // The slot's clip, else the one it falls back to (the Dwarf's).
-        let clip = match action.clip {
-            ArtClip::Slot(slot) => Some(
-                slots?
+        // The slot's clip, else the executor's explicit fallback (the Dwarf's), else `0x593320`
+        // (`174 -> 173`) and `0x4118B0` (`79..=153` stand-in timed by `INVALID_MOTION` record 0).
+        let (clip, stand_in) = match action.clip {
+            ArtClip::Slot(slot) => {
+                let slots = slots?;
+                let (name, stand_in) = slots
                     .slot(slot)
-                    .or_else(|| slots?.slot(action.fallback?))?
-                    .to_owned(),
-            ),
-            ArtClip::Attack => None,
+                    .map(|name| (name, false))
+                    .or_else(|| {
+                        action
+                            .fallback
+                            .and_then(|s| slots.slot(s))
+                            .map(|n| (n, false))
+                    })
+                    .or_else(|| slots.resolve_slot(slot))?;
+                (Some(name.to_owned()), stand_in)
+            }
+            ArtClip::Attack => (None, false),
         };
         let floats = clip
             .as_ref()
-            .and_then(|name| points.get(&name.to_ascii_uppercase()))
+            .and_then(|name| {
+                let key = if stand_in {
+                    crate::motions::LACKING.to_owned()
+                } else {
+                    name.to_ascii_uppercase()
+                };
+                points.get(&key)
+            })
             .cloned()
             .unwrap_or_default();
         // A kick strikes at its class's point of its clip, not at the clip's hit points, and the
@@ -100,6 +116,7 @@ pub fn clips(
         Some(ArtClipName {
             style,
             clip,
+            stand_in,
             points,
             rate: action.rate,
             fixed: action.fixed,

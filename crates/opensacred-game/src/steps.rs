@@ -403,7 +403,7 @@ struct Names(HashMap<u32, String>);
 
 /// Where a walking creature's clip was at the last frame, of its loop, and which clip node played.
 #[derive(Component)]
-struct Stepped(AnimationNodeIndex, f32);
+pub(crate) struct Stepped(AnimationNodeIndex, f32);
 
 fn begin(mut commands: Commands, data: Option<Res<Data>>) {
     let mut moments = Moments::default();
@@ -648,7 +648,8 @@ impl Plugin for StepsPlugin {
         app.add_systems(OnEnter(AppState::InGame), begin)
             .add_systems(
                 Update,
-                step.run_if(resource_exists::<Moments>)
+                step.after(crate::frame::Step::Models)
+                    .run_if(resource_exists::<Moments>)
                     .in_set(Playing)
                     .in_set(Unpaused),
             );

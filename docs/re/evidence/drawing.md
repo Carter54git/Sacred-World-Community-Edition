@@ -238,3 +238,63 @@ The claims it bears: docs/re/drawing.md, "The view's point".
 - At 22,95 the zoom 2 let the view go to the hero, its right edge then 463 beyond the line, and back at zoom 1 it stayed on the hero.
 
 The claims it bears: docs/re/drawing.md, "The view's point".
+
+## The crown's fade over the Dwarf at 4134,2656
+
+**Seen** 2026-12-04 for #4160 (the driver of #448 at 1024 × 768 by noon, the Dwarf of the save `all-arts-dwarf` at 4134,2656, a step `go +1,-1` from 4133,2657): the crown of the tree of a later row before him lies over his figure, its leaves over his head, body and legs at some third of their alpha (**estimate**, by eye and by his greed's cores, dimmed from white to some 200 under it; docs/re/effects.md, "The Dwarf's greed").
+**Probed** 2026-12-04 for #4166 (the driver of #448, the same save, cell and clock, 1024 × 768; a second Frida session over one frame of `0x62FF60`, hooked at the list's emptying `0x6325C8`, at each point's count `0x631665`, at each sprite's start `0x630417` with its pieces' corners, at each faded corner's store `0x6307B4` with its point, alpha and `k`, and at each update `0x6309B5`; two frames alike):
+- the list held the hero's point alone, at 514,323 on the screen, the middle of his rectangle, added after the frame's 40th sprite;
+- of the 65 sprites with pieces that the frame drew, 25 came after the point, 12 of them of a fading type, and the pieces of one alone met the point's box: the crown, `mixed.pak`'s sprite 418 of 39 pieces from 357,213 to 808,725 on the screen, the fifth sprite after the point (**confirmed**);
+- it faded 93 of its corners about the point, every one with `k` 0, each to `50 + 205·d/190` truncated: 73 at the nearest, 22 pixels from the point, and 86, 92, 101, 107, 108 and 113 at 34 to 59 pixels (**confirmed**);
+- the update after it raised `k` to 0.60, 93 over 4 × 39, and no later sprite faded about the point;
+- `0x6309B5` was reached after each of the 65 sprites (**confirmed**).
+
+The claims it bears: docs/re/drawing.md, "The trees about the heroes".
+
+## The spruces of 3476,2784 probed for k
+
+**Probed** 2026-12-04 for #4166 at a second place, the spruces south-east of the Dwarf's start (`load all-arts-dwarf`, the driver's `cell 3476,2784`, the clock at 12:00, the same hooks over one frame):
+- the list held the hero's point alone, at 511,323, added after the frame's 36th sprite, and seven sprites of a fading type after it met its box, spruces of `mixed.pak`'s sprites 408 and 411;
+- the first of them, the fourth sprite after the point, reached 2 pixels into the box at its left edge and faded 2 corners, 190 and 209 pixels from the point, to 255 with `k` 0;
+- the counter's 2 then raised `k` after each sprite drawn, by 2 over four times its pieces, to 0.32 by the next spruce, the one before the hero (from 52 pixels left of the point and 204 above it to 166 right and 116 below), which faded 54 corners with `k` 0.32: 61 at 25 pixels from the point, 68 at 32 and 73 at 36, a veil over him with the texels about its nearest corner dropped;
+- from the third spruce on `k` stood at its cap of 0.8: 63 at 50 pixels and 43 at 31.
+
+The claims it bears: docs/re/drawing.md, "The trees about the heroes".
+
+## The models' draw calls' device states
+
+**Seen** 2026-10-22 for #516 in the running original at the Seraphim's start: a hook on `0x405C90` found the state `0x2000` on at all 1,088 models drawn in 3 s.
+At 300 of the models' draw calls (`DrawIndexedPrimitiveStrided` at `0x4061BC`) the device itself answered so: the alpha test on, its reference 64 and its function `GREATER`; the blending on, `SRCALPHA` and `INVSRCALPHA`; the depth test and write on, `LESSEQUAL`; the culling counter-clockwise; the first stage's colour and alpha the texture's times the diffuse's, filtered linearly without mipmaps; the second stage off; and the material's diffuse alpha 1, which the lighting gives the vertices, whose format (`0x112`) has no colour of its own.
+
+The claims it bears: docs/re/drawing.md, "The models".
+
+## The blacksmith's apron at 3253,2867
+
+**Seen** 2026-10-22 for #516 in the running original: the blacksmith of (3253, 2867) shows the front flap of his apron cut to a strip under the belt, where his texture's two strokes of alpha 0 lie (docs/02 §4.6).
+
+The claims it bears: docs/re/drawing.md, "The models".
+
+## The floor-2 door of 272,2379
+
+**Seen** 2026-10-22 for #459 in the running original: the door of (272, 2379) on floor 2 of its building (`h` 168) has `+0xCC`, `+0xD0` at (14593.6, 127699.6) and its model there, unchanged over 45 s; the closed leaf is drawn whole in its doorway after the back wall's sprites of its cell (272, 2379), though its model's root stands in the cell (271, 2379) before it.
+
+The claims it bears: docs/re/drawing.md, "The models".
+
+## The chests' headings in 50,39 and 50,40
+
+**Seen** 2026-10-19 for #159 and #161 in the maintainer's screenshots of the original: the black chest by the chapel's pews (no heading, `chest.grn`'s −30°) and the wooden chest of a house of sector 50,40 (heading 330) stand alike, their long sides up and to the right, and the chest by the chapel's outer corner (heading 20) almost level.
+
+The claims it bears: docs/re/drawing.md, "The models' turn".
+
+## Flagged models drawn plain at detail 0
+
+**Seen** 2026-12-26 for #6441 under the driver of #448 (`DETAILLEVEL : 0` in `Settings.cfg` for the run): a Seraphim's new game on bronze at `3221,2536`, `god on`, `time 12:00`, `day-speed 0`, `zoom 0.5`.
+Equipped flagged wings `4006` (`wear 4006`, `SeraWings01.grn`, `flags = 0x180502`, kind 1, effect texture 194, into slot 17), and spawned peaceful zombies `34` (`flags = 0x108102`, kind 1, effect texture 194) at `+2,0` (`3223,2536`) and unflagged `33` (`flags = 0x8102`, kind 0) at `-2,0` (`3219,2536`), both held still.
+Probes ran on `0x44A966` (`uint@esi+0x10`), `0x44A99D` (`uint@esi+0x10`), `0x44A993`, `0x406510`, `0x40EA06`, and `0x40F270` with the inventory closed and open.
+- `0x44A966` (the `DETAILLEVEL` test in `0x44A8C0` reached only after `0x426450` passes) was reached 156 times for types `4006` and `34` alone (never for unflagged `33`, `1`, `4007`, or `7901`), each followed immediately on the same frame by `0x44A99D` (`cGranny::render` branch; 426 total calls across all six drawn models).
+- `0x44A993` (`call 0x406510`) and `0x406510` (`cGranny::renderComplex`) were reached 0 times.
+- With the inventory open showing wings `4006` in equipment slot 17, `0x40EA06` (`0x40E9C0`'s `DETAILLEVEL` test) was reached 230 times and `0x40F270` (orthographic item `renderComplex`) 0 times.
+- In the frames, zombie 34 and the Seraphim's wings 4006 (both on her figure and in equipment slot 17) drew plain in their own textures, with grass and background visible through their transparent holes and no blue effect.
+  The Seraphim and both zombies stood on soft dark shadow dots.
+
+The claims it bears: docs/re/drawing.md, "The models' effects" and "The shadow dots".

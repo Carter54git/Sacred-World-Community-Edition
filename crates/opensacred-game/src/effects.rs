@@ -7,8 +7,9 @@
 //! module follows the poison's merging (30, #1354) and its cure, the potions' 33 held alone
 //! (#1353), the ids held alone, renewed or refused (`opensacred_rules::fight::alone`), and the
 //! conversion's turn of sides (14); the
-//! others are followed where a feature reads them. At each tick an NPC's bleeding (23) and a
-//! creature's poison (30) strike their bearer, and an NPC whose time (29) is out dies.
+//! others are followed where a feature reads them. At each tick an NPC's bleeding (23), a
+//! creature's poison (30) and sets 27 and 31's burn (38) strike their bearer, and an NPC whose
+//! time (29) is out dies.
 
 use bevy::ecs::entity::MapEntities;
 use bevy::prelude::*;
@@ -93,6 +94,21 @@ impl Effects {
         }
     }
 
+    /// Clears every effect's source entity (used when exporting a hero into a standalone character
+    /// file that carries no world entity references).
+    pub fn clear_sources(&mut self) {
+        for timed in &mut self.0 {
+            timed.source = None;
+        }
+    }
+
+    /// Removes all active timed effects (the command `effect --clear`).
+    pub fn clear(&mut self) -> usize {
+        let count = self.0.len();
+        self.0.clear();
+        count
+    }
+
     /// Adds `effect` from `source` for `seconds` at the list's end, held alone as
     /// [`opensacred_rules::fight::add_effect`] holds it.
     pub fn add_from(&mut self, effect: Effect, seconds: f32, source: Entity) {
@@ -152,10 +168,10 @@ impl Effects {
         opensacred_rules::fight::add_wound(&mut self.0, value, seconds, source)
     }
 
-    /// Adds the effect 38 from `source` for `seconds` ([`opensacred_rules::fight::add_spare`],
-    /// #3438).
-    pub fn spare(&mut self, seconds: f32, source: Entity) {
-        opensacred_rules::fight::add_spare(&mut self.0, seconds, source);
+    /// Adds a strike's effect 38 from `source` ([`opensacred_rules::fight::add_spare`];
+    /// docs/re/sets.md, "Sets 27 and 31's burn (effect 38)"). Whether it changed the list.
+    pub fn spare(&mut self, spare: opensacred_rules::fight::Spared, source: Entity) -> bool {
+        opensacred_rules::fight::add_spare(&mut self.0, spare, source)
     }
 
     /// Adds a potion's effect 33 for `seconds` ([`opensacred_rules::fight::add_alone`]).
@@ -349,6 +365,28 @@ impl Effects {
             }
             // Ended without a last gathering (docs/decisions/drawing.md, "A poison's last glow at
             // its bearer's death left out").
+            if dead {
+                timed.left = CURED_LEFT;
+                continue;
+            }
+            let (gathered, strike) =
+                opensacred_rules::fight::poison_tick(timed.effect.art, timed.effect.value, seconds);
+            timed.effect.art = gathered;
+            strikes.extend(strike.map(|strike| (strike, timed.source)));
+        }
+        strikes
+    }
+
+    /// A step of `seconds` of each effect 38 (`SPARED_BY_FIRE`, `0x560DAD`–`0x561045`;
+    /// docs/re/sets.md, "Sets 27 and 31's burn (effect 38)"): the fire damage of each strike and
+    /// the creature that gave the burn, using [`opensacred_rules::fight::poison_tick`]; on a dead
+    /// bearer, `dead`, each sets its seconds to [`CURED_LEFT`] (`0x560DE6`) and strikes nothing.
+    fn fire_burn_step(&mut self, seconds: f32, dead: bool) -> Vec<(u32, Option<Entity>)> {
+        let mut strikes = Vec::new();
+        for timed in &mut self.0 {
+            if timed.effect.id != opensacred_rules::fight::SPARED_BY_FIRE {
+                continue;
+            }
             if dead {
                 timed.left = CURED_LEFT;
                 continue;
@@ -642,6 +680,65 @@ fn poison(
     }
 }
 
+/// Each creature's sets 27 and 31 burn (effect 38, `SPARED_BY_FIRE`) at each tick of the world
+/// (`0x560340` at `0x560DAD`–`0x561045`; docs/re/sets.md, "Sets 27 and 31's burn (effect 38)"):
+/// each strike sends fixed fire damage from the creature that gave the effect (or the bearer
+/// itself when none is stored), of kind 0 and second word 17 (`fight::Word::Tick`), bypassing
+/// resistances and triggering neither poison 30 nor effect 38; on a dead or dying bearer the
+/// effect ends at the next wear (`CURED_LEFT`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system's queries carry their filters"
+)]
+fn fire_burn(
+    tick: Res<WorldTick>,
+    mut hits: MessageWriter<fight::Hit>,
+    mut creatures: Query<
+        (
+            Entity,
+            &mut Effects,
+            Option<&fight::Health>,
+            Has<npcs::Dies>,
+        ),
+        Without<crate::sectors::OffTimer>,
+    >,
+) {
+    let Some(seconds) = tick.seconds else {
+        return;
+    };
+    for (entity, mut effects, health, dies) in &mut creatures {
+        if !effects.holds(opensacred_rules::fight::SPARED_BY_FIRE) {
+            continue;
+        }
+        let dead = dies || health.is_none_or(|health| health.current == 0);
+        let strikes = effects
+            .bypass_change_detection()
+            .fire_burn_step(seconds.min(STEP_AT_MOST), dead);
+        for (strike, source) in strikes {
+            let attacker = source.unwrap_or(entity);
+            debug!("effects: effect 38 of {attacker} burns {entity} for {strike} fire");
+            hits.write(fight::Hit {
+                attacker,
+                target: entity,
+                share: 1.0,
+                ranged: false,
+                art: None,
+                fixed: Some([
+                    0.0,
+                    f32::from(u16::try_from(strike).unwrap_or(u16::MAX)),
+                    0.0,
+                    0.0,
+                ]),
+                kind: fight::Kind::Plain,
+                word: fight::Word::Tick,
+                ward: false,
+                object: false,
+                weapon: None,
+            });
+        }
+    }
+}
+
 /// Makes the hero's attack, defence, damage, resistances, attack speed and regeneration anew with
 /// its effects whenever they change, at its level and with what it holds and wears, as its
 /// level-up makes them (`fight::level_up`); and as the right button's art changes, which its
@@ -752,6 +849,7 @@ impl Plugin for EffectsPlugin {
                 script_bleedings,
                 bleed.run_if(crate::frame::ticked),
                 poison.run_if(crate::frame::ticked),
+                fire_burn.run_if(crate::frame::ticked),
                 refit_hero,
                 refit_npcs,
             )
@@ -1380,6 +1478,85 @@ mod tests {
             (hero.speeds[1] - 180.0 * 1.25 * 0.97).abs() < 1e-3,
             "braked speeds={:?}",
             hero.speeds
+        );
+    }
+
+    #[test]
+    fn effect_38_ticks_fire_damage_with_word_tick_and_ends_on_dead_bearer() {
+        #[derive(Resource, Default)]
+        struct Fired(Vec<fight::Hit>);
+        fn collect(mut hits: MessageReader<fight::Hit>, mut fired: ResMut<Fired>) {
+            fired.0.extend(hits.read().copied());
+        }
+        let mut app = App::new();
+        let mut tick = WorldTick::default();
+        tick.seconds = Some(0.3);
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(tick)
+            .init_resource::<Fired>()
+            .add_message::<fight::Hit>()
+            .add_systems(Update, (wear, fire_burn, collect).chain());
+        let world = app.world_mut();
+        let attacker = world.spawn_empty().id();
+        let burn = opensacred_rules::fight::Spared {
+            whole: 18,
+            value: 2.5,
+            seconds: 4.0,
+            gathered: 3,
+        };
+        let mut live_effects = Effects::default();
+        assert!(live_effects.spare(burn, attacker));
+        // Same source discarded.
+        assert!(!live_effects.spare(
+            opensacred_rules::fight::Spared {
+                seconds: 10.0,
+                ..burn
+            },
+            attacker,
+        ));
+        let mut dead_effects = Effects::default();
+        assert!(dead_effects.spare(burn, attacker));
+        let mut sourceless = Effects::default();
+        assert!(sourceless.spare(burn, attacker));
+        sourceless.0[0].source = None;
+        let health = |current| fight::Health {
+            current,
+            most: 100,
+            level: 1,
+        };
+        let living = world.spawn((live_effects, health(50))).id();
+        let dead = world.spawn((dead_effects, health(0))).id();
+        let self_burnt = world.spawn((sourceless, health(50))).id();
+
+        // After 4 ticks (1.2 s), gathered 3 + 4 * 75 = 303 > 99 * 2.5 (247.5) -> 3 fire damage!
+        for _ in 0..4 {
+            app.update();
+        }
+        let fired = &app.world().resource::<Fired>().0;
+        let living_hits: Vec<_> = fired.iter().filter(|h| h.target == living).collect();
+        assert_eq!(living_hits.len(), 1);
+        assert_eq!(living_hits[0].attacker, attacker);
+        assert_eq!(living_hits[0].fixed, Some([0.0, 3.0, 0.0, 0.0]));
+        assert_eq!(living_hits[0].kind, fight::Kind::Plain);
+        assert_eq!(living_hits[0].word, fight::Word::Tick);
+        // Remainder 303 % 100 = 3 kept in `art`.
+        assert_eq!(
+            app.world().get::<Effects>(living).unwrap().timed()[0]
+                .effect
+                .art,
+            3
+        );
+        // Sourceless entry strikes from its bearer itself.
+        let self_hits: Vec<_> = fired.iter().filter(|h| h.target == self_burnt).collect();
+        assert_eq!(self_hits.len(), 1);
+        assert_eq!(self_hits[0].attacker, self_burnt);
+        // Dead bearer emitted no fire strike and had effect 38 cleared on next wear.
+        assert!(fired.iter().all(|h| h.target != dead));
+        assert!(
+            !app.world()
+                .get::<Effects>(dead)
+                .unwrap()
+                .holds(opensacred_rules::fight::SPARED_BY_FIRE)
         );
     }
 }

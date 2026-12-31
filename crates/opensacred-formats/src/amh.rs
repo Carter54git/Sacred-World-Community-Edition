@@ -6,8 +6,8 @@
 //!
 //! Of the sections' contents the module decodes the summary (level, class, name, the equipment's
 //! types, the difficulties won), the player's statistics, the creature's stats, equipment and
-//! combat arts, the inventory's items with their socketed items' records, and the backpack's grid,
-//! weapon sets and art slots.
+//! combat arts, the inventory's items with their socketed items' records, the backpack's grid,
+//! weapon sets and art slots, and the world's explored sector bitmaps.
 
 use crate::error::{ErrorKind, Result, field, to_usize};
 use crate::reader::Reader;
@@ -37,6 +37,15 @@ pub const BACKPACK: u32 = 0xCA;
 /// A stored section whose 64 bytes on disk stand for a table size of 556: the player's statistics
 /// (docs/02 §9, "The statistics").
 const MINI: u32 = 0xC4;
+/// The explored-map section (`0xCD` compressed, `0xCC` raw; docs/02 §9).
+pub const EXPLORED: u32 = 0xCD;
+const EXPLORED_RAW: u32 = 0xCC;
+/// The explored-map section's header magic (`0x605418`, `0x606A80`).
+const EXPLORED_MAGIC: u32 = 0xB00B_B00B;
+/// The explored-map entry flag marking a null sector pointer with no bitmap payload.
+const EXPLORED_NULL: u32 = 0xDEAD_B00B;
+/// Bytes per sector explored bitmap (32 × 32 bits, 1 bit per 2 × 2 cells; `0x622B80`).
+pub const EXPLORED_BYTES: usize = 0x80;
 /// The marker of an item's block in the inventory section, after the item's type, and how far
 /// from it the block holds the object's id (`u16`), the type again and the item's record.
 const ITEM_MARK: [u8; 4] = 0xFEED_F00Du32.to_le_bytes();
@@ -534,7 +543,6 @@ impl Amh {
         Ok(packed)
     }
 
-    /// The decoded summary section.
     /// The player's statistics of the section `0xC4`.
     pub fn statistics(&self) -> Result<Statistics> {
         let section = self.section(MINI, "AMH statistics section")?;
@@ -553,6 +561,61 @@ impl Amh {
         })
     }
 
+    /// The non-zero sector explored bitmaps of the section `0xCD` (or uncompressed `0xCC`;
+    /// docs/02 §9; docs/re/underworld.md, "What the hero's file carries"):
+    /// each entry is `(sector_id, bitmap)` for a present sector whose 128-byte bitmap has at least
+    /// one non-zero byte.
+    pub fn explored(&self) -> Result<Vec<(u32, [u8; EXPLORED_BYTES])>> {
+        let section = self
+            .sections
+            .iter()
+            .find(|s| s.tag == EXPLORED || s.tag == EXPLORED_RAW)
+            .ok_or_else(|| {
+                Reader::new(&[]).error(field("AMH explored section", 0, "one".into()))
+            })?;
+        let mut r = Reader::new(&section.data);
+        let magic = r.u32()?;
+        if magic != EXPLORED_MAGIC {
+            return Err(r.error_at(
+                0,
+                field(
+                    "AMH explored section's magic",
+                    magic.into(),
+                    format!("{EXPLORED_MAGIC:#010X}"),
+                ),
+            ));
+        }
+        let count = r.u32()?;
+        let _ = (r.u32()?, r.u32()?);
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let index = r.u32()?;
+            let flag_at = r.offset();
+            let flag = r.u32()?;
+            match flag {
+                EXPLORED_NULL => {}
+                0 => {
+                    let bits: [u8; EXPLORED_BYTES] = r.array("AMH explored sector bitmap")?;
+                    if bits.iter().any(|&b| b != 0) {
+                        out.push((index, bits));
+                    }
+                }
+                other => {
+                    return Err(r.error_at(
+                        flag_at,
+                        field(
+                            "AMH explored sector flag",
+                            other.into(),
+                            format!("0 or {EXPLORED_NULL:#010X}"),
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The decoded summary section (`0xC3`).
     pub fn summary(&self) -> Result<Summary> {
         let section = self.section(SUMMARY, "AMH summary section")?;
         let mut r = Reader::new(&section.data);
@@ -899,6 +962,89 @@ mod tests {
         let mut d = file();
         d[HEADER + 12 * 7] = 5;
         assert!(error(&d).contains("`unused AMH slot` is 5"));
+    }
+
+    #[test]
+    fn explored_section_decodes_non_zero_sectors_and_refuses_bad_magic_or_flag() {
+        let mut data = Vec::new();
+        data.extend(EXPLORED_MAGIC.to_le_bytes());
+        data.extend(3u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        // Entry 0: null sector pointer (8 bytes, no payload).
+        data.extend(0u32.to_le_bytes());
+        data.extend(EXPLORED_NULL.to_le_bytes());
+        // Entry 1: present all-zero sector (skipped).
+        data.extend(2581u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend([0u8; EXPLORED_BYTES]);
+        // Entry 2: present non-zero sector (returned).
+        let mut expected_bits = [0u8; EXPLORED_BYTES];
+        expected_bits[7] = 0x5A;
+        data.extend(2582u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend(expected_bits);
+
+        for tag in [EXPLORED, EXPLORED_RAW] {
+            let amh = Amh {
+                sections: vec![Section {
+                    slot: 6,
+                    tag,
+                    size: u32::try_from(data.len()).unwrap(),
+                    compressed: tag == EXPLORED,
+                    data: data.clone(),
+                }],
+            };
+            assert_eq!(amh.explored().unwrap(), vec![(2582, expected_bits)]);
+        }
+
+        // Missing section returns an error.
+        let missing = Amh { sections: vec![] };
+        assert!(
+            missing
+                .explored()
+                .unwrap_err()
+                .to_string()
+                .contains("`AMH explored section`")
+        );
+
+        // Bad magic returns an error at offset 0.
+        let mut bad_magic = data.clone();
+        bad_magic[0] ^= 0xFF;
+        let amh = Amh {
+            sections: vec![Section {
+                slot: 6,
+                tag: EXPLORED,
+                size: u32::try_from(bad_magic.len()).unwrap(),
+                compressed: true,
+                data: bad_magic,
+            }],
+        };
+        assert!(
+            amh.explored()
+                .unwrap_err()
+                .to_string()
+                .contains("`AMH explored section's magic`")
+        );
+
+        // Unknown sector flag returns an error.
+        let mut bad_flag = data;
+        bad_flag[20..24].copy_from_slice(&0x1234u32.to_le_bytes());
+        let amh = Amh {
+            sections: vec![Section {
+                slot: 6,
+                tag: EXPLORED,
+                size: u32::try_from(bad_flag.len()).unwrap(),
+                compressed: true,
+                data: bad_flag,
+            }],
+        };
+        assert!(
+            amh.explored()
+                .unwrap_err()
+                .to_string()
+                .contains("`AMH explored sector flag`")
+        );
     }
 }
 

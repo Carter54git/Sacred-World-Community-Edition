@@ -24,11 +24,11 @@ const RUNES: u8 = 28;
 /// The rings' category, whose page also takes the sold items of [`ALSO_WITH_RINGS`].
 const RINGS: u8 = 8;
 const ALSO_WITH_RINGS: [u8; 3] = [RUNES, 7, 15];
-/// The items that fit nowhere which end a fill (`0x6DA8AB`).
+/// The items not made (no type, no room, or placed as they are) which end a fill (`0x6DA320`).
 const MISSES: u32 = 5;
-/// The potions below which a page of them is topped up (`0x6DB71F`).
+/// The potions below which a page of them is topped up (`0x6DAD90`).
 const POTIONS_KEPT: usize = 8;
-/// The weapon skill whose list the Dwarf takes only its guns of (`0x6DA7C2`), and the Dwarf's
+/// The weapon skill whose list the Dwarf takes only its guns of (`0x6DA320`), and the Dwarf's
 /// type; the guns by their kinds (`0x428000`, [`crate::equipment::GUNS`]).
 const RANGED: u32 = 7;
 const DWARF: u32 = 8;
@@ -71,7 +71,7 @@ impl Page {
         Self::ALL.into_iter().find(|page| page.takes(category))
     }
 
-    /// A category of the page's list by its weights (`0x6D9710` and `0x6DA8FE`): `r = ⌊rand() ·
+    /// A category of the page's list by its weights (`0x6D9710` and `0x6DA320`): `r = ⌊rand() ·
     /// u · W⌋`, `u` the float a little below 1/32767 and `W` the weights' sum, and the first
     /// category whose weights summed in turn pass `r`; none where `r` reaches `W`.
     fn pick(self, dice: &mut impl Dice) -> Option<u8> {
@@ -156,7 +156,7 @@ impl Buyer<'_> {
             .map_or(0, |&(_, level)| level)
     }
 
-    /// The quality keys that the hero's trading gives (`0x6DA46C`): `x = 10.5·s/(L + 1)` of the
+    /// The quality keys that the hero's trading gives (`0x6DA320`): `x = 10.5·s/(L + 1)` of the
     /// trading skill `s` and the hero's level `L`, the keys from `⌊(x + 2)/4⌋` to `⌊min(x, 10) +
     /// 2⌋`, the least one below the most where it would reach it.
     pub fn keys(&self) -> (i64, i64) {
@@ -230,6 +230,23 @@ impl Shelf {
         Some(key)
     }
 
+    /// Auto-sorts the page's grid in column-first mode 0 (`cInventoryEntry::autoSortItems(0)`,
+    /// `0x5DB6B0`, called by `cUI_Merchandise::onShow`, `0x6DAC40`), using `category` for each
+    /// item's `items.pak` category.
+    pub fn auto_sort(&mut self, category: impl Fn(u32) -> u8) {
+        if let Some(grid) = self.grid.sorted(
+            |key| {
+                self.items
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or(0, |(_, d)| category(d.item))
+            },
+            false,
+        ) {
+            self.grid = grid;
+        }
+    }
+
     /// Empties the page (`0x6D9B90(1)`).
     fn clear(&mut self) {
         self.items.clear();
@@ -281,7 +298,7 @@ impl Shelf {
         let made = category.is_some_and(|c| !matches!(c, POTIONS | RUNES | 26 | 30 | 31))
             && !drops::GOLD.contains(&item);
         let dropped = if made {
-            // The fourth argument's rolls (`0x6D9F6E`).
+            // The fourth argument's rolls (`0x6D9DE0`).
             if dice.below(4) == 0 && dice.below(4) == 0 {
                 dice.below(4);
             }
@@ -303,7 +320,7 @@ impl Shelf {
         if made { Added::Made } else { Added::Placed }
     }
 
-    /// One weapon of the hero's best weapon skill (`0x6DA54F`): of the balance's lists in their
+    /// One weapon of the hero's best weapon skill (`0x6DA320`): of the balance's lists in their
     /// skills' order, the skill of the highest level, one of the same level taking its place in
     /// one case of two; one of its list at random, of the guns alone for the Dwarf's ranged
     /// combat, the others drawn out in turn; none where no list is taken.
@@ -395,7 +412,7 @@ impl Shelf {
         }
     }
 
-    /// Tops the potions up (`0x6DB712`): on a page of the potions holding fewer than 8, `⌊4 +
+    /// Tops the potions up (`0x6DAD90`): on a page of the potions holding fewer than 8, `⌊4 +
     /// 12·r⌋` more, each the drops' potion of the difficulty of the rows 2 to 4 where it is no
     /// healing one.
     fn top_up(&mut self, buyer: &Buyer, supply: &impl Supply, dice: &mut impl Dice) {
@@ -436,7 +453,8 @@ impl Stock {
     /// page in turn): for another merchant than the last, each page emptied and filled; for the
     /// same, in one case of two up to five cells emptied and `R(1, 2k)` tries made of the `k`
     /// items that left; the potions topped up either way. A merchant's own items that the scripts
-    /// give it (`0x6DA1A0`) are none in the release (docs/re/trade.md, "The stock", #2939).
+    /// give it (`0x6DA1A0`) are omitted (docs/re/trade.md, "The stock"; docs/decisions/netscript.md,
+    /// "EquipNPC omits merchant stock and tags 0x7B and 0x9E").
     pub fn visit(
         &mut self,
         merchant: u64,
@@ -466,7 +484,7 @@ impl Stock {
     }
 }
 
-/// A fill's tries for a merchant of level `level` (`0x6DA36F`): `⌊10 + r·(⌊10 + 10·r'⌋ + 10·t)⌋`,
+/// A fill's tries for a merchant of level `level` (`0x6DA320`): `⌊10 + r·(⌊10 + 10·r'⌋ + 10·t)⌋`,
 /// `t = min(⌊level/20⌋, 5)`.
 fn rolled_tries(level: u32, dice: &mut impl Dice) -> u32 {
     let t = (level / 20).min(5);
@@ -479,7 +497,7 @@ fn roll(dice: &mut impl Dice) -> f64 {
     f64::from(dice.below(32_768)) * f64::from(UNIT)
 }
 
-/// A level's roll of an item made for a page (`0x6D9FE6`): `R(⌊0.98·L⌋, ⌊1.1·L⌋)` in one case of
+/// A level's roll of an item made for a page (`0x6D9DE0`): `R(⌊0.98·L⌋, ⌊1.1·L⌋)` in one case of
 /// two, by the floats a little above 0.98 and 1.1, else `L`.
 fn level_roll(level: u32, dice: &mut impl Dice) -> i64 {
     if dice.below(2) == 0 {

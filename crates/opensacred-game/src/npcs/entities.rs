@@ -2,8 +2,10 @@
 //! level, an object's at its drawn position, turned to its heading, its health ([`most_health`],
 //! [`health_kept`]) and its item's texture ([`load_texture`]).
 //!
-//! A position's third number is the layer the object lies in (**hypothesis**, docs/re/drawing.md):
-//! an object or NPC on a building's floor shows with its building's state (`buildings::Layered`).
+//! A position's third number selects a building floor on building cells (ground bit 0,
+//! `0x5FBA40`, `0x5FCCB0`, `0x634EC0`; docs/re/drawing.md, "Buildings: masks and layers") and
+//! ground otherwise: an object or NPC on a building's floor shows with its building's state
+//! (`buildings::Layered`).
 //! A chest, a barrel or a book stand takes its cell, which the creatures go round
 //! (`terrain::Heights::occupy`, docs/re/movement.md, "The objects in the way").
 
@@ -30,60 +32,57 @@ pub(super) const FX_NO_LIFT: std::ops::RangeInclusive<u32> = 0x300..=0x39C;
 /// Horse class rows from `Balance.bin` tail table 4 (`HorseData:`), each `(class_id, [7 words])`.
 pub(super) type HorseRows = [(u32, [u32; 7])];
 
+/// Resolves a placement's standing [`Level`] (`0x5FBA40`, `0x5FCCB0`, `0x5FCEE9`–`0x5FCF5E`;
+/// docs/re/movement.md, "Changing layers"; docs/re/drawing.md, "Buildings: masks and layers"):
+/// its requested building floor when the cell belongs to a building having that floor, or floor 1
+/// when lifted off a building's mass (nibble 1 or 2) outside [`FX_NO_LIFT`].
+pub(super) fn placement_level(placement: &Placement, heights: &Heights) -> Level {
+    let (x, y) = placement.cell;
+    let (Ok(cx), Ok(cy)) = (i32::try_from(x), i32::try_from(y)) else {
+        return None;
+    };
+    if let Ok(floor) = usize::try_from(placement.layer)
+        && floor > 0
+    {
+        heights.on_floor((cx, cy), floor)
+    } else if placement.layer == 0 && !FX_NO_LIFT.contains(&placement.creature.0) {
+        heights.lifted_onto((cx, cy))
+    } else {
+        None
+    }
+}
+
 /// Spawns the NPC or the object of `placement`: its model on its cell and level, an object's at
-/// its drawn position (`model_position`), turned to its heading, with its texture, its items, its
-/// shadow, its clips, its walk and its place in the others' way. An object that has no model (an
-/// effect, a piece of the Pong, a summoning, an element of the forge, a dwarves' magic, a prison,
-/// a sound's loop) is spawned as its own component at its point instead.
+/// its drawn position (`model_position`), turned to its heading, with its texture, its items
+/// (docs/decisions/spawning.md, "Held items count from the making"), its shadow, its clips, its
+/// walk and its place in the others' way. An object that has no model (an effect, a piece of the
+/// Pong, a summoning, an element of the forge, a dwarves' magic, a prison, a sound's loop) is
+/// spawned as its own component at its point instead.
 pub(super) fn spawn(
     commands: &mut Commands,
     placement: &Placement,
     heights: &Heights,
     states: &buildings::Buildings,
     assets: &AssetServer,
-    // The creature's level, the balance's values of its fight, the templates of the items'
-    // values, and the horse data rows (`Balance.bin` tail table 4, #6143).
-    (grade, rules, templates, horses): (u32, &fight::Rules, &fight::Templates, &HorseRows),
+    // The creature's level, the balance's values of its fight, the templates and quality-pass
+    // tables of the items' values, and the horse data rows (`Balance.bin` tail table 4, #6143).
+    (grade, rules, (templates, sockets), horses): (
+        u32,
+        &fight::Rules,
+        (&fight::Templates, &opensacred_rules::drops::Sockets),
+        &HorseRows,
+    ),
 ) -> Entity {
     let (x, y) = placement.cell;
     let mut position = iso::ground(x as f32 + 0.5, y as f32 + 0.5);
-    // On a building's floor: the building whose floor's grid holds the cell, or the
-    // cell's on the ground; on its level's heights, a floor's at the floor's height.
-    let floor = usize::try_from(placement.layer).ok().filter(|&f| f > 0);
-    let on_floor = match (i32::try_from(x), i32::try_from(y), floor) {
-        (Ok(cx), Ok(cy), Some(floor)) => heights.building_on_floor((cx, cy), floor),
-        _ => None,
-    };
-    // Any object or creature outside [`FX_NO_LIFT`] put with floor 0 on a building's mass
-    // (nibble 1 or 2) goes onto the building's floor 1 where its grid holds the cell walkable
-    // (`0x5FCCB0`, `0x5FCEE9`–`0x5FCF5E`; docs/re/movement.md, "Changing layers").
-    let massed = match (i32::try_from(x), i32::try_from(y), placement.layer) {
-        (Ok(cx), Ok(cy), 0) if !FX_NO_LIFT.contains(&placement.creature.0) => {
-            heights.lifted_onto((cx, cy))
-        }
-        _ => None,
-    };
-    let level = match (on_floor, floor) {
-        (Some(building), Some(floor)) => heights.floor_level(building, floor),
-        _ => massed,
-    };
+    // On a building's floor only when the ground cell belongs to a building with that floor, or
+    // lifted from floor 0 onto floor 1 off a building's mass (`0x5FBA40`, `0x5FCCB0`).
+    let level = placement_level(placement, heights);
     position.y = heights
         .standing(position.x, position.z, level)
         .unwrap_or(0.0);
     // In its layer of the building whose floor or cell it is on, if any.
-    let layered = if massed.is_some() {
-        buildings::Layered::at(heights, position.x, position.z, level)
-    } else {
-        buildings::Layered::of(
-            heights,
-            on_floor.or_else(|| {
-                heights
-                    .building(position.x, position.z)
-                    .map(|(building, _)| building)
-            }),
-            placement.layer,
-        )
-    };
+    let layered = buildings::Layered::at(heights, position.x, position.z, level);
     // Its model where its record draws it, an object's where its `0x20` shows.
     let model = model_position(position, placement.drawn);
     let off = Vec2::new(model.x - position.x, model.z - position.z).length();
@@ -210,6 +209,7 @@ pub(super) fn spawn(
     }
     let mut entity = commands.spawn((
         models::scene(assets, &placement.model),
+        crate::model_effects::ItemType(placement.creature.0),
         Transform::from_translation(model)
             .with_rotation(hero::facing(heading(placement.heading)))
             .with_scale(Vec3::splat(iso::MODEL_SCALE)),
@@ -317,8 +317,10 @@ pub(super) fn spawn(
                 ),
             ));
         }
-        // The category `0x20`'s, which the original draws under the water too (`0x434070`).
-        if minds::still(creature) {
+        // The category `0x20`'s (`minds::STILL_CATEGORY`), which takes no behaviour and draws
+        // under the water too (`0x434070`).
+        mind.still = placement.still;
+        if placement.still {
             entity.insert((Still, models::Sinks));
         }
         bevy::log::debug!(
@@ -345,31 +347,41 @@ pub(super) fn spawn(
             entity.insert(Talk(talk.clone()));
         }
         // Its attack, defence, damage and resistances with the values of its items, made at its
-        // level (`0x5D5080`), the same each time it is made, its hits' share, and its
-        // regeneration.
+        // level (`0x5D5080`), the same each time it is made (docs/decisions/spawning.md, "Sectors'
+        // creatures kept and seeded"), its hits' share, and its regeneration.
         let mut dice = spawning::Rng::of(x, y, usize::try_from(creature).unwrap_or(0));
         // A creature hostile to the hero hardened on platinum and niobium (`0x5796A0`, #1125).
-        // A vision fights by its mark's values (#4550).
+        // A vision fights by its mark's values (#4550); a horse seeds `+0x40` from its `HorseData`
+        // row (`0x579A31`–`0x579AD1`).
+        let horse_pace = (placement.class == HORSES_CLASS)
+            .then(|| {
+                let class = opensacred_rules::horses::class(placement.horse_class);
+                opensacred_rules::horses::Row::of(horses, class).pace
+            })
+            .filter(|&pace| pace > 0);
         let base = fight::Base(opensacred_rules::fight::Base {
             hardened: rules.hardened(minds::hostile_to_heroes(placement.side, creature)),
             vision,
+            horse_pace,
             ..placement.base.0
         });
         // A fill's black rider's weapon at its level brought to bronze's scale, on the run's
         // difficulty, which the item maker reads itself (`0x5522D0` at `0x47EAFE`, `0x182EE44`
         // at `0x5D55A3`, #4322); a riding one of a save older than its mark by its ride.
+        // Any other `FillSector` creature's items are made at the fill run's shared level (at
+        // most 300, `0x47D34B`), before per-creature dungeon/sector/rank levelling.
+        let items_grade = placement
+            .fill_items_level
+            .map_or(grade, |level| level.min(300));
         let held_grade = if placement.bronze_arms || placement.rides {
             rules.on_bronze(grade)
         } else {
-            grade
+            items_grade
         };
-        let horse_pace = (placement.class == HORSES_CLASS)
-            .then(|| {
-                let class = opensacred_rules::horses::class(placement.horse_class);
-                opensacred_rules::horses::Row::of(horses, class)
-            })
-            .filter(|row| row.pace > 0)
-            .map(|row| row.pace_factor());
+        // Hostile `CreateNPC` bosses/champions levelled at spawn (`!placement.unfought()`) skip
+        // `first_fight` (`0x550E50`, docs/decisions/fight.md, "Bosses and champions levelled when
+        // made"), so their held and worn items are remade directly at `grade` with quality key 0.
+        let levelled_boss = placement.rank != fight::Rank::Common && !placement.unfought();
         let arms = Arms {
             base,
             plain: placement.plain,
@@ -379,15 +391,50 @@ pub(super) fn spawn(
                 .iter()
                 .enumerate()
                 .map(|(index, &held)| {
-                    let level = placement
-                        .ruled
-                        .held_level(index, (held_grade, rules.on_bronze(grade)));
-                    let values = templates.make_or_kept(
-                        held.item,
-                        level,
-                        (rules.difficulty(), 0),
-                        &mut dice,
-                    );
+                    // `CreateNPC` (`0x484DEE`, docs/re/items.md, "A creature's items") remakes
+                    // only category-5 weapons with a random quality key 0–3 via `quality::pass`,
+                    // and `BY_RULES` (`0x484908`–`0x484C15`, docs/re/spawning.md) remakes its
+                    // first item at `on_bronze(grade)` with key 0–3, both skipped when tag `0x7B`
+                    // (`keep_items`, `0x482A8C`, `0x484D1F`) is set.
+                    let values = if placement.made.1 && levelled_boss {
+                        templates.make_or_kept(held.item, grade, (rules.difficulty(), 0), &mut dice)
+                    } else if placement.made.1 {
+                        if placement.ruled.held {
+                            if index == 0 && !placement.keep_items {
+                                let key = dice.below(4);
+                                opensacred_rules::drops::make_with_quality(
+                                    (templates, sockets),
+                                    (held.item, held.category, held.kind),
+                                    (rules.on_bronze(grade), rules.difficulty(), key),
+                                    &mut dice,
+                                )
+                            } else {
+                                templates.make_or_kept(
+                                    held.item,
+                                    spawning::CREATE_NPC_ITEMS_LEVEL,
+                                    (rules.difficulty(), 0),
+                                    &mut dice,
+                                )
+                            }
+                        } else if held.category == WEAPON && !placement.keep_items {
+                            let key = dice.below(4);
+                            opensacred_rules::drops::make_with_quality(
+                                (templates, sockets),
+                                (held.item, held.category, held.kind),
+                                (held_grade, rules.difficulty(), key),
+                                &mut dice,
+                            )
+                        } else {
+                            templates.record(held.item)
+                        }
+                    } else {
+                        templates.make_or_kept(
+                            held.item,
+                            held_grade,
+                            (rules.difficulty(), 0),
+                            &mut dice,
+                        )
+                    };
                     (held, values)
                 })
                 .collect(),
@@ -395,14 +442,39 @@ pub(super) fn spawn(
                 .worn
                 .iter()
                 .map(|&(item, category)| {
-                    let level = placement.ruled.worn_level(grade);
-                    let values =
-                        templates.make_or_kept(item, level, (rules.difficulty(), 0), &mut dice);
+                    let values = if placement.made.1 && levelled_boss {
+                        templates.make_or_kept(item, grade, (rules.difficulty(), 0), &mut dice)
+                    } else if placement.made.1 {
+                        if placement.ruled.worn {
+                            templates.make_or_kept(
+                                item,
+                                spawning::CREATE_NPC_ITEMS_LEVEL,
+                                (rules.difficulty(), 0),
+                                &mut dice,
+                            )
+                        } else if category == WEAPON && !placement.keep_items {
+                            let key = dice.below(4);
+                            opensacred_rules::drops::make_with_quality(
+                                (templates, sockets),
+                                (item, category, None),
+                                (items_grade, rules.difficulty(), key),
+                                &mut dice,
+                            )
+                        } else {
+                            templates.record(item)
+                        }
+                    } else {
+                        templates.make_or_kept(
+                            item,
+                            items_grade,
+                            (rules.difficulty(), 0),
+                            &mut dice,
+                        )
+                    };
                     (item, category, values)
                 })
                 .collect(),
             mounted: placement.rides,
-            horse_pace,
         };
         for (held, values) in &arms.holding {
             if let Some(values) = values {
@@ -431,11 +503,13 @@ pub(super) fn spawn(
             entity.insert(Dies::unkilled());
         }
         let (values, hits) = arms.fight(grade, rules);
-        // Its walk and run by its pace (`0x4F75F0`, #599; horse-class pace from `Balance.bin`
-        // for horses, #6143).
-        let pace = arms.pace_of(&values);
-        mind.speed = placement.speed[0] * pace;
-        mind.run = placement.speed[1] * pace;
+        let names = placement.clips.clone().of_creature(creature);
+        let [walk_speed, run_speed] = names.speeds(placement.speed);
+        // Its walk and run by its computed pace and `0x5467A0`'s gait fallback (`0x4F75F0`,
+        // `0x585070`, #599).
+        let pace = values.0.pace_factor();
+        mind.speed = walk_speed * pace;
+        mind.run = run_speed * pace;
         mind.fly = minds::FLIES_AT * pace;
         if placement.rank != fight::Rank::Common {
             bevy::log::debug!(
@@ -453,19 +527,20 @@ pub(super) fn spawn(
         // A boss or a champion not hostile to the hero takes its level at its first fight; one
         // hostile to it, levelled as it is made where the original's look levels it, takes the
         // levelling's mark (`0x550E50`; docs/decisions/fight.md, "Bosses and champions levelled
-        // when made").
+        // when made"), except a fill's black rider (`bronze_arms`), which `0x564D60(L, 1, 0)`
+        // makes without `0x550E50` (docs/re/horses.md, "The pair's making").
         if placement.unfought() {
             entity.insert(fight::Unfought {
                 big: record_flags & crowd::BIG != 0,
             });
-        } else if placement.rank != fight::Rank::Common {
+        } else if placement.rank != fight::Rank::Common && !placement.bronze_arms {
             mind.levelled();
         }
         entity.insert((
             Npc {
                 gltf: assets.load_tracked(placement.model.clone()),
                 model: placement.model.clone(),
-                names: placement.clips.clone().of_creature(creature),
+                names,
                 graph: None,
                 player: None,
                 hands_empty: placement.equipment.is_empty(),
@@ -480,13 +555,19 @@ pub(super) fn spawn(
             arrows::Size(placement.size),
             models::Unposed,
         ));
-        // A horse, of its class (`+0x400`, 1 where none, #2299).
-        if placement.class == HORSES_CLASS {
+        // A horse, of its class (`+0x400`, 1 where none, #2299), or boat 1879 (`horses::BOAT`;
+        // docs/re/horses.md, "The types and the links", `0x4EBCA0`, `0x54FC20`).
+        if placement.class == HORSES_CLASS || creature == opensacred_rules::horses::BOAT {
             entity.insert(crate::riding::Horse {
                 class: opensacred_rules::horses::class(placement.horse_class),
             });
+            if creature == opensacred_rules::horses::BOAT {
+                entity.insert(crate::riding::Boat);
+            }
             // A stable's, of its trader (#2300).
-            if let Some(trader) = &placement.stock {
+            if placement.class == HORSES_CLASS
+                && let Some(trader) = &placement.stock
+            {
                 entity.insert(crate::stables::Stabled {
                     trader: trader.clone(),
                 });
@@ -502,8 +583,7 @@ pub(super) fn spawn(
                 i32::try_from(tx)
                     .ok()
                     .zip(i32::try_from(ty).ok())
-                    .and_then(|cell| heights.building_on_floor(cell, floor))
-                    .and_then(|building| heights.floor_level(building, floor))
+                    .and_then(|cell| heights.on_floor(cell, floor))
             } else {
                 level
             };
@@ -581,4 +661,40 @@ pub(super) const LIST_4: u32 = 0x80_0000;
 /// An item's category (`items.pak +0x2E`, the third byte of the word at `+0x2C`).
 pub(crate) fn category(item: &Item) -> u8 {
     item.words_14[6].to_le_bytes()[2]
+}
+
+/// Spawns a bare creature of type `creature` and `Creature.pak` `class` at `(0, 0)` for tests in
+/// other modules.
+#[cfg(test)]
+pub(crate) fn spawn_creature_for_test(
+    world: &mut bevy::prelude::World,
+    creature: u32,
+    class: u8,
+) -> Entity {
+    let placement = Placement {
+        creature: (creature, 0, 0),
+        class,
+        cell: (0, 0),
+        speed: [100.0, 200.0],
+        ..Placement::default()
+    };
+    let mut state = bevy::ecs::system::SystemState::<(
+        Commands,
+        Res<Npcs>,
+        Res<Heights>,
+        Res<buildings::Buildings>,
+        Res<AssetServer>,
+    )>::new(world);
+    let (mut commands, npcs, heights, states, assets) =
+        state.get_mut(world).expect("spawn_creature_for_test state");
+    let entity = spawn(
+        &mut commands,
+        &placement,
+        &heights,
+        &states,
+        &assets,
+        (1, &npcs.fight, (&npcs.items, &npcs.sockets), &npcs.horses),
+    );
+    state.apply(world);
+    entity
 }

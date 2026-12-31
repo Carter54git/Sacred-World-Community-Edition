@@ -30,7 +30,7 @@ use bevy::window::PrimaryWindow;
 use bevy_kira_audio::AudioApp;
 use bevy_kira_audio::prelude::{AudioChannel, AudioControl};
 use opensacred_rules::spawning::Rng;
-use opensacred_rules::weather::QUAKE;
+use opensacred_rules::weather::{JOLT, QUAKE};
 
 use crate::daynight::{self, Clock, Dungeons};
 use crate::events::{PlayNoted, Played};
@@ -57,12 +57,13 @@ const RAIN_SOUND: u32 = 205;
 const FULL_RAIN: f32 = 3_000.0;
 const THUNDERS: [u32; 5] = [200, 201, 202, 203, 204];
 /// A lightning's flash: the grey of `0xCC` added over the screen (the quad `+0x3A8`, blended
-/// `ONE`, `ONE`), and how long it lasts, 3 to 8 of the original's frames at the 60 a second it
-/// draws.
+/// `ONE`, `ONE`), and how long it lasts, 3 to 8 of the original's frames scaled at 60 Hz
+/// (docs/decisions/weather.md, "Snow drift and lightning flash timed at 60 Hz").
 const FLASH: f32 = 0.8;
 const FLASH_FRAMES: (f32, f32) = (3.0, 8.0);
 const FRAME: f32 = 1.0 / 60.0;
-/// The original's frames a second, at which its snow drifts by the slant at each frame.
+/// The original's 60 Hz rate at which snow drift per frame is scaled into seconds
+/// (docs/decisions/weather.md, "Snow drift and lightning flash timed at 60 Hz").
 const FRAMES: f32 = 60.0;
 /// The snow's flakes kept (`+0x4B4`), their sizes 2 to 10, how fast they fall and sway by their
 /// size, and the height past which a flake's place on the screen wraps (`& 0x3FF`).
@@ -108,7 +109,8 @@ struct Skies {
     #[storage(6, read_only)]
     cells: Handle<ShaderBuffer>,
     /// The world's light, the world camera's, of which the drops and the flakes are where they
-    /// fall (`0x41B510`).
+    /// fall (`0x41B510`; docs/decisions/weather.md,
+    /// "Rain and snow lit in zoom-1 world-locked coordinates").
     #[uniform(7)]
     night: daynight::Night,
 }
@@ -331,14 +333,6 @@ fn spawn(
 /// interface window (`-1` and up).
 pub(crate) const LAYER_Z: i32 = -3;
 
-/// The slant of the rain's drops across per pixel down at the minute `minutes` of the day:
-/// `(2·|t/1439 − 0.5| + 0.2) · cos(2π·t/1440)` (`[+0x74] · [+0x68]`), by which the snow drifts at
-/// each of the original's frames too.
-fn slant(minutes: f32) -> f32 {
-    let lean = 2.0 * (minutes / 1439.0 - 0.5).abs() + 0.2;
-    lean * (minutes / 1440.0 * std::f32::consts::TAU).cos()
-}
-
 /// The fog's colour at the night's level `night` of 255: white by day; red and green lowered by
 /// 0.508 of it and blue by 0.273 by night.
 fn tint(night: f32) -> Vec3 {
@@ -360,7 +354,7 @@ fn tint(night: f32) -> Vec3 {
     reason = "a Bevy system takes its resources one by one; the layer's parameters in one place"
 )]
 fn draw(
-    (time, steps): (Res<Time<Real>>, Option<Res<crate::fixed_step::Steps>>),
+    (time, steps): (Res<Time<Virtual>>, Option<Res<crate::fixed_step::Steps>>),
     weather: Option<ResMut<Weather>>,
     (clock, dungeons): (Option<Res<Clock>>, Option<Res<Dungeons>>),
     nights: Query<&daynight::Night, Without<iso::Untinted>>,
@@ -375,10 +369,12 @@ fn draw(
     let (Some(mut weather), Ok(mut layer)) = (weather, layers.single_mut()) else {
         return;
     };
-    let dt = time.delta_secs();
+    let paused = time.is_paused();
+    let dt = if paused { 0.0 } else { time.delta_secs() };
     // The frames that the fixed step holds while the world loads seed no drops, so that one
-    // script with one seed draws the same rain however long its loads take.
-    if crate::fixed_step::on_step(steps) {
+    // script with one seed draws the same rain however long its loads take; paused frames hold
+    // the rain seed still as `0x41A4F0` returns early while paused (`0x41A511`–`0x41A51C`).
+    if !paused && crate::fixed_step::on_step(steps) {
         layer.frames = layer.frames.wrapping_add(1);
     }
     let underground = heroes.iter().next().is_some_and(|at| {
@@ -396,28 +392,33 @@ fn draw(
             audio.play_noted(sample, &played).miles(1.0, 0.0);
         }
     };
-    // A lightning: a flash and one of the thunders, but in a dungeon.
-    let lightnings = std::mem::take(&mut weather.lightnings);
-    if lightnings > 0 && !underground {
-        let frames =
-            FLASH_FRAMES.0 + (FLASH_FRAMES.1 - FLASH_FRAMES.0 + 1.0) * sfx.roll(1000) / 1000.0;
-        layer.flash = frames.floor() * FRAME;
-        let thunder = THUNDERS[usize::try_from(sfx.dice.below(5)).unwrap_or(0)];
-        play(thunder, &mut sfx);
-    }
-    // A quake's sound, at most once in its time (`0x697220`).
-    layer.rumble = (layer.rumble - dt).max(0.0);
-    if std::mem::take(&mut weather.quakes) > 0
-        && layer.rumble <= 0.0
-        // None at the lowest sound quality (`0x697264`).
-        && !crate::settings::low_sound(settings.as_deref())
-    {
-        let (soonest, more) = QUAKE_SOUND_AGAIN;
-        layer.rumble = soonest + more * sfx.roll(1000) / 1000.0;
-        play(QUAKE_SOUND, &mut sfx);
+    if !paused {
+        // A lightning: a flash (docs/decisions/weather.md, "Snow drift and lightning flash timed
+        // at 60 Hz") and one of the thunders, but in a dungeon.
+        let lightnings = std::mem::take(&mut weather.lightnings);
+        if lightnings > 0 && !underground {
+            let frames =
+                FLASH_FRAMES.0 + (FLASH_FRAMES.1 - FLASH_FRAMES.0 + 1.0) * sfx.roll(1000) / 1000.0;
+            layer.flash = frames.floor() * FRAME;
+            let thunder = THUNDERS[usize::try_from(sfx.dice.below(5)).unwrap_or(0)];
+            play(thunder, &mut sfx);
+        }
+        // A quake's sound, at most once in its time (`0x697220`).
+        layer.rumble = (layer.rumble - dt).max(0.0);
+        if std::mem::take(&mut weather.quakes) > 0
+            && layer.rumble <= 0.0
+            // None at the lowest sound quality (`0x697264`).
+            && !crate::settings::low_sound(settings.as_deref())
+        {
+            let (soonest, more) = QUAKE_SOUND_AGAIN;
+            layer.rumble = soonest + more * sfx.roll(1000) / 1000.0;
+            play(QUAKE_SOUND, &mut sfx);
+        }
     }
     let flash = if layer.flash > 0.0 { FLASH } else { 0.0 };
-    layer.flash = (layer.flash - dt).max(0.0);
+    if !paused {
+        layer.flash = (layer.flash - dt).max(0.0);
+    }
     let state = &weather.state;
     // Nor at the options' lowest detail (docs/re/weather.md).
     let (drops, fog, snow) = if underground || crate::settings::detail(settings.as_deref()) == 0 {
@@ -457,7 +458,10 @@ fn draw(
         ((camera - screen / 2.0).rem_euclid(screen)) / screen + Vec2::splat((1.0 - zoom) / 2.0);
     let minutes = clock.as_ref().map_or(480.0, |clock| clock.minutes());
     let night = narrow(daynight::level(minutes));
-    let minutes = narrow(minutes);
+    let wind_slant = clock.as_ref().map_or_else(
+        || opensacred_rules::particles::renderer_wind(480)[0],
+        |clock| clock.wind()[0],
+    );
     let fog_tint = tint(night);
     // The snow's flakes fall, those of the weather's count, and lie in the grid the shader reads.
     let count = usize::try_from(snow).unwrap_or(0).min(MOST_FLAKES);
@@ -465,7 +469,11 @@ fn draw(
     if let Some(flakes) = flakes.as_deref_mut()
         && count > 0
     {
-        flakes.fall(count, dt, slant(minutes) * FRAMES * dt, screen);
+        // Scale per-frame drift at 60 Hz (docs/decisions/weather.md,
+        // "Snow drift and lightning flash timed at 60 Hz").
+        if !paused && dt > 0.0 {
+            flakes.fall(count, dt, wind_slant * FRAMES * dt, screen);
+        }
         let (entries, cells, cols, rows) = flakes.grid(count, zoom, screen);
         if entries.len() > layer.flakes_cap {
             layer.flakes_cap = entries.len().next_power_of_two().max(MIN_FLAKES_BUFFER);
@@ -502,7 +510,7 @@ fn draw(
     if let Some(mut material) = materials.get_mut(&layer.material) {
         material.params = Params {
             screen: Vec4::new(screen.x, screen.y, zoom, to_f32(layer.frames % 65_536)),
-            rain: Vec4::new(to_f32(drops), slant(minutes), 0.0, 0.0),
+            rain: Vec4::new(to_f32(drops), wind_slant, 0.0, 0.0),
             fog: Vec4::new(
                 to_f32(fog) / 255.0,
                 base.x + layer.drift[0].x,
@@ -518,6 +526,8 @@ fn draw(
             tint: fog_tint.extend(flash),
             snow: grid,
         };
+        // World-camera light uniform (docs/decisions/weather.md,
+        // "Rain and snow lit in zoom-1 world-locked coordinates").
         material.night = nights.iter().next().copied().unwrap_or_default();
     }
 }
@@ -535,7 +545,8 @@ fn shake(
     };
     let state = &weather.state;
     let quakes = state.flags & QUAKE != 0 && state.quake > 0.0;
-    if !quakes && state.jolt <= 0.0 {
+    let jolts = state.flags & JOLT != 0 && state.jolt > 0.0;
+    if !quakes && !jolts {
         return;
     }
     let dice = dice.get_or_insert_with(|| crate::seed::dice(7));
@@ -550,7 +561,7 @@ fn shake(
     };
     // A jolt moves the view down by its pixels as it falls (docs/re/weather.md, "`cEventWeather`
     // and its kinds").
-    let down = down + state.jolt;
+    let down = down + if jolts { state.jolt } else { 0.0 };
     for (mut transform, projection) in &mut cameras {
         let zoom = match projection {
             Projection::Orthographic(ortho) => ortho.scale,
@@ -664,12 +675,182 @@ impl Plugin for SkiesPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn draw_app() -> (App, Handle<Skies>, Entity) {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Skies>()
+            .init_asset::<ShaderBuffer>()
+            .init_asset::<bevy_kira_audio::AudioSource>()
+            .insert_resource(bevy_kira_audio::Audio::default())
+            .init_resource::<Played>()
+            .insert_resource(Sfx::new(&opensacred_data::sound::Sound {
+                samples: vec![200, 201, 202, 203, 204, 209],
+                profiles: Vec::new(),
+                music: Vec::new(),
+                names: Vec::new(),
+            }))
+            .insert_resource(Flakes::new(Vec2::new(1024.0, 768.0), 1073))
+            .insert_resource(Weather::new(&opensacred_data::world::World {
+                sectors: Vec::new(),
+                sheets: Vec::new(),
+                atlases: Vec::new(),
+                assembled_from: Vec::new(),
+            }))
+            .add_systems(Update, draw);
+        let flakes_buf =
+            app.world_mut()
+                .resource_mut::<Assets<ShaderBuffer>>()
+                .add(ShaderBuffer::new(
+                    vec![Vec4::ZERO],
+                    RenderAssetUsages::default(),
+                ));
+        let cells_buf =
+            app.world_mut()
+                .resource_mut::<Assets<ShaderBuffer>>()
+                .add(ShaderBuffer::new(
+                    vec![UVec2::ZERO],
+                    RenderAssetUsages::default(),
+                ));
+        let material = app.world_mut().resource_mut::<Assets<Skies>>().add(Skies {
+            params: Params::default(),
+            fog: None,
+            spark: None,
+            flakes: flakes_buf,
+            cells: cells_buf,
+            night: daynight::Night::default(),
+        });
+        let layer = app
+            .world_mut()
+            .spawn(Layer {
+                material: material.clone(),
+                drift: [Vec2::ZERO; 2],
+                flash: 0.0,
+                frames: 0,
+                rumble: 0.0,
+                flakes_cap: MIN_FLAKES_BUFFER,
+                cells_cap: MIN_CELLS_BUFFER,
+            })
+            .id();
+        (app, material, layer)
+    }
 
     #[test]
-    fn the_drops_lean_by_the_time_of_day() {
-        // At midnight the most, 1.2 to the right; at noon 0.2 to the left.
-        assert!((slant(0.0) - 1.2).abs() < 1e-3);
-        assert!((slant(720.0) + 0.2).abs() < 1e-2);
+    fn draw_uses_renderer_wind_for_rain_slant_and_snow_drift() {
+        let (mut app, material, _) = draw_app();
+        // Absent Clock defaults to minute 480.
+        app.update();
+        let expected_480 = opensacred_rules::particles::renderer_wind(480)[0];
+        let got_480 = app
+            .world()
+            .resource::<Assets<Skies>>()
+            .get(&material)
+            .unwrap()
+            .params
+            .rain
+            .y;
+        assert!(
+            (got_480 - expected_480).abs() < 1e-6,
+            "{got_480} vs {expected_480}"
+        );
+
+        for (hour, expected) in [
+            (0, 1.2_f32),
+            (12, opensacred_rules::particles::renderer_wind(720)[0]),
+            (18, opensacred_rules::particles::renderer_wind(1080)[0]),
+        ] {
+            app.insert_resource(Clock::at(hour, 0));
+            app.update();
+            let got = app
+                .world()
+                .resource::<Assets<Skies>>()
+                .get(&material)
+                .unwrap()
+                .params
+                .rain
+                .y;
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "hour {hour}: {got} vs {expected}"
+            );
+        }
+        // At 18:00 (minute 1080), 0x41A4F0's 0.0043641417 yields ~+0.000620 (not 0.0).
+        let got_18 = app
+            .world()
+            .resource::<Assets<Skies>>()
+            .get(&material)
+            .unwrap()
+            .params
+            .rain
+            .y;
+        assert!(got_18 > 5e-4, "expected positive 18:00 slant, got {got_18}");
+    }
+
+    #[test]
+    fn draw_freezes_snow_fog_rain_seed_flash_and_rumble_while_paused() {
+        let (mut app, _, layer) = draw_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_millis(100),
+        ));
+        {
+            let mut weather = app.world_mut().resource_mut::<Weather>();
+            weather.state.rain.now = 1_000;
+            weather.state.fog.now = 80;
+            weather.state.snow.now = 10;
+            weather.lightnings = 1;
+            weather.quakes = 1;
+        }
+        {
+            let mut l = app.world_mut().get_mut::<Layer>(layer).unwrap();
+            l.flash = 0.25;
+            l.rumble = 0.0;
+        }
+        // Pause virtual time while real time keeps advancing.
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        let flakes_before: Vec<Vec3> = app.world().resource::<Flakes>().flakes[..10].to_vec();
+
+        // Check both with Steps absent and with Steps present (`on_step` true).
+        for with_steps in [false, true] {
+            if with_steps {
+                app.insert_resource(crate::fixed_step::Steps::active_for_test());
+            }
+            app.update();
+            let l = app.world().get::<Layer>(layer).unwrap();
+            assert_eq!(l.frames, 0, "with_steps={with_steps}");
+            assert_eq!(l.drift, [Vec2::ZERO; 2], "with_steps={with_steps}");
+            assert!((l.flash - 0.25).abs() < 1e-6, "with_steps={with_steps}");
+            assert_eq!(l.rumble, 0.0, "with_steps={with_steps}");
+            assert_eq!(
+                &app.world().resource::<Flakes>().flakes[..10],
+                &flakes_before[..],
+                "with_steps={with_steps}"
+            );
+            let weather = app.world().resource::<Weather>();
+            assert_eq!(weather.lightnings, 1, "with_steps={with_steps}");
+            assert_eq!(weather.quakes, 1, "with_steps={with_steps}");
+            assert_eq!(
+                app.world().resource::<Played>().count(),
+                0,
+                "with_steps={with_steps}"
+            );
+        }
+
+        // Unpause: snow, fog drift, rain seed, flash, rumble, and thunder/quake all advance.
+        app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+        app.update();
+        let l = app.world().get::<Layer>(layer).unwrap();
+        assert_eq!(l.frames, 1);
+        assert_ne!(l.drift, [Vec2::ZERO; 2]);
+        assert!(l.rumble > 0.0);
+        assert_ne!(
+            &app.world().resource::<Flakes>().flakes[..10],
+            &flakes_before[..]
+        );
+        let weather = app.world().resource::<Weather>();
+        assert_eq!(weather.lightnings, 0);
+        assert_eq!(weather.quakes, 0);
+        assert_eq!(app.world().resource::<Played>().count(), 2);
     }
 
     #[test]

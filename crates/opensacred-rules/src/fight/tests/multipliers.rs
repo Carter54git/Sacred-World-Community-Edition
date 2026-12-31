@@ -300,8 +300,8 @@ fn agility_raises_both_multipliers_and_concentration_every_weapon_art() {
     assert!(values(&agile).0 > values(&Holds::default()).0);
     // His helmet's 845 at 1: every weapon art's bonus, which no other effect gives.
     let focused = holding(&[(CONCENTRATION, 1), (AGILITY, 6)]);
-    assert_eq!(concentration(&dwarf, 29, &focused), 1);
-    assert_eq!(concentration(&dwarf, 29, &agile), 0);
+    assert_eq!(concentration(&dwarf, 29, &focused), vec![1]);
+    assert!(concentration(&dwarf, 29, &agile).is_empty());
 }
 
 #[test]

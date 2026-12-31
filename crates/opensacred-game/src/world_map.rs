@@ -6,7 +6,9 @@
 //!
 //! The map of 2,048 × 2,816 pixels, the Underworld's three rows of 256 × 256 pictures above
 //! Ancaria's eight (`ui_worldMapUW<row><column>`, `ui_worldMapX<row><column>`), shown from its
-//! scroll, which its show puts so that the hero stands at the screen's middle; the pointer at the
+//! scroll, which its show puts so that the hero stands at the screen's middle (or the dungeon's
+//! overworld entrance when inside a hidden sector; docs/decisions/interface.md, "World map centres
+//! on dungeon entrance in hidden sectors"); the pointer at the
 //! screen's edge, off the buttons' bar, scrolls it 4 pixels a frame, and the right button held
 //! drags it, within the map. A world point's pixel is its iso point's, scaled and moved
 //! (`0x6CB3B0`). Over the map: each quest log entry's icon at its compass's cell (`0x6C9A60`), a
@@ -77,7 +79,7 @@ const BAR: Rect = Rect {
     max: Vec2::new(624.0, 750.0),
 };
 /// The ornament's halves (`GUI_main_07`, images 228 and 229) under the buttons: the pin's (230)
-/// and the close button (232), 34 × 34.
+/// and the close button (232).
 const ORNAMENT: [(u32, Vec2); 2] = [
     (228, Vec2::new(432.0, 685.0)),
     (229, Vec2::new(512.0, 685.0)),
@@ -91,7 +93,6 @@ const PIN_PRESSED: u32 = 231;
 const PIN_TIP: &str = "UI_TOOLTIP_MAP1";
 const CLOSE_TIP: &str = "UI_TOOLTIP_MAP2";
 const TIP_ABOVE: f32 = 20.0;
-const BUTTON: f32 = 34.0;
 /// The window's frame (`0x725870`, the style 1) about (48, 48) 928 × 672: its corners, its edges
 /// across and down (`GUI_main_12`, images 310 to 321), the bottom edge 12 below the rectangle and
 /// the right one 15 right of it.
@@ -120,12 +121,13 @@ const SIDE_RUNS: u32 = 0xFF00_6CFF;
 const WON: u32 = 0xFF00_FF00;
 const LOST: u32 = 0xFFFF_0000;
 const TIP_BOX: f32 = 16.0;
-/// The tooltip: the titles in the font 2, Carolingia 12, at the pointer's right, over grey at half
-/// its alpha (**hypothesis** for its offsets).
+/// The tooltip: the titles in the font 2, Carolingia 12, at the pointer's right (or flipped left
+/// near the right edge, 3 pixels lower), over grey at half its alpha (`cUI_Megamap::render`,
+/// `0x6C9F60` at `0x6CA516`–`0x6CA602`; docs/re/maps.md, "The render (`0x6C9F60`)").
 const TIP_RIGHT: f32 = 34.0;
+const TIP_FLIP_DROP: f32 = 3.0;
 const TIP_SIZE: f32 = 18.0;
 const TIP_GROUND: u32 = 0x7F7F_7F7F;
-const TIP_INSET: f32 = 3.0;
 
 /// The world map: whether it shows, and its scroll, the map's pixel at the screen's corner.
 #[derive(Resource, Debug, Default)]
@@ -140,6 +142,10 @@ pub struct Map {
     /// The edge of the screen that the pointer touches off the buttons' bar, whose arrow the
     /// cursor shows (`0x6C7920`, #2933).
     edge: Option<crate::cursors::Edge>,
+    /// The last non-hidden world point where the hero stood during this game, used as a fallback
+    /// when the hero stands in a hidden sector with no reachable exit or entrance trigger
+    /// (docs/decisions/interface.md, "World map centres on dungeon entrance in hidden sectors").
+    last_overworld: Option<Vec2>,
 }
 
 impl Map {
@@ -291,6 +297,35 @@ type Writing<'w, 's> = (
     Query<'w, 's, &'static Window>,
 );
 
+/// Computes the world map's frontier sectors (`0x6331D0`, `0x6333F0`), excluding dungeon sectors
+/// (`0x622E20`) and non-existent neighbour sectors when `world.ron` data is loaded.
+fn map_frontier(
+    sectors: &opensacred_rules::explored::Sectors,
+    data: Option<&crate::game::Data>,
+    dungeons: Option<&crate::daynight::Dungeons>,
+) -> Vec<((u16, u16), u8)> {
+    let mut existing = std::collections::HashSet::new();
+    let mut data_dungeons = std::collections::HashSet::new();
+    if let Some(data) = data {
+        for entry in &data.0.world.sectors {
+            if let (Ok(x), Ok(y)) = (u16::try_from(entry.x), u16::try_from(entry.y)) {
+                existing.insert((x, y));
+                if entry.dungeon {
+                    data_dungeons.insert((x, y));
+                }
+            }
+        }
+    }
+    let has_world = data.is_some();
+    sectors.frontier_filtered(
+        |s| {
+            dungeons.is_some_and(|d| d.sector((u32::from(s.0), u32::from(s.1))))
+                || data_dungeons.contains(&s)
+        },
+        |s| !has_world || existing.contains(&s),
+    )
+}
+
 /// Lays the map's layers on it as it shows, in the original's order: the places' names, the
 /// people's icons and the portals (`0x6C8A40`), the frontier's dots (`0x6C8800`) and the pacified
 /// areas (`0x6C9330`).
@@ -303,8 +338,11 @@ fn show_layers(
     (images, assets): (Res<UiImages>, Res<AssetServer>),
     sectors: Res<crate::explored::MapSectors>,
     streamer: Option<Res<crate::sectors::Streamer>>,
-    live: Option<NonSend<crate::scripts::Live>>,
-    data: Option<Res<crate::game::Data>>,
+    live: Option<Res<crate::scripts::ScriptState>>,
+    (data, dungeons): (
+        Option<Res<crate::game::Data>>,
+        Option<Res<crate::daynight::Dungeons>>,
+    ),
     scrolled: Query<Entity, Added<Scrolled>>,
     (texts, mut pictures, ui_scale, windows): Writing,
     mut names: ResMut<Names>,
@@ -316,7 +354,7 @@ fn show_layers(
     let scale = ui_scale.0 * windows.single().map_or(1.0, Window::scale_factor);
     let names = &mut *names;
     if names.font.is_none() {
-        names.font = crate::files::read(crate::game::FONT)
+        names.font = crate::files::read(crate::files::path(crate::game::FONT))
             .inspect_err(|e| warn!("world map: no font for the places' names: {e}"))
             .ok();
     }
@@ -326,7 +364,7 @@ fn show_layers(
             .inspect_err(|e| warn!("world map: no ink for the places' names: {e}"))
             .ok()
     });
-    let places = live.as_deref().map(crate::scripts::Live::map_names);
+    let places = live.as_deref().map(crate::scripts::ScriptState::map_names);
     for place in places.into_iter().flatten() {
         let sector = (
             u16::try_from(place.cell.0.div_euclid(64)).unwrap_or(u16::MAX),
@@ -411,12 +449,16 @@ fn show_layers(
             u16::try_from(cell.0 / 64).unwrap_or(u16::MAX),
             u16::try_from(cell.1 / 64).unwrap_or(u16::MAX),
         );
-        if sectors.entered(sector) {
+        if sectors.visited(sector) {
             let (image, _) = bar::piece(&images, &assets, PORTAL, Vec2::ZERO, Vec2::ZERO);
             icon(&mut commands, image, cell_pixel(cell));
         }
     }
-    for at in frontier_dots(&sectors.frontier()) {
+    for at in frontier_dots(&map_frontier(
+        &sectors,
+        data.as_deref(),
+        dungeons.as_deref(),
+    )) {
         let dot = commands
             .spawn((
                 FrontierDot,
@@ -441,9 +483,11 @@ struct PinMark;
 
 /// The pin's button starts the pin's mode; in it a left release off the bar places the pin, its
 /// world point kept as the compass's outer pin's (`0x4A63B0`, the marker 2); a right press within
-/// the pin's mark takes it away, elsewhere in the mode it ends the mode (`0x6C8140`).
+/// the pin's mark takes it away, elsewhere in the mode it ends the mode (`0x6C8140`;
+/// docs/decisions/interface.md, "Unset world-map pin leaves marker 3 alone").
 fn place_pin(
     mut map: ResMut<Map>,
+    images: Res<UiImages>,
     buttons: Res<ButtonInput<MouseButton>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     mut sounds: MessageWriter<crate::sfx::Play>,
@@ -455,7 +499,7 @@ fn place_pin(
         return;
     };
     let on_button =
-        Rect::from_corners(PIN_BUTTON.1, PIN_BUTTON.1 + Vec2::splat(BUTTON)).contains(at);
+        Rect::from_corners(PIN_BUTTON.1, PIN_BUTTON.1 + images.size(PIN_BUTTON.0)).contains(at);
     // The button's click as it is pressed (a `cUI_Button2`, seen, #1671).
     if buttons.just_pressed(MouseButton::Left) && on_button {
         crate::inventory::play(&mut sounds, crate::inventory::CLICK);
@@ -486,7 +530,8 @@ fn place_pin(
     }
 }
 
-/// The pin's mark, its picture 64 × 64 about its place on the map.
+/// The pin's mark, its picture 64 × 64 about its place on the map (docs/decisions/interface.md,
+/// "Unset world-map pin leaves marker 3 alone").
 fn show_pin(
     mut commands: Commands,
     map: Res<Map>,
@@ -509,6 +554,9 @@ fn show_pin(
                     PinMark,
                     ImageNode::new(crate::hud::image(&assets, file.to_owned())),
                     bar::placed(pin - Vec2::splat(PIN_MARK / 2.0), Vec2::splat(PIN_MARK)),
+                    // Over the hero's cross (`ZIndex(1)`) and under the quests' icons (`ZIndex(3)`),
+                    // matching `0x6C9F60`'s draw order (steps 4, 5, 6).
+                    ZIndex(2),
                     Pickable::IGNORE,
                 ))
                 .id();
@@ -561,9 +609,6 @@ type Placed<'w, 's, T, U> = Query<'w, 's, (Entity, &'static mut Node), (With<T>,
 #[derive(Component)]
 struct CreatureLayer;
 
-/// How far about the lens's point the creatures it marks stand: its sectors', four sectors.
-const CREATURES_REACH: f32 = 4.0 * 64.0 * crate::iso::CELL;
-
 /// Lays the creatures' marks in the lens's plane each frame (#1571, `lens_creatures`).
 fn lens_marks(
     mut commands: Commands,
@@ -580,7 +625,7 @@ fn lens_marks(
     let (Some((laid, _)), Ok(plane)) = (lens.laid, planes.single()) else {
         return;
     };
-    let marks = creatures.marks(crate::minimap::world(laid), CREATURES_REACH, &mut classes);
+    let marks = creatures.marks(laid, true, &mut classes);
     let layer = commands
         .spawn((
             CreatureLayer,
@@ -655,7 +700,10 @@ fn show_lens(
     roots: Query<Entity, With<MapRoot>>,
     mut views: Placed<LensView, LensPlane>,
     mut planes: Placed<LensPlane, LensView>,
-    (live, seek): (Option<NonSend<crate::scripts::Live>>, crate::compass::Seek),
+    (live, seek): (
+        Option<Res<crate::scripts::ScriptState>>,
+        crate::compass::Seek,
+    ),
     dungeons: Option<Res<crate::daynight::Dungeons>>,
 ) {
     if lens.alpha <= 0.0 {
@@ -721,7 +769,7 @@ fn show_lens(
             crate::minimap::spawn_fog(
                 &mut commands,
                 plane,
-                (&land, &mut pictures),
+                (&minimaps, &land, &mut pictures),
                 (point, Vec2::ZERO),
                 (true, hides),
             );
@@ -737,7 +785,7 @@ fn show_lens(
                     &mut commands,
                     plane,
                     (&images, &assets),
-                    (live.map_places(), &land, map.pin_world),
+                    (live.map_places(), &land, hides, map.pin_world),
                     point,
                 );
             }
@@ -764,16 +812,14 @@ fn show_lens(
     }
 }
 
-/// The lens's places (`0x6CCBD0` at `0x6CF4E9`): the images of the kinds 1 to 4, the last two
-/// green (`0xFF00FF00`), the others as they are, and how far about the lens's sector, in sectors,
-/// it takes them (its 5 × 5 sectors).
+/// The lens's places (`0x6CCBD0` at `0x6CF4E9`–`0x6CF537`): the images of the kinds 1 to 4, the
+/// last two green (`0xFF00FF00`), the others as they are, across the lens's 25-sector diamond.
 const PLACE_IMAGES: [(u32, u32); 4] = [
     (125, 0xFFFF_FFFF),
     (126, 0xFFFF_FFFF),
     (139, 0xFF00_FF00),
     (138, 0xFF00_FF00),
 ];
-const PLACES_REACH: i32 = 2;
 
 /// The image and the colour of a lens's place of the kind `kind`, none but of 1 to 4.
 fn place_image(kind: u8) -> Option<(u32, u32)> {
@@ -781,18 +827,10 @@ fn place_image(kind: u8) -> Option<(u32, u32)> {
 }
 
 /// Whether the lens of the iso plane's point `point` takes a place at the cell `cell`: within its
-/// sector's 5 × 5 sectors.
+/// 25-sector diamond (`|dx| + |dy| <= 3`, `0x6CF4E9`–`0x6CF537`).
 fn place_within(cell: (i32, i32), point: Vec2) -> bool {
-    let world = crate::minimap::world(point);
-    let sector = |x: f32| (x / (64.0 * crate::iso::CELL)).floor();
-    let (x, y) = (sector(world.x), sector(world.y));
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a cell of the world, within its 8,192"
-    )]
-    let within =
-        |cell: i32, of: f32| ((cell.div_euclid(64)) as f32 - of).abs() <= PLACES_REACH as f32;
-    within(cell.0, x) && within(cell.1, y)
+    let sector = (cell.0.div_euclid(64), cell.1.div_euclid(64));
+    crate::minimap::in_diamond(sector, point)
 }
 
 /// One explored script place as [`places_in_lens`] draws it: its cell and its kind.
@@ -804,16 +842,20 @@ pub(crate) struct LensPlace {
     kind: u8,
 }
 
-/// The explored places of `places` that [`places_in_lens`] draws about `point`.
+/// The explored places of `places` that [`places_in_lens`] draws about `point`, skipping hidden
+/// sectors when `hides` is set (the world map's lens, `0x6CA81A`).
 pub(crate) fn visible_places(
     places: &[opensacred_rules::quests::MapPlace],
     land: &crate::explored::Land,
+    hides: Option<&crate::daynight::Dungeons>,
     point: Vec2,
 ) -> Vec<LensPlace> {
     places
         .iter()
         .filter(|place| {
+            let sector = (place.cell.0.div_euclid(64), place.cell.1.div_euclid(64));
             place_image(place.kind).is_some()
+                && !hides.is_some_and(|dungeons| dungeons.hides(sector))
                 && place_within(place.cell, point)
                 && land.0.explored(place.cell)
         })
@@ -867,14 +909,15 @@ pub(crate) fn places_in_lens(
     commands: &mut Commands,
     plane: Entity,
     (images, assets): (&UiImages, &AssetServer),
-    (places, land, pin): (
+    (places, land, hides, pin): (
         &[opensacred_rules::quests::MapPlace],
         &crate::explored::Land,
+        Option<&crate::daynight::Dungeons>,
         Option<Vec2>,
     ),
     point: Vec2,
 ) {
-    let visible = visible_places(places, land, point);
+    let visible = visible_places(places, land, hides, point);
     spawn_places_in_lens(commands, plane, (images, assets), (&visible, pin), point);
 }
 
@@ -895,22 +938,35 @@ pub(crate) struct LensQuest {
 /// The quests of the log whose compasses fall in the lens's sectors about `point`, ordered by
 /// their sector's place in the lens's list and then the log's order (`0x497620`).
 pub(crate) fn lens_quests(
-    live: &crate::scripts::Live,
+    live: &crate::scripts::ScriptState,
     seek: &crate::compass::Seek,
     hides: Option<&crate::daynight::Dungeons>,
     point: Vec2,
 ) -> Vec<LensQuest> {
     let quests = live.quests();
-    let sectors: Vec<(i32, i32)> = crate::minimap::ground(point)
+    let sectors: Vec<(i32, i32)> = crate::minimap::in_order(point)
         .into_iter()
         .map(|(sector, _)| sector)
         .collect();
+    let centre = crate::minimap::world(point);
+    let centre_cell = crate::paths::cell_of(centre.x, centre.y);
+    let centre_sector = (centre_cell.0.div_euclid(64), centre_cell.1.div_euclid(64));
+    // When the overview lens (`hides == None`) is centred inside a hidden dungeon sector, show
+    // quests targeting cells/creatures inside that dungeon at their own cell rather than
+    // redirecting them to the outside entrance.
+    let in_hidden = hides.is_none() && seek.hides(centre_sector);
     let mut listed: Vec<(usize, LensQuest)> = Vec::new();
     for entry in quests.book() {
-        let Some(at) = quests
-            .compass(entry.quest)
-            .and_then(|compass| seek.shown_at(live, entry.quest, compass))
-        else {
+        // Resolves live creature/object targets and dungeon entrances directly (docs/decisions/interface.md,
+        // "Every quest in a dungeon shown at its way in", "Quest book's picture where its creature
+        // stands").
+        let Some(at) = quests.compass(entry.quest).and_then(|compass| {
+            if in_hidden {
+                seek.target_of(compass)
+            } else {
+                seek.shown_at(live, entry.quest, compass)
+            }
+        }) else {
             continue;
         };
         let cell = crate::paths::cell_of(at.x, at.y);
@@ -1008,10 +1064,10 @@ pub(crate) fn spawn_quests_in_lens(
 
 /// The quests' icons and titles in the lens about the iso plane's point `point`, at their
 /// compasses' cells ([`lens_quests`], [`spawn_quests_in_lens`]): the log's entries whose cell lies
-/// in one of the lens's sectors, sector by sector in the order of their list and each sector's in
-/// the log's order (**hypothesis** for the list's order, `minimap::ground`'s); their icons' boxes
-/// laid out not to overlap by the labels' layout, an icon of no free place left out with its title
-/// ([`QUEST_BOX`], #3107); each icon at its own size from its laid box's top left in its colour,
+/// in one of the lens's sectors, sector by sector in the lens's column order
+/// (`minimap::in_order`, ascending `(x - y, x + y)`, `0x6CCBD0`) and each sector's in the log's
+/// order; their icons' boxes laid out not to overlap by the labels' layout, an icon of no free
+/// place left out with its title ([`QUEST_BOX`], #3107); each icon at its own size from its laid
 /// its title beside the box in the font 2 over grey, white for a quest that runs and grey for one
 /// ended, free to overlap; none in a hidden sector where `hides` names the dungeons whose hidden
 /// sectors the lens strikes from its list (the world map's, #3479).
@@ -1020,7 +1076,7 @@ pub(crate) fn quests_in_lens(
     plane: Entity,
     (images, assets, texts): (&UiImages, &AssetServer, Option<&Texts>),
     (live, seek, hides): (
-        &crate::scripts::Live,
+        &crate::scripts::ScriptState,
         &crate::compass::Seek,
         Option<&crate::daynight::Dungeons>,
     ),
@@ -1184,42 +1240,136 @@ fn times(length: f32, step: f32) -> u16 {
     times
 }
 
+/// Where the world map centres and draws the hero's white cross for the hero standing at `hero`
+/// (`x`, `z`): `hero` itself outside hidden sectors, or the dungeon's overworld exit
+/// (`scripts::ScriptState::surface_exit`), falling back to `last_overworld` and then `hero`
+/// (docs/decisions/interface.md, "World map centres on dungeon entrance in hidden sectors").
+fn hero_world_point(
+    hero: Vec2,
+    live: Option<&crate::scripts::ScriptState>,
+    dungeons: Option<&crate::daynight::Dungeons>,
+    last_overworld: Option<Vec2>,
+) -> Vec2 {
+    let Some(dungeons) = dungeons else {
+        return hero;
+    };
+    let cell = crate::paths::cell_of(hero.x, hero.y);
+    if !dungeons.hides(opensacred_rules::mouths::sector_of(cell)) {
+        return hero;
+    }
+    live.and_then(|live| live.surface_exit(cell, dungeons))
+        .map(crate::paths::centre)
+        .or(last_overworld)
+        .unwrap_or(hero)
+}
+
+/// Records the hero's world position while standing outside hidden sectors, as a fallback for
+/// one-way hidden rooms without an exit or entrance trigger ([`hero_world_point`]).
+fn track_overworld(
+    mut map: ResMut<Map>,
+    heroes: Query<&GlobalTransform, With<crate::hero::Body>>,
+    dungeons: Option<Res<crate::daynight::Dungeons>>,
+) {
+    let (Some(hero), Some(dungeons)) = (heroes.iter().next(), dungeons.as_deref()) else {
+        return;
+    };
+    let at = hero.translation().xz();
+    let cell = crate::paths::cell_of(at.x, at.y);
+    if !dungeons.hides(opensacred_rules::mouths::sector_of(cell)) {
+        map.last_overworld = Some(at);
+    }
+}
+
+/// What [`toggle`] needs to place the hero on the world map: its body, the scripts and the
+/// dungeons.
+type HeroLook<'w, 's> = (
+    Query<'w, 's, &'static GlobalTransform, With<crate::hero::Body>>,
+    Option<Res<'w, crate::scripts::ScriptState>>,
+    Option<Res<'w, crate::daynight::Dungeons>>,
+);
+
 /// `M` shows and hides the map, the bar's map button (`UI_TB_MAP`) shows it, and its close button
 /// and Esc hide it; its show pauses the game and hides the inventory and the book, its hide goes
-/// on.
-fn toggle(
+/// on (`0x757840`, `0x6E4DF0`; docs/re/maps.md, "The window").
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
+pub(crate) fn toggle(
     mut keys: crate::controls::KeysMut,
     buttons: Res<ButtonInput<MouseButton>>,
-    (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
+    (pointer, ui_scale, windows, images): (
+        Res<Pointer>,
+        Res<UiScale>,
+        Query<&Window>,
+        Res<UiImages>,
+    ),
+    modals: crate::inventory::Modals,
+    talk: Option<Res<crate::talk::Shown>>,
     mut map: ResMut<Map>,
     (mut inventory, mut book): (
         ResMut<crate::inventory::Shown>,
         ResMut<crate::quest_book::Book>,
     ),
-    (heroes, mut sounds): (
-        Query<&GlobalTransform, With<crate::hero::Body>>,
+    (heroes, live, dungeons): HeroLook,
+    (mut still, mut next, mut sounds): (
+        ResMut<Still>,
+        ResMut<NextState<Play>>,
         MessageWriter<crate::sfx::Play>,
     ),
-    (mut still, mut next): (ResMut<Still>, ResMut<NextState<Play>>),
 ) {
-    let clicked = !map.shown
-        && buttons.just_pressed(MouseButton::Left)
-        && screen_point(&pointer, &ui_scale, &windows).is_some_and(|at| {
-            let (_, corner) = bar::MAP_BUTTON;
-            Rect::from_corners(corner, corner + Vec2::splat(BUTTON)).contains(at)
-        });
-    if clicked {
-        // The button's click; the map's show and hide play nothing, the inventory and the book
-        // hiding under it in silence (seen, #1767).
-        crate::inventory::play(&mut sounds, crate::inventory::CLICK);
+    if !map.shown {
+        if modals.blocks() {
+            return;
+        }
+        let clicked = buttons.just_pressed(MouseButton::Left)
+            && screen_point(&pointer, &ui_scale, &windows).is_some_and(|at| {
+                let (index, corner) = bar::MAP_BUTTON;
+                Rect::from_corners(corner, corner + images.size(index)).contains(at)
+            });
+        if clicked {
+            // The button's click; the map's show and hide play nothing, the inventory and the book
+            // hiding under it in silence (seen, #1767).
+            crate::inventory::play(&mut sounds, crate::inventory::CLICK);
+        }
+        // `M` alone is blocked by a dialogue with buttons (`0x758379`, `0x17EA2E4`); buttonless
+        // tooltips do not block `M`, and `UI_TB_MAP` opens the map beneath any dialogue.
+        let keyed = !talk.as_deref().is_some_and(crate::talk::Shown::has_buttons)
+            && keys.take(crate::controls::Action::WorldMap);
+        if !(keyed || clicked) {
+            return;
+        }
+        map.shown = true;
+        map.pin_mode = false;
+        map.edge = None;
+        // Centre on the hero (`0x6C7BB0`; docs/re/maps.md, "The window"), or on the dungeon's
+        // overworld entrance in hidden sectors (docs/decisions/interface.md, "World map centres on
+        // dungeon entrance in hidden sectors").
+        if let Some(hero) = heroes.iter().next() {
+            let at = pixel(hero_world_point(
+                hero.translation().xz(),
+                live.as_deref(),
+                dungeons.as_deref(),
+                map.last_overworld,
+            ));
+            map.scroll = clamped(at - bar::SCREEN / 2.0);
+        }
+        inventory.0 = false;
+        book.shown = false;
+        still.0 = true;
+        next.set(Play::Paused);
+        info!("world map: shown");
+        return;
     }
-    let pressed = keys.take(crate::controls::Action::WorldMap) || clicked;
-    let escaped = map.shown && keys.take(crate::controls::Action::Back);
-    let closed = map.shown
-        && buttons.just_pressed(MouseButton::Left)
+    if modals.covering_map() {
+        return;
+    }
+    let pressed = keys.take(crate::controls::Action::WorldMap);
+    let escaped = keys.take(crate::controls::Action::Back);
+    let closed = buttons.just_pressed(MouseButton::Left)
         && screen_point(&pointer, &ui_scale, &windows).is_some_and(|at| {
-            let corner = CLOSE_BUTTON.1;
-            Rect::from_corners(corner, corner + Vec2::splat(BUTTON)).contains(at)
+            let (index, corner) = CLOSE_BUTTON;
+            Rect::from_corners(corner, corner + images.size(index)).contains(at)
         });
     if closed {
         // The close button's click (seen, #1671).
@@ -1228,22 +1378,11 @@ fn toggle(
     if !(pressed || escaped || closed) {
         return;
     }
-    map.shown = !map.shown;
+    map.shown = false;
     map.pin_mode = false;
-    if map.shown {
-        // The hero at the screen's middle (**hypothesis**: the show centres it).
-        if let Some(hero) = heroes.iter().next() {
-            let at = pixel(hero.translation().xz());
-            map.scroll = clamped(at - bar::SCREEN / 2.0);
-        }
-        inventory.0 = false;
-        book.shown = false;
-        still.0 = true;
-        next.set(Play::Paused);
-    } else {
-        next.set(Play::Running);
-    }
-    info!("world map: {}", if map.shown { "shown" } else { "hidden" });
+    map.edge = None;
+    next.set(Play::Running);
+    info!("world map: hidden");
 }
 
 /// The edges' scroll and the right button's drag.
@@ -1254,14 +1393,23 @@ fn scroll(
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
 ) {
     if !map.shown {
+        if map.edge.is_some() {
+            map.edge = None;
+        }
         return;
     }
     let Some(at) = screen_point(&pointer, &ui_scale, &windows) else {
+        if map.edge.is_some() {
+            map.edge = None;
+        }
         return;
     };
     // The edges scroll while no button is held, neither in the pin's mode (`0x6C9F60`); off
     // the bar their arrow shows, which a button held leaves as it was (`0x6CA0C4`).
     let step = if map.pin_mode {
+        if map.edge.is_some() {
+            map.edge = None;
+        }
         Vec2::ZERO
     } else if buttons.pressed(MouseButton::Right) {
         -motion.delta / ui_scale.0.max(0.01)
@@ -1279,14 +1427,17 @@ fn scroll(
     }
 }
 
-/// Makes the map as it shows and takes it away as it hides.
+/// Makes the map as it shows and takes it away as it hides, rebuilding an open map's layers when
+/// [`crate::explored::MapSectors`] changes (as on `reveal-map`).
 fn show(
     mut commands: Commands,
     map: Res<Map>,
+    sectors: Option<Res<crate::explored::MapSectors>>,
     (images, assets): (Res<UiImages>, Res<AssetServer>),
     roots: Query<Entity, With<MapRoot>>,
 ) {
-    if !map.is_changed() || map.shown == !roots.is_empty() {
+    let rebuild = map.shown && sectors.is_some_and(|sectors| sectors.is_changed());
+    if !rebuild && (!map.is_changed() || map.shown == !roots.is_empty()) {
         return;
     }
     for root in &roots {
@@ -1439,19 +1590,19 @@ enum MapButton {
 }
 
 impl MapButton {
-    /// Its corner and its tooltip's text.
-    fn place(self) -> (Vec2, &'static str) {
+    /// Its image index, its corner, and its tooltip's text.
+    fn place(self) -> (u32, Vec2, &'static str) {
         match self {
-            Self::Pin => (PIN_BUTTON.1, PIN_TIP),
-            Self::Close => (CLOSE_BUTTON.1, CLOSE_TIP),
+            Self::Pin => (PIN_BUTTON.0, PIN_BUTTON.1, PIN_TIP),
+            Self::Close => (CLOSE_BUTTON.0, CLOSE_BUTTON.1, CLOSE_TIP),
         }
     }
 
     /// The button under the point `at` of the original's screen.
-    fn at(at: Vec2) -> Option<Self> {
+    fn at(at: Vec2, images: &UiImages) -> Option<Self> {
         [Self::Pin, Self::Close].into_iter().find(|button| {
-            let corner = button.place().0;
-            Rect::from_corners(corner, corner + Vec2::splat(BUTTON)).contains(at)
+            let (index, corner, _) = button.place();
+            Rect::from_corners(corner, corner + images.size(index)).contains(at)
         })
     }
 }
@@ -1484,13 +1635,13 @@ fn button_tips(
     map: Res<Map>,
     time: Res<Time<Real>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
-    (assets, texts): (Res<AssetServer>, Option<Res<Texts>>),
+    (images, assets, texts): (Res<UiImages>, Res<AssetServer>, Option<Res<Texts>>),
     parents: Query<&ChildOf>,
     (mut rest, mut shown): (Local<crate::tooltip::Rest>, Local<Option<Entity>>),
 ) {
     let over = screen_point(&pointer, &ui_scale, &windows)
         .filter(|_| map.shown)
-        .and_then(MapButton::at);
+        .and_then(|at| MapButton::at(at, &images));
     let number = over.map(|button| match button {
         MapButton::Pin => 0,
         MapButton::Close => 1,
@@ -1503,12 +1654,12 @@ fn button_tips(
     let (Some(button), Some(_)) = (over, due) else {
         return;
     };
-    let (corner, name) = button.place();
+    let (index, corner, name) = button.place();
     let text = texts
         .as_deref()
         .and_then(|texts| texts.named(name))
         .unwrap_or(name);
-    let centre = Vec2::new(corner.x + BUTTON / 2.0, corner.y - TIP_ABOVE);
+    let centre = Vec2::new(corner.x + images.size(index).x / 2.0, corner.y - TIP_ABOVE);
     *shown = Some(crate::tooltip::spawn_tip_in(
         &mut commands,
         &assets,
@@ -1538,8 +1689,9 @@ type IconNodes<'w, 's> = Query<
     (Without<Scrolled>, Without<Cross>),
 >;
 
-/// Moves the map by its scroll, the hero's cross to the hero, and the quests' icons to their
-/// compasses' cells.
+/// Moves the map by its scroll, the hero's cross to the hero (or the dungeon's overworld entrance
+/// in hidden sectors; docs/decisions/interface.md, "World map centres on dungeon entrance in
+/// hidden sectors"), and the quests' icons to their compasses' cells.
 #[expect(
     clippy::too_many_arguments,
     reason = "the map, its pieces, the hero, the quests and their places"
@@ -1552,9 +1704,15 @@ fn follow(
     mut crosses: CrossNodes,
     mut icons: IconNodes,
     heroes: Query<&GlobalTransform, With<crate::hero::Body>>,
-    (live, seek): (Option<NonSend<crate::scripts::Live>>, crate::compass::Seek),
+    (live, seek, dungeons): (
+        Option<Res<crate::scripts::ScriptState>>,
+        crate::compass::Seek,
+        Option<Res<crate::daynight::Dungeons>>,
+    ),
+    mut cached_hero: Local<Option<(Vec2, Vec2)>>,
 ) {
     if !map.shown {
+        *cached_hero = None;
         return;
     }
     let Ok((container, mut node)) = scrolled.single_mut() else {
@@ -1563,7 +1721,21 @@ fn follow(
     node.left = Val::Px(-map.shown_scroll().x);
     node.top = Val::Px(-map.shown_scroll().y);
     if let (Some(hero), Ok(mut cross)) = (heroes.iter().next(), crosses.single_mut()) {
-        let at = pixel(hero.translation().xz()) - Vec2::splat(CROSS / 2.0);
+        let raw = hero.translation().xz();
+        let shown = match *cached_hero {
+            Some((cached_raw, cached_point)) if cached_raw == raw => cached_point,
+            _ => {
+                let point = hero_world_point(
+                    raw,
+                    live.as_deref(),
+                    dungeons.as_deref(),
+                    map.last_overworld,
+                );
+                *cached_hero = Some((raw, point));
+                point
+            }
+        };
+        let at = pixel(shown) - Vec2::splat(CROSS / 2.0);
         cross.left = Val::Px(at.x);
         cross.top = Val::Px(at.y);
     }
@@ -1579,8 +1751,9 @@ fn follow(
         else {
             continue;
         };
-        // The compass's cell, its middle (`0x497540`), the way into a hidden sector for a target
-        // there (#3419).
+        // The compass's cell, its middle (`0x497540`), resolving live creature/object targets and
+        // hidden-sector entrances directly (docs/decisions/interface.md, "Every quest in a dungeon
+        // shown at its way in", "Quest book's picture where its creature stands").
         let middle = crate::paths::centre(crate::paths::cell_of(at.x, at.y));
         let (image, colour) = icon(entry);
         let side = icon_side(images.size(image).x);
@@ -1604,7 +1777,9 @@ fn follow(
                         QuestIcon(entry.quest),
                         picture,
                         node,
-                        ZIndex(1),
+                        // Over the hero's cross (`ZIndex(1)`) and the pin (`ZIndex(2)`), matching
+                        // `0x6C9F60`'s draw order (steps 4, 5, 6).
+                        ZIndex(3),
                         Pickable::IGNORE,
                     ))
                     .id();
@@ -1619,18 +1794,26 @@ fn follow(
     }
 }
 
-/// The titles of the quests whose icons lie under the pointer, at its right (`0x6C9F60`); none
-/// while the lens, drawn after them, shows.
+/// The titles of the quests whose icons lie under the pointer, at its right or flipped left near
+/// the screen's right edge (`0x6C9F60` at `0x6CA516`–`0x6CA602`); none while the lens, drawn
+/// after them, shows.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments, grouped"
+)]
 fn tooltip(
     mut commands: Commands,
     (map, lens): (Res<Map>, Res<Lens>),
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     (assets, texts): (Res<AssetServer>, Option<Res<Texts>>),
     (icons, live): (
-        Query<(&QuestIcon, &Node)>,
-        Option<NonSend<crate::scripts::Live>>,
+        Query<(&QuestIcon, &Node), Without<MapTip>>,
+        Option<Res<crate::scripts::ScriptState>>,
     ),
-    (roots, tips): (Query<Entity, With<MapRoot>>, Query<Entity, With<MapTip>>),
+    (roots, mut tips): (
+        Query<Entity, With<MapRoot>>,
+        Query<(Entity, &ComputedNode, &mut Node, &mut Visibility), With<MapTip>>,
+    ),
     mut was: Local<Vec<u32>>,
 ) {
     let at = (map.shown && lens.alpha <= 0.0)
@@ -1655,13 +1838,20 @@ fn tooltip(
         })
         .unwrap_or_default();
     if *was == under && (under.is_empty() || !tips.is_empty()) {
-        if let (Some(at), Some(tip)) = (at, tips.iter().next()) {
-            commands.entity(tip).insert(tip_node(at));
+        if let (Some(at), Ok((_, computed, mut node, mut visibility))) = (at, tips.single_mut()) {
+            let panel_width = computed.size().x * computed.inverse_scale_factor();
+            if panel_width > 0.0 {
+                let text_width = (panel_width - 2.0 * TITLE_PAD).max(0.0);
+                let corner = tip_place(at, text_width);
+                node.left = Val::Px(corner.x);
+                node.top = Val::Px(corner.y);
+                visibility.set_if_neq(Visibility::Inherited);
+            }
         }
         return;
     }
     *was = under.clone();
-    for tip in &tips {
+    for (tip, ..) in &tips {
         commands.entity(tip).despawn();
     }
     let (Some(at), Some(root), Some(live)) = (at, roots.iter().next(), live) else {
@@ -1686,7 +1876,8 @@ fn tooltip(
     let tip = commands
         .spawn((
             MapTip,
-            tip_node(at),
+            tip_node(at, 0.0),
+            Visibility::Hidden,
             ZIndex(3),
             BackgroundColor(argb(TIP_GROUND)),
             Pickable::IGNORE,
@@ -1698,6 +1889,10 @@ fn tooltip(
                 font_size: FontSize::Px(TIP_SIZE),
                 ..default()
             },
+            TextLayout {
+                linebreak: bevy::text::LineBreak::NoWrap,
+                ..default()
+            },
             TextColor(Color::WHITE),
             Pickable::IGNORE,
         ))
@@ -1705,13 +1900,32 @@ fn tooltip(
     commands.entity(root).add_child(tip);
 }
 
-/// The tooltip's node at the pointer `at`.
-fn tip_node(at: Vec2) -> Node {
+/// The top-left corner of the quest tooltip's grey panel for pointer `at` and measured text width
+/// `width` (`cUI_Megamap::render`, `0x6CA516`–`0x6CA602`): text starts [`TIP_RIGHT`] right of `at`
+/// or flips to `at.x - width`, `at.y +` [`TIP_FLIP_DROP`] when `at.x + TIP_RIGHT` or its right
+/// edge reaches the screen edge, and the panel begins [`TITLE_PAD`] left of the text.
+fn tip_place(at: Vec2, width: f32) -> Vec2 {
+    let text = if at.x + TIP_RIGHT >= bar::SCREEN.x || at.x + TIP_RIGHT + width >= bar::SCREEN.x {
+        Vec2::new(at.x - width, at.y + TIP_FLIP_DROP)
+    } else {
+        Vec2::new(at.x + TIP_RIGHT, at.y)
+    };
+    Vec2::new(text.x - TITLE_PAD, text.y)
+}
+
+/// The tooltip's node at the pointer `at` for measured text width `width` (`0x6CA516`–`0x6CA602`).
+fn tip_node(at: Vec2, width: f32) -> Node {
+    let corner = tip_place(at, width);
     Node {
         position_type: PositionType::Absolute,
-        left: Val::Px(at.x + TIP_RIGHT),
-        top: Val::Px(at.y),
-        padding: UiRect::all(Val::Px(TIP_INSET)),
+        left: Val::Px(corner.x),
+        top: Val::Px(corner.y),
+        padding: UiRect {
+            left: Val::Px(TITLE_PAD),
+            right: Val::Px(TITLE_PAD),
+            top: Val::Px(0.0),
+            bottom: Val::Px(TITLE_FOOT),
+        },
         ..default()
     }
 }
@@ -1755,6 +1969,7 @@ impl Plugin for WorldMapPlugin {
             .add_systems(
                 Update,
                 (
+                    track_overworld,
                     place_pin,
                     scroll,
                     show,
@@ -1860,5 +2075,831 @@ mod tests {
         assert_eq!(pieces.len(), 4 + 2 * 29 + 2 * 21);
         assert!(pieces.contains(&(313, Vec2::new(48.0, 732.0))));
         assert!(pieces.contains(&(312, Vec2::new(991.0, 48.0))));
+    }
+
+    #[test]
+    fn lens_quests_orders_sectors_by_minimap_column_order() {
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_rules::quests::{Compass, Quests, Target};
+
+        let mut quests = Quests::default();
+        // Sector (9, 10) has dx = -1, dy = 0 (earlier in `ground`) and x - y = -1.
+        // Sector (10, 12) has dx = 0, dy = 2 (later in `ground`) and x - y = -2 (earlier in `in_order`).
+        for (quest, cell) in [
+            (150_u32, (9 * 64 + 10, 10 * 64 + 10)),
+            (151, (10 * 64 + 10, 12 * 64 + 10)),
+        ] {
+            quests.set_up(quest, &mut |_| true);
+            quests.trigger(quest, &mut |_| true);
+            quests.write(quest, 0, quest);
+            quests.set_compass(
+                Some(quest),
+                Compass {
+                    target: Target::Cell(cell.0, cell.1),
+                    radius: 0,
+                },
+            );
+        }
+
+        let mut world = World::new();
+        world.insert_resource(crate::scripts::ScriptState::for_test_quests(quests));
+        let point = crate::minimap::iso(crate::paths::centre((10 * 64 + 32, 10 * 64 + 32)));
+        let listed = world
+            .run_system_once(
+                move |live: Res<crate::scripts::ScriptState>, seek: crate::compass::Seek| {
+                    lens_quests(&live, &seek, None, point)
+                },
+            )
+            .unwrap();
+        let titles: Vec<Option<u32>> = listed.into_iter().map(|quest| quest.title).collect();
+        assert_eq!(titles, vec![Some(151), Some(150)]);
+    }
+
+    #[test]
+    fn toggle_respects_modals_portals_buttoned_dialogue_and_closing_guards() {
+        let images = || {
+            UiImages::for_test_entries(&[
+                (bar::MAP_BUTTON.0 as usize, [0, 0, 34, 34], [false; 2]),
+                (CLOSE_BUTTON.0 as usize, [0, 0, 34, 34], [false; 2]),
+            ])
+        };
+        let make_app = |shown: bool, pointer_at: Vec2| {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+                .init_state::<AppState>()
+                .add_sub_state::<Play>()
+                .add_sub_state::<crate::pause::Exporting>()
+                .add_message::<crate::sfx::Play>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .insert_resource(crate::controls::Controls::default())
+                .insert_resource(Pointer(Some(pointer_at)))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(images())
+                .insert_resource(Map {
+                    shown,
+                    ..Map::default()
+                })
+                .init_resource::<crate::inventory::Shown>()
+                .init_resource::<crate::quest_book::Book>()
+                .insert_resource(Still(shown))
+                .add_systems(Update, toggle);
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            app.world_mut()
+                .resource_mut::<NextState<AppState>>()
+                .set(AppState::InGame);
+            app.update();
+            if shown {
+                app.world_mut()
+                    .resource_mut::<NextState<Play>>()
+                    .set(Play::Paused);
+                app.update();
+            }
+            app
+        };
+
+        // Opening is blocked by covering modals, Play::Paused, and portals for both M and MAP_BUTTON.
+        type Setup = fn(&mut App);
+        let open_blockers: [(&str, Setup); 10] = [
+            ("Busy", |app| {
+                app.insert_resource(crate::pause::Busy(true));
+            }),
+            ("Exporting::Shown", |app| {
+                app.world_mut()
+                    .resource_mut::<NextState<Play>>()
+                    .set(Play::Paused);
+                app.update();
+                app.world_mut()
+                    .resource_mut::<NextState<crate::pause::Exporting>>()
+                    .set(crate::pause::Exporting::Shown);
+                app.update();
+            }),
+            ("purchase::Asking", |app| {
+                app.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Buy,
+                    price: 50,
+                });
+            }),
+            ("stables::Opened", |app| {
+                let opened = crate::stables::opened(app.world_mut(), None, None);
+                app.insert_resource(opened);
+            }),
+            ("Halt", |app| {
+                app.insert_resource(crate::pause::Halt::for_test_held());
+            }),
+            ("portals::Menu", |app| {
+                app.insert_resource(crate::portals::Menu(Some(
+                    opensacred_rules::portals::Mode::Ancaria,
+                )));
+            }),
+            ("Play::Paused", |app| {
+                app.world_mut()
+                    .resource_mut::<NextState<Play>>()
+                    .set(Play::Paused);
+                app.update();
+            }),
+            ("EscMenu", |app| {
+                app.world_mut().spawn(crate::esc_menu::Window);
+            }),
+            ("SavesListing", |app| {
+                app.insert_resource(crate::saves_window::Listing::for_test());
+            }),
+            ("OptionsDraft", |app| {
+                app.insert_resource(crate::options::Draft::of(
+                    crate::settings::Settings::default(),
+                ));
+            }),
+        ];
+        for (label, setup) in open_blockers {
+            for via_click in [false, true] {
+                let mut app = make_app(false, bar::MAP_BUTTON.1 + Vec2::splat(16.0));
+                setup(&mut app);
+                if via_click {
+                    app.world_mut()
+                        .resource_mut::<ButtonInput<MouseButton>>()
+                        .press(MouseButton::Left);
+                } else {
+                    app.world_mut()
+                        .resource_mut::<ButtonInput<KeyCode>>()
+                        .press(KeyCode::KeyM);
+                }
+                app.update();
+                assert!(
+                    !app.world().resource::<Map>().shown,
+                    "{label} must block opening via {}",
+                    if via_click { "MAP_BUTTON" } else { "M" }
+                );
+            }
+        }
+
+        // Q1: buttoned dialogue blocks M opening, buttonless does not, MAP_BUTTON opens over
+        // buttoned dialogue, and M still closes an already-open map over buttoned dialogue.
+        let mut app = make_app(false, bar::MAP_BUTTON.1 + Vec2::splat(16.0));
+        app.insert_resource(crate::talk::Shown::with_buttons(Entity::PLACEHOLDER));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyM);
+        app.update();
+        assert!(!app.world().resource::<Map>().shown);
+
+        let mut app = make_app(false, bar::MAP_BUTTON.1 + Vec2::splat(16.0));
+        app.insert_resource(crate::talk::Shown::of(Entity::PLACEHOLDER));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyM);
+        app.update();
+        assert!(app.world().resource::<Map>().shown);
+
+        let mut app = make_app(false, bar::MAP_BUTTON.1 + Vec2::splat(16.0));
+        app.insert_resource(crate::talk::Shown::with_buttons(Entity::PLACEHOLDER));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(app.world().resource::<Map>().shown);
+
+        let mut app = make_app(true, Vec2::ZERO);
+        app.insert_resource(crate::talk::Shown::with_buttons(Entity::PLACEHOLDER));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyM);
+        app.update();
+        assert!(!app.world().resource::<Map>().shown);
+        assert!(matches!(
+            app.world().resource::<NextState<Play>>(),
+            NextState::Pending(Play::Running)
+        ));
+
+        // Closing an open map with no covering modal sets Play::Running; covering modals
+        // (Busy, EscMenu, SavesListing, OptionsDraft) keep it open and leave Play unchanged.
+        let mut app = make_app(true, CLOSE_BUTTON.1 + Vec2::splat(16.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(!app.world().resource::<Map>().shown);
+        assert!(matches!(
+            app.world().resource::<NextState<Play>>(),
+            NextState::Pending(Play::Running)
+        ));
+
+        let close_blockers: [(&str, Setup); 4] = [
+            ("Busy", |app| {
+                app.insert_resource(crate::pause::Busy(true));
+            }),
+            ("EscMenu", |app| {
+                app.world_mut().spawn(crate::esc_menu::Window);
+            }),
+            ("SavesListing", |app| {
+                app.insert_resource(crate::saves_window::Listing::for_test());
+            }),
+            ("OptionsDraft", |app| {
+                app.insert_resource(crate::options::Draft::of(
+                    crate::settings::Settings::default(),
+                ));
+            }),
+        ];
+        for (label, setup) in close_blockers {
+            let mut app = make_app(true, CLOSE_BUTTON.1 + Vec2::splat(16.0));
+            setup(&mut app);
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::KeyM);
+            app.update();
+            assert!(
+                app.world().resource::<Map>().shown,
+                "{label} must block closing open map"
+            );
+            assert!(
+                matches!(
+                    app.world().resource::<NextState<Play>>(),
+                    NextState::Unchanged
+                ),
+                "{label} must leave Play unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn lens_quests_keeps_in_dungeon_targets_for_overview_inside_dungeon() {
+        use bevy::ecs::system::RunSystemOnce;
+        use opensacred_rules::quests::{Compass, Quests, Target};
+
+        let dungeon_cell = (67 * 64 + 20, 64 + 20);
+        let outside_cell = (27 * 64 + 20, 29 * 64 + 20);
+        let mut quests = Quests::default();
+        quests.set_up(200, &mut |_| true);
+        quests.trigger(200, &mut |_| true);
+        quests.write(200, 0, 200);
+        quests.set_compass(
+            Some(200),
+            Compass {
+                target: Target::Cell(dungeon_cell.0, dungeon_cell.1),
+                radius: 0,
+            },
+        );
+
+        let mut world = World::new();
+        let dungeons = crate::daynight::Dungeons::with_sectors([(67, 1)]);
+        world.insert_resource(dungeons);
+        world.insert_resource(crate::scripts::ScriptState::for_test_quests_with_leads(
+            quests,
+            &[(
+                "EXIT_DUNGEON",
+                (67 * 64 + 10, 64 + 10),
+                "ExitFn",
+                outside_cell,
+            )],
+        ));
+
+        let in_dungeon = crate::minimap::iso(crate::paths::centre(dungeon_cell));
+        let outside = crate::minimap::iso(crate::paths::centre(outside_cell));
+
+        // Overview (`hides = None`) centred inside the hidden dungeon lists the target at its cell.
+        let inside_overview = world
+            .run_system_once(
+                move |live: Res<crate::scripts::ScriptState>, seek: crate::compass::Seek| {
+                    lens_quests(&live, &seek, None, in_dungeon)
+                },
+            )
+            .unwrap();
+        assert_eq!(inside_overview.len(), 1);
+        assert_eq!(inside_overview[0].cell, dungeon_cell);
+
+        // World-map lens (`hides = Some`) centred outside lists the quest at the outside entrance.
+        let outside_world = world
+            .run_system_once(
+                move |live: Res<crate::scripts::ScriptState>,
+                      seek: crate::compass::Seek,
+                      dungeons: Res<crate::daynight::Dungeons>| {
+                    lens_quests(&live, &seek, Some(&dungeons), outside)
+                },
+            )
+            .unwrap();
+        assert_eq!(outside_world.len(), 1);
+        assert_eq!(outside_world[0].cell, outside_cell);
+
+        // Overview (`hides = None`) centred outside still lists the quest at the outside entrance.
+        let outside_overview = world
+            .run_system_once(
+                move |live: Res<crate::scripts::ScriptState>, seek: crate::compass::Seek| {
+                    lens_quests(&live, &seek, None, outside)
+                },
+            )
+            .unwrap();
+        assert_eq!(outside_overview.len(), 1);
+        assert_eq!(outside_overview[0].cell, outside_cell);
+    }
+
+    #[test]
+    fn visible_places_uses_25_sector_diamond_and_hides_hidden_sectors_on_world_lens() {
+        use opensacred_rules::explored::Stamp;
+        use opensacred_rules::quests::MapPlace;
+
+        let cell_in = |(sx, sy): (i32, i32)| (sx * 64 + 32, sy * 64 + 32);
+        let centre = cell_in((50, 39));
+        let tip = cell_in((53, 39)); // |dx| + |dy| == 3
+        let corner = cell_in((52, 41)); // |dx| == 2, |dy| == 2 (outside diamond)
+        let hidden = cell_in((51, 39)); // hidden dungeon sector
+
+        let mut land = crate::explored::Land::default();
+        for cell in [centre, tip, corner, hidden] {
+            land.stamp(cell, Stamp::Night);
+        }
+        let places = vec![
+            MapPlace {
+                cell: centre,
+                kind: 1,
+            },
+            MapPlace { cell: tip, kind: 2 },
+            MapPlace {
+                cell: corner,
+                kind: 2,
+            },
+            MapPlace {
+                cell: hidden,
+                kind: 2,
+            },
+        ];
+        let dungeons = crate::daynight::Dungeons::with_sectors([(51, 39)]);
+        let point = crate::minimap::iso(crate::paths::centre(centre));
+
+        let world_places = visible_places(&places, &land, Some(&dungeons), point);
+        let world_cells: Vec<(i32, i32)> = world_places.iter().map(|p| p.cell).collect();
+        assert_eq!(world_cells, vec![centre, tip]);
+
+        let overview_places = visible_places(&places, &land, None, point);
+        let overview_cells: Vec<(i32, i32)> = overview_places.iter().map(|p| p.cell).collect();
+        assert_eq!(overview_cells, vec![centre, tip, hidden]);
+    }
+
+    #[test]
+    fn quest_tooltip_flips_left_near_right_edge_and_uses_exact_padding() {
+        assert_eq!(
+            tip_place(Vec2::new(200.0, 300.0), 120.0),
+            Vec2::new(232.0, 300.0)
+        );
+        assert_eq!(
+            tip_place(Vec2::new(980.0, 300.0), 120.0),
+            Vec2::new(858.0, 303.0)
+        );
+        assert_eq!(
+            tip_place(Vec2::new(990.0, 300.0), 0.0),
+            Vec2::new(988.0, 303.0)
+        );
+
+        let node = tip_node(Vec2::new(980.0, 300.0), 120.0);
+        assert_eq!(node.left, Val::Px(858.0));
+        assert_eq!(node.top, Val::Px(303.0));
+        assert_eq!(node.padding.left, Val::Px(2.0));
+        assert_eq!(node.padding.right, Val::Px(2.0));
+        assert_eq!(node.padding.top, Val::Px(0.0));
+        assert_eq!(node.padding.bottom, Val::Px(4.0));
+    }
+
+    #[test]
+    fn pin_mark_draws_above_hero_cross_and_below_quest_icons() {
+        use opensacred_rules::quests::{Compass, Quests, Target};
+
+        let mut quests = Quests::default();
+        quests.set_up(150, &mut |_| true);
+        quests.trigger(150, &mut |_| true);
+        quests.write(150, 0, 150);
+        quests.set_compass(
+            Some(150),
+            Compass {
+                target: Target::Cell(3241, 2511),
+                radius: 0,
+            },
+        );
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .insert_resource(UiImages::for_test_entries(&[(
+                SIDE_ICON as usize,
+                [0, 0, 14, 14],
+                [false; 2],
+            )]))
+            .insert_resource(Map {
+                shown: true,
+                pin: Some(Vec2::new(500.0, 500.0)),
+                pin_world: Some(Vec2::new(1000.0, 1000.0)),
+                ..Map::default()
+            })
+            .add_systems(Update, (show, follow, show_pin).chain());
+        app.world_mut()
+            .resource_mut::<UiImages>()
+            .insert_file_for_test(PUSHPIN, "textures/pushpin.ktx2");
+        app.world_mut()
+            .insert_resource(crate::scripts::ScriptState::for_test_quests(quests));
+        app.update();
+
+        let cross_z = app
+            .world_mut()
+            .query_filtered::<&ZIndex, With<Cross>>()
+            .single(app.world())
+            .unwrap()
+            .0;
+        let pin_z = app
+            .world_mut()
+            .query_filtered::<&ZIndex, With<PinMark>>()
+            .single(app.world())
+            .unwrap()
+            .0;
+        let quest_z = app
+            .world_mut()
+            .query_filtered::<&ZIndex, With<QuestIcon>>()
+            .single(app.world())
+            .unwrap()
+            .0;
+        assert!(
+            cross_z < pin_z && pin_z < quest_z,
+            "expected Cross({cross_z}) < PinMark({pin_z}) < QuestIcon({quest_z})"
+        );
+    }
+
+    #[test]
+    fn map_buttons_read_hit_boxes_and_tooltip_centres_from_ui_images() {
+        let images = UiImages::for_test_entries(&[
+            (bar::MAP_BUTTON.0 as usize, [0, 0, 48, 48], [false; 2]),
+            (PIN_BUTTON.0 as usize, [0, 0, 48, 48], [false; 2]),
+            (CLOSE_BUTTON.0 as usize, [0, 0, 48, 48], [false; 2]),
+        ]);
+
+        // MapButton::at uses the 48 × 48 dimensions from UiImages (beyond the old 34 × 34 box).
+        assert_eq!(
+            MapButton::at(PIN_BUTTON.1 + Vec2::splat(40.0), &images),
+            Some(MapButton::Pin)
+        );
+        assert_eq!(
+            MapButton::at(CLOSE_BUTTON.1 + Vec2::splat(40.0), &images),
+            Some(MapButton::Close)
+        );
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_asset::<Font>()
+        .init_state::<AppState>()
+        .add_sub_state::<Play>()
+        .add_sub_state::<crate::pause::Exporting>()
+        .add_message::<crate::sfx::Play>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .insert_resource(crate::controls::Controls::default())
+        .insert_resource(Pointer(Some(bar::MAP_BUTTON.1 + Vec2::splat(40.0))))
+        .insert_resource(UiScale(1.0))
+        .insert_resource(images)
+        .init_resource::<Map>()
+        .init_resource::<crate::inventory::Shown>()
+        .init_resource::<crate::quest_book::Book>()
+        .init_resource::<Still>()
+        .add_systems(Update, (toggle, place_pin).chain());
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::InGame);
+        app.update();
+
+        // Click at bar::MAP_BUTTON + (40, 40) opens the world map.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(app.world().resource::<Map>().shown);
+
+        // Click at PIN_BUTTON + (40, 40) enters pin mode.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+        app.world_mut().resource_mut::<Pointer>().0 = Some(PIN_BUTTON.1 + Vec2::splat(40.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(app.world().resource::<Map>().pin_mode);
+
+        // Click at CLOSE_BUTTON + (40, 40) closes the world map.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+        app.world_mut().resource_mut::<Pointer>().0 = Some(CLOSE_BUTTON.1 + Vec2::splat(40.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(!app.world().resource::<Map>().shown);
+
+        // button_tips centres the tooltip at corner.x + 24.0 (half of 48 px width).
+        let mut tip_app = App::new();
+        tip_app
+            .add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .insert_resource(UiImages::for_test_entries(&[(
+                PIN_BUTTON.0 as usize,
+                [0, 0, 48, 48],
+                [false; 2],
+            )]))
+            .insert_resource(Map {
+                shown: true,
+                ..Map::default()
+            })
+            .insert_resource(Pointer(Some(PIN_BUTTON.1 + Vec2::splat(40.0))))
+            .insert_resource(UiScale(1.0))
+            .add_systems(Update, button_tips);
+        tip_app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        tip_app.update();
+        tip_app
+            .world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(std::time::Duration::from_secs(2));
+        tip_app.update();
+        let tip = tip_app
+            .world_mut()
+            .query::<&crate::tooltip::Tip>()
+            .single(tip_app.world())
+            .unwrap();
+        assert_eq!(tip.centre().x, PIN_BUTTON.1.x + 24.0);
+    }
+
+    #[test]
+    fn hero_world_point_redirects_hidden_dungeon_to_surface_exit_and_falls_back() {
+        use opensacred_data::luau::{Index, Lead};
+
+        let mut index = Index {
+            triggers: vec![
+                ("tpraus_cave".into(), "OMO-1tpraus_cave".into()),
+                ("tpraus_other".into(), "OMO-1tpraus_other".into()),
+            ],
+            ..Index::default()
+        };
+        index
+            .leads
+            .insert("OMO-1tpraus_cave".into(), Lead::Cell(2846, 2990, 0));
+        index
+            .leads
+            .insert("OMO-1tpraus_other".into(), Lead::Cell(1200, 1500, 0));
+        let (live, _vm) = crate::scripts::scripts_of_index(
+            &[(
+                "start.luau",
+                "local F = {}\n\
+                 F[\"StartCode\"] = function()\n\
+                   set_base_trigger { _01 = \"tpraus_cave\", _0C = { 5658, 4669, 0 } }\n\
+                   set_base_trigger { _01 = \"tpraus_other\", _0C = { 5658, 4737, 0 } }\n\
+                   return true\n\
+                 end\n\
+                 return F",
+            )],
+            index,
+        );
+        // Hidden dungeon sector (88, 72) in area 2 touches unrelated dungeon (88, 73)..(88, 74)
+        // in area 34; (46, 4) is a non-hidden SHOWN_BLOCKS dungeon sector; (98, 22) is an isolated
+        // hidden room with no exit trigger.
+        let dungeons = crate::daynight::Dungeons::with_areas([
+            ((88, 72), 2),
+            ((88, 73), 34),
+            ((88, 74), 34),
+            ((46, 4), 56),
+            ((98, 22), 25),
+        ]);
+        let last = Vec2::new(1000.0, 2000.0);
+
+        // Hidden dungeon with exit: resolves to (2846, 2990)'s centre, ignoring area 34.
+        let in_cave = crate::paths::centre((5658, 4665));
+        assert_eq!(
+            hero_world_point(in_cave, Some(&live), Some(&dungeons), Some(last)),
+            crate::paths::centre((2846, 2990))
+        );
+
+        // Non-hidden dungeon sector in SHOWN_BLOCKS: stays at hero's own position.
+        let shown_dungeon = crate::paths::centre((46 * 64 + 10, 4 * 64 + 10));
+        assert_eq!(
+            hero_world_point(shown_dungeon, Some(&live), Some(&dungeons), Some(last)),
+            shown_dungeon
+        );
+
+        // Isolated one-way hidden room with no exit trigger: falls back to last_overworld, else
+        // raw hero position.
+        let one_way = crate::paths::centre((98 * 64 + 10, 22 * 64 + 10));
+        assert_eq!(
+            hero_world_point(one_way, Some(&live), Some(&dungeons), Some(last)),
+            last
+        );
+        assert_eq!(
+            hero_world_point(one_way, Some(&live), Some(&dungeons), None),
+            one_way
+        );
+    }
+
+    #[test]
+    fn map_frontier_excludes_dungeons_and_missing_world_sectors() {
+        let mut sectors = opensacred_rules::explored::Sectors::default();
+        sectors.enter((40, 2)); // dungeon sector
+        sectors.enter((50, 39)); // overworld sector
+        let dungeons = crate::daynight::Dungeons::with_sectors([(40, 2)]);
+        let without_world = map_frontier(&sectors, None, Some(&dungeons));
+        assert!(!without_world.iter().any(|(s, _)| s.0 == 40 || s.0 == 41));
+        assert!(without_world.iter().any(|(s, _)| *s == (51, 39)));
+        assert!(without_world.iter().any(|(s, _)| *s == (49, 39)));
+
+        // With `game::Data` present, non-existent neighbour sectors are excluded too.
+        let entry = |x, y, dungeon| opensacred_data::world::SectorEntry {
+            x,
+            y,
+            id: 1,
+            file: String::new(),
+            music: 0,
+            area: 0,
+            dungeon,
+            weather: Vec::new(),
+            nature: 0,
+            reach: None,
+        };
+        let world = opensacred_data::world::World {
+            sectors: vec![
+                entry(40, 2, true),
+                entry(50, 39, false),
+                entry(51, 39, false),
+            ],
+            sheets: Vec::new(),
+            atlases: Vec::new(),
+            assembled_from: Vec::new(),
+        };
+        let data = crate::game::Data(std::sync::Arc::new(crate::sectors::Shared {
+            assets: std::path::PathBuf::new(),
+            world,
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(std::path::Path::new("")),
+            shadows: None,
+        }));
+        let with_world = map_frontier(&sectors, Some(&data), Some(&dungeons));
+        assert_eq!(with_world, vec![((51, 39), 1 << 3)]);
+    }
+
+    #[test]
+    fn edge_arrow_clears_when_pointer_leaves_pin_mode_sets_or_map_toggles() {
+        use crate::cursors::Edge;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(AppState::InGame)
+            .add_sub_state::<Play>()
+            .init_resource::<Map>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<Pointer>()
+            .init_resource::<UiScale>()
+            .init_resource::<UiImages>()
+            .init_resource::<crate::inventory::Shown>()
+            .init_resource::<crate::quest_book::Book>()
+            .init_resource::<Still>()
+            .add_message::<crate::sfx::Play>()
+            .add_systems(Update, (toggle, scroll).chain());
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+
+        // Pointer off window clears a stale edge arrow.
+        {
+            let mut map = app.world_mut().resource_mut::<Map>();
+            map.shown = true;
+            map.edge = Some(Edge::North);
+        }
+        app.world_mut().resource_mut::<Pointer>().0 = None;
+        app.update();
+        assert_eq!(app.world().resource::<Map>().edge(), None);
+
+        // Pin mode clears any edge arrow even with a live pointer.
+        {
+            let mut map = app.world_mut().resource_mut::<Map>();
+            map.shown = true;
+            map.pin_mode = true;
+            map.edge = Some(Edge::West);
+        }
+        app.world_mut().resource_mut::<Pointer>().0 = Some(Vec2::new(500.0, 400.0));
+        app.update();
+        assert_eq!(app.world().resource::<Map>().edge(), None);
+
+        // Toggling the map off and back on clears any stale edge arrow.
+        {
+            let mut map = app.world_mut().resource_mut::<Map>();
+            map.shown = true;
+            map.pin_mode = false;
+            map.edge = Some(Edge::East);
+        }
+        app.world_mut().resource_mut::<Pointer>().0 = None;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyM);
+        app.update();
+        assert!(!app.world().resource::<Map>().shown);
+        assert_eq!(app.world().resource::<Map>().edge(), None);
+
+        app.world_mut().resource_mut::<Map>().edge = Some(Edge::South);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyM);
+        app.update();
+        assert!(app.world().resource::<Map>().shown);
+        assert_eq!(app.world().resource::<Map>().edge(), None);
+    }
+
+    #[test]
+    fn changing_map_sectors_while_map_is_open_rebuilds_layers_and_clears_frontier() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<Map>()
+            .init_resource::<UiImages>()
+            .init_resource::<UiScale>()
+            .init_resource::<Names>()
+            .init_resource::<crate::explored::MapSectors>()
+            .add_systems(Update, (show, show_layers).chain());
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        let entry = |x: u32, y: u32| opensacred_data::world::SectorEntry {
+            x,
+            y,
+            id: y * 100 + x,
+            file: String::new(),
+            music: 0,
+            area: 1,
+            dungeon: false,
+            weather: Vec::new(),
+            nature: 0,
+            reach: None,
+        };
+        let world = opensacred_data::world::World {
+            sectors: vec![entry(50, 39), entry(51, 39)],
+            sheets: Vec::new(),
+            atlases: Vec::new(),
+            assembled_from: Vec::new(),
+        };
+        app.insert_resource(crate::game::Data(std::sync::Arc::new(
+            crate::sectors::Shared {
+                assets: std::path::PathBuf::new(),
+                world,
+                sprites: opensacred_data::world::Sprites {
+                    sprites: Vec::new(),
+                },
+                tables: crate::tables::Tables::new(std::path::Path::new("")),
+                shadows: None,
+            },
+        )));
+        app.world_mut()
+            .resource_mut::<crate::explored::MapSectors>()
+            .0
+            .enter((50, 39));
+        app.world_mut().resource_mut::<Map>().shown = true;
+        app.update();
+
+        let dots_before = app
+            .world_mut()
+            .query_filtered::<Entity, With<FrontierDot>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(dots_before, 1);
+
+        // Entering the remaining world sector while the map is still open rebuilds layers and
+        // clears the frontier dot.
+        app.world_mut()
+            .resource_mut::<crate::explored::MapSectors>()
+            .0
+            .enter((51, 39));
+        app.update();
+
+        let roots_after = app
+            .world_mut()
+            .query_filtered::<Entity, With<MapRoot>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(roots_after, 1);
+        let dots_after = app
+            .world_mut()
+            .query_filtered::<Entity, With<FrontierDot>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(dots_after, 0);
     }
 }

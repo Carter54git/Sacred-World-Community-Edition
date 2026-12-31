@@ -4,12 +4,17 @@
 //! taken back up; at 1.2 times its size, turning a radian a second, drawn twice, lit in
 //! `Fx_dwarf_shield` laid over by its alpha and then unlit in `Fx_dwarf_shield2` added, both
 //! textures scrolling, its brightness breathing; and a blue glow flat at his feet, added twice.
-//! Untinted by the night and drawn after his model, as the original draws its system after the
-//! creatures of his cell: the dome at his place, depth tested against the models and writing no
-//! depth, so that he stands inside it (`models::Pass::Blended`, `Pass::Added`, #4038), the glow at
-//! its own depths from his root (`fx::Orders::borne_by`) (`opensacred_rules::particles::Burrow`).
+//! The lit pass runs `FIXED_LIGHT` with the world's night/dungeon colour at the dwarf's place
+//! (`daynight::colour_models`) while skipping the fullscreen night pass on `iso::UNTINTED`, and
+//! the added pass and ground glow stay untinted. Drawn after his model, as the original draws its
+//! system after the creatures of his cell: the dome at his place, depth tested against the models
+//! and writing no depth, so that he stands inside it (`models::Pass::Blended`, `Pass::Added`,
+//! #4038), the glow at its own depths from his root (`fx::Orders::borne_by`)
+//! (`opensacred_rules::particles::Burrow`).
 
-use bevy::camera::visibility::{DynamicSkinnedMeshBounds, NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{
+    DynamicSkinnedMeshBounds, NoFrustumCulling, RenderLayers, VisibilitySystems,
+};
 use bevy::math::Affine2;
 use bevy::mesh::MeshTag;
 use bevy::mesh::skinning::SkinnedMesh;
@@ -20,8 +25,11 @@ use opensacred_rules::particles::{
 
 use crate::blended::Layer;
 use crate::bolt_looks::world;
-use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_texture, whole_material, wrapped_texture};
+use crate::frame::{Playing, Step, Unpaused};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_texture,
+    whole_material, wrapped_texture,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::models::{self as model_looks, Anchors, ModelMaterial, Pass, in_order};
@@ -52,6 +60,11 @@ struct Looks {
     textures: [Option<Handle<Image>>; 2],
     glow: Option<Handle<Effect>>,
 }
+
+/// Marker on a burrowing dome's phase model entity so [`run`] can mutate it disjointly from the
+/// bearer's transform query.
+#[derive(Component)]
+struct PhaseModel;
 
 /// A dome to make: its bearer and its seconds.
 #[derive(Component)]
@@ -188,6 +201,7 @@ fn make(
                             .with_scale(Vec3::splat(BURROW_SCALE * iso::MODEL_SCALE)),
                         visible,
                         model_looks::Ordered::default(),
+                        PhaseModel,
                         DespawnOnExit(AppState::InGame),
                     ))
                     .id()
@@ -248,6 +262,7 @@ fn make(
                 Transform::IDENTITY,
                 NoFrustumCulling,
                 RenderLayers::layer(iso::UNTINTED),
+                BoneMesh,
             ));
         }
     }
@@ -280,7 +295,9 @@ fn dress(
                 continue;
             }
             *dressed = true;
-            // Both passes after the night's, which leaves them as they are (#2828).
+            // Both passes draw on `UNTINTED` (skipping the fullscreen night pass): the lit pass
+            // (`Pass::Blended`) takes the night/dungeon colour via `FIXED_LIGHT` as `0x62FF60`
+            // does, while the added pass stays untinted.
             for (entity, mesh, _, skinned, tag, dynamic, unculled) in own {
                 commands.entity(entity).insert((
                     MeshMaterial3d(made[0].clone()),
@@ -307,27 +324,26 @@ fn dress(
     }
 }
 
-/// Runs each dome a frame on (`0x7B98C0`) and draws it (`0x7B99D0`) at its bearer's root: its glow
-/// flat, twice; its phase's model alone shown, scaled, turned about the upright, its passes in
-/// their brightness and their textures' offsets; it goes, with its models, once it has ended, or
-/// with its bearer.
+/// Runs each dome a frame on (`0x7B98C0`) and places its phase models at its bearer's root: its
+/// phase's model alone shown, scaled, turned about the upright, its passes in their brightness
+/// and their textures' offsets; it goes, with its models, once it has ended, or with its bearer.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(Entity, &mut Shown, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    mut models: Query<(&mut Transform, &mut Visibility), Without<Shown>>,
-    (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<ModelMaterial>>),
-    orders: Orders,
+    mut shown: Query<(Entity, &mut Shown)>,
+    places: Query<&Transform, (Without<Shown>, Without<PhaseModel>)>,
+    mut models: Query<(&mut Transform, &mut Visibility), (With<PhaseModel>, Without<Shown>)>,
+    mut materials: ResMut<Assets<ModelMaterial>>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
-    for (entity, mut dome, mut transform) in &mut shown {
+    for (entity, mut dome) in &mut shown {
         let dome = &mut *dome;
-        let place = places
-            .get(dome.bearer)
-            .map(GlobalTransform::translation)
-            .ok();
+        let place = places.get(dome.bearer).map(|at| at.translation).ok();
         dome.look.update(dt);
         let Some(place) = place.filter(|_| !dome.look.done()) else {
             for model in dome.models.iter().flatten() {
@@ -336,7 +352,6 @@ fn run(
             commands.entity(entity).despawn();
             continue;
         };
-        transform.translation = place;
         for (phase, model) in dome.models.iter().enumerate() {
             let Some((mut at, mut visible)) = model.and_then(|model| models.get_mut(model).ok())
             else {
@@ -363,8 +378,34 @@ fn run(
                 material.base.uv_transform = Affine2::from_translation(added_offset);
             }
         }
+    }
+}
+
+/// Lays each dome's ground glow (`0x7B99D0`) after transform propagation at its bearer's root
+/// (`fx::lay`, `fx::Orders::borne_by`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
+fn draw(
+    mut shown: Query<
+        (
+            &Shown,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    places: Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
+) {
+    let half = BURROW_GLOW_HALF;
+    for (dome, (mut transform, mut global), parts) in &mut shown {
+        let Ok(place) = places.get(dome.bearer).map(GlobalTransform::translation) else {
+            continue;
+        };
+        crate::fx::lay(place, (&mut transform, &mut global), parts, &mut laid);
         let [r, g, b] = dome.look.glow_colour();
-        let half = BURROW_GLOW_HALF;
         let mut glow = Quads::default();
         for _ in 0..2 {
             glow.push_corners(
@@ -390,13 +431,23 @@ pub struct DwarfBurrowsPlugin;
 
 impl Plugin for DwarfBurrowsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Looks>().add_systems(
-            Update,
-            (make, dress, run)
-                .chain()
-                .in_set(Playing)
-                .in_set(Unpaused)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Looks>()
+            .add_systems(
+                Update,
+                (make, dress, run)
+                    .chain()
+                    .after(Step::Models)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                draw.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }

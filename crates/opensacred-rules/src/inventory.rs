@@ -1,11 +1,21 @@
-//! The hero's backpack as the original's grid (#1268; docs/re/inventory.md, §3): every hero's of
+//! The hero's backpack as the original's grid (docs/re/inventory.md, §3): every hero's of
 //! 20 columns by 8 rows, an item's size in cells (`0x428D60`), the fit of an item at a cell
 //! (`0x5DACB0`), the search for the first fit column by column (`0x5DABA0`'s mode 0), the place
 //! and the removal (`0x5D9F00`, `0x5DA630`), the swap's test (`0x5DB0D0`) and the sort
-//! (`0x5DB6B0`); the cursor's item (#1269; §3 "The clicks on the items' page" and §6): its offset
+//! (`0x5DB6B0`); the cursor's item (§3 "The clicks on the items' page" and §6): its offset
 //! from the cursor, the cell it is held over, the cells' highlight under it, its put, and the
-//! cell where it lands dropped off the cursor (`0x611620`); and the gold that a click on the
+//! cell where it lands dropped off the cursor (`0x611620`); the carried pack state machine
+//! ([`Pack`], [`Kept`], [`Held`], [`lift_from`], [`put_into`]); and the gold that a click on the
 //! statistics window's gold drops (`0x6A6110`).
+
+mod pack;
+mod sort;
+
+pub use pack::{Held, Kept, MAX_KEYS, MOST_GOLD, Pack, lift_from, put_into};
+pub use sort::{
+    RUNE_CATEGORY, RarityTier, SortItem, SortMode, Usability, armour_protection, category_rank,
+    rarity_tier, socket_score, weapon_damage_x2,
+};
 
 /// Every hero's grid: 20 columns by 8 rows (`0x5DF570`, `0x5D7A50`).
 pub const COLUMNS: u8 = 20;
@@ -54,17 +64,17 @@ impl Placed {
     /// Whether it covers the cell `(column, row)`.
     fn covers(&self, (column, row): (u8, u8)) -> bool {
         column >= self.at.0
-            && column < self.at.0 + self.size.0
+            && u16::from(column) < u16::from(self.at.0) + u16::from(self.size.0)
             && row >= self.at.1
-            && row < self.at.1 + self.size.1
+            && u16::from(row) < u16::from(self.at.1) + u16::from(self.size.1)
     }
 
     /// Whether it overlaps the rectangle of `size` from `at`.
     fn overlaps(&self, at: (u8, u8), size: (u8, u8)) -> bool {
-        at.0 < self.at.0 + self.size.0
-            && self.at.0 < at.0 + size.0
-            && at.1 < self.at.1 + self.size.1
-            && self.at.1 < at.1 + size.1
+        u16::from(at.0) < u16::from(self.at.0) + u16::from(self.size.0)
+            && u16::from(self.at.0) < u16::from(at.0) + u16::from(size.0)
+            && u16::from(at.1) < u16::from(self.at.1) + u16::from(self.size.1)
+            && u16::from(self.at.1) < u16::from(at.1) + u16::from(size.1)
     }
 }
 
@@ -106,13 +116,16 @@ pub fn held_at(point: (f32, f32), size: (u8, u8)) -> (i32, i32) {
     (cell(point.0 - dx), cell(point.1 - dy))
 }
 
-/// How the cells under a held item are tinted (`0x5DC430`): green where it fits, purple where it
-/// would swap with the one item under it, red where it would not go.
+/// How the cells under a held item are tinted (`0x5DC430`): bit `0x01` on the footprint where it
+/// fits (`Fits`) or swaps with one item (`Swaps`, turning occupied cells purple via `0x01 | 0x02`
+/// and free cells green), bit `0x04` on the footprint where refused in-bounds (`Refused`), or bit
+/// `0x04` on every cell of the grid when the item is larger than the grid (`AllRefused`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Highlight {
     Fits,
     Swaps,
     Refused,
+    AllRefused,
 }
 
 /// What a held item's put did (`0x6C0150`).
@@ -344,14 +357,58 @@ impl Grid {
         Some((u8::try_from(at.0).ok()?, u8::try_from(at.1).ok()?))
     }
 
-    /// The highlight under an item of `size` held over the cell `at`, which may lie outside the
-    /// grid.
-    pub fn highlight(&self, at: (i32, i32), size: (u8, u8)) -> Highlight {
-        match Self::cell(at).map(|at| self.under(at, size)) {
-            Some(Under::Free) => Highlight::Fits,
-            Some(Under::One(_)) => Highlight::Swaps,
-            Some(Under::Refused) | None => Highlight::Refused,
+    /// The highlight under an item of `size` held over cell `at` (`0x5DC430`): `None` when the
+    /// footprint overhangs any edge of the grid, else `Fits`, `Swaps`, or `Refused` (two or more
+    /// overlapping items).
+    pub fn highlight(&self, at: (i32, i32), size: (u8, u8)) -> Option<Highlight> {
+        let (col, row) = Self::cell(at)?;
+        if col
+            .checked_add(size.0)
+            .is_none_or(|right| right > self.width)
+            || row
+                .checked_add(size.1)
+                .is_none_or(|bottom| bottom > self.height)
+        {
+            return None;
         }
+        Some(match self.under((col, row), size) {
+            Under::Free => Highlight::Fits,
+            Under::One(_) => Highlight::Swaps,
+            Under::Refused => Highlight::Refused,
+        })
+    }
+
+    /// The highlight for a held item of `size` with cursor `point` in pixels from the grid's top
+    /// left, `allowed` gating whether the grid accepts this item (e.g. the smith's query `0xE`,
+    /// `0x5DC430`):
+    /// - when the item is larger than the grid (`size.0 > columns || size.1 > rows`), returns
+    ///   `Some(((0, 0), Highlight::AllRefused))` while `(point - 2·held_offset(size))` lies in
+    ///   `[0, 32·columns] × [0, 32·rows]`;
+    /// - otherwise, returns `Some((at, highlight))` when the footprint lies completely inside the
+    ///   grid (forcing `Refused` when `!allowed`), and `None` when overhanging any edge.
+    pub fn held_highlight(
+        &self,
+        point: (f32, f32),
+        size: (u8, u8),
+        allowed: bool,
+    ) -> Option<((i32, i32), Highlight)> {
+        if size.0 > self.width || size.1 > self.height {
+            let (dx, dy) = held_offset(size);
+            let (sx, sy) = (point.0 - 2.0 * dx, point.1 - 2.0 * dy);
+            let (width, height) = (f32::from(self.width) * CELL, f32::from(self.height) * CELL);
+            let inside = sx >= 0.0 && sx <= width && sy >= 0.0 && sy <= height;
+            return inside.then_some(((0, 0), Highlight::AllRefused));
+        }
+        let at = held_at(point, size);
+        let highlight = self.highlight(at, size)?;
+        Some((
+            at,
+            if allowed {
+                highlight
+            } else {
+                Highlight::Refused
+            },
+        ))
     }
 
     /// Whether the cell `cell` lies under an item of `size` held over `at`.
@@ -498,11 +555,16 @@ mod tests {
         let mut grid = Grid::default();
         grid.place(1, (0, 0), (1, 1));
         grid.place(2, (0, 1), (1, 1));
-        assert_eq!(grid.highlight((5, 5), (2, 2)), Highlight::Fits);
-        assert_eq!(grid.highlight((0, 1), (1, 2)), Highlight::Swaps);
-        assert_eq!(grid.highlight((0, 0), (1, 2)), Highlight::Refused);
-        assert_eq!(grid.highlight((-1, 0), (1, 1)), Highlight::Refused);
-        assert_eq!(grid.highlight((19, 7), (2, 1)), Highlight::Refused);
+        assert_eq!(grid.highlight((5, 5), (2, 2)), Some(Highlight::Fits));
+        assert_eq!(grid.highlight((0, 1), (1, 2)), Some(Highlight::Swaps));
+        assert_eq!(grid.highlight((0, 0), (1, 2)), Some(Highlight::Refused));
+        // Exact right and bottom edges stay in-bounds; overhang returns None.
+        assert_eq!(grid.highlight((18, 7), (2, 1)), Some(Highlight::Fits));
+        assert_eq!(grid.highlight((19, 6), (1, 2)), Some(Highlight::Fits));
+        assert_eq!(grid.highlight((-1, 0), (1, 1)), None);
+        assert_eq!(grid.highlight((0, -1), (1, 1)), None);
+        assert_eq!(grid.highlight((19, 7), (2, 1)), None);
+        assert_eq!(grid.highlight((19, 7), (1, 2)), None);
         assert!(Grid::held_over((1, 2), (0, 1), (2, 2)));
         assert!(!Grid::held_over((2, 2), (0, 1), (2, 2)));
         assert_eq!(grid.put(3, (0, 0), (1, 2)), Put::Refused);
@@ -510,6 +572,61 @@ mod tests {
         assert_eq!(grid.at((0, 2)).map(|item| item.key), Some(3));
         assert_eq!(grid.put(2, (4, 4), (1, 1)), Put::Placed);
         assert_eq!(grid.put(4, (-1, 4), (1, 1)), Put::Refused);
+    }
+
+    #[test]
+    fn held_highlight_separates_overhang_unworked_and_oversized_items() {
+        // 2x3 grid: 64 x 96 px.
+        let mut grid = Grid::new(2, 3);
+        grid.place(1, (0, 0), (1, 1));
+        // Exact grid-sized 2x3 item (offset (16, 32)) is NOT oversized: swaps when in-bounds,
+        // None when overhanging, Refused when `!allowed`.
+        assert_eq!(
+            grid.held_highlight((20.0, 40.0), (2, 3), true),
+            Some(((0, 0), Highlight::Swaps))
+        );
+        assert_eq!(
+            grid.held_highlight((20.0, 40.0), (2, 3), false),
+            Some(((0, 0), Highlight::Refused))
+        );
+        assert_eq!(grid.held_highlight((50.0, 40.0), (2, 3), true), None);
+        assert_eq!(grid.held_highlight((50.0, 40.0), (2, 3), false), None);
+
+        // Oversized height: 1x4 (offset (0, 32), 2*offset = (0, 64)) over 2x3 (64 x 96).
+        // Inside boundaries: sx in [0, 64], sy in [0, 96] => x in [0, 64], y in [64, 160].
+        assert_eq!(
+            grid.held_highlight((48.0, 80.0), (1, 4), true),
+            Some(((0, 0), Highlight::AllRefused))
+        );
+        assert_eq!(
+            grid.held_highlight((48.0, 120.0), (1, 4), true),
+            Some(((0, 0), Highlight::AllRefused))
+        );
+        assert_eq!(
+            grid.held_highlight((0.0, 64.0), (1, 4), true),
+            Some(((0, 0), Highlight::AllRefused))
+        );
+        assert_eq!(
+            grid.held_highlight((64.0, 160.0), (1, 4), true),
+            Some(((0, 0), Highlight::AllRefused))
+        );
+        assert_eq!(grid.held_highlight((-1.0, 80.0), (1, 4), true), None);
+        assert_eq!(grid.held_highlight((65.0, 80.0), (1, 4), true), None);
+        assert_eq!(grid.held_highlight((48.0, 63.0), (1, 4), true), None);
+        assert_eq!(grid.held_highlight((48.0, 161.0), (1, 4), true), None);
+
+        // Oversized width: 4x1 (offset (32, 0), 2*offset = (64, 0)) over 3x2 (96 x 64).
+        let wide = Grid::new(3, 2);
+        assert_eq!(
+            wide.held_highlight((64.0, 0.0), (4, 1), true),
+            Some(((0, 0), Highlight::AllRefused))
+        );
+        assert_eq!(
+            wide.held_highlight((160.0, 64.0), (4, 1), true),
+            Some(((0, 0), Highlight::AllRefused))
+        );
+        assert_eq!(wide.held_highlight((63.0, 16.0), (4, 1), true), None);
+        assert_eq!(wide.held_highlight((161.0, 16.0), (4, 1), true), None);
     }
 
     #[test]
@@ -627,5 +744,36 @@ mod tests {
         // By rows the small ones take the first row, grouped or not, and the sword no place: none,
         // the grid kept by its caller.
         assert_eq!(grid.sorted(category, true), None);
+    }
+
+    #[test]
+    fn placed_bounds_near_u8_max_do_not_overflow_or_wrap() {
+        let item = Placed {
+            key: 1,
+            at: (250, 250),
+            size: (10, 10),
+        };
+        assert!(!item.covers((249, 250)));
+        assert!(!item.covers((250, 249)));
+        assert!(item.covers((250, 250)));
+        assert!(item.covers((255, 255)));
+
+        let exact = Placed {
+            key: 2,
+            at: (250, 250),
+            size: (5, 5),
+        };
+        assert!(exact.covers((254, 254)));
+        assert!(!exact.covers((255, 254)));
+        assert!(!exact.covers((254, 255)));
+
+        // Near-max rectangles overlap without overflowing u8 addition, while touching edges do not.
+        assert!(item.overlaps((254, 254), (10, 10)));
+        assert!(item.overlaps((245, 250), (10, 10)));
+        assert!(item.overlaps((250, 245), (10, 10)));
+        assert!(!item.overlaps((240, 250), (10, 10)));
+        assert!(!item.overlaps((250, 240), (10, 10)));
+        assert!(!exact.overlaps((255, 250), (10, 10)));
+        assert!(!exact.overlaps((250, 255), (10, 10)));
     }
 }

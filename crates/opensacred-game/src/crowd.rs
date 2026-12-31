@@ -306,7 +306,8 @@ pub fn gather(
 /// places about the hero (`0xAD3CE0`, filled by `0x547070`, docs/re/motions.md, "The fight
 /// stance"; docs/re/fight.md, "Melee: the AI's state 4"): looked for every 0.3 s of the world's
 /// ticks (`minds::Look`, #617) among the creatures of the 3 × 3 sectors about the hero within
-/// [`minds::RANGE`], at most 55, nearest first.
+/// [`minds::RANGE`] (docs/decisions/fight.md, "The hero's look reaches a fixed 2,625"), at most
+/// 55, nearest first.
 /// The distance to the nearest is kept as it was while none is found, 0 before any is, as the
 /// client's is when the process starts; rebuilt after a load (docs/decisions/saves.md, "Hero's
 /// nearby hostiles list rebuilt at a load").
@@ -361,12 +362,38 @@ type Busy = Or<(
     With<crate::stashes::Searches>,
 )>;
 
+/// Ground distance between two points rounded to the nearest integer (`0x4B2710` in `0x547070`;
+/// docs/re/ai.md, "Dormant and awake"), clamped to `32_000` when either axis exceeds `32_000`.
+fn rounded_distance(a: Vec3, b: Vec3) -> f32 {
+    const AXIS_CLAMP: f32 = 32_000.0;
+    let delta = (a - b).xz();
+    if delta.x.abs() > AXIS_CLAMP || delta.y.abs() > AXIS_CLAMP {
+        return AXIS_CLAMP;
+    }
+    let rounded = f64::from(delta.x).hypot(f64::from(delta.y)).round();
+    let mut units = 0u16;
+    for bit in (0..16).rev() {
+        let candidate = units | (1u16 << bit);
+        if f64::from(candidate) <= rounded {
+            units = candidate;
+        }
+    }
+    f32::from(units)
+}
+
+/// Resets [`Nearest`] when leaving play so no hostile list or distance carries across sessions.
+fn reset_nearest(mut nearest: ResMut<Nearest>) {
+    *nearest = Nearest::default();
+}
+
 /// At a tick of the world whose time takes the look's timer above 0.3 s (`0x5375C0`, #617), looks
-/// for the hero's hostile creatures: those alive that are hostile to the hero by their sides and
-/// types (`0x548F30`, `ai::Mind::hostile`), or whose sides are turned over (the effect 14,
-/// `0x5472FB`, #3976), in the 3 × 3 sectors about the hero and within [`minds::RANGE`]; not by
-/// their flags word, whose bits 0 and 1 a summoned follower has too (#1013); none while the hero
-/// is knocked back or lies knocked down ([`minds::Look::looks`]). Each look clears a shoo's stance
+/// for the hero's hostile creatures: those alive and active (not queued under a script's
+/// [`ScriptQueue`](crate::npcs::ScriptQueue), carried, taken up or unlinked) that are hostile to
+/// the hero by their sides and types (`0x548F30`, `ai::Mind::hostile`), or whose sides are turned
+/// over (the effect 14, `0x5472FB`, #3976), in the 3 × 3 sectors about the hero and within
+/// [`minds::RANGE`] by rounded integer distance (`0x4B2710`); not by their flags word, whose bits
+/// 0 and 1 a summoned follower has too (#1013); none while the hero is dead (`0xAD3BC8` is 0),
+/// knocked back or lying knocked down ([`minds::Look::looks`]). Each look clears a shoo's stance
 /// bit (`ai::Shoos`, `0x547070`; docs/re/ai.md, "Children and jugglers").
 #[expect(
     clippy::type_complexity,
@@ -380,22 +407,43 @@ pub(crate) fn look(
         Entity,
         &Transform,
         &Body,
+        Has<Dies>,
         Has<crate::knock_down::KnockHeld>,
         Has<crate::fight::Downed>,
         Option<&crate::riding::Seat>,
         Has<crate::ai::Shoos>,
     )>,
     busy: Query<(), (With<Body>, Busy)>,
-    creatures: Query<(Entity, &Transform, &crate::ai::Mind), Without<Dies>>,
+    creatures: Query<
+        (
+            Entity,
+            &Transform,
+            &crate::ai::Mind,
+            Option<&crate::npcs::ScriptQueue>,
+        ),
+        (
+            Without<Dies>,
+            Without<crate::carried::Carried>,
+            Without<crate::backbreaker::TakenUp>,
+            Without<crate::sectors::Unlinked>,
+        ),
+    >,
 ) {
     let nearest = &mut *nearest;
     let hero = hero.iter().next();
+    if hero.is_some_and(|(_, _, _, dead, ..)| dead) {
+        nearest.looked = false;
+        nearest.looked_held = false;
+        nearest.found = false;
+        nearest.hostiles.clear();
+        return;
+    }
     // Knocked back or lying knocked down, the hero is held (`+0x200` bit `0x40000`).
-    let held = hero.is_some_and(|(_, _, _, knocked, downed, _, _)| knocked || downed);
+    let held = hero.is_some_and(|(_, _, _, _, knocked, downed, _, _)| knocked || downed);
     let look = nearest.look.looks(tick.seconds.unwrap_or_default(), held);
     nearest.looked = look.is_some();
     nearest.looked_held = look == Some(true);
-    let (Some((the_hero, hero, body, _, _, seat, shooed)), true) = (hero, nearest.looked) else {
+    let (Some((the_hero, hero, body, _, _, _, seat, shooed)), true) = (hero, nearest.looked) else {
         return;
     };
     if shooed {
@@ -414,12 +462,14 @@ pub(crate) fn look(
     let (sx, sy) = sector(hero.translation);
     let mut found: Vec<(f32, Entity)> = creatures
         .iter()
-        .filter(|(_, _, mind)| mind.hostile() || mind.turned)
-        .filter(|(_, t, _)| {
+        .filter(|(_, _, mind, queue)| {
+            (mind.hostile() || mind.turned) && queue.is_none_or(crate::npcs::ScriptQueue::is_empty)
+        })
+        .filter(|(_, t, _, _)| {
             let (x, y) = sector(t.translation);
             (x - sx).abs() <= 1.0 && (y - sy).abs() <= 1.0
         })
-        .map(|(entity, t, _)| ((t.translation - hero.translation).xz().length(), entity))
+        .map(|(entity, t, _, _)| (rounded_distance(t.translation, hero.translation), entity))
         .filter(|&(d, _)| d < minds::RANGE)
         .collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -428,6 +478,8 @@ pub(crate) fn look(
     if let Some(&(distance, _)) = found.first() {
         nearest.distance = distance;
     }
+    // Replaces the list even when empty, leaving no stale id from a prior scan (docs/decisions/ai.md,
+    // "Set 52's turned hold reads current hostiles without stale list entries").
     nearest.hostiles = found.into_iter().map(|(_, entity)| entity).collect();
 }
 
@@ -439,6 +491,7 @@ impl Plugin for CrowdPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Crowd>()
             .init_resource::<Nearest>()
+            .add_systems(OnExit(crate::game::AppState::InGame), reset_nearest)
             .add_systems(
                 Update,
                 (gather, look.run_if(crate::frame::ticked)).in_set(Step::Crowd),
@@ -611,6 +664,7 @@ mod tests {
                 horse: foe,
                 point: Vec3::ZERO,
                 heading: Vec3::X,
+                tries: 0,
             });
         assert_eq!(look(&mut app), (false, false));
         app.world_mut()
@@ -803,5 +857,135 @@ mod tests {
         assert!(!crowd.stops_hero_stamped((2, 1), None, hero, (false, true)));
         assert!(!crowd.stops_hero_stamped((3, 1), None, hero, (false, true)));
         assert!(!crowd.stops_hero_stamped((4, 1), None, hero, (false, true)));
+    }
+
+    #[test]
+    fn look_filters_dead_hero_queued_carried_taken_up_and_unlinked_creatures() {
+        // docs/re/motions.md, "The fight stance" (`0x547070`, `0xAD3BC8`): dead hero clears the
+        // hostile list, and creatures with a non-empty `ScriptQueue`, `Carried`, `TakenUp`, or
+        // `Unlinked` are excluded.
+        let mut app = App::new();
+        app.init_resource::<Nearest>()
+            .init_resource::<WorldTick>()
+            .add_systems(Update, look);
+        let hero = app
+            .world_mut()
+            .spawn((Transform::default(), Body::standing()))
+            .id();
+        let hostile_mind =
+            || crate::ai::Mind::new(Vec3::ZERO, 0, (false, false), None, [70.0, 180.0], (76, 2));
+        let active = app
+            .world_mut()
+            .spawn((Transform::from_xyz(120.0, 0.0, 0.0), hostile_mind()))
+            .id();
+        // Empty ScriptQueue is still listed.
+        let empty_queue = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(150.0, 0.0, 0.0),
+                hostile_mind(),
+                crate::npcs::ScriptQueue::default(),
+            ))
+            .id();
+        // Non-empty ScriptQueue, Carried, TakenUp, and Unlinked are excluded.
+        let _queued = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(80.0, 0.0, 0.0),
+                hostile_mind(),
+                crate::npcs::ScriptQueue::non_empty(),
+            ))
+            .id();
+        let _carried = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(90.0, 0.0, 0.0),
+                hostile_mind(),
+                crate::carried::Carried::for_test(hero),
+            ))
+            .id();
+        let _taken = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(100.0, 0.0, 0.0),
+                hostile_mind(),
+                crate::backbreaker::TakenUp::for_test(hero),
+            ))
+            .id();
+        let _unlinked = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(110.0, 0.0, 0.0),
+                hostile_mind(),
+                crate::sectors::Unlinked,
+            ))
+            .id();
+
+        app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.35);
+        app.update();
+        let nearest = app.world().resource::<Nearest>();
+        assert!(nearest.found);
+        assert_eq!(nearest.hostiles, vec![active, empty_queue]);
+        assert_eq!(nearest.distance, 120.0);
+
+        // Killing the hero empties the list (`0xAD3BC8 == 0`) while leaving prior distance intact.
+        app.world_mut().entity_mut(hero).insert(Dies::default());
+        app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.35);
+        app.update();
+        let nearest = app.world().resource::<Nearest>();
+        assert!(!nearest.found);
+        assert!(nearest.hostiles.is_empty());
+        assert_eq!(nearest.distance, 120.0);
+    }
+
+    #[test]
+    fn look_rounds_distances_to_nearest_integer_and_resets_nearest_on_exit() {
+        // docs/re/ai.md, "Dormant and awake" (`0x547070`, `0x4B2710`): distances round to the
+        // nearest integer before range filtering (`< 2625`) and storage at `0xAD3CE4`, and leaving
+        // play resets `Nearest` to its default.
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .init_state::<crate::game::AppState>()
+            .init_resource::<WorldTick>()
+            .add_plugins(CrowdPlugin);
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::InGame);
+        app.update();
+
+        let _hero = app
+            .world_mut()
+            .spawn((Transform::default(), Body::standing()))
+            .id();
+        let hostile_mind =
+            || crate::ai::Mind::new(Vec3::ZERO, 0, (false, false), None, [70.0, 180.0], (76, 2));
+        // 2624.6 rounds up to 2625 -> excluded by `< minds::RANGE` (2625).
+        let _outside = app
+            .world_mut()
+            .spawn((Transform::from_xyz(2624.6, 0.0, 0.0), hostile_mind()))
+            .id();
+        // 299.6 rounds up to 300.
+        let near = app
+            .world_mut()
+            .spawn((Transform::from_xyz(299.6, 0.0, 0.0), hostile_mind()))
+            .id();
+
+        app.world_mut().resource_mut::<WorldTick>().seconds = Some(0.35);
+        app.update();
+        let nearest = app.world().resource::<Nearest>();
+        assert!(nearest.found);
+        assert_eq!(nearest.hostiles, vec![near]);
+        assert_eq!(nearest.distance, 300.0);
+
+        // Exiting InGame resets Nearest back to default (with no world tick running in Menu).
+        app.world_mut().resource_mut::<WorldTick>().seconds = None;
+        app.world_mut()
+            .resource_mut::<NextState<crate::game::AppState>>()
+            .set(crate::game::AppState::Menu);
+        app.update();
+        let nearest = app.world().resource::<Nearest>();
+        assert!(!nearest.found);
+        assert!(nearest.hostiles.is_empty());
+        assert_eq!(nearest.distance, 0.0);
     }
 }

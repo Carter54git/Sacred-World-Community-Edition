@@ -174,6 +174,7 @@ enum Growth {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KillerPlant {
     vine: Vine,
+    #[serde(with = "crate::fixed::array7")]
     spurs: [usize; 7],
     clock: f32,
     rise: f32,
@@ -308,6 +309,7 @@ impl KillerPlant {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlantCage {
     vine: Vine,
+    #[serde(with = "crate::fixed::array7")]
     spurs: [usize; 7],
     clock: f32,
     rise: f32,

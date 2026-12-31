@@ -542,6 +542,7 @@ impl Plugin for BloodFountainsPlugin {
                 Update,
                 (spurt, spurt_hits, make, run)
                     .chain()
+                    .after(crate::frame::Step::Models)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

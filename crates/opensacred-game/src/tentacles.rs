@@ -5,13 +5,15 @@
 //! about her feet while her effect holds (`opensacred_rules::particles::TentacleAura`). Both are
 //! laid over the scene by their alpha, in the world's camera.
 
-use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{self, RuneRing, TentacleAura as Aura};
 
 use crate::bolt_looks::world;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Quads, empty, particle_material, particle_texture,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::spawning::Rng;
@@ -83,6 +85,7 @@ impl Looks {
                         MeshMaterial3d(material),
                         Transform::IDENTITY,
                         NoFrustumCulling,
+                        BoneMesh,
                         ChildOf(entity),
                     ));
                 }
@@ -226,13 +229,29 @@ fn lay(
 /// Runs each tentacle and the aura a frame on (`0x7B1480`, `0x7B14F0`): the tentacle's tendrils
 /// and rings, sinking past its seconds; the aura's rings at its bearer's feet, gone with its
 /// time.
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its resources and queries as arguments"
+)]
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut tentacles: Query<(&mut TentacleLook, &GlobalTransform)>,
-    mut auras: Query<(Entity, &TentacleAura, &mut AuraLook, &mut Transform)>,
-    bearers: Query<&GlobalTransform>,
-    (mut meshes, orders): (ResMut<Assets<Mesh>>, crate::fx::Orders),
+    mut tentacles: Query<
+        (&mut TentacleLook, &GlobalTransform),
+        (Without<AuraLook>, Without<BoneMesh>),
+    >,
+    mut auras: Query<
+        (
+            Entity,
+            &TentacleAura,
+            &mut AuraLook,
+            (&mut Transform, &mut GlobalTransform),
+            Option<&Children>,
+        ),
+        LaidApart,
+    >,
+    bearers: Query<&GlobalTransform, (Without<AuraLook>, Without<BoneMesh>)>,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, crate::fx::Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
@@ -261,14 +280,19 @@ fn run(
             (order, origin),
         );
     }
-    for (entity, aura, mut look, mut place) in &mut auras {
+    for (entity, aura, mut look, (mut place, mut global), parts) in &mut auras {
         look.aura.update(dt);
         if look.aura.done() {
             commands.entity(entity).despawn();
             continue;
         }
         if let Ok(bearer) = bearers.get(aura.bearer) {
-            place.translation = bearer.translation();
+            crate::fx::lay(
+                bearer.translation(),
+                (&mut place, &mut global),
+                parts,
+                &mut laid,
+            );
         }
         // At its bearer's place in the order, each quad at its own depth from the root (#2220,
         // #3458).
@@ -290,8 +314,14 @@ impl Plugin for TentaclesPlugin {
             .init_resource::<Looks>()
             .add_systems(
                 Update,
-                (show, run)
-                    .chain()
+                show.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

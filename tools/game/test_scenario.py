@@ -873,5 +873,40 @@ class Replaying(Dirs):
         self.assertEqual(own['strikes in the original']['status'], 'FAIL')
 
 
+class CoverageAndLogs(Dirs):
+    def test_command_of_appends_coverage_when_given(self):
+        case = case_of(base())
+        compiled = scenario.compile_case(case, 'C:\\runs\\small')
+        with tempfile.TemporaryDirectory() as tmp:
+            cov = os.path.join(tmp, 'cov.ron')
+            command = scenario.command_of(compiled, 'game.exe', 'C:\\assets', 15800, coverage=cov)
+            self.assertEqual(command[:7], ['game.exe', '--assets', 'C:\\assets', '--remote', '15800',
+                                           '--coverage', os.path.abspath(cov)])
+            self.assertEqual(command[7:], compiled['args'])
+
+    def test_game_log_errors_fail_while_expected_step_failures_and_warnings_behave_properly(self):
+        case = case_of(base(script={'steps': ['zoom 2', {'run': 'bad-cmd', 'as': 'bad', 'fails': True}]}, expect=[]))
+        # Expected command failure + warning: passes, records warning check.
+        run_dir = self.run_of(case, failed={'bad'}).to().write(
+            log='    1.000 ERROR opensacred_game::command: bad-cmd: unknown\n'
+                '    2.000 WARN  opensacred_game::npcs: minor warning\n'
+        )
+        findings = scenario.check(run_dir, case)
+        self.assertTrue(findings['passed'])
+        by_name = {item['name']: item for item in findings['checks']}
+        self.assertNotIn('game log', by_name)
+        self.assertEqual(by_name['game log warnings']['status'], 'NONE')
+        # Unexpected ERROR fails the scenario.
+        run_dir2 = self.run_of(case, failed={'bad'}).to().write(
+            log='    1.000 ERROR opensacred_game::command: bad-cmd: unknown\n'
+                '    3.000 ERROR opensacred_game::scripts: unexpected boom\n'
+        )
+        findings2 = scenario.check(run_dir2, case)
+        self.assertFalse(findings2['passed'])
+        by_name2 = {item['name']: item for item in findings2['checks']}
+        self.assertEqual(by_name2['game log']['status'], 'FAIL')
+        self.assertIn('unexpected boom', by_name2['game log']['detail'])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -168,6 +168,127 @@ pub fn generic(art: u16) -> u16 {
     }
 }
 
+/// The class-specific art ID that a generic weapon-art bonus (`1000`, `1001`, `1002` or `1009`)
+/// raises for a hero of creature type `kind` (`1..=9`; `0x581D40`, docs/re/arts.md, "The runes";
+/// docs/decisions/interface.md, "Generic art bonuses named by the hero's class"), or `None` when
+/// that hero class has no playable art in that family (Battle Mage on all four, Wood Elf and
+/// Dwarf on `1009`, Daemon on `1000` and `1009`); any non-generic art ID is returned unchanged.
+pub fn for_class(art: u16, kind: u32) -> Option<u16> {
+    match art {
+        1000 => match kind {
+            1 => Some(1069),
+            2 => Some(1057),
+            4 => Some(1065),
+            5 => Some(1061),
+            6 => Some(1073),
+            7 => Some(1038),
+            8 => Some(1078),
+            _ => None,
+        },
+        1001 => match kind {
+            1 => Some(1070),
+            2 => Some(1058),
+            4 => Some(1066),
+            5 => Some(1062),
+            6 => Some(1074),
+            7 => Some(1039),
+            8 => Some(1079),
+            9 => Some(1091),
+            _ => None,
+        },
+        1002 => match kind {
+            1 => Some(1071),
+            2 => Some(1059),
+            4 => Some(1067),
+            5 => Some(1063),
+            6 => Some(1075),
+            7 => Some(1040),
+            8 => Some(1080),
+            9 => Some(1092),
+            _ => None,
+        },
+        1009 => match kind {
+            1 => Some(1072),
+            2 => Some(1060),
+            4 => Some(1068),
+            6 => Some(1076),
+            7 => Some(1041),
+            _ => None,
+        },
+        other => Some(other),
+    }
+}
+
+/// Whether a hero of creature type `kind` uses the spells regeneration speed (`Speeds::spells`,
+/// item effect `813` and set `Bonus::ArtsSpeed`; docs/decisions/interface.md, "Bonus lines of
+/// what the code applies"): Dwarf (`8`) copies `weapon_arts` onto `spells` in [`Speeds::of`], so
+/// `kind != 8` and `tables` must hold at least one spell (or Seraphim's `1019`, which regenerates
+/// at spell speed) playable by `kind`.
+pub fn uses_spell_regeneration(kind: u32, tables: &Tables) -> bool {
+    if kind == 8 {
+        return false;
+    }
+    let mask = class_mask(kind);
+    mask != 0
+        && (tables.spells.iter().any(|s| s.classes & mask != 0)
+            || tables
+                .weapon_arts
+                .iter()
+                .any(|w| w.id == 1019 && w.classes & mask != 0))
+}
+
+/// Whether a hero of creature type `kind` has any playable art whose damage reads `Combat::spells`
+/// (item effects `805..=808` with condition bit `0x2000` and set `Bonus::Multiplier(Array::Spells,
+/// ..)`; docs/decisions/interface.md, "Bonus lines of what the code applies"): a spell other than
+/// Dwarf Mines (`56`, which uses weapon multipliers) with non-zero damage words, or a weapon art
+/// other than BFG (`1018`, which uses weapon multipliers) whose [`cast_spell`] deals damage (such
+/// as Seraphim `1019` and Dark Elf traps `1049`, `1050`, `1052`).
+pub fn uses_spell_damage(kind: u32, tables: &Tables) -> bool {
+    let mask = class_mask(kind);
+    if mask == 0 {
+        return false;
+    }
+    let deals_damage = |spell: &Spell| {
+        spell.effects[..4]
+            .iter()
+            .any(|&[base, step]| base != 0 || step != 0)
+    };
+    tables
+        .spells
+        .iter()
+        .any(|s| s.id != 56 && s.classes & mask != 0 && deals_damage(s))
+        || tables.weapon_arts.iter().any(|w| {
+            w.id != 1018
+                && w.classes & mask != 0
+                && cast_spell(w.id)
+                    .and_then(|id| tables.spells.iter().find(|s| s.id == id))
+                    .is_some_and(deals_damage)
+        })
+}
+
+/// Whether a hero of creature type `kind` has any playable weapon art in `tables` (item effects
+/// `814` and `845`; docs/decisions/interface.md, "Bonus lines of what the code applies").
+pub fn uses_weapon_arts(kind: u32, tables: &Tables) -> bool {
+    let mask = class_mask(kind);
+    mask != 0 && tables.weapon_arts.iter().any(|w| w.classes & mask != 0)
+}
+
+/// Whether `art` (already resolved through [`for_class`] if generic) is playable by a hero of
+/// creature type `kind` in `tables` (`classes & class_mask(kind) != 0`;
+/// docs/decisions/interface.md, "Bonus lines of what the code applies").
+pub fn class_admits_art(art: u16, kind: u32, tables: &Tables) -> bool {
+    let mask = class_mask(kind);
+    mask != 0
+        && (tables
+            .spells
+            .iter()
+            .any(|s| s.id == art && s.classes & mask != 0)
+            || tables
+                .weapon_arts
+                .iter()
+                .any(|w| w.id == art && w.classes & mask != 0))
+}
+
 /// How far beyond the two creatures' reach an `Attacke` strikes (`0x4FF0B0`, `0x5038F0`).
 pub const ATTACKE_BEYOND: u32 = 45;
 /// What is left of its clip, as a part of it, below which the Gladiator's `Rundum` looks for
@@ -329,8 +450,8 @@ pub enum Style {
     /// through her stance's loop to its end.
     Charge,
     /// The Daemon's 1101 (`gui_moves_giftring`, `0x5192E0` at `0x51A9B7`): below 0.3 of its clip
-    /// her ring of poison burns every hostile creature within [`RING_REACH`] of her ([`Burn`],
-    /// [`ring_poison`], [`daemon_ratio`]).
+    /// her ring of poison burns every hostile creature within [`RING_ITEM`]'s `items.pak +0x14`
+    /// size of her ([`Burn`], [`ring_poison`], [`daemon_ratio`]).
     Ring,
     /// The Daemon's 1103 (`0x5192E0` at `0x51AD88`): below 0.3 of its clip a fan of bolts toward
     /// her target ([`fan`], [`fan_magic`], [`EMPEROR_COURSE`]).
@@ -684,6 +805,47 @@ pub fn strike_factor(kind: u32, record: &WeaponArt, level: u32, halved: bool) ->
         (2, 1013) => factor(record, level),
         (2, 1003) => held_factor(jump_quake(record, level).1, halved),
         _ => held_factor(factor(record, level), halved),
+    }
+}
+
+/// The damage multiplier of a weapon art `id` at level in play `level` for the statistics window
+/// (`0x4D1EB0`, `0x6A6550`, `0x563FD0`; docs/re/character.md, "The hovered lines and their
+/// panels"), with `halved` applied where dual-wielding halves strikes ([`held_factor`]):
+/// [`factor`] halved for the regular weapon arts, [`jump_quake`]'s landing factor halved for
+/// `1003`, [`hurl_factor`] for `1083`, `√L/W5C + W58` for `1024` and `1025`,
+/// [`backbreaker_factor`] for `1010`, and `0.0` for any other id.
+pub fn window_level_factor(id: u16, level: u32, weapon: &WeaponArt, halved: bool) -> f64 {
+    match id {
+        1000..=1002
+        | 1012
+        | 1013
+        | 1015..=1017
+        | 1020
+        | 1031
+        | 1033
+        | 1038..=1040
+        | 1054
+        | 1057..=1059
+        | 1061..=1063
+        | 1065..=1067
+        | 1069..=1071
+        | 1073..=1075
+        | 1078..=1080
+        | 1084
+        | 1090..=1092 => f64::from(held_factor(factor(weapon, level), halved)),
+        1003 => f64::from(held_factor(jump_quake(weapon, level).1, halved)),
+        1083 => f64::from(hurl_factor(weapon, level)),
+        1024 | 1025 => {
+            let step = f64::from(weapon.value_58[1]);
+            let root = if step == 0.0 {
+                0.0
+            } else {
+                f64::from(level).sqrt() / step
+            };
+            root + f64::from(weapon.value_58[0])
+        }
+        1010 => f64::from(backbreaker_factor(level)),
+        _ => 0.0,
     }
 }
 
@@ -1754,22 +1916,20 @@ impl Default for Speeds {
 }
 
 impl Speeds {
-    /// The speeds of a creature of type `kind` (`0x5796A0`): the spells'
-    /// `(1 + bonuses[0] + effect) · (1 + magic / 100)` and the weapon arts'
-    /// `(1 + bonuses[1] + effect) · (1 + physical / 100)`, none below 0, the Dwarf's spells at
-    /// the weapon arts' speed. `bonuses` are its items' bonuses 813 and 814 (`0x32D`, `0x32E`),
-    /// each a hundredth of its value; `effect` the value of its effect `0xB`; `magic` and
-    /// `physical` its attributes `MagicRegen` (4) and `PhysicalRegen` (3) with its items'.
-    pub fn of(bonuses: [f32; 2], effect: f32, magic: f32, physical: f32, kind: u32) -> Self {
-        let speed = |bonus: f32, attribute: f32| {
-            let base = 1.0 + bonus + effect;
-            narrow((f64::from(attribute) * 0.01 + 1.0) * f64::from(base)).max(0.0)
+    /// The speeds of a creature of type `kind` (`0x5796A0`, `0x57C65D`–`0x57D1F3`;
+    /// docs/re/arts.md, "The regeneration"): scales the pre-attribute bases `[spells, weapon_arts]`
+    /// (`+0xEE`, `+0xF2`, built from 1.0, items 813/814, set bonuses, effects `0xB` and skill 12)
+    /// by `1 + magic · 0.01f` and `1 + physical · 0.01f`, holds both at 0 and above, and copies
+    /// the weapon arts' speed to the Dwarf's spells (type 8).
+    pub fn of(bases: [f32; 2], magic: f32, physical: f32, kind: u32) -> Self {
+        let speed = |base: f32, attribute: f32| {
+            narrow((f64::from(attribute) * f64::from(0.01_f32) + 1.0) * f64::from(base)).max(0.0)
         };
-        let weapon_arts = speed(bonuses[1], physical);
+        let weapon_arts = speed(bases[1], physical);
         let spells = if kind == 8 {
             weapon_arts
         } else {
-            speed(bonuses[0], magic)
+            speed(bases[0], magic)
         };
         Self {
             spells,
@@ -1864,6 +2024,22 @@ pub struct Arts {
 /// The weapon art that the items' bonus of every weapon art leaves out (`0x57AA18`: 1019).
 const CONCENTRATION_SPARED: u16 = 1019;
 
+/// One art-bonus step applied during stat recomputation (`0x5796A0` at `0x57A9E3`, `0x57ACD3`
+/// and `0x57AE80` through `0x571710`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtBonus {
+    /// One art's bonus (`0x57ACD3`, `0x571710`), resolved through [`generic`] and [`Arts::index`]
+    /// and applied with its linked form (`0x581F80(index, v, 0, 0)`).
+    Single(u16, u16),
+    /// An item's [`crate::fight::CONCENTRATION`] (845) slot (`0x57A9E3`), applied to every
+    /// weapon-art entry except [`CONCENTRATION_SPARED`] (1019), leaving linked forms
+    /// (`0x581F80(index, v, 0, 1)`).
+    WeaponArts(u16),
+    /// A set's all-arts loop (`0x574560`, `0x576481`, `0x576E49`: sets 19, 42 by night and 47),
+    /// applied to every held entry and its linked form (`0x581F80(index, v, 0, 0)`).
+    All(u16),
+}
+
 impl Arts {
     /// The hero's arts at a new game, of its template's: the entries not marked [`TAUGHT`], which
     /// are those the original's new game adds of its code's table (`0x55FE20`), their times
@@ -1916,21 +2092,17 @@ impl Arts {
         }
     }
 
-    /// Gives the entries of a creature of the type `kind` their bonuses of the items' bonuses
-    /// `bonuses` (each an art's id and a value, [`crate::fight::art_bonuses`]), the old ones
-    /// cleared (`0x5796A0` at `0x57AC6E`): each art taken to its generic one (`0x52DA80`,
+    /// Gives the entries of a creature of the type `kind` their bonuses of `bonuses`
+    /// ([`crate::fight::art_bonuses`]), the old ones cleared (`0x5796A0` at `0x57A9E3`, `0x57ACD3`
+    /// and `0x57AE80`): each [`ArtBonus::Single`] taken to its generic one (`0x52DA80`,
     /// [`generic`]) and found as `0x581D40` finds it ([`Arts::index`]), its value added to that
-    /// entry's bonus not for good, and to its linked form's ([`Arts::linked`]) (`0x581F80(index, v,
-    /// 0, 0)`), refused where the bonus would pass 255; then `weapon_arts`, the items' bonus of
-    /// every weapon art ([`crate::fight::concentration`]), to each entry of the second table but
-    /// 1019, the linked forms left (`0x57A9E3`: `0x581F80(index, v, 0, 1)`); then `every`, the
-    /// sets' bonus of every art held (`0x571710`, sets 19 and 47), to each entry so.
-    pub fn set_bonuses(
-        &mut self,
-        bonuses: &[(u16, u16)],
-        (weapon_arts, every): (u16, u16),
-        kind: u32,
-    ) {
+    /// entry's bonus not for good and to its linked form's ([`Arts::linked`]) (`0x581F80(index, v,
+    /// 0, 0)`), refused where the bonus would pass 255; each [`ArtBonus::WeaponArts`] applied in
+    /// turn to each entry of the second table except [`CONCENTRATION_SPARED`], the linked forms
+    /// left (`0x57A9E3`: `0x581F80(index, v, 0, 1)`); each [`ArtBonus::All`] (sets 19 at 5, 42 at
+    /// 4 by night and 47 at 4, `0x574560`, `0x576481`, `0x576E49`) applied to every entry with its
+    /// linked form (`0x581F80(index, v, 0, 0)`), raising mutually linked pairs twice.
+    pub fn set_bonuses(&mut self, bonuses: &[ArtBonus], kind: u32) {
         for entry in &mut self.entries {
             entry.bonus = 0;
         }
@@ -1942,26 +2114,34 @@ impl Arts {
             }
             bonus.is_some()
         };
-        for &(art, value) in bonuses {
-            let Some(index) = self.index(generic(art)) else {
-                continue;
-            };
-            if raise(&mut self.entries[index], value)
-                && let Some(with) = self.linked(self.entries[index].art, kind)
-            {
-                raise(&mut self.entries[with], value);
-            }
-        }
-        if weapon_arts > 0 {
-            for entry in &mut self.entries {
-                if entry.table == Table::WeaponArts && entry.art != CONCENTRATION_SPARED {
-                    raise(entry, weapon_arts);
+        for &step in bonuses {
+            match step {
+                ArtBonus::Single(art, value) => {
+                    let Some(index) = self.index(generic(art)) else {
+                        continue;
+                    };
+                    if raise(&mut self.entries[index], value)
+                        && let Some(with) = self.linked(self.entries[index].art, kind)
+                    {
+                        raise(&mut self.entries[with], value);
+                    }
                 }
-            }
-        }
-        if every > 0 {
-            for entry in &mut self.entries {
-                raise(entry, every);
+                ArtBonus::WeaponArts(value) => {
+                    for entry in &mut self.entries {
+                        if entry.table == Table::WeaponArts && entry.art != CONCENTRATION_SPARED {
+                            raise(entry, value);
+                        }
+                    }
+                }
+                ArtBonus::All(value) => {
+                    for index in 0..self.entries.len() {
+                        if raise(&mut self.entries[index], value)
+                            && let Some(with) = self.linked(self.entries[index].art, kind)
+                        {
+                            raise(&mut self.entries[with], value);
+                        }
+                    }
+                }
             }
         }
     }

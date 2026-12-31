@@ -7,7 +7,7 @@
 //! order, each quad at its own depth from his root (`fx::Orders::borne_by`, #3458)
 //! (`opensacred_rules::particles::Berserk`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::gltf::Gltf;
 use bevy::prelude::*;
 use opensacred_rules::particles::{
@@ -16,7 +16,9 @@ use opensacred_rules::particles::{
 
 use crate::bolt_looks::{models, world};
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_texture, whole_material};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_texture, whole_material,
+};
 use crate::game::{AppState, Data};
 use crate::models as model_looks;
 use crate::spawning::Rng;
@@ -197,6 +199,7 @@ fn make(
                 Transform::IDENTITY,
                 NoFrustumCulling,
                 RenderLayers::layer(iso::UNTINTED),
+                BoneMesh,
             ));
         }
     }
@@ -266,20 +269,19 @@ fn play(
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut shown: Query<(Entity, &mut Shown, &mut Transform)>,
+    mut shown: Query<(Entity, &mut Shown, (&mut Transform, &mut GlobalTransform)), LaidApart>,
     (places, children, bones, worn): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, (Without<Shown>, Without<BoneMesh>)>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
     frenzies: Query<&crate::fight::Frenzy>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
-    for (entity, mut berserk, mut transform) in &mut shown {
+    for (entity, mut berserk, (mut transform, mut global)) in &mut shown {
         let berserk = &mut *berserk;
         let frenzy = frenzies.get(berserk.bearer).map_or(0.0, |frenzy| frenzy.0);
         berserk
@@ -304,7 +306,12 @@ fn run(
         )
         .map_or(root.y, |head| head.y);
         let origin = Vec3::new(root.x, head, root.z);
-        transform.translation = origin;
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         // Its clip's points in the model's frame, the model standing at the origin unscaled.
         let points = berserk.points.and_then(|points| {
             let mut found = [[0.0; 3]; 9];
@@ -349,8 +356,16 @@ impl Plugin for DwarfBerserksPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, play, run)
+                (make, play)
                     .chain()
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

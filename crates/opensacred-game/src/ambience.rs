@@ -170,7 +170,7 @@ fn idle(
     (time, heroes): (Res<Time>, Query<&Transform, With<Body>>),
     (mut ambience, mut sfx): (ResMut<Ambience>, ResMut<Sfx>),
     (clock, music): (Option<Res<Clock>>, Option<Res<music::Music>>),
-    scripts: Option<NonSend<crate::scripts::Live>>,
+    scripts: Option<Res<crate::scripts::ScriptState>>,
     (assets, audio, played): (Res<AssetServer>, Res<bevy_kira_audio::Audio>, Res<Played>),
 ) {
     let ambience = &mut *ambience;
@@ -500,6 +500,8 @@ mod tests {
         };
         let run = |lua: &str| {
             let mut app = App::new();
+            let (mut scripts, vm) = crate::scripts::scripts_of(&[("global.luau", lua)]);
+            scripts.run_named(&vm, "setup");
             app.add_plugins((
                 bevy::prelude::MinimalPlugins,
                 bevy::asset::AssetPlugin::default(),
@@ -510,10 +512,7 @@ mod tests {
             .insert_resource(Ambience::new(&world))
             .insert_resource(Clock::at(12, 0))
             .init_resource::<Played>()
-            .insert_non_send(crate::scripts::live_of(&[("global.luau", lua)]));
-            app.world_mut()
-                .non_send_mut::<crate::scripts::Live>()
-                .run_named("setup");
+            .insert_resource(scripts);
             let start = iso::ground(50.0 * 64.0 + 10.0, 39.0 * 64.0 + 10.0);
             app.world_mut()
                 .spawn((Body::standing(), Transform::from_translation(start)));

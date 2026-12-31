@@ -179,12 +179,7 @@ pub(crate) fn keep_list(
 /// What a script's `CreateNPC` or `SetNPCState` does to its creature (#657): hires it as the
 /// hero's follower (`0x4B`), or as one of the flag 4 (`0x37`, `0x71`), or lets it go (`0x39`,
 /// `0x65`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Hire {
-    Fights,
-    Escorts,
-    LetsGo,
-}
+pub use opensacred_rules::quests::npcs::Hire;
 
 /// A creature that a script hires or lets go, which [`take_hires`] carries out.
 #[derive(Component, Clone, Copy, Debug)]
@@ -271,11 +266,10 @@ pub(crate) fn summonings_again(world: &mut World, summonings: Vec<SavedSummoning
     }
 }
 
+use opensacred_rules::fight::MOST_LEVEL;
 /// How long a summoning takes to make its creature: its phase, at 2 a second, passing 3.0
 /// (`0x769C60`).
 const SUMMONS: f32 = 1.5;
-/// The highest level that a summoning gives (`0x564D60`).
-const MOST_LEVEL: u32 = 250;
 /// The side a hiring gives a follower of the animals' side 6 or hostile to its master, a friend
 /// of the heroes' (`0x54CF70`).
 pub(crate) const HIRED_SIDE: u8 = 3;
@@ -801,7 +795,7 @@ fn chain(
             continue;
         }
         debug!("followers: {}'s kill of {} rises", kill.killer, kill.victim);
-        commands.entity(kill.victim).insert(Rising {
+        commands.entity(kill.victim).try_insert(Rising {
             master: follower.master,
             level: mind.level.saturating_sub(1).max(1),
         });
@@ -884,12 +878,12 @@ fn raise_dead(world: &mut World, master: Entity, corpse: Entity, level: u32, sec
     }
 }
 
-/// The corpse itself rises as `master`'s follower (`sdk_HIRE(target, 0, 1)` at `0x5110E1`, read for
-/// #3140): its mind and place in the way back from what it kept aside, out of its fight, its mark
-/// cleared to its `0xF000` bits (`opensacred_rules::minds::Mind::raised`); its level set to `level` exactly, a boss
-/// common, a champion still one, its type's arms, items and look its own still
-/// (`npcs::raised_level`); hired with no entry in the column, of the flags' bit `0x2000000`, and
-/// the effect 29 for `seconds` where given.
+/// The corpse itself rises as `master`'s follower (`sdk_HIRE(target, 0, 1)` at `0x5110E1`): its
+/// mind and place in the way back from what it kept aside, out of its fight, its mark cleared to
+/// its `0xF000` bits (`opensacred_rules::minds::Mind::raised`); its level set to `level` clamped
+/// to `1..=opensacred_rules::fight::MOST_LEVEL`, a boss common, a champion still one, its type's
+/// arms, items and look its own still (`npcs::raised_level`); hired with no entry in the column,
+/// of the flags' bit `0x2000000`, and the effect 29 for `seconds` where given.
 fn stand_up(
     world: &mut World,
     (master, corpse): (Entity, Entity),
@@ -1176,12 +1170,22 @@ fn flight(
     Walk::run(Vec3::new(to.x, here.y, to.y), level, run).onto(onto)
 }
 
+/// Distance beyond which a mounted follower's horse starts walking to its master (`0x4F4770`;
+/// docs/re/horses.md, "The control and the gait").
+const MOUNTED_FOLLOWS_FROM: f32 = 270.0;
+
+/// Distance within which a mounted follower's horse stops when following its master (`0x4F4770`;
+/// docs/re/horses.md, "The control and the gait").
+const MOUNTED_ARRIVES: f32 = 200.0;
+
 /// Each follower that does not fight keeps by its master, at every tick of the world, as the
 /// rules decide (`opensacred_rules::minds::keeps`, `on_the_way`, `Mind::helps`), its home kept:
 /// it is sent at a creature that comes at the master within 350 (600 at range), else, standing while the master attacks, at the second of the hero's hostiles near the
 /// master or at the master's target; else it is put near the master from farther than 1,500,
 /// walks or runs to it from farther than 240 as the master goes, and steps off from nearer than
-/// 150, on its way heading for the master again from farther than 270 and stopping within 170.
+/// 150, on its way heading for the master again from farther than 270 and stopping within 170;
+/// a mounted follower's horse walks to its master once farther than [`MOUNTED_FOLLOWS_FROM`], to
+/// within [`MOUNTED_ARRIVES`], at the master's gait (`0x4F4770`).
 #[expect(
     clippy::type_complexity,
     clippy::too_many_arguments,
@@ -1215,7 +1219,10 @@ fn keep(
             &mut Mind,
             &mut Follower,
             Option<&Walk>,
-            Has<crate::creature_casts::Casting>,
+            (
+                Has<crate::creature_casts::Casting>,
+                Option<&crate::riding::Seat>,
+            ),
         ),
         (Without<Body>, Without<Dies>),
     >,
@@ -1235,7 +1242,7 @@ fn keep(
     let mut listed: Vec<Alerted> = followers
         .iter()
         .map(
-            |(entity, transform, _, mind, follower, walk, casting)| Alerted {
+            |(entity, transform, _, mind, follower, walk, (casting, _))| Alerted {
                 entity,
                 master: follower.master,
                 at: transform.translation,
@@ -1265,7 +1272,7 @@ fn keep(
                 .is_some_and(|((_, _, _, mind, ..), (_, _, comer))| mind.hates(comer))
         },
     );
-    for (entity, transform, way, mut mind, mut follower, walk, casting) in &mut followers {
+    for (entity, transform, way, mut mind, mut follower, walk, (casting, seat)) in &mut followers {
         let Ok((master_at, body, attack, making, playing, wounds)) = masters.get(follower.master)
         else {
             continue;
@@ -1396,11 +1403,49 @@ fn keep(
         }
         // At the master's gait, its last step's as it stands, and a run before its first
         // (`0x4F6100`). Its walk stops within `minds::ARRIVES` (170) of its master on the
-        // master's floor (`+0x160 == +0x24`, `0x4F4770`, `0x5987E8`).
+        // master's floor (`+0x160 == +0x24`, `0x4F4770`, `0x5987E8`), or for a mounted follower
+        // once farther than [`MOUNTED_FOLLOWS_FROM`] (270) to within [`MOUNTED_ARRIVES`] (200)
+        // (`0x4F4770`; docs/re/horses.md, "The control and the gait").
         let runs = body.gait() != Some(Gait::Walk);
         let master_entity = follower.master;
         let master_level = body.level();
         let same_floor = way.level == master_level;
+        let mounted = seat.and_then(crate::riding::Seat::ridden).is_some();
+        if mounted {
+            let d = (master - here).xz().length();
+            let to_master_mounted = || {
+                let walk = if runs {
+                    Walk::run(master, way.level, mind.run)
+                } else {
+                    Walk::to(master, way.level, mind.speed)
+                };
+                walk.onto(master_level)
+                    .within(MOUNTED_ARRIVES)
+                    .tracking(master_entity)
+            };
+            let nearest_hostile = (!nearest.hostiles.is_empty()).then_some(nearest.distance);
+            let reaims = !follower.escorted || minds::escort_reaimed(nearest_hostile);
+            if minds::keeps(spot(here), spot(master)) == Keeps::PutNear {
+                if follower.escorted && mind.is_child() {
+                    mind.partner_far(d, &mut dice.0);
+                } else {
+                    put_near(&mut commands);
+                }
+            } else if walk.is_some() {
+                if d <= MOUNTED_ARRIVES && same_floor {
+                    commands.entity(entity).remove::<Walk>();
+                } else if (d > MOUNTED_FOLLOWS_FROM || !same_floor) && reaims {
+                    commands.entity(entity).insert(to_master_mounted());
+                }
+            } else if d > MOUNTED_FOLLOWS_FROM || !same_floor {
+                debug!(
+                    "followers: mounted {entity} walks to {} from {d:.0}",
+                    follower.master
+                );
+                commands.entity(entity).insert(to_master_mounted());
+            }
+            continue;
+        }
         let to_master = || {
             let walk = if runs {
                 Walk::run(master, way.level, mind.run)
@@ -1792,6 +1837,11 @@ fn answer_strikes(
     }
 }
 
+/// The followers' post-[`Step::Npcs`] systems, including chained corpse raising, ordered after
+/// [`crate::spells::Updated`] and before [`Step::Models`].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Updated;
+
 /// The followers and the summonings that make them.
 pub struct FollowersPlugin;
 
@@ -1805,15 +1855,17 @@ impl Plugin for FollowersPlugin {
             .add_systems(Update, keep_list.in_set(crate::frame::Playing))
             .add_systems(
                 Update,
-                (make, chain, faint, rise_again)
+                (
+                    (make, chain, faint, rise_again)
+                        .chain()
+                        .in_set(crate::frame::Playing),
+                    take_hires.run_if(any_with_component::<Hired>),
+                )
+                    .chain()
+                    .in_set(Updated)
+                    .after(crate::spells::Updated)
                     .after(Step::Npcs)
-                    .in_set(crate::frame::Playing),
-            )
-            .add_systems(
-                Update,
-                take_hires
-                    .after(Step::Npcs)
-                    .run_if(any_with_component::<Hired>),
+                    .before(Step::Models),
             )
             .add_systems(
                 Update,
@@ -2972,8 +3024,11 @@ mod tests {
                     spells: [1.0; 4],
                     cast: opensacred_rules::fight::CAST_SPEED,
                     attributes: [0.0; 6],
+                    attribute_blue: 0,
                     attack_factor: 1.0,
                     defence_factor: 1.0,
+                    attack_base: 10.0,
+                    defence_base: 10.0,
                 }),
                 crate::npcs::Arms::wearing_values(opensacred_rules::fight::ItemValues::default()),
                 crate::npcs::Npc::with_player(Entity::PLACEHOLDER),
@@ -3237,5 +3292,107 @@ mod tests {
             0,
             "sudden death spawned knockout butterflies for {sudden}"
         );
+    }
+
+    #[test]
+    fn mounted_follower_walks_to_master_past_270_to_within_200_at_masters_gait() {
+        // docs/re/horses.md, "The control and the gait" (`0x4F4770`): a mounted follower's horse
+        // follows its master once farther than 270, stopping within 200, at the master's gait.
+        let run_case = |distance: f32, walk_gait: bool, already_walking: bool| -> Option<bool> {
+            let mut app = App::new();
+            app.add_plugins(bevy::prelude::MinimalPlugins)
+                .insert_resource(Dice(Rng::of(0, 0, 1)))
+                .insert_resource(Heights::default())
+                .init_resource::<Nearest>()
+                .init_resource::<List>()
+                .add_systems(Update, keep);
+            let body = if walk_gait {
+                Body::stood_after(Gait::Walk)
+            } else {
+                Body::stood_after(Gait::Run)
+            };
+            let hero = app
+                .world_mut()
+                .spawn((Transform::from_translation(Vec3::ZERO), body))
+                .id();
+            let horse = app
+                .world_mut()
+                .spawn(Transform::from_xyz(distance, 0.0, 0.0))
+                .id();
+            let mut cmd = app.world_mut().spawn((
+                Mind::new(
+                    Vec3::new(distance, 0.0, 0.0),
+                    0,
+                    (false, false),
+                    None,
+                    [110.0, 220.0],
+                    (256, 2),
+                ),
+                Follower::of(hero),
+                Transform::from_xyz(distance, 0.0, 0.0),
+                InTheWay::of(0, 0, None),
+                crate::riding::Seat::Riding {
+                    horse,
+                    speeds: [110.0, 220.0],
+                    offset: Vec3::ZERO,
+                },
+            ));
+            if already_walking {
+                cmd.insert(Walk::run(Vec3::ZERO, None, 220.0).within(MOUNTED_ARRIVES));
+            }
+            let follower = cmd.id();
+            app.update();
+            app.world().get::<Walk>(follower).map(Walk::runs)
+        };
+
+        // At 260 (<= 270): stands still, does not start walking.
+        assert_eq!(run_case(260.0, false, false), None);
+        // At 280 (> 270), master running: starts running walk.
+        assert_eq!(run_case(280.0, false, false), Some(true));
+        // At 280 (> 270), master walking: walks at master's walk gait.
+        assert_eq!(run_case(280.0, true, false), Some(false));
+        // Walking at 195 (<= 200): stops on arrival within 200.
+        assert_eq!(run_case(195.0, false, true), None);
+        // Walking at 220 (> 200, <= 270): continues walking until within 200.
+        assert!(run_case(220.0, false, true).is_some());
+    }
+
+    #[test]
+    fn chain_skips_despawned_kill_victim_without_panicking() {
+        let mut app = App::new();
+        app.init_resource::<Dice>()
+            .add_message::<crate::fight::Kill>()
+            .add_systems(Update, chain);
+        let master = app.world_mut().spawn_empty().id();
+        let killer = app
+            .world_mut()
+            .spawn((
+                Follower::of(master),
+                Mind::new(
+                    Vec3::ZERO,
+                    RAISED,
+                    (false, false),
+                    None,
+                    [70.0, 180.0],
+                    (76, 2),
+                ),
+            ))
+            .id();
+        let victim = app.world_mut().spawn_empty().id();
+        app.world_mut().despawn(victim);
+        // Send several kills so the 1-in-2 coin flip triggers `try_insert(Rising)` on `victim`.
+        for _ in 0..16 {
+            app.world_mut().write_message(crate::fight::Kill {
+                killer,
+                victim,
+                worth: crate::fight::Worth([0, 0]),
+                level: 1,
+                rank: opensacred_rules::fight::Rank::Common,
+                earns: false,
+                fixed: None,
+            });
+        }
+        app.update();
+        assert!(app.world().get_entity(victim).is_err());
     }
 }

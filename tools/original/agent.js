@@ -2,8 +2,8 @@
 // Sacred.exe (GOG 2.28, 32-bit), where it guards the maintainer's desktop, keeps the game drawing without the
 // focus, counts its frames and takes its screenshots, sends the player's input as messages of its own (#450), reads
 // the interface's windows (#1340), reads and changes the world on the render thread's frame (#451), traces the
-// original's functions (#452) and, with the host's --mute, silences mss32.dll. `tools/original/host.py` loads it
-// and talks to it through `rpc.exports` and `send`.
+// original's functions (#452) and, with the host's --mute, mutes the process's audio session in Windows' mixer.
+// `tools/original/host.py` loads it and talks to it through `rpc.exports` and `send`.
 //
 // It carries only addresses, offsets and the original's names (docs/re/window.md, docs/re/objects.md and the pages
 // its comments name), and changes nothing on disk: it hooks and calls functions of the running process and reads
@@ -3089,7 +3089,8 @@ function installWorld() {
 // --- Traces --------------------------------------------------------------------------------------------------------
 
 // A trace logs every call of a function of the original (or of mss32.dll), with the wall clock's time, the frame, the
-// game's clock and the thread, its arguments read as their kinds say and its return value (docs/re/traces.md).
+// game's clock and the thread, its arguments read as their kinds say and its return value
+// (.agents/skills/original/references/traces.md).
 const traces = new Map();   // name -> {listeners, count, dropped, second, limit}
 const scratch = Memory.alloc(8);
 
@@ -3282,7 +3283,7 @@ function reachProbe() {
   };
 }
 
-// The presets, by the functions of docs/re (docs/re/traces.md lists them with their docs).
+// The presets, by the functions of docs/re (.agents/skills/original/references/traces.md lists them with their docs).
 const PRESETS = {
   // A strike's resolution (docs/re/fight.md): the defender is the creature of `this`'s +4, the attacker the id at the
   // event's +8; the health before and after gives the damage, 0 a miss or a strike that did nothing.
@@ -3306,7 +3307,7 @@ const PRESETS = {
   }) },
   // The hit chance and a kind's damage through a resistance (0x43EEE0, cdecl): x, y, the base c, p, the share w out.
   chance: { address: '0x43eee0', abi: 'cdecl', args: ['float', 'float', 'float', 'float', 'out-float'] },
-  // The dead creature's state (the AI's 9, every frame while dead): its first call for each creature.
+  // The dead creature's state (the AI's 9, on the world's tick while dead): its first call for each creature.
   death: { address: '0x53e7c0', make: (trace) => {
     const seen = new Set();
     return {
@@ -3321,7 +3322,7 @@ const PRESETS = {
     };
   } },
   // A kill's experience (0x57D860), its return the experience earned.
-  experience: { address: '0x57d860', abi: 'thiscall', args: ['ptr', 'u16', 'u16', 'int'], ret: 'int' },
+  experience: { address: '0x57d860', abi: 'thiscall', args: ['ptr', 'u16', 'u16', 'object'], ret: 'int' },
   // One call of a killed creature's drop (docs/re/items.md): the creature (ECX), then on the stack the type asked (0
   // any), the bonus, the value and the killer's id; the objects it makes (sdk_CREATE) with their types and, for gold,
   // its amount (+0x120).
@@ -3359,14 +3360,19 @@ const PRESETS = {
       },
     };
   } },
-  // The item maker (docs/re/items.md, 0x5D5080, cdecl): its type and level first.
-  item: { address: '0x5d5080', abi: 'cdecl', args: ['uint', 'uint', 'int', 'hex'] },
-  // The regeneration (docs/re/fight.md, "Health", every frame of every creature): a creature's health as it changes.
+  // The item maker (docs/re/items.md, 0x5D5080, cdecl): level, quality key, type, unused int.
+  item: { address: '0x5d5080', abi: 'cdecl', args: ['uint', 'uint', 'uint', 'uint'] },
+  // The regeneration (docs/re/fight.md, "Health", on the world's tick of every living creature): a creature's health
+  // as it changes.
   regen: { address: '0x562730', make: (trace, spec) => {
     const ids = new Set(spec.ids?.length ? spec.ids : [1]);
     return {
       onEnter() {
-        const creature = this.context.ecx;
+        const creature = this.context.ecx.add(4).readPointer();
+        if (creature.isNull()) {
+          this.watch = false;
+          return;
+        }
         this.watch = ids.has(creature.add(CREATURE.id).readU32());
         if (this.watch) {
           this.creature = ptr(creature.toString());
@@ -3386,7 +3392,7 @@ const PRESETS = {
   // The creatures' decisions (docs/re/ai.md): woken by sdk_WAKE, the hero's look about, the idle action's roll.
   wake: { address: '0x59f580', abi: 'fastcall', args: ['object'] },
   look: { address: '0x547070', abi: 'thiscall', args: ['object', 'hex'], ret: 'hex' },
-  idle: { address: '0x54ea30', abi: 'fastcall', args: ['object'] },
+  idle: { address: '0x54ea30', abi: 'thiscall', args: ['object'] },
   // A creature's search for a door in its way (docs/re/fight.md, "Doors in the way"), and a door's turn by an event:
   // the event's type (+4) and its sender's id (+8), and the door's trigger, its index (+0x34) into the world's table
   // of triggers as 0x634150 finds it, its words +4 (the mark's bit 0x2000) and +0x0A (the state) before and after.
@@ -3416,9 +3422,9 @@ const PRESETS = {
     },
   }) },
   // A trigger's state set or reset (cTrigger's 0x415F00 and 0x416280, thiscall: the bits, whether to send it on),
-  // which turns a door whatever turns it: the objects' events (0x44BCD0) and the engine's (cEngine_receiveEvent,
-  // the hero's click among them). The trigger's id (+0), the object it serves (+6), the bits, its word (+0x0A)
-  // before and after.
+  // which turns a door whatever turns it: the objects' events (0x44BCD0, which the hero's click reaches and which
+  // calls 0x415F00 within it; docs/re/fight.md, "Doors in the way"). The trigger's id (+0), the object it serves
+  // (+6), the bits, its word (+0x0A) before and after.
   'trigger-set': { address: '0x415f00', make: (trace) => triggerState(trace, 'sets') },
   'trigger-reset': { address: '0x416280', make: (trace) => triggerState(trace, 'resets') },
   // The sounds (docs/re/sound.md): a variant of a profile's group, its id returned; the sound manager's events; the

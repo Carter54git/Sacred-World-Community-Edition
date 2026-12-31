@@ -1,6 +1,7 @@
 // The static objects' shader (`statics::SpriteMaterial`): a sprite's quads in the plane of the
 // screen at the depth of their cell, brought forward a little in the original's order of drawing,
-// so that sprites at the same depth do not fight (docs/re/drawing.md), and placed on screen by the
+// so that sprites at the same depth do not fight (docs/re/drawing.md; docs/decisions/drawing.md,
+// "Sprites ordered through the depth buffer"), and placed on screen by the
 // original's pixels, so that abutting sprites meet (`on_screen`). A sprite is drawn twice
 // (docs/decisions/drawing.md, "Sprites' opaque and translucent texels apart"): its opaque texels
 // through the depth buffer, then the others (`FRINGE`) blended by their alpha over what lies behind
@@ -29,6 +30,10 @@ import package::{order, post::post_process, veil};
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var shadow_coverage: texture_2d<f32>;
 /// Single-sampled `Depth32Float` depth of the nearest dry shadow (`shadows::FRINGE_DEPTH`, #6198).
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var shadow_depth: texture_depth_2d;
+/// Frame UV and texel shift for animated miniatures (`statics::SpriteMaterial::frame_offset`):
+/// `xy` shifts UVs by `(col * cell_w / atlas_w, row * cell_h / atlas_h)` and `zw` shifts source
+/// texel bounds by `(col * cell_w, row * cell_h)`; zero for still sprites and miniatures.
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var<uniform> frame_offset: vec4<f32>;
 
 struct Vertex {
     /// The vertex in the world, from its sprite's cell: unused here (`on_screen`).
@@ -121,8 +126,8 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     // The depth of the anchor's place in the order, the same for every vertex of a sprite. The
     // mesh's world positions, from the sprite's cell, serve Bevy's culling and order alone.
     out.position = vec4(on_screen(vertex.screen), order::depth(vertex.anchor, 0.0), 1.0);
-    out.uv = vertex.uv;
-    out.source = vertex.source;
+    out.uv = vertex.uv + frame_offset.xy;
+    out.source = vertex.source + frame_offset.zwzw;
     out.screen = vertex.screen;
     out.floor = order::depth(vertex.floor, 0.0);
     out.footprint = vertex.footprint;
@@ -150,8 +155,9 @@ fn texel(at: vec2<i32>, source: vec4<i32>, alpha: f32, level: u32) -> vec4<f32> 
     return vec4(texel.rgb * a, a);
 }
 
-/// The atlas's level `level` at `uv`, filtered linearly between the piece's four nearest texels,
-/// their colours weighted by their alphas: a transparent texel, black in the atlases, adds nothing
+/// The atlas's level `level` at `uv`, filtered linearly between the piece's four nearest texels
+/// (docs/decisions/drawing.md, "Linear filter at every zoom"), their colours weighted by their
+/// alphas: a transparent texel, black in the atlases, adds nothing
 /// to the colour of its neighbours, which a sampler's filtering darkened. Past the piece's edge the
 /// atlas holds other pieces; its edge's texels stand in for them (docs/decisions/drawing.md,
 /// "Statics' shadows within their atlas cells"). A page's sprites lie at multiples of its levels'

@@ -66,8 +66,10 @@ struct Looks {
 }
 
 /// A spit in flight: its system in the frame of its start, its spitter, its damages, the level it
-/// flies on, its model and the mesh of its blobs.
+/// flies on, its model and the mesh of its blobs; ends as its sector leaves the 3 × 3 about the
+/// hero, as the original's 880 does (`0x4954C0`, `0x5A6210`; [`crate::sectors::EndsIdle`]).
 #[derive(Component)]
+#[require(crate::sectors::EndsIdle)]
 struct Flight {
     spit: Spit,
     spitter: Entity,
@@ -556,6 +558,16 @@ fn fly(
     }
 }
 
+/// Despawns a flight's detached tumbling model when the flight entity goes (including when
+/// `sectors::end_idle` ends it outside the active 3 × 3).
+fn drop_model(removed: On<Remove<Flight>>, flights: Query<&Flight>, mut commands: Commands) {
+    if let Ok(flight) = flights.get(removed.entity)
+        && let Some(model) = flight.model
+    {
+        commands.entity(model).try_despawn();
+    }
+}
+
 /// The creatures' spit and the giant spider's young.
 pub struct SpitsPlugin;
 
@@ -564,6 +576,7 @@ impl Plugin for SpitsPlugin {
         app.add_message::<Spat>()
             .init_resource::<Dice>()
             .init_resource::<Looks>()
+            .add_observer(drop_model)
             .add_systems(
                 Update,
                 (spit, fly)
@@ -633,5 +646,54 @@ mod tests {
             "{}",
             along.length()
         );
+    }
+
+    #[test]
+    fn spit_flight_ends_outside_the_active_3_by_3_and_despawns_its_model() {
+        use bevy::ecs::system::RunSystemOnce;
+        let size = iso::CELL * opensacred_data::world::SIDE as f32;
+        let at = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
+        let mut world = World::new();
+        world.add_observer(drop_model);
+        let spitter = world.spawn_empty().id();
+        world.spawn((
+            Transform::from_translation(at(50.0, 50.0)),
+            Body::standing(),
+        ));
+        let model = world.spawn(Transform::default()).id();
+        let far = world
+            .spawn((
+                Transform::from_translation(at(52.0, 50.0)),
+                Flight {
+                    spit: Spit::new(false, ([0.0; 3], [100.0, 0.0, 0.0]), &mut Rng::of(1, 2, 3)),
+                    spitter,
+                    damages: [3.0, 0.0, 0.0, 7.0],
+                    level: None,
+                    model: Some(model),
+                    mesh: Handle::default(),
+                    part: 0,
+                },
+            ))
+            .id();
+        let near = world
+            .spawn((
+                Transform::from_translation(at(50.0, 50.0)),
+                Flight {
+                    spit: Spit::new(false, ([0.0; 3], [100.0, 0.0, 0.0]), &mut Rng::of(1, 2, 3)),
+                    spitter,
+                    damages: [3.0, 0.0, 0.0, 7.0],
+                    level: None,
+                    model: None,
+                    mesh: Handle::default(),
+                    part: 0,
+                },
+            ))
+            .id();
+        world
+            .run_system_once(crate::sectors::end_idle)
+            .expect("end_idle runs");
+        assert!(world.get_entity(far).is_err());
+        assert!(world.get_entity(model).is_err());
+        assert!(world.get_entity(near).is_ok());
     }
 }

@@ -473,6 +473,20 @@ pub fn wide_passes(cell: Cell, radius: i32, walkable: impl Fn(Cell) -> bool) -> 
             .all(walkable)
 }
 
+/// Whether `0x4F8560` marks `cell` passable on the target floor so `0x4F9410` bypasses its wide
+/// diagonal corner check ([`wide_passes`]) for `cell` (`0x4F878B`, `0x4F8693`, `0x4F9708`–
+/// `0x4F9717`, `0x4F9A59`; docs/re/movement.md, "The way's goal (`0x4F8560`)", "The wide walkers
+/// (`+0x399`, `0x4F9410`)"): `cell == to` for [`Goal::Cell`], and any of the eight neighbours of
+/// `to` (`cell != to`, within one cell along both axes) for [`Goal::Around`]. Callers still apply
+/// the single-cell step test (`0x4F7E10`) to `cell`.
+pub fn goal_bypasses_wide(goal: Goal, cell: Cell) -> bool {
+    match goal {
+        Goal::Cell(to) => cell == to,
+        Goal::Around(to) => cell != to && (cell.0 - to.0).abs() <= 1 && (cell.1 - to.1).abs() <= 1,
+        Goal::Beside => false,
+    }
+}
+
 /// The steps that a wide walker's failed line is walked on to before its search
 /// (`0x4FB20A`–`0x4FB280`).
 const MARKED_STEPS: u32 = 4;
@@ -1241,6 +1255,29 @@ mod tests {
         assert!(
             !wide_passes((5, 5), 2, |c| c != (7, 7)) && wide_passes((5, 5), 1, |c| c != (7, 7))
         );
+    }
+
+    #[test]
+    fn goal_marks_bypass_wide_corner_check_on_target_or_its_eight_neighbours() {
+        let to = (10, 20);
+        // Goal::Cell marks only `to` itself (`0x4F878B`).
+        assert!(goal_bypasses_wide(Goal::Cell(to), to));
+        assert!(!goal_bypasses_wide(Goal::Cell(to), (11, 20)));
+        assert!(!goal_bypasses_wide(Goal::Cell(to), (11, 21)));
+        assert!(!goal_bypasses_wide(Goal::Cell(to), (12, 20)));
+        // Goal::Around marks all eight neighbours of `to`, never `to` itself or cells farther out
+        // (`0x4F8693`).
+        assert!(!goal_bypasses_wide(Goal::Around(to), to));
+        for &(dx, dy) in &BESIDE {
+            let neigh = (to.0 + dx, to.1 + dy);
+            assert!(goal_bypasses_wide(Goal::Around(to), neigh), "{neigh:?}");
+        }
+        for far in [(12, 20), (8, 20), (10, 22), (10, 18), (12, 21), (11, 22)] {
+            assert!(!goal_bypasses_wide(Goal::Around(to), far), "{far:?}");
+        }
+        // Goal::Beside searches nothing.
+        assert!(!goal_bypasses_wide(Goal::Beside, to));
+        assert!(!goal_bypasses_wide(Goal::Beside, (11, 20)));
     }
 
     #[test]

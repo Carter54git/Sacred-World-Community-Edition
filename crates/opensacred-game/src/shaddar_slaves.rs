@@ -20,7 +20,7 @@
 //!
 //! A slave flies in the effects' frame (`iso::flight`), its reaches the world's on the ground.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::fight::Effect;
 use opensacred_rules::shaddar::{
@@ -32,17 +32,23 @@ use opensacred_rules::spawning::Rng;
 use crate::bolt_looks::world;
 use crate::effects::Effects;
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect as Material, Orders, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    Effect as Material, LaidApart, Orders, Quads, empty, particle_material, particle_texture,
+};
 use crate::game::{AppState, Data};
 use crate::terrain::Heights;
 use crate::{iso, paths};
 
-/// A slave that a script made, at its record's point on the plane of height 0.
+/// A slave that a script made, at its record's point on the plane of height 0; ends as its sector
+/// leaves the 3 × 3 about the hero, as the original's 921 does (`0x4954C0`, `0x5A6210`;
+/// [`crate::sectors::EndsIdle`]).
 #[derive(Component, Debug, Clone, Copy)]
+#[require(crate::sectors::EndsIdle)]
 pub(crate) struct Slave;
 
 /// A slave flying: its rules, the creature it hunts, and its rays' mesh.
 #[derive(Component)]
+#[require(crate::sectors::EndsIdle)]
 struct Flying {
     slave: shaddar::Slave,
     target: Option<Entity>,
@@ -467,7 +473,7 @@ struct Mark {
 
 /// The entity of a bearer's emblem.
 #[derive(Component)]
-struct Wears(Entity);
+pub(crate) struct Wears(Entity);
 
 /// Gives each creature that comes to hold the effect 32 its emblem, and takes it from one that
 /// no longer does (`cCreature_render` at `0x599FCE`).
@@ -533,8 +539,8 @@ fn emblem(head: Vec3, turn: f32) -> [Vec3; 4] {
 /// bearer.
 fn keep(
     mut commands: Commands,
-    mut marks: Query<(Entity, &Mark, &mut Transform)>,
-    bearers: Query<(&GlobalTransform, Option<&InheritedVisibility>)>,
+    mut marks: Query<(Entity, &Mark, &mut Transform, &mut GlobalTransform), LaidApart>,
+    bearers: Query<(&GlobalTransform, Option<&InheritedVisibility>), Without<Mark>>,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
@@ -544,13 +550,14 @@ fn keep(
 ) {
     let millis = u64::try_from(time.elapsed().as_millis()).unwrap_or(0);
     let turn = shaddar::mark_turn(millis);
-    for (mark, look, mut at) in &mut marks {
+    for (mark, look, mut at, mut global) in &mut marks {
         let Ok((root, shown)) = bearers.get(look.bearer) else {
             commands.entity(mark).despawn();
             continue;
         };
         let root = root.translation();
         at.translation = root;
+        *global = GlobalTransform::from_translation(root);
         let mut quads = Quads::default();
         let head = crate::making::bone(
             look.bearer,
@@ -583,14 +590,21 @@ impl Plugin for ShaddarSlavesPlugin {
                 Update,
                 (make, fly, draw)
                     .chain()
+                    .after(crate::frame::Step::Models)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),
             )
             .add_systems(
                 Update,
-                (mark, keep)
-                    .chain()
+                mark.after(crate::frame::Step::Models)
+                    .in_set(Playing)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                keep.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .run_if(in_state(AppState::InGame)),
             );
@@ -786,5 +800,39 @@ mod tests {
     fn saved_slaves(world: &mut World, refs: &mut crate::names::Refs) -> Vec<SavedSlave> {
         let slaves = saved(world);
         crate::names::mapped(slaves, &mut crate::names::Saving { world, refs })
+    }
+
+    #[test]
+    fn shaddar_slaves_end_outside_the_active_3_by_3() {
+        use bevy::ecs::system::RunSystemOnce;
+        let size = iso::CELL * opensacred_data::world::SIDE as f32;
+        let at = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
+        let mut world = World::new();
+        world.spawn((
+            Transform::from_translation(at(50.0, 50.0)),
+            crate::hero::Body::standing(),
+        ));
+        let far_slave = world
+            .spawn((Slave, Transform::from_translation(at(52.0, 50.0))))
+            .id();
+        let far_flying = world
+            .spawn((
+                Transform::from_translation(at(52.0, 50.0)),
+                Flying {
+                    slave: shaddar::Slave::new(&mut Rng::of(1, 2, 3)),
+                    target: None,
+                    mesh: Handle::default(),
+                },
+            ))
+            .id();
+        let near_slave = world
+            .spawn((Slave, Transform::from_translation(at(50.0, 50.0))))
+            .id();
+        world
+            .run_system_once(crate::sectors::end_idle)
+            .expect("end_idle runs");
+        assert!(world.get_entity(far_slave).is_err());
+        assert!(world.get_entity(far_flying).is_err());
+        assert!(world.get_entity(near_slave).is_ok());
     }
 }

@@ -35,6 +35,12 @@ pub struct Item<'a> {
     pub texture: u32,
     /// `+0x10`: the `mixed.pak` sprite of the type; 0 for none.
     pub sprite: u32,
+    /// `+0x2C`: animated static sprite frame count, greater than 1 for animated sprites
+    /// (`0x630290`, docs/re/drawing.md, "Animated sprites").
+    pub anim_frames: u16,
+    /// `+0x30`: animated static sprite frame delay in 10 ms units (`0x630290`,
+    /// docs/re/drawing.md, "Animated sprites").
+    pub anim_delay: u8,
     /// `+0x37`: the name (Latin-1): a `.GRN` file, or an editor label such as `Tree17`.
     pub name: &'a [u8],
     /// `+0x5B`…`+0x65`: the shadow that the client draws for a static of the type when its
@@ -125,7 +131,11 @@ impl<'a> Items<'a> {
         let texture = r.u32()?;
         r.bytes(0x10 - 8, "item")?;
         let sprite = r.u32()?;
-        r.bytes(0x37 - 0x14, "item")?;
+        r.bytes(0x2C - 0x14, "item")?;
+        let anim_frames = r.u16()?;
+        r.bytes(0x30 - 0x2E, "item")?;
+        let anim_delay = r.u8()?;
+        r.bytes(0x37 - 0x31, "item")?;
         let name = r.bytes(32, "item name")?;
         r.bytes(0x5B - 0x57, "item")?;
         let cell = r.u16()?;
@@ -143,6 +153,8 @@ impl<'a> Items<'a> {
             flags: u32::from_le_bytes([kind, class, subclass, byte_03]),
             texture,
             sprite,
+            anim_frames,
+            anim_delay,
             name: name.split(|&b| b == 0).next().unwrap_or_default(),
             shadow: Shadow {
                 cell,
@@ -236,6 +248,20 @@ mod tests {
                 shape: 1,
                 size: 240,
             }
+        );
+    }
+
+    #[test]
+    fn reads_a_types_animation() {
+        let mut waterfall = record(9, 6500, b"WAFA_LINKS_MITTE");
+        waterfall[0x2C..0x2E].copy_from_slice(&50u16.to_le_bytes());
+        waterfall[0x30] = 10;
+        let data = build_pak(MAGIC, VERSION, &[Some(PakRecord::new(USED, &waterfall))]);
+        let items = Items::parse(&data).unwrap();
+        let item = items.get(0).unwrap().unwrap();
+        assert_eq!(
+            (item.sprite, item.anim_frames, item.anim_delay),
+            (6500, 50, 10)
         );
     }
 

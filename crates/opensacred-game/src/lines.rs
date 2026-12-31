@@ -464,7 +464,13 @@ pub struct LinesPlugin;
 impl Plugin for LinesPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Floating>()
-            .add_systems(Update, (show.in_set(Step::Npcs), lay_out.after(Step::Npcs)))
+            .add_systems(
+                Update,
+                (
+                    show.after(crate::npcs::Updated).in_set(Step::Npcs),
+                    lay_out.after(Step::Npcs),
+                ),
+            )
             .add_observer(replaced);
     }
 }

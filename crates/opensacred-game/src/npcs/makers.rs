@@ -70,12 +70,15 @@ pub(super) struct Makers {
     pub(super) assets: std::path::PathBuf,
     /// The armour switch's groups (`bin/Rust.bin`, `armour_switches.ron`; `0x43CA20`), none
     /// from assets made before them.
-    pub(super) switches: Vec<Vec<[u32; 2]>>,
+    pub(super) switches: Vec<opensacred_data::tables::ArmourSwitch>,
     pub(super) items: HashMap<u32, Item>,
     pub(super) kinds: HashMap<u32, u8>,
-    /// Each `Weapon.pak` type's parent (`+0x24`), 0 for none: a derived type shows its root's
-    /// item ([`Makers::record`]).
+    /// Each `Weapon.pak` type's parent (`+0x24`), 0 for none.
     pub(super) parents: HashMap<u32, u32>,
+    /// Each item type's resolved `Items.pak` slot from `Weapon.pak` load-order copy
+    /// (`opensacred_rules::drops::resolve_item_slots`, `0x4257A0`); populated by `Npcs::read`,
+    /// `None` in synthetic test fixtures without a `Weapon.pak` table.
+    pub(super) resolved: Option<HashMap<u32, u32>>,
     pub(super) models: HashMap<String, String>,
     pub(super) textures: HashMap<u32, String>,
     pub(super) speeds: HashMap<u32, [u16; 2]>,
@@ -142,16 +145,27 @@ pub struct Saved {
     pub marked: HashSet<String>,
     #[serde(serialize_with = "crate::saves::sorted::set")]
     pub locked: HashSet<String>,
-    #[serde(serialize_with = "crate::saves::sorted::set")]
+    #[serde(default, serialize_with = "crate::saves::sorted::set")]
+    pub latching: HashSet<String>,
+    #[serde(with = "crate::saves::fixed::sorted_set")]
     pub taken: HashSet<usize>,
-    #[serde(serialize_with = "crate::saves::sorted::set")]
+    #[serde(with = "crate::saves::fixed::sorted_set")]
     pub emptied: HashSet<usize>,
-    #[serde(serialize_with = "crate::saves::sorted::map")]
+    #[serde(with = "crate::saves::fixed::sorted_map")]
     pub laid: HashMap<usize, u32>,
     /// The hero's level and survival counter as each region first came near ([`Npcs::near`]),
     /// none in a save that kept none.
     #[serde(default, serialize_with = "crate::saves::sorted::map")]
     pub near: HashMap<u16, (u32, fight::Played)>,
+    /// Indices of start/init `FillRegion` records (`0x47C610`) that have already run
+    /// ([`Npcs::region_fills_done`]), none in a save that kept none.
+    #[serde(default, with = "crate::saves::fixed::sorted_set")]
+    pub region_fills_done: HashSet<usize>,
+    /// The hero's starting `(level, played, riding)` when the game began (`0x60DB60` →
+    /// `0x6058A0` before `0x46F9B0`), `None` in saves before it (meaning level 1, survival 0,
+    /// riding 0).
+    #[serde(default)]
+    pub start_hero: Option<(u32, fight::Played, u32)>,
 }
 
 /// Where a record ran: in a sector's `Enter`, whose creatures and objects are made again at each
@@ -177,7 +191,7 @@ impl Makers {
         ops: &[opensacred_data::netscript::Operand],
         origin: Origin,
         (named, targets): (&Places, &HashMap<String, (Spot, bool)>),
-        model_slots: &mut HashMap<String, motions::Slots>,
+        (model_slots, headings): (&mut HashMap<String, motions::Slots>, &mut spawning::Rng),
     ) -> Result<Option<Placement>> {
         let mut items_named = ops.iter().filter_map(|o| match (o.tag, &o.value) {
             (0x02, Value::I32(v)) => u32::try_from(*v).ok(),
@@ -302,20 +316,26 @@ impl Makers {
             0 => None,
             number => self.textures.get(&number).cloned(),
         };
-        // An NPC's clips standing and walking, by the class of what it holds; walking at a
-        // run where its walk is a run.
-        let (clips, gait) = if record.kind == CREATE_NPC {
+        // An NPC's clips standing and walking, by the class of what it holds; walk/run speeds
+        // adjusted where `0x5467A0` falls back between gaits.
+        let clips = if record.kind == CREATE_NPC {
             if !model_slots.contains_key(model) {
                 let slots = motions::Slots::read(&self.assets.join(model))?;
                 model_slots.insert(model.clone(), slots);
             }
             let slots = &model_slots[model];
-            let class = arming.class;
-            let walk = slots.clip(motions::Action::Walk, class);
-            (ClipNames::of(slots, class), walk.map(|(_, gait)| gait))
+            ClipNames::of(slots, arming.class)
         } else {
-            (ClipNames::default(), None)
+            ClipNames::default()
         };
+        let base_speeds = opensacred_rules::fight::effective_speeds(
+            self.speeds
+                .get(&creature)
+                .copied()
+                .unwrap_or(opensacred_rules::fight::DEFAULT_SPEEDS),
+        );
+        let [walking, running] = base_speeds;
+        let [eff_walking, eff_running] = clips.clone().of_creature(creature).speeds(base_speeds);
         let walk_floor = target.map_or(0, |((.., layer), _)| usize::try_from(layer).unwrap_or(0));
         let walk_strolls = target.is_some_and(|(_, strolls)| strolls);
         let walk = target
@@ -323,15 +343,13 @@ impl Makers {
             .and_then(|((tx, ty, _), _)| Some((u32::try_from(tx).ok()?, u32::try_from(ty).ok()?)))
             .filter(|&to| to != (x, y))
             .map(|to| {
-                let [walking, running] = self.speeds.get(&creature).copied().unwrap_or_default();
-                let speed = if !walk_strolls || gait == Some(motions::Action::Run) {
-                    running
+                let speed = if walk_strolls {
+                    eff_walking
                 } else {
-                    walking
+                    eff_running
                 };
                 (to, f32::from(speed))
             });
-        let [walking, running] = self.speeds.get(&creature).copied().unwrap_or_default();
         let tag = if record.kind == CREATE_NPC {
             level_tag(ops)
         } else {
@@ -347,7 +365,11 @@ impl Makers {
         // A sight function sets its bit with its entry (`0x4839E2`, #2475).
         let sights = record.kind == CREATE_NPC && ops.iter().any(|op| op.tag == ON_SIGHT);
         let word = crowd::flags_word(markers()) | if sights { minds::SIGHT } else { 0 };
-        let class = self.classes.get(&creature).copied().unwrap_or_default();
+        let class = self
+            .classes
+            .get(&creature)
+            .copied()
+            .unwrap_or_else(|| opensacred_rules::fight::recordless_class(creature));
         let mut hostility = minds::created_hostility(markers());
         // `CreateNPC` clears `0x08` on creature 86 at `(3275, 4108)` on layer 2 (`0x482DA2`).
         if record.kind == CREATE_NPC
@@ -377,6 +399,7 @@ impl Makers {
             born: None,
             model: model.clone(),
             woman: item.name.contains(WOMAN),
+            still: record.kind == CREATE_NPC && minds::is_still_category(category(item)),
             horse_class: if record.kind == CREATE_NPC {
                 horse_class(ops)
             } else {
@@ -385,6 +408,8 @@ impl Makers {
             stock: (record.kind == CREATE_NPC).then(|| stock_of(ops)).flatten(),
             rides: false,
             bronze_arms: false,
+            fill_items_level: None,
+            keep_items: record.kind == CREATE_NPC && ops.iter().any(|op| op.tag == KEEP_ITEMS),
             cell: (x, y),
             drawn: if record.kind == CREATE_OBJ {
                 drawn_at(ops)
@@ -399,7 +424,11 @@ impl Makers {
             walk_strolls,
             speed: [walking, running].map(f32::from),
             class,
-            base: self.bases.get(&creature).copied().unwrap_or_default(),
+            base: self
+                .bases
+                .get(&creature)
+                .copied()
+                .unwrap_or_else(|| fight::Base::of(&opensacred_rules::fight::recordless(creature))),
             held: arming.class,
             ranged: arming.ranged,
             size: arrows::size(item.words_14[0]),
@@ -422,7 +451,7 @@ impl Makers {
             } else {
                 None
             },
-            heading: facing_degrees(record.kind == CREATE_OBJ, heading, item.angle()),
+            heading: facing_degrees(record.kind == CREATE_OBJ, heading, item.angle(), headings),
             object: record.kind == CREATE_OBJ,
             casts: if record.kind == CREATE_OBJ {
                 category(item) == CHEST
@@ -431,7 +460,7 @@ impl Makers {
             },
             blocks: record.kind == CREATE_OBJ && category(item) == CHEST,
             door: record.kind == CREATE_OBJ && category(item) == DOOR,
-            special: record.kind == CREATE_OBJ && category(item) == SPECIAL,
+            special: record.kind == CREATE_OBJ && category(item) == SPECIAL && !takeable(item),
             fx,
             fx_loop,
             fx_loop_height: fx_loop.map_or(0.0, |_| fx_height),
@@ -659,7 +688,8 @@ impl Makers {
     /// #2756; docs/decisions/netscript.md, "EquipNPC omits merchant stock and tags 0x7B and
     /// 0x9E"): an empty `items` strips every equipped item (`0x54CCC0(1)`); otherwise each item
     /// that [`Self::admits_equip`] (`0x54B0E0`, `0x54ACC0`) admits first takes out of the hands
-    /// ([`hands`]) any weapon of the kinds 2, 3, 4, 7 or 12, or of the fist types 4067 to 4072 by
+    /// ([`hands`]) any weapon of the kinds 2, 3, 4, 7, 12 or 14 (muskets;
+    /// docs/decisions/items.md, "Muskets held in both hands"), or of the fist types 4067 to 4072 by
     /// its parent or its own type (`0x5CECD0`, `0x556F10`), and goes after the others
     /// (`0x54B130`).
     pub(super) fn equipped(&self, held: &[u32], items: &[u32]) -> Vec<u32> {
@@ -671,21 +701,22 @@ impl Makers {
             if !self.admits_equip(&equipped, item) {
                 continue;
             }
-            let categories: Vec<(u8, Option<u8>)> = equipped
+            let held_items: Vec<(u32, u8, Option<u8>)> = equipped
                 .iter()
-                .map(|held| {
+                .map(|&held| {
                     (
-                        self.record(*held).map_or(0, category),
-                        self.kinds.get(held).copied(),
+                        held,
+                        self.record(held).map_or(0, category),
+                        self.kinds.get(&held).copied(),
                     )
                 })
                 .collect();
-            let in_hands = hands(&categories);
+            let in_hands = hands(&held_items);
             let mut kept = Vec::with_capacity(equipped.len());
-            for ((held, (category, kind)), hand) in equipped.iter().zip(&categories).zip(in_hands) {
-                let parent = self.parents.get(held).copied().unwrap_or(0);
-                if hand.is_none() || !taken_out(*held, parent, *category, *kind) {
-                    kept.push(*held);
+            for (&(held, category, kind), hand) in held_items.iter().zip(in_hands) {
+                let parent = self.parents.get(&held).copied().unwrap_or(0);
+                if hand.is_none() || !taken_out(held, parent, category, kind) {
+                    kept.push(held);
                 }
             }
             kept.push(item);
@@ -718,12 +749,18 @@ impl Makers {
         }
         let slots = &model_slots[model];
         let arming = self.arming(items, creature);
-        let [walking, running] = self.speeds.get(&creature).copied().unwrap_or_default();
-        let gait = slots
-            .clip(motions::Action::Walk, arming.class)
-            .map(|(_, gait)| gait);
+        let base_speeds = opensacred_rules::fight::effective_speeds(
+            self.speeds
+                .get(&creature)
+                .copied()
+                .unwrap_or(opensacred_rules::fight::DEFAULT_SPEEDS),
+        );
+        let [walking, running] = base_speeds;
+        let clips = ClipNames::of(slots, arming.class);
+        let [eff_walking, _] = clips.clone().of_creature(creature).speeds(base_speeds);
         let mut remade = placement.clone();
         remade.model = model.clone();
+        remade.still = minds::is_still_category(category(item));
         remade.texture = match item.words_08[0] {
             0 => None,
             number => self.textures.get(&number).cloned(),
@@ -731,19 +768,21 @@ impl Makers {
         remade.size = arrows::size(item.words_14[0]);
         remade.speed = [walking, running].map(f32::from);
         if let Some((to, _)) = remade.walk {
-            let speed = if gait == Some(motions::Action::Run) {
-                running
-            } else {
-                walking
-            };
-            remade.walk = Some((to, f32::from(speed)));
+            remade.walk = Some((to, f32::from(eff_walking)));
         }
-        remade.class = self.classes.get(&creature).copied().unwrap_or_default();
+        remade.class = self
+            .classes
+            .get(&creature)
+            .copied()
+            .unwrap_or_else(|| opensacred_rules::fight::recordless_class(creature));
         if creature != placement.creature.0 {
-            remade.base = self.bases.get(&creature).copied().unwrap_or_default();
+            remade.base =
+                self.bases.get(&creature).copied().unwrap_or_else(|| {
+                    fight::Base::of(&opensacred_rules::fight::recordless(creature))
+                });
         }
         remade.casts = !self.shadowless.contains(&creature);
-        remade.clips = ClipNames::of(slots, arming.class);
+        remade.clips = clips;
         remade.held = arming.class;
         remade.ranged = arming.ranged;
         remade.items = items.to_vec();
@@ -770,13 +809,14 @@ impl Makers {
             .iter()
             .filter_map(|&item| Some((item, self.record(item)?)))
             .collect();
-        let categories: Vec<(u8, Option<u8>)> = equipped
+        let held_items: Vec<(u32, u8, Option<u8>)> = equipped
             .iter()
-            .map(|&(item, record)| (category(record), self.kinds.get(&item).copied()))
+            .map(|&(item, record)| (item, category(record), self.kinds.get(&item).copied()))
             .collect();
+        let in_hands = hands(&held_items);
         let equipment = equipped
             .iter()
-            .zip(hands(&categories))
+            .zip(in_hands.iter().copied())
             .filter_map(|(&(id, item), hand)| {
                 let model = self.models.get(&item.name.to_ascii_uppercase())?;
                 let texture = match item.words_08[0] {
@@ -788,29 +828,37 @@ impl Makers {
                     model: model.clone(),
                     texture,
                     hand: hand?,
-                    mount: Mount::held(category(item)),
+                    mount: Mount::held(
+                        id,
+                        self.parents.get(&id).copied().unwrap_or(0),
+                        category(item),
+                    ),
                     slot: None,
                 })
             })
             .collect();
-        let holding = InHand::of(
-            equipped
-                .iter()
-                .map(|&(item, record)| (item, category(record), self.kinds.get(&item).copied())),
-        );
+        let holding = InHand::of(held_items.iter().copied());
         // The items that go into no hand it wears, as the armour switch makes them for its type
         // (`0x54B130`, `0x555300` asking `0x43CA20`, #2286); an item switched to nothing is gone.
         let mut equipment: Vec<Held> = equipment;
         let mut worn = Vec::new();
-        for ((&(item, record), hand), &(category, _)) in
-            equipped.iter().zip(hands(&categories)).zip(&categories)
-        {
+        for (&(item, category, _), hand) in held_items.iter().zip(in_hands) {
             if hand.is_some() || matches!(category, WEAPON | SHIELD) {
                 continue;
             }
+            // Fixed items (`2000..=2999`, `6500..=7999`) look up their switch group on their root
+            // parent (up to six hops, `0x43CA20`).
+            let derived = |id: u32| (2000..=2999).contains(&id) || (6500..=7999).contains(&id);
+            let mut root = item;
+            for _ in 0..6 {
+                match self.parents.get(&root).copied() {
+                    Some(parent) if derived(root) && parent != 0 => root = parent,
+                    _ => break,
+                }
+            }
             let item = match opensacred_rules::equipment::armour_switch(
                 creature,
-                (category, switch_group(record)),
+                (category, switch_group(root, &self.switches)),
                 &self.switches,
             ) {
                 Switched::Itself => item,
@@ -835,15 +883,14 @@ impl Makers {
             equipment,
             holding,
             worn,
-            class: held_class(&categories),
-            ranged: ranged(&categories),
+            class: held_class(&held_items),
+            ranged: ranged(&held_items),
         }
     }
 
-    /// The model that a creature wears of the item `item` of the record `record` on its
-    /// skeleton, in the first slot of its category; none for a ring, an amulet or the back's,
-    /// which a creature carries on a bone of its own, not on its skeleton ([`ATTACHED`]), or
-    /// without a model.
+    /// The model that a creature wears on its skeleton or carries on its back for the item `item`
+    /// of the record `record`, in the first slot of its category (`0x401A70`, `0x44C980`,
+    /// `0x555300`); none for weapons, shields, rings ([`ATTACHED`]), or records without a model.
     pub(super) fn worn_model(&self, item: u32, record: &Item) -> Option<Held> {
         let category = category(record);
         if ATTACHED.contains(&category) {
@@ -857,18 +904,22 @@ impl Makers {
                 number => self.textures.get(&number).cloned(),
             },
             hand: Hand::Right,
-            mount: Mount::Worn,
+            mount: non_hand_mount(category),
             slot: opensacred_rules::equipment::slot_for(category, |_| false),
         })
     }
 
-    /// The `items.pak` record that an item of the type `item` shows ([`shown`]).
+    /// The `items.pak` record that an item of the type `item` shows
+    /// (`opensacred_rules::drops::resolve_item_slots`, `0x4257A0`).
     pub(super) fn record(&self, item: u32) -> Option<&Item> {
-        shown(
-            item,
-            |item| self.parents.get(&item).copied(),
-            |item| self.items.get(&item),
-        )
+        if let Some(resolved) = &self.resolved {
+            return resolved.get(&item).and_then(|root| self.items.get(root));
+        }
+        std::iter::successors(Some(item), |&id| {
+            self.parents.get(&id).copied().filter(|&p| p != 0)
+        })
+        .take(8)
+        .find_map(|id| self.items.get(&id))
     }
 
     /// The placement `placement` of a `CreateNPC`'s creature made at the level `level`, each
@@ -941,21 +992,6 @@ impl Armoury<'_> {
         };
         self.catalogue.choose(wanted, self.hero, dice)
     }
-}
-
-/// The `items.pak` record that an item of the type `item` shows: its own, or for a derived type
-/// its nearest ancestor's that has one (`Weapon.pak +0x24`), as [`gear_table`] finds it; a type's
-/// parent by `parent`, 0 for none, and its own record by `record`.
-pub(crate) fn shown<'a>(
-    item: u32,
-    parent: impl Fn(u32) -> Option<u32>,
-    record: impl Fn(u32) -> Option<&'a Item>,
-) -> Option<&'a Item> {
-    std::iter::successors(Some(item), |&item| {
-        parent(item).filter(|&parent| parent != 0)
-    })
-    .take(8)
-    .find_map(record)
 }
 
 /// The shots of a model of the clips' slots `slots`: whether it has a crossbow's and a bow's.

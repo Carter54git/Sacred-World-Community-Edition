@@ -115,7 +115,41 @@ impl Rank {
         if big {
             return level;
         }
-        level.min(most_level(values, creature, rules) + up)
+        level.min(most_level(values, creature, rules).saturating_add(up))
+    }
+
+    /// The level that `CreateNPC` or `SetNPCState`'s level tag `0x1F`, `tag`, gives a creature of
+    /// this rank (`0x4843C2`, `0x46213D` -> `0x564D60(tag, 0, 0)`; docs/re/spawning.md,
+    /// "`CreateNPC`'s level", "`SetNPCState`'s level"), or `None` for `0`: [`BOSS_TAG`] yields
+    /// marker level `1`; a horse keeps `tag.min(250)` unscaled on every difficulty (`0x5654EB`);
+    /// any other creature scales via `OffLevel` and `0x552230` (skipped for a boss or champion
+    /// passed `1`, `0x564D60`) and is held by [`Self::held`] (adding `LevelUpBoss` or
+    /// `LevelUpChamp`, or uncapped when `big`).
+    pub fn tagged(
+        self,
+        tag: u32,
+        values: Option<&SpawnValues>,
+        creature: u32,
+        (horse, big): (bool, bool),
+        rules: &Rules,
+    ) -> Option<u32> {
+        match tag {
+            0 => None,
+            BOSS_TAG => Some(1),
+            level if horse => Some(level.min(MOST_LEVEL)),
+            level => {
+                let scaled = if matches!(self, Self::Boss | Self::Champion) && level == 1 {
+                    1
+                } else {
+                    played_level(
+                        level.saturating_add(rules.ranks.off),
+                        Played::default(),
+                        rules,
+                    )
+                };
+                Some(self.held(scaled, values, creature, big, rules))
+            }
+        }
     }
 
     /// The factor of its most health (`0x5658F0`): `HPFakBoss` or `HPFakChamp`, times

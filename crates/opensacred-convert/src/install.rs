@@ -274,6 +274,7 @@ mod tests {
         // The old assets stand until the run's end.
         assert!(out.join("old.txt").exists());
         let mark = Converted {
+            asset_format: opensacred_data::converted::ASSET_FORMAT_VERSION,
             version: "0.1.0".into(),
             release: "gog".into(),
         };

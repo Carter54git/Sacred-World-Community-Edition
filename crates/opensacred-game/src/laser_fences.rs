@@ -200,7 +200,8 @@ fn spawn_segment(
 
 /// Sends each maker's fences as they come (`0x5AA82C`): eight segments each, a fence's first
 /// with its pale blue light; a maker that a loaded save kept takes its timers and segments back
-/// ([`Again`]).
+/// ([`Again`]). Makers standing outside the active 3 × 3 about the hero stand off the timer
+/// (`0x5FE930`; [`crate::sectors::active`]).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments, grouped"
@@ -208,6 +209,10 @@ fn spawn_segment(
 fn make(
     mut commands: Commands,
     time: Res<Time>,
+    (bodies, hero): (
+        Query<&Transform, With<crate::hero::Body>>,
+        Option<Res<crate::hero::Hero>>,
+    ),
     mut makers: Query<(Entity, &Transform, Option<&mut Making>), With<Maker>>,
     lasers: Query<(Entity, &Flying)>,
     (data, server, mut looks, mut effects): (
@@ -219,7 +224,12 @@ fn make(
     (mut dice, mut meshes, mut again): (ResMut<Dice>, ResMut<Assets<Mesh>>, ResMut<Again>),
 ) {
     let dt = time.delta_secs().min(0.1);
+    let hero_at =
+        crate::sectors::hero_point(bodies.iter().map(|at| at.translation), hero.as_deref());
     for (entity, at, making) in &mut makers {
+        if hero_at.is_some_and(|hero| !crate::sectors::active(hero, at.translation)) {
+            continue;
+        }
         let Some(mut making) = making else {
             commands.entity(entity).insert(Making::default());
             continue;
@@ -275,7 +285,9 @@ fn make(
 
 /// Flies each segment a frame on (`0x5A6680`, `0x7A2C50`), its light by its fade, and strikes
 /// from it, at most once a second, every living creature on the ground within its size and the
-/// creature's of its start (`0x5AB490`, `0x5ABD80`); ends it as it has faded.
+/// creature's of its start (`0x5AB490`, `0x5ABD80`); ends it as it has faded. Segments standing
+/// outside the active 3 × 3 about the hero stand off the timer (`0x5FE930`;
+/// [`crate::sectors::active`]).
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system takes its resources and queries as arguments, grouped"
@@ -283,14 +295,17 @@ fn make(
 fn fly(
     mut commands: Commands,
     time: Res<Time>,
+    (bodies, hero): (
+        Query<&Transform, (With<crate::hero::Body>, Without<Flying>)>,
+        Option<Res<crate::hero::Hero>>,
+    ),
     mut lasers: Query<(
         Entity,
         &mut Flying,
         &mut Transform,
         &mut crate::daynight::Light,
     )>,
-    mut dice: ResMut<Dice>,
-    mut burns: MessageWriter<crate::fight::Burn>,
+    (mut dice, mut burns): (ResMut<Dice>, MessageWriter<crate::fight::Burn>),
     creatures: Query<
         (
             Entity,
@@ -318,7 +333,12 @@ fn fly(
 ) {
     let dt = time.delta_secs().min(0.1);
     let own = opensacred_rules::arrows::size(0);
+    let hero_at =
+        crate::sectors::hero_point(bodies.iter().map(|at| at.translation), hero.as_deref());
     for (entity, mut flying, mut at, mut light) in &mut lasers {
+        if hero_at.is_some_and(|hero| !crate::sectors::active(hero, at.translation)) {
+            continue;
+        }
         let roll = dice.dice.unit();
         if !flying.laser.update(dt, roll) {
             commands.entity(entity).despawn();
@@ -562,5 +582,72 @@ mod tests {
         };
         assert_eq!(run(0), run(5));
         assert_eq!(run(0), 3);
+    }
+
+    #[test]
+    fn makers_and_segments_outside_the_active_3_by_3_do_not_spawn_or_burn() {
+        use std::time::Duration;
+        let size = iso::CELL * opensacred_data::world::SIDE as f32;
+        let at = |x: f32, y: f32| Vec3::new((x + 0.5) * size, 0.0, (y + 0.5) * size);
+        let far_at = at(52.0, 50.0);
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<Effect>()
+            .init_resource::<Looks>()
+            .init_resource::<Dice>()
+            .init_resource::<Again>()
+            .add_message::<crate::fight::Burn>()
+            .add_systems(Update, (make, fly).chain());
+        app.world_mut().spawn((
+            Transform::from_translation(at(50.0, 50.0)),
+            crate::hero::Body::standing(),
+        ));
+        let maker = app
+            .world_mut()
+            .spawn((Maker, Transform::from_translation(far_at)))
+            .id();
+        let seg = laser(false);
+        let start = placed(far_at, seg.place);
+        let flier = app
+            .world_mut()
+            .spawn((
+                Flying {
+                    laser: seg,
+                    maker: far_at,
+                    meshes: [Handle::default(), Handle::default()],
+                },
+                Transform::from_translation(start),
+                crate::daynight::Light(100.0),
+            ))
+            .id();
+        // An off-timer creature standing right on the segment outside the 3 × 3.
+        app.world_mut().spawn((
+            Transform::from_translation(start),
+            crate::crowd::InTheWay {
+                stands: opensacred_rules::ways::InTheWay {
+                    stops: true,
+                    hostile: false,
+                    creature: true,
+                },
+                level: None,
+            },
+            crate::fight::Health {
+                current: 50,
+                most: 50,
+                level: 1,
+            },
+            crate::sectors::OffTimer,
+        ));
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(50));
+        app.update();
+        assert!(app.world().get::<Making>(maker).is_none());
+        assert_eq!(app.world().get::<Flying>(flier).unwrap().laser, seg);
+        assert_eq!(
+            app.world().resource::<Messages<crate::fight::Burn>>().len(),
+            0
+        );
     }
 }

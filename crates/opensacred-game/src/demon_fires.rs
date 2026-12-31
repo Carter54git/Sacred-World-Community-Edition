@@ -4,8 +4,8 @@
 //! orange rays about it, added and untinted by the night
 //! (`opensacred_rules::particles::DemonFire`); it grows in over its first two seconds and shrinks
 //! away over its last two, making no rays once it strikes no more. Its inner sphere casts its
-//! shadow on the ground under its point, shifted by half its height (`shadows::Plane`,
-//! `0x7B2F7D`, #3162).
+//! shadow on the ground under its point at every detail, shifted by half its height
+//! (`shadows::Plane`, `shadows::AtEveryDetail`, `0x7B2F7D`, #3162).
 
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
 use bevy::prelude::*;
@@ -125,10 +125,12 @@ fn show(
                     SphereOf(entity),
                     DespawnOnExit(AppState::InGame),
                 ));
-                // The inner sphere's shadow on the ground under the fire's point (`0x406FF0`).
+                // The inner sphere's shadow on the ground under the fire's point at every detail
+                // (`0x7B2F7D` -> `0x406FF0`; docs/re/effects.md, "The effects' models' shadows").
                 if inner {
                     made.insert((
                         crate::shadows::Casts,
+                        crate::shadows::AtEveryDetail,
                         crate::shadows::Plane(place.translation.y),
                     ));
                 }
@@ -349,5 +351,52 @@ mod tests {
             .single(&loaded)
             .expect("reloaded DemonFire must carry Resumes<DemonFire>");
         assert_eq!(resumed.0, fire);
+    }
+
+    #[test]
+    fn show_marks_inner_sphere_shadow_at_every_detail() {
+        use bevy::asset::AssetApp;
+
+        // docs/re/effects.md, "The effects' models' shadows" (`0x7B2DF0`, `0x7B2F7D`): demon
+        // fire's inner sphere casts at every detail (`AtEveryDetail`), while the outer sphere
+        // casts no shadow.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .init_asset::<Effect>()
+            .init_asset::<Mesh>()
+            .insert_resource(Looks {
+                made: true,
+                model: Some("models/sphere.glb".into()),
+                frames: Vec::new(),
+                rays: None,
+            })
+            .add_systems(Update, show);
+
+        let fire = app
+            .world_mut()
+            .spawn((
+                crate::spells::DemonFire { times: (1.5, 4.0) },
+                Transform::from_xyz(10.0, 2.0, 30.0),
+            ))
+            .id();
+        app.update();
+
+        let shown = app.world().get::<Shown>(fire).expect("Shown");
+        let inner = shown.spheres[0].expect("inner sphere");
+        let outer = shown.spheres[1].expect("outer sphere");
+        assert!(app.world().get::<crate::shadows::Casts>(inner).is_some());
+        assert!(
+            app.world()
+                .get::<crate::shadows::AtEveryDetail>(inner)
+                .is_some()
+        );
+        assert!(app.world().get::<crate::shadows::Casts>(outer).is_none());
+        assert!(
+            app.world()
+                .get::<crate::shadows::AtEveryDetail>(outer)
+                .is_none()
+        );
     }
 }

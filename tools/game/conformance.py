@@ -59,6 +59,7 @@ spec = importlib.util.spec_from_file_location('compare', os.path.join(HERE, 'com
 compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
 sys.path.insert(0, HERE)
+import remote  # noqa: E402
 import scenario  # noqa: E402
 
 SUITES = ('experience', 'hero', 'stats', 'drops', 'places', 'regeneration', 'strikes', 'arts', 'movement')
@@ -344,7 +345,7 @@ def strikes_suite(original, report, args):
     for case in scenario.cases(scenario.load(STRIKES)):
         what = ', '.join(f'{key} {value}' for key, value in case['values'].items())
         run_dir = os.path.join(args.out, case['case'])
-        short = scenario.run_case(case, run_dir, args.game, given['assets'], given)
+        short = scenario.run_case(case, run_dir, args.game, given['assets'], given, coverage=args.coverage)
         load_original(original, args.save)
         wait_fresh(original)
         original.exec('god on')
@@ -499,6 +500,7 @@ def main():
                              "worktree")
     parser.add_argument('--out', default=os.path.join(tempfile.gettempdir(), 'opensacred-conformance'),
                         help="the directory of strikes' runs, a case's in <out>/<case>")
+    parser.add_argument('--coverage', help='merge content coverage into this RON file (--coverage FILE)')
     args = parser.parse_args()
     suites = args.suites.split(',')
     unknown = [suite for suite in suites if suite not in SUITES]
@@ -506,6 +508,7 @@ def main():
         parser.error(f'no suite {", ".join(unknown)}')
     original = compare.Endpoint('the original', args.original_port)
     game = None
+    game_log_after = None
     report = Report()
     for suite in suites:
         if suite == 'strikes':
@@ -513,6 +516,8 @@ def main():
             continue
         if game is None:
             game = compare.Game('the game', compare.game_port(args.game_port, args.worktree))
+            game_log_after = last_log(game) + 1
+            remote.start_live_coverage(game.port, args.coverage)
         fresh(game, original, args.save)
         if suite == 'experience':
             experience_suite(game, original, report)
@@ -531,6 +536,14 @@ def main():
             arts_suite(game, original, report)
         elif suite == 'movement':
             movement_suite(game, original, report)
+    if game is not None:
+        records = game.call('opensacred/logs', {'after': game_log_after})
+        errors, warnings = remote.audit_logs(records)
+        for line in remote.format_log_audit([], warnings):
+            print(line, flush=True)
+        detail = 'no ERROR logs' if not errors else '; '.join(remote.format_log_record(r) for r in errors[:5])
+        report.check('logs', not errors, detail)
+        remote.flush_live_coverage(game.port, args.coverage)
     print(f'{report.checks} checks, {report.failed} failed')
     sys.exit(1 if report.failed else 0)
 

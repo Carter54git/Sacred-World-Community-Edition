@@ -95,7 +95,8 @@ pub(crate) fn cell_under(at: Vec2) -> Option<(u8, u8)> {
 }
 
 /// The cell, column and row, under the point `at` from the top left of a grid of `columns` ×
-/// `rows`, where it lies on it.
+/// `rows`, where it lies on it (docs/decisions/interface.md, "Grid cell hit test includes the left
+/// and top border pixel").
 pub(crate) fn cell_in(at: Vec2, (columns, rows): (u8, u8)) -> Option<(u8, u8)> {
     let size = Vec2::new(f32::from(columns), f32::from(rows)) * CELL;
     if at.x < 0.0 || at.y < 0.0 || at.x >= size.x || at.y >= size.y {
@@ -416,10 +417,9 @@ pub(crate) fn spawn_picture<S: Component + Clone>(
 /// `0x434270`) taken into the models' (Y up, `opensacred-convert`'s `to_gltf`); a record of the
 /// scale 0 the identity.
 ///
-/// The original's frame of the models mirrors their files' y, which the converted models keep
-/// (**hypothesis**, matched against its frames of the torch 5633, the arms 1218 and the staff
-/// 2666): the pose is taken through that mirror, so that its turns about x and z run the other
-/// way here.
+/// The original client mirrors models' `y` on load (`0x411F50`, docs/re/drawing.md, "The models'
+/// turn"), which Direct3D's left-handed view undoes; converted glTF models stay right-handed
+/// rotated −90° about X (`iso.rs`), so the pose's turns about x and z run the other way here.
 pub(crate) fn placement(at: (u8, u8), size: (u8, u8), pose: Pose) -> Transform {
     let centre = Vec3::new(
         (f32::from(at.0) + f32::from(size.0) / 2.0) * CELL,
@@ -476,12 +476,17 @@ fn tint(
         *last_held = None;
         return;
     }
-    let held = pack.held.as_ref().and_then(|held| {
-        let at = on_grid(&pointer, &ui_scale, &windows, &page)?;
-        cell_under(at)?;
-        let cell = held_at((at.x, at.y), held.size);
-        Some((cell, held.size, pack.grid.highlight(cell, held.size)))
-    });
+    let holds_upgrade = tables
+        .as_deref()
+        .is_some_and(|tables| crate::blacksmith::holds_upgrade(&pack, tables));
+    let held = (!holds_upgrade)
+        .then_some(pack.held.as_ref())
+        .flatten()
+        .and_then(|held| {
+            let at = on_grid(&pointer, &ui_scale, &windows, &page)?;
+            let (cell, highlight) = pack.grid.held_highlight((at.x, at.y), held.size, true)?;
+            Some((cell, held.size, highlight))
+        });
     let dirty = last_held.is_none()
         || *last_held != Some(held)
         || shown.is_changed()
@@ -505,49 +510,66 @@ fn tint(
     let refused = |key: u32| refused_cache.get(&key).copied().unwrap_or(false);
     let marked = |key: u32| pack.marked(key);
     for (tint, mut colour) in &mut tints {
-        let wanted = marked_tint(&pack.grid, held, tint.0, marked)
-            .unwrap_or_else(|| cell_tint(&pack.grid, held, tint.0, refused));
+        let wanted = cell_tint(&pack.grid, held, tint.0, refused, marked);
         colour.set_if_neq(BackgroundColor(wanted));
     }
-}
-
-/// The tint of the cell `cell` of the backpack's `grid` where an item that `marked` marks lies
-/// there and no held item is over it ([`MARKED_TINT`], #3543); none otherwise.
-fn marked_tint(
-    grid: &Grid,
-    held: Option<HeldOver>,
-    cell: (u8, u8),
-    marked: impl Fn(u32) -> bool,
-) -> Option<Color> {
-    let under_held = held.is_some_and(|(at, size, _)| Grid::held_over(cell, at, size));
-    let placed = grid.at(cell)?;
-    (!under_held && marked(placed.key)).then_some(MARKED_TINT)
 }
 
 /// An item held over a grid: the cell it would go to, its size, and where it would go.
 pub(crate) type HeldOver = ((i32, i32), (u8, u8), Highlight);
 
-/// The tint of the cell `cell` of `grid` (`0x5DC430`): under an item held over it (its cell, size
-/// and highlight) by where it would go, green, purple or red; else under an item blue, or red
-/// where `refused` refuses its key to the hero.
+/// The tint of the cell `cell` of `grid` (`0x5DC430`), accumulating per-cell flags and resolving
+/// them in ascending override order: `0x01` green (`FITS_TINT`) < `0x02` blue (`ITEM_TINT`) <
+/// `0x04` red (`REFUSED_TINT`) < `0x10` pale yellow (`MARKED_TINT`) < `(bits & 3) == 3` purple
+/// (`SWAPS_TINT`).
 pub(crate) fn cell_tint(
     grid: &Grid,
     held: Option<HeldOver>,
     cell: (u8, u8),
     refused: impl Fn(u32) -> bool,
+    marked: impl Fn(u32) -> bool,
 ) -> Color {
-    match held {
-        Some((at, size, highlight)) if Grid::held_over(cell, at, size) => match highlight {
-            Highlight::Fits => FITS_TINT,
-            Highlight::Swaps => SWAPS_TINT,
-            Highlight::Refused => REFUSED_TINT,
-        },
-        _ => match grid.at(cell) {
-            Some(placed) if refused(placed.key) => REFUSED_TINT,
-            Some(_) => ITEM_TINT,
-            None => Color::NONE,
-        },
+    let mut bits: u8 = 0;
+    if let Some(placed) = grid.at(cell) {
+        bits |= 0x02;
+        if refused(placed.key) {
+            bits |= 0x04;
+        }
+        if marked(placed.key) {
+            bits |= 0x10;
+        }
     }
+    if let Some((at, size, highlight)) = held {
+        match highlight {
+            Highlight::Fits | Highlight::Swaps if Grid::held_over(cell, at, size) => {
+                bits |= 0x01;
+            }
+            Highlight::Refused if Grid::held_over(cell, at, size) => {
+                bits |= 0x04;
+            }
+            Highlight::AllRefused => {
+                bits |= 0x04;
+            }
+            _ => {}
+        }
+    }
+    let mut colour = Color::NONE;
+    if bits & 0x01 != 0 {
+        colour = FITS_TINT;
+    }
+    if bits & 0x02 != 0 {
+        colour = ITEM_TINT;
+    }
+    if bits & 0x04 != 0 {
+        colour = REFUSED_TINT;
+    }
+    if bits & 0x10 != 0 {
+        colour = MARKED_TINT;
+    }
+    if bits & 0x03 == 0x03 {
+        colour = SWAPS_TINT;
+    }
+    colour
 }
 
 /// Whether the hero that `wearer` tells of may not use the item `dropped` (`0x54ABE0`, #1417),
@@ -640,6 +662,7 @@ pub(crate) fn lay_models<B: Bundle>(
         let mut entity = commands.spawn((
             made(placed.key),
             Matte,
+            crate::model_effects::ItemType(item),
             crate::models::scene(assets, model),
             at,
             RenderLayers::layer(layer),
@@ -821,35 +844,113 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_marked_items_cells_take_the_pale_yellow_but_under_a_held_item() {
-        let mut grid = Grid::default();
-        let marked = grid.take(7, (1, 2)).map(|_| 7);
-        let plain = grid.take(8, (1, 1)).map(|_| 8);
-        assert_eq!((marked, plain), (Some(7), Some(8)));
+    fn cell_tint_matches_0x5dc430_swap_overhang_oversized_and_flag_priority() {
+        let mut grid = Grid::new(4, 4);
+        assert!(grid.place(7, (0, 0), (1, 1)));
         let is_marked = |key: u32| key == 7;
+        let is_refused = |key: u32| key == 7;
+        let none = |_: u32| false;
+
+        // 1. Valid 2x3 swap over 1x1 item at (0, 0): occupied (0, 0) turns purple (even when
+        // unusable or marked), while free footprint cells turn green.
+        let swap = grid
+            .held_highlight((16.0, 32.0), (2, 3), true)
+            .map(|(at, h)| (at, (2, 3), h));
+        assert_eq!(swap, Some(((0, 0), (2, 3), Highlight::Swaps)));
+        assert_eq!(cell_tint(&grid, swap, (0, 0), none, none), SWAPS_TINT);
+        assert_eq!(cell_tint(&grid, swap, (0, 0), is_refused, none), SWAPS_TINT);
+        assert_eq!(cell_tint(&grid, swap, (0, 0), none, is_marked), SWAPS_TINT);
+        for free in [(1, 0), (0, 1), (1, 1), (0, 2), (1, 2)] {
+            assert_eq!(
+                cell_tint(&grid, swap, free, none, none),
+                FITS_TINT,
+                "{free:?}"
+            );
+        }
+
+        // 2. Overhanging 2x3 at column 3 (right edge): no highlight, empty (3, 0) stays NONE.
+        let overhang = grid
+            .held_highlight((112.0, 32.0), (2, 3), true)
+            .map(|(at, h)| (at, (2, 3), h));
+        assert_eq!(overhang, None);
+        assert_eq!(cell_tint(&grid, overhang, (3, 0), none, none), Color::NONE);
+
+        // 3. Marked item 0x40 under refused placement: MARKED_TINT (0x10) beats refusal red (0x04).
+        let refused_held = Some(((0, 0), (2, 2), Highlight::Refused));
         assert_eq!(
-            marked_tint(&grid, None, (0, 0), is_marked),
-            Some(MARKED_TINT)
+            cell_tint(&grid, refused_held, (0, 0), none, is_marked),
+            MARKED_TINT
         );
         assert_eq!(
-            marked_tint(&grid, None, (0, 1), is_marked),
-            Some(MARKED_TINT)
+            cell_tint(&grid, refused_held, (1, 0), none, is_marked),
+            REFUSED_TINT
         );
-        // Another item's cell, and an empty one, take none of it.
-        let at = grid
-            .items
-            .iter()
-            .find(|placed| placed.key == 8)
-            .map(|p| p.at);
-        let at = at.unwrap_or_default();
-        assert_eq!(marked_tint(&grid, None, at, is_marked), None);
-        assert_eq!(marked_tint(&grid, None, (5, 5), is_marked), None);
-        // Under a held item the held one's tint shows.
-        let held = Some(((0, 0), (1, 1), Highlight::Swaps));
-        assert_eq!(marked_tint(&grid, held, (0, 0), is_marked), None);
+
+        // 4. Oversized 1x4 item over 2x3 grid at (48, 80) and (48, 120): all 6 cells turn red,
+        // including (0, 0) outside the 1x4 footprint.
+        let small = Grid::new(2, 3);
+        for point in [(48.0, 80.0), (48.0, 120.0)] {
+            let over = small
+                .held_highlight(point, (1, 4), true)
+                .map(|(at, h)| (at, (1, 4), h));
+            assert_eq!(over, Some(((0, 0), (1, 4), Highlight::AllRefused)));
+            for c in 0..2 {
+                for r in 0..3 {
+                    assert_eq!(
+                        cell_tint(&small, over, (c, r), none, none),
+                        REFUSED_TINT,
+                        "{point:?} cell ({c}, {r})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn backpack_tint_ignores_held_blacksmith_upgrade() {
+        let mut pack = Pack::default();
+        pack.hold(
+            Dropped {
+                kind: opensacred_rules::drops::Kind::Other,
+                item: 8000,
+                level: 1,
+                key: 16,
+                quality: 0,
+                amount: 1,
+                values: None,
+                named: None,
+                socketed: Vec::new(),
+                name_key: 0,
+                script: None,
+            },
+            (1, 1),
+        );
+        let mut app = App::new();
+        app.insert_resource(Shown(true))
+            .insert_resource(crate::inventory::Page(0))
+            .insert_resource(pack)
+            .insert_resource(Pointer(Some(GRID + Vec2::splat(16.0))))
+            .insert_resource(UiScale(1.0))
+            .insert_resource(crate::fight::Rules::default())
+            .insert_resource(crate::fight::Experience::default())
+            .insert_resource(Tables::of_items(&[(
+                8000,
+                opensacred_rules::smith::UPGRADES,
+                0,
+            )]))
+            .add_systems(Update, tint);
+        app.world_mut().spawn(Window {
+            resolution: (1024, 768).into(),
+            ..default()
+        });
+        let cell = app
+            .world_mut()
+            .spawn((Tint((0, 0)), BackgroundColor(Color::NONE)))
+            .id();
+        app.update();
         assert_eq!(
-            marked_tint(&grid, held, (0, 1), is_marked),
-            Some(MARKED_TINT)
+            app.world().get::<BackgroundColor>(cell).unwrap().0,
+            Color::NONE
         );
     }
 

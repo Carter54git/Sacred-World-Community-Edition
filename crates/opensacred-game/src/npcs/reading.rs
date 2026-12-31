@@ -5,13 +5,56 @@
 
 use super::*;
 
+/// Builds the NPC gear table for every `Items.pak` slot and `extra_slots` (`0x4257A0`,
+/// `0x55571A`), setting `Gear::ogre` via `0x43CED0` (`type_names` first, else for ids in
+/// `1..opensacred_rules::drops::TABLE` the resolved `Items.pak` model filename when it contains
+/// `".grn"` or `".GRN"`).
+pub(super) fn build_gear<'a>(
+    items: &'a HashMap<u32, &Item>,
+    weapons: &[opensacred_data::tables::Weapon],
+    kinds: &HashMap<u32, u8>,
+    switches: &[opensacred_data::tables::ArmourSwitch],
+    files: (&HashMap<String, String>, &HashMap<u32, String>),
+    type_names: &HashMap<u32, String>,
+    extra_slots: impl IntoIterator<Item = &'a u32>,
+) -> HashMap<u32, Gear> {
+    let mut gear = gear_table(
+        items,
+        weapons,
+        kinds,
+        switches,
+        files,
+        items.keys().chain(extra_slots),
+    );
+    let resolved = opensacred_rules::drops::resolve_item_slots(items.keys().copied(), weapons);
+    for (&id, entry) in &mut gear {
+        entry.ogre = if let Some(name) = type_names.get(&id) {
+            name.contains(OGRE)
+        } else if (1..opensacred_rules::drops::TABLE).contains(&id) {
+            resolved
+                .get(&id)
+                .and_then(|root| items.get(root))
+                .is_some_and(|item| {
+                    (item.name.contains(".grn") || item.name.contains(".GRN"))
+                        && item.name.contains(OGRE)
+                })
+        } else {
+            false
+        };
+    }
+    gear
+}
+
 impl Npcs {
     /// Whether the item `item` put in a left hand goes into an empty right hand where its model
     /// lacks the left hand's socket ([`moves_right`]).
     pub(crate) fn moves_right(&self, item: u32) -> bool {
-        self.gear
-            .get(&item)
-            .is_some_and(|gear| moves_right(gear.kind))
+        self.gear.get(&item).is_some_and(|gear| {
+            moves_right(
+                gear.kind,
+                gear.category == WEAPON && opensacred_rules::sets::is_fist(item, gear.parent),
+            )
+        })
     }
 
     /// How a holder of the creature type `creature` (none for a hero) holds the item `item` in
@@ -50,13 +93,18 @@ impl Npcs {
         self.table_flags(creature) & crowd::BIG != 0
     }
 
-    /// The `Creature.pak` walk and run speeds of the type `creature` (`+0x26`, `+0x28`).
+    /// The `Creature.pak` walk and run speeds of the type `creature` (`+0x26`, `+0x28`), falling
+    /// back to `fight::DEFAULT_SPEEDS` (`[100, 200]`) when the type is absent from `Creature.pak`
+    /// or has a zero walk or run speed (`0x4F75F0`, docs/re/spawning.md, "A type without a
+    /// record").
     pub(crate) fn speeds_of(&self, creature: u32) -> [u16; 2] {
-        self.makers
-            .speeds
-            .get(&creature)
-            .copied()
-            .unwrap_or_default()
+        opensacred_rules::fight::effective_speeds(
+            self.makers
+                .speeds
+                .get(&creature)
+                .copied()
+                .unwrap_or(opensacred_rules::fight::DEFAULT_SPEEDS),
+        )
     }
 
     /// The horse data's row of the class `class` (#2299).
@@ -123,27 +171,30 @@ impl Npcs {
         shared: &sectors::Shared,
         (tree, loaded, index): (&Tree, &quests::Positions, &opensacred_data::luau::Index),
         worn: &[u32],
-        (difficulty, game): (opensacred_rules::drops::Difficulty, crate::seed::Game),
+        (difficulty, game, texts): (
+            opensacred_rules::drops::Difficulty,
+            crate::seed::Game,
+            &crate::lines::Texts,
+        ),
     ) -> Result<Self> {
         let assets = &shared.assets;
         let tables = &shared.tables;
         let items: HashMap<u32, &Item> = tables.items()?.iter().map(|i| (i.slot, i)).collect();
-        let mut creatures: Vec<Creature> = tables.creatures()?.to_vec();
-        // The waters' crab, which no record describes, made as the original makes a type without
-        // one (#664; docs/re/spawning.md, "A type without a record").
-        for id in std::iter::once(spawning::CRAB).chain(spawning::FISH) {
-            if !creatures.iter().any(|c| c.id == id) {
-                creatures.push(opensacred_rules::fight::recordless(id));
-            }
-        }
+        let creatures: &[Creature] = tables.creatures()?;
+        let creature_by_id: HashMap<u32, &Creature> = creatures.iter().map(|c| (c.id, c)).collect();
         let shadowless: HashSet<u32> = creatures
             .iter()
             .filter(|c| c.flags & NO_SHADOW != 0)
             .map(|c| c.id)
             .collect();
         let record_flags: HashMap<u32, u8> = creatures.iter().map(|c| (c.id, c.flags)).collect();
-        // Each creature's walk and run speeds (`+0x26`, `+0x28`, world units a second).
-        let speeds: HashMap<u32, [u16; 2]> = creatures.iter().map(|c| (c.id, c.speed)).collect();
+        // Each creature's walk and run speeds (`+0x26`, `+0x28`, world units a second), with zero
+        // entries filled from `DEFAULT_SPEEDS` (`0x4F75F0`; docs/re/spawning.md, "A type without
+        // a record").
+        let speeds: HashMap<u32, [u16; 2]> = creatures
+            .iter()
+            .map(|c| (c.id, opensacred_rules::fight::effective_speeds(c.speed)))
+            .collect();
         let classes: HashMap<u32, u8> = creatures.iter().map(|c| (c.id, c.class)).collect();
         let bases: HashMap<u32, fight::Base> = creatures
             .iter()
@@ -161,9 +212,9 @@ impl Npcs {
         let kinds: HashMap<u32, u8> = weapons.iter().map(|w| (w.id, w.bytes_1c[2])).collect();
         let models = model_files(assets)?;
         let textures = texture_files(assets)?;
-        let switches: Vec<Vec<[u32; 2]>> = tables
+        let switches: Vec<opensacred_data::tables::ArmourSwitch> = tables
             .armour_switches()
-            .map(<[Vec<[u32; 2]>]>::to_vec)
+            .map(<[opensacred_data::tables::ArmourSwitch]>::to_vec)
             .unwrap_or_default();
         let makers = Makers {
             assets: assets.clone(),
@@ -174,6 +225,10 @@ impl Npcs {
                 .collect(),
             kinds: kinds.clone(),
             parents: weapons.iter().map(|w| (w.id, w.parent)).collect(),
+            resolved: Some(opensacred_rules::drops::resolve_item_slots(
+                items.keys().copied(),
+                weapons,
+            )),
             models: models.clone(),
             textures: textures.clone(),
             speeds: speeds.clone(),
@@ -203,12 +258,13 @@ impl Npcs {
         let targets = goto_targets(&records);
         // The NPCs' models' clips by their slots, each model read once.
         let mut model_slots: HashMap<String, motions::Slots> = HashMap::new();
+        let mut headings = game.dice(0x48_2510);
         let (mut placements, made) = read_placements(
             tree,
             &records,
             (&places, &targets),
             &makers,
-            &mut model_slots,
+            (&mut model_slots, &mut headings),
         )?;
         let equips = set_states(&records, &made, &mut placements, &dialogues);
         makers.equip(equips, &mut placements, &mut model_slots)?;
@@ -239,14 +295,23 @@ impl Npcs {
             }
         }
         // What each creature type that has a model is made of, and what each type that the
-        // sectors' fills make is placed as ([`template`]).
-        let types: HashMap<u32, Kind> = creatures
-            .iter()
-            .filter_map(|creature| {
-                let item = items.get(&creature.id)?;
+        // sectors' fills make is placed as ([`template`]); types absent from `Creature.pak` use
+        // `fight::recordless` (`0x586C00`, `0x4F75F0`, `0x43ADC0`; docs/re/spawning.md, "A type
+        // without a record").
+        let types: HashMap<u32, Kind> = items
+            .values()
+            .filter_map(|&item| {
                 let model = models.get(&item.name.to_ascii_uppercase())?;
+                let fallback;
+                let creature = match creature_by_id.get(&item.slot) {
+                    Some(&creature) => creature,
+                    None => {
+                        fallback = opensacred_rules::fight::recordless(item.slot);
+                        &fallback
+                    }
+                };
                 Some((
-                    creature.id,
+                    item.slot,
                     Kind {
                         model: model.clone(),
                         texture: match item.words_08[0] {
@@ -254,34 +319,47 @@ impl Npcs {
                             number => textures.get(&number).cloned(),
                         },
                         size: arrows::size(item.words_14[0]),
-                        speed: speeds
-                            .get(&creature.id)
-                            .copied()
-                            .unwrap_or_default()
+                        speed: opensacred_rules::fight::effective_speeds(creature.speed)
                             .map(f32::from),
                         class: creature.class,
-                        base: bases.get(&creature.id).copied().unwrap_or_default(),
+                        base: bases
+                            .get(&creature.id)
+                            .copied()
+                            .unwrap_or_else(|| fight::Base::of(creature)),
                         flags: creature.flags,
                         casts: !shadowless.contains(&creature.id),
                         woman: item.name.contains(WOMAN),
+                        still: minds::is_still_category(category(item)),
                     },
                 ))
             })
             .collect();
         let Sectors { values, fills } = sectors(tree);
-        // `FillRegion` records from `StartCode` and `Region<n>Init` clipped per overlapping
-        // sector (`0x47C610`).
-        let mut region_fills: HashMap<(u32, u32), Vec<RegionFill>> = HashMap::new();
-        for record in &records {
-            if record.kind != FILL_REGION {
-                continue;
+        // Whole-box `FillRegion` records from `StartCode`, `Region<n>Init` and `Sector*` functions
+        // (`0x47C610`), each running once over its entire rectangle without per-sector clipping.
+        let mut region_fills: Vec<(FillTrigger, RegionFill)> = Vec::new();
+        for record in &tree.start {
+            if record.kind == FILL_REGION
+                && let Body::Operands(ops) = &record.body
+                && let Some(region_fill) = fill_region_of(ops, &places)
+            {
+                region_fills.push((FillTrigger::Start, region_fill));
             }
-            let Body::Operands(ops) = &record.body else {
+        }
+        for function in tree.functions.iter().filter(|f| of_sectors(&f.name)) {
+            let trigger = if let Some(region) = region_init(&function.name) {
+                FillTrigger::Region(region)
+            } else if let Some(sector) = sector_function(&function.name) {
+                FillTrigger::Sector(sector)
+            } else {
                 continue;
             };
-            if let Some(region_fill) = fill_region_of(ops, &places) {
-                for (sector, slice) in clip_region_fill(&region_fill) {
-                    region_fills.entry(sector).or_default().push(slice);
+            for record in &function.records {
+                if record.kind == FILL_REGION
+                    && let Body::Operands(ops) = &record.body
+                    && let Some(region_fill) = fill_region_of(ops, &places)
+                {
+                    region_fills.push((trigger, region_fill));
                 }
             }
         }
@@ -292,7 +370,7 @@ impl Npcs {
         for creature in fills
             .values()
             .flatten()
-            .chain(region_fills.values().flatten().map(|r| &r.fill))
+            .chain(region_fills.iter().map(|(_, r)| &r.fill))
             .flat_map(spawning::types)
             .chain(swimmers)
         {
@@ -314,31 +392,34 @@ impl Npcs {
         // The scripts' pools, which `wea.bin`'s lists replace (#2651).
         let groups = tables.weapon_groups().ok();
         let pools = with_groups(pools(&records), groups);
-        // The pools' items, the weapons that an archer takes to melee and back (#396), the
-        // hero's (#486), and every type of a `Weapon.pak` record: the bows and the weapons of
-        // kind 1 that a crossbow its holder cannot shoot becomes (#1217), and whatever weapon,
-        // shield or piece the hero picks up and puts into its hands or on (#1416).
-        let mut gear = gear_table(
+        let mut type_names = HashMap::new();
+        for name in tables.type_names()? {
+            type_names.insert(name.kind, name.name.clone());
+        }
+        // Include every `Items.pak` slot (including recordless items, `0x55571A`) alongside pools,
+        // `SWITCHED`, hero worn items, `Weapon.pak` records and armour switch variants, and mark
+        // `_OGRE` via `0x43CED0` (`type_names` first, else `.grn`/`.GRN` model name in `1..TABLE`).
+        let gear = build_gear(
             &items,
             weapons,
             &kinds,
+            &makers.switches,
             (&models, &textures),
+            &type_names,
             pools
                 .values()
                 .flatten()
                 .chain(&opensacred_rules::minds::SWITCHED)
                 .chain(worn)
-                .chain(weapons.iter().map(|w| &w.id)),
+                .chain(weapons.iter().map(|w| &w.id))
+                .chain(
+                    makers
+                        .switches
+                        .iter()
+                        .flat_map(|entry| &entry.variants)
+                        .map(|[_, v]| v),
+                ),
         );
-        let mut type_names = HashMap::new();
-        for name in tables.type_names()? {
-            type_names.insert(name.kind, name.name.clone());
-            if name.name.contains(OGRE)
-                && let Some(gear) = gear.get_mut(&name.kind)
-            {
-                gear.ogre = true;
-            }
-        }
         let side = u32::try_from(SIDE)?;
         let mut by_sector: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
         for (index, placement) in placements.iter().enumerate().filter(|(_, p)| !p.ended) {
@@ -443,18 +524,20 @@ impl Npcs {
             opened,
             marked: HashSet::new(),
             locked,
+            latching: HashSet::new(),
+            latched: HashMap::new(),
             registered,
             named,
             pending_obj_states: HashMap::new(),
             makers,
             horses: balance
                 .iter()
-                .flat_map(|balance| balance.tail_4.iter().map(|row| (row.key, row.words)))
+                .flat_map(|balance| balance.horse_data.iter().map(|row| (row.key, row.words)))
                 .collect(),
             places,
             pending: Vec::new(),
             played: HashSet::new(),
-            near: HashMap::new(),
+            near: default_view_near(&shared.world),
             records: Vec::new(),
             taken: HashSet::new(),
             removed: HashSet::new(),
@@ -466,8 +549,9 @@ impl Npcs {
             values,
             fills,
             region_fills,
-            region_filled: HashSet::new(),
+            region_fills_done: HashSet::new(),
             pending_fills: Vec::new(),
+            region_fill_runs: 0,
             templates,
             types,
             classes,
@@ -475,8 +559,11 @@ impl Npcs {
             factors: factors(balance),
             respawns: respawns(balance),
             fight: fight::Rules::at(balance, tables.hero()?, difficulty),
-            items: fight::Templates::new(&modifiers, weapons).with_balance(balance),
-            rules: rules(tree),
+            items: fight::Templates::new(&modifiers, weapons)
+                .with_balance(balance)
+                .with_items(tables.items()?),
+            sockets: opensacred_rules::drops::Sockets::of(balance),
+            rules: rules(tree, |id| texts.id(id).is_some()),
             pools,
             gear,
             slots: model_slots,
@@ -515,7 +602,10 @@ impl Npcs {
             waters: Vec::new(),
             drawn: HashSet::new(),
             riding: 0,
+            start_hero: super::default_start_hero(),
+            pending_start_hero: false,
             game,
+            headings,
         })
     }
 
@@ -753,7 +843,7 @@ impl Npcs {
                     model: gear.model.clone()?,
                     texture: gear.texture.clone(),
                     hand: held.hand,
-                    mount: Mount::held(held.category),
+                    mount: Mount::held(held.item, gear.parent, held.category),
                     slot: None,
                 })
             })
@@ -801,7 +891,7 @@ pub(super) fn read_placements(
     records: &[&Record],
     (places, targets): (&Places, &HashMap<String, (Spot, bool)>),
     makers: &Makers,
-    model_slots: &mut HashMap<String, motions::Slots>,
+    (model_slots, headings): (&mut HashMap<String, motions::Slots>, &mut spawning::Rng),
 ) -> Result<(Vec<Placement>, HashMap<*const Record, usize>)> {
     // The records of the sectors' and the regions' functions, which the start does not run,
     // and those of the sectors' `Enter` functions, whose creatures step otherwise.
@@ -825,6 +915,23 @@ pub(super) fn read_placements(
         .functions
         .iter()
         .filter(|f| f.name.ends_with("Init") && sector_function(&f.name).is_some())
+        .flat_map(|f| &f.records)
+        .map(std::ptr::from_ref)
+        .collect();
+    // The new game's first walk about the world's default view (`0x60DB60`, `0x62A5C0`;
+    // `explored::DEFAULT_VIEW`, `(32..=34, 38..=40)`) runs those sectors' `Init` functions at
+    // hero level 1 and survival 0, so their `CreateNPC` placements start made at those levels.
+    let default_view = opensacred_rules::explored::DEFAULT_VIEW;
+    let default_view_init: HashSet<*const Record> = tree
+        .functions
+        .iter()
+        .filter(|f| {
+            f.name.ends_with("Init")
+                && sector_function(&f.name).is_some_and(|(sx, sy)| {
+                    sx.abs_diff(u32::from(default_view.0)) <= 1
+                        && sy.abs_diff(u32::from(default_view.1)) <= 1
+                })
+        })
         .flat_map(|f| &f.records)
         .map(std::ptr::from_ref)
         .collect();
@@ -862,11 +969,18 @@ pub(super) fn read_placements(
         let origin = Origin {
             enter: enter.contains(&std::ptr::from_ref(*record)),
             sector_init: sector_init.contains(&std::ptr::from_ref(*record)),
-            started: !in_sectors.contains(&std::ptr::from_ref(*record)),
+            started: !in_sectors.contains(&std::ptr::from_ref(*record))
+                || (record.kind == CREATE_NPC
+                    && default_view_init.contains(&std::ptr::from_ref(*record))),
             region: regions.get(&std::ptr::from_ref(*record)).copied(),
         };
-        let Some(placement) =
-            makers.placement(record, ops, origin, (places, targets), model_slots)?
+        let Some(placement) = makers.placement(
+            record,
+            ops,
+            origin,
+            (places, targets),
+            (model_slots, headings),
+        )?
         else {
             continue;
         };
@@ -896,4 +1010,21 @@ pub(super) fn read_placements(
         made.insert(std::ptr::from_ref(*record), index);
     }
     Ok((placements, made))
+}
+
+/// The regions entered during a new game's first walk about the world's default view
+/// (`opensacred_rules::explored::DEFAULT_VIEW`, `(32..=34, 38..=40)`; `0x60DB60`, `0x62A5C0`;
+/// docs/re/spawning.md, "The sectors' functions"), each seeded at hero level 1 and survival 0.
+pub(super) fn default_view_near(
+    world: &opensacred_data::world::World,
+) -> HashMap<u16, (u32, fight::Played)> {
+    let view = opensacred_rules::explored::DEFAULT_VIEW;
+    let mut near = HashMap::new();
+    for entry in &world.sectors {
+        if entry.x.abs_diff(u32::from(view.0)) <= 1 && entry.y.abs_diff(u32::from(view.1)) <= 1 {
+            near.entry(quests::region(entry.area))
+                .or_insert((fight::HERO_LEVEL, fight::Played::default()));
+        }
+    }
+    near
 }

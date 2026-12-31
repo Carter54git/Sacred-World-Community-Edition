@@ -8,7 +8,9 @@
 //! Their run in play (#1531): the right button with a combo on it runs a ready one, its steps
 //! given one after another as orders of their arts at their levels ([`ComboRun`], `order`,
 //! `steps`), and the arts' uses while it runs and until the hero stands idle go to the combos'
-//! regeneration rather than to their own (`uses`, `opensacred_rules::combos::used`).
+//! regeneration rather than to their own (`uses`, `opensacred_rules::combos::used`). Their step
+//! lists resolve each step through the hero's form and weapon mode (`step_lines`;
+//! docs/decisions/arts.md, "Combo steps named by executed art").
 
 use bevy::prelude::*;
 use opensacred_rules::combos::{self, Aim as StepAim, COMBOS, Combo, Listed, STEPS, Step};
@@ -151,13 +153,26 @@ pub(crate) fn art_name<'a>(art: u16, arts: &HeroArts, texts: &'a Texts) -> Optio
 }
 
 /// The description's lines of `combo` (`0x581550`'s mode 2): each step's art's name and its
-/// level, `%s: %d` (`0x957D38`); a step whose art neither table holds writes none.
-pub(crate) fn step_lines(combo: &Combo, arts: &HeroArts, texts: &Texts) -> Vec<String> {
+/// level, `%s: %d` (`0x957D38`), resolved through the hero's current form
+/// (`opensacred_rules::arts::right_button`) and weapon mode (`crate::tooltip::art::shown_id`;
+/// docs/decisions/arts.md, "Combo steps named by executed art"); a step whose art neither table
+/// holds writes none.
+pub(crate) fn step_lines(
+    combo: &Combo,
+    arts: &HeroArts,
+    effects: Option<&crate::effects::Effects>,
+    ranged: bool,
+    texts: &Texts,
+) -> Vec<String> {
     combo
         .steps
         .iter()
         .flatten()
         .filter_map(|&(art, level)| {
+            let art = opensacred_rules::arts::right_button(art, arts.kind, |key| {
+                effects.is_some_and(|effects| effects.holds_any(&[key]))
+            });
+            let art = crate::tooltip::art::shown_id(art, ranged);
             art_name(art, arts, texts).map(|name| format!("{name}: {level}"))
         })
         .collect()
@@ -213,7 +228,9 @@ fn regenerate(
 /// playing.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Run {
+    #[serde(with = "crate::saves::fixed::index")]
     pub index: usize,
+    #[serde(with = "crate::saves::fixed::index")]
     pub step: usize,
     #[serde(with = "crate::names::optional")]
     target: Option<Entity>,
@@ -347,14 +364,17 @@ fn order(
         Option<Res<crate::game::Data>>,
     ),
     combos: Option<Res<HeroCombos>>,
-    mut run: ResMut<ComboRun>,
-    heroes: Query<(&GlobalTransform, &Body), (Without<Dies>, Without<crate::hero_held::HeroHeld>)>,
+    (mut run, mut tramples): (ResMut<ComboRun>, MessageWriter<crate::trample::Start>),
+    heroes: Query<
+        (&GlobalTransform, &Body, Option<&crate::riding::Seat>),
+        (Without<Dies>, Without<crate::hero_held::HeroHeld>),
+    >,
     creatures: Query<(), (Or<(With<Mind>, With<crate::npcs::Corpse>)>, Without<Body>)>,
 ) {
     if !buttons.just_pressed(MouseButton::Right) || run.running.is_some() || run.mark {
         return;
     }
-    let (Some(id), Some(combos), Some(cursor), Ok((hero, body))) = (
+    let (Some(id), Some(combos), Some(cursor), Ok((hero, body, seat))) = (
         selected.0.filter(|&id| is_combo(id)),
         combos,
         pointer.0,
@@ -365,6 +385,12 @@ fn order(
     let Some(index) = combos::index_of(id) else {
         return;
     };
+    // From the saddle a combo slot triggers the horse's override (trample) rather than running on
+    // the rider (`0x52FEEB`, `0x6E3584`; docs/re/horses.md, "Fighting from horseback").
+    if seat.and_then(crate::riding::Seat::ridden).is_some() {
+        tramples.write(crate::trample::Start);
+        return;
+    }
     if !combos.0.get(index).is_some_and(Combo::ready) {
         info!("combos: {id:#x} is not ready");
         return;
@@ -1449,9 +1475,91 @@ mod tests {
         // table is asked before the weapon arts'.
         let mut combo = Combo::empty(0);
         combo.steps = [Some((1059, 3)), None, Some((1234, 1)), Some((5, 12))];
-        assert_eq!(step_lines(&combo, &arts, &texts), ["Art: 3", "Spell: 12"]);
+        assert_eq!(
+            step_lines(&combo, &arts, None, false, &texts),
+            ["Art: 3", "Spell: 12"]
+        );
         // An empty combo's is empty.
-        assert!(step_lines(&Combo::empty(1), &arts, &texts).is_empty());
+        assert!(step_lines(&Combo::empty(1), &arts, None, false, &texts).is_empty());
+    }
+
+    #[test]
+    fn a_combos_step_lines_resolve_form_and_bow_remapping() {
+        // docs/decisions/arts.md, "Combo steps named by executed art": Daemon active forms,
+        // Vampiress night form, and bow remapping (`1059 -> 1063`, `1091` stays `1091`).
+        use opensacred_rules::fight::{Effect, effects::KEPT};
+        let weapon_art = |id, name| opensacred_data::tables::WeaponArt {
+            id,
+            name,
+            description: 0,
+            short_description: 0,
+            icon: String::new(),
+            sprites: [0; 3],
+            value_3c: 0,
+            regeneration: [4.0, 0.5],
+            distance: 0,
+            launch: 1,
+            factor: [1.0, 0.0],
+            value_58: [0.0, 0.0],
+            value_60: [0, 0],
+            value_68: [0, 0],
+            classes: 0xFF,
+            flags: 0,
+        };
+        let tables = std::sync::Arc::new(opensacred_data::tables::Arts {
+            spells: Vec::new(),
+            weapon_arts: vec![
+                weapon_art(1059, 100),
+                weapon_art(1063, 101),
+                weapon_art(1094, 102),
+                weapon_art(1091, 103),
+                weapon_art(1075, 104),
+                weapon_art(1040, 105),
+            ],
+        });
+        let texts = Texts::of(
+            "id-100 = Attack\nid-101 = BowAttack\nid-102 = Soaring\nid-103 = Descent\n\
+             id-104 = DayAttack\nid-105 = NightAttack\n",
+        );
+
+        // Daemon: 1094 resolves to 1091 while soaring, and keeps 1091 even with a bow held.
+        let daemon = HeroArts {
+            kind: 9,
+            tables: tables.clone(),
+            ..default()
+        };
+        let mut combo = Combo::empty(0);
+        combo.steps = [Some((1094, 2)), Some((1059, 3)), None, None];
+        assert_eq!(
+            step_lines(&combo, &daemon, None, false, &texts),
+            ["Soaring: 2", "Attack: 3"]
+        );
+        let mut effects = crate::effects::Effects::default();
+        effects.add(
+            Effect {
+                art: 1094,
+                ..Effect::new(KEPT, 1.0)
+            },
+            30.0,
+        );
+        assert_eq!(
+            step_lines(&combo, &daemon, Some(&effects), true, &texts),
+            ["Descent: 2", "BowAttack: 3"]
+        );
+
+        // Vampiress by night: day Attacke (1075) resolves to night Attacke (1040), which is not
+        // bow-remapped.
+        let night = HeroArts {
+            kind: opensacred_rules::arts::VAMPIRESS_BY_NIGHT,
+            tables,
+            ..default()
+        };
+        let mut vamp_combo = Combo::empty(1);
+        vamp_combo.steps = [Some((1075, 4)), None, None, None];
+        assert_eq!(
+            step_lines(&vamp_combo, &night, None, true, &texts),
+            ["NightAttack: 4"]
+        );
     }
 
     #[test]
@@ -1664,5 +1772,95 @@ mod tests {
             app.world().get::<Making>(hero).map(|m| m.target),
             Some(friend)
         );
+    }
+
+    #[test]
+    fn right_clicking_combo_or_forbidden_target_art_from_horseback_starts_trample() {
+        use bevy::camera::CameraProjection;
+        let mut app = App::new();
+        let mut tables = named_tables();
+        // Art 1059: launch type 1 (wants a creature target) and forbidden on horseback (`flags = 1`).
+        tables.weapon_arts[1].classes = 2;
+        tables.weapon_arts[1].launch = 1;
+        tables.weapon_arts[1].flags = 1;
+        let mut arts = HeroArts {
+            kind: 2,
+            tables: std::sync::Arc::new(tables),
+            ..default()
+        };
+        arts.learn(1059, 1).unwrap();
+        arts.ready();
+        let mut combos = HeroCombos::default();
+        combos.0[0].steps = [Some((1059, 1)), None, None, None];
+        combos.0[0].time = 10.0;
+        combos.0[0].regenerated = 10.0;
+        // Combo slot 1 is unready (`regenerated = 0.0`) and must still trigger trample on horseback.
+        combos.0[1].steps = [Some((1059, 1)), None, None, None];
+        combos.0[1].time = 10.0;
+        combos.0[1].regenerated = 0.0;
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::making::Selected>()
+            .init_resource::<ComboRun>()
+            .init_resource::<crate::under_cursor::UnderCursor>()
+            .add_message::<crate::trample::Start>()
+            .insert_resource(crate::hud::Pointer(Some(Vec2::new(400.0, 300.0))))
+            .insert_resource(arts)
+            .insert_resource(combos)
+            .add_systems(Update, (crate::making::aim, order));
+        let world = app.world_mut();
+        let mut projection = OrthographicProjection {
+            far: 5_000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(800.0, 600.0);
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        world.spawn((
+            camera,
+            GlobalTransform::from(
+                Transform::from_xyz(0.0, 1_000.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+            ),
+        ));
+        let horse = world.spawn_empty().id();
+        let hero = world
+            .spawn((
+                GlobalTransform::default(),
+                Body::standing(),
+                crate::riding::Seat::Riding {
+                    horse,
+                    speeds: [100.0, 200.0],
+                    offset: Vec3::ZERO,
+                },
+            ))
+            .id();
+        let press = |app: &mut App, selected: u16| -> usize {
+            app.world_mut().resource_mut::<crate::making::Selected>().0 = Some(selected);
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.reset_all();
+            buttons.press(MouseButton::Right);
+            app.update();
+            app.world_mut()
+                .resource_mut::<Messages<crate::trample::Start>>()
+                .drain()
+                .count()
+        };
+
+        // Ready combo (0x200) and unready combo (0x201) from horseback emit `trample::Start`
+        // and never start `ComboRun`.
+        assert_eq!(press(&mut app, 0x200), 1);
+        assert!(app.world().resource::<ComboRun>().running.is_none());
+        assert_eq!(press(&mut app, 0x201), 1);
+        assert!(app.world().resource::<ComboRun>().running.is_none());
+
+        // Forbidden launch-type-1 art (1059) right-clicked on bare ground (`UnderCursor(None)`)
+        // emits `trample::Start` and inserts no `Making`.
+        assert_eq!(press(&mut app, 1059), 1);
+        assert!(app.world().get::<Making>(hero).is_none());
     }
 }

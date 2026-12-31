@@ -19,6 +19,7 @@ pub struct Iceberg {
     pub frame: u8,
     /// Its iceberg's angle about the upright (`+0x20AC`) and its model of the four (`+0x21C4`).
     pub turn: f32,
+    #[serde(with = "crate::fixed::index")]
     pub model: usize,
     seconds: f32,
     flicker: f32,

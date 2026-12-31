@@ -49,6 +49,169 @@ PORT = 15702
 RECORDS = os.path.join(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir(), 'OpenSacred', 'remote')
 # The kinds of the game's events (crates/opensacred-game's events.rs).
 EVENT_KINDS = ['fight', 'quest', 'clip', 'streaming', 'command']
+# A record line in opensacred-game's log file (`crates/opensacred-game/src/journal.rs`, Record::line).
+LOG_RECORD = re.compile(r'^\s*(\d+\.\d+)\s+(ERROR|WARN|INFO|DEBUG|TRACE)\s+(\S+):(?:\s(.*))?$')
+
+
+def read_log_file(path):
+    """Parses a game log file (`journal.rs`, Record::line) into dicts with `seconds`, `level`, `target`, `message`.
+    Returns an empty list when `path` does not exist."""
+    if not path or not os.path.exists(path):
+        return []
+    records = []
+    with open(path, encoding='utf-8', errors='replace', newline='') as f:
+        for raw in f:
+            line = raw.rstrip('\r\n')
+            matched = LOG_RECORD.match(line)
+            if matched:
+                records.append({
+                    'seconds': float(matched[1]),
+                    'level': matched[2],
+                    'target': matched[3],
+                    'message': matched[4] or '',
+                })
+            elif records and line.startswith('          '):
+                records[-1]['message'] += '\n' + line[10:]
+    return records
+
+
+def _log_allowed(record, allow):
+    target = record.get('target', '')
+    message = record.get('message', '')
+    for rule in allow:
+        if callable(rule):
+            if rule(record):
+                return True
+        else:
+            prefix, pattern = rule
+            if (not prefix or target.startswith(prefix)) and re.search(pattern, message):
+                return True
+    return False
+
+
+def audit_logs(records, allow_errors=(), allow_warnings=()):
+    """Splits log records (`opensacred/logs` JSON or `read_log_file`) into `(errors, warnings)` excluding any records
+    matched by `allow_errors` / `allow_warnings` (callables `record -> bool` or `(target_prefix, regex)` tuples)."""
+    errors, warnings = [], []
+    for record in records:
+        level = str(record.get('level', '')).upper()
+        if level == 'ERROR':
+            if not _log_allowed(record, allow_errors):
+                errors.append(record)
+        elif level == 'WARN':
+            if not _log_allowed(record, allow_warnings):
+                warnings.append(record)
+    return errors, warnings
+
+
+def format_log_record(record):
+    """One-line summary of a log record for test reports."""
+    msg = str(record.get('message', '')).splitlines()[0] if record.get('message') else ''
+    return f"{record.get('level', '')} {record.get('target', '')}: {msg}"
+
+
+def format_log_audit(errors, warnings, limit=10):
+    """Concise lines summarizing unexpected log errors and warnings."""
+    out = []
+    if errors:
+        out.append(f'ERROR logs ({len(errors)}):')
+        for record in errors[:limit]:
+            out.append(f'  {format_log_record(record)}')
+        if len(errors) > limit:
+            out.append(f'  ... and {len(errors) - limit} more ERROR records')
+    if warnings:
+        out.append(f'WARN logs ({len(warnings)}):')
+        for record in warnings[:limit]:
+            out.append(f'  {format_log_record(record)}')
+        if len(warnings) > limit:
+            out.append(f'  ... and {len(warnings) - limit} more WARN records')
+    return out
+
+
+def coverage_args(path):
+    """CLI arguments passing `--coverage FILE` to `opensacred-game` when `path` is set, else an empty list."""
+    if not path:
+        return []
+    full = os.path.abspath(path)
+    parent = os.path.dirname(full)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    return ['--coverage', full]
+
+
+def read_coverage_ron(path):
+    """Reads a `--coverage FILE` RON map (`BTreeMap<String, BTreeSet<String>>`) into `{category: set(ids)}`."""
+    if not path or not os.path.exists(path):
+        return {}
+    with open(path, encoding='utf-8', newline='') as f:
+        text = f.read()
+    # Strip line comments outside strings, then convert RON map/list syntax into JSON.
+    tokens = re.findall(r'"(?:\\.|[^"\\])*"|//[^\n]*|[{}\[\]:,]', text)
+    cleaned = [tok for tok in tokens if not tok.startswith('//')]
+    # Remove trailing commas before `]` or `}`.
+    out = []
+    for idx, tok in enumerate(cleaned):
+        if tok == ',' and idx + 1 < len(cleaned) and cleaned[idx + 1] in (']', '}'):
+            continue
+        out.append(tok)
+    if not out:
+        return {}
+    parsed = json.loads(''.join(out))
+    if not isinstance(parsed, dict):
+        raise ValueError(f'{path}: expected RON map of categories')
+    return {str(k): set(str(v) for v in vs) for k, vs in parsed.items()}
+
+
+def write_coverage_ron(path, counts):
+    """Writes `{category: iterable(ids)}` in `opensacred-game`'s pretty RON format with LF line ends."""
+    full = os.path.abspath(path)
+    parent = os.path.dirname(full)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if not counts:
+        text = '{}\n'
+    else:
+        parts = ['{']
+        for category in sorted(counts):
+            ids = sorted(counts[category])
+            if not ids:
+                parts.append(f'    {json.dumps(category)}: [],')
+            else:
+                parts.append(f'    {json.dumps(category)}: [')
+                for item in ids:
+                    parts.append(f'        {json.dumps(item)},')
+                parts.append('    ],')
+        parts.append('}')
+        text = '\n'.join(parts) + '\n'
+    with open(full, 'w', encoding='utf-8', newline='') as f:
+        f.write(text)
+
+
+def merge_coverage_report(path, report):
+    """Merges the `run` ids from a JSON `coverage` command report into the RON file at `path`."""
+    counts = read_coverage_ron(path)
+    for entry in (report or {}).get('categories', []):
+        name = entry.get('category')
+        ids = entry.get('run') or []
+        if name and ids:
+            counts.setdefault(name, set()).update(str(item) for item in ids)
+    write_coverage_ron(path, counts)
+    return counts
+
+
+def start_live_coverage(port, path):
+    """Turns coverage counting on for an already-running `opensacred-game` when `path` is set."""
+    if not path:
+        return
+    call(port, 'opensacred/exec', {'line': 'coverage on'})
+
+
+def flush_live_coverage(port, path):
+    """Reads JSON coverage from an already-running `opensacred-game` and merges it into `path`."""
+    if not path:
+        return None
+    report = call(port, 'opensacred/exec', {'line': 'coverage', 'format': 'json'})['output']
+    return merge_coverage_report(path, report)
 
 
 def fnv1a(data):

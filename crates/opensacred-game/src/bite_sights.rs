@@ -9,7 +9,7 @@
 //! on; without it a red glow at its neck and no splash; looping `VAMP_BLUTKUSS` while it lives.
 //! The stars and the ghosts are added whole and untinted by the night.
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::gltf::Gltf;
 use bevy::prelude::*;
 use opensacred_rules::particles::{
@@ -21,7 +21,8 @@ use opensacred_rules::particles::{
 use crate::bolt_looks::{models, world};
 use crate::frame::{Playing, Unpaused};
 use crate::fx::{
-    Effect, Orders, Quads, empty, particle_material, particle_texture, whole_material,
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture, whole_material,
 };
 use crate::game::{AppState, Data};
 use crate::models as model_looks;
@@ -299,6 +300,7 @@ fn quads_mesh(
             MeshMaterial3d(material),
             Transform::IDENTITY,
             NoFrustumCulling,
+            BoneMesh,
             ChildOf(parent),
         ));
         if untinted {
@@ -669,7 +671,7 @@ fn ghosts(
 fn curses(
     mut commands: Commands,
     time: Res<Time>,
-    mut curses: Query<(Entity, &mut Curse, &mut Transform)>,
+    mut curses: Query<(Entity, &mut Curse, (&mut Transform, &mut GlobalTransform)), LaidApart>,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
@@ -680,13 +682,13 @@ fn curses(
         ResMut<Assets<Mesh>>,
         Option<Res<crate::settings::Settings>>,
     ),
-    orders: Orders,
+    (orders, mut laid): (Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
     let s = iso::MODEL_SCALE;
     let violence = settings.is_some_and(|settings| settings.gameplay.violence);
     let ramp = SkullCurse::ramp();
-    for (entity, mut curse, mut transform) in &mut curses {
+    for (entity, mut curse, (mut transform, mut global)) in &mut curses {
         let curse = &mut *curse;
         // At its neck, else where its neck last was; no neck ever, no place: nothing shows
         // (**hypothesis**: the original's system at the frame's origin, `0x5B6730`).
@@ -699,7 +701,12 @@ fn curses(
             commands.entity(entity).despawn();
             continue;
         }
-        transform.translation = now;
+        crate::fx::lay(
+            now,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         if let Some(angle) = splash.filter(|_| violence) {
             let (sin, cos) = angle.sin_cos();
             let at =
@@ -749,8 +756,17 @@ impl Plugin for BiteSightsPlugin {
             .init_resource::<Dice>()
             .add_systems(
                 Update,
-                (make, stars, play, ghosts, curses)
+                (make, stars, play, ghosts)
                     .chain()
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                curses
+                    .after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
                     .in_set(Playing)
                     .in_set(Unpaused)
                     .run_if(in_state(AppState::InGame)),

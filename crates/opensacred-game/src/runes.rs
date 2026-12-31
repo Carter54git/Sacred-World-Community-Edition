@@ -41,6 +41,8 @@ const REFUSED: u32 = 7010;
 
 /// The category of the books and the scrolls (`items.pak +0x2E`).
 const BOOK: u8 = 16;
+/// The category of the runes (`items.pak +0x2E`, `0x5CD100`).
+const RUNE: u8 = 28;
 
 /// An item of the backpack used by the scripts: its `Use:` function, which `scripts` runs.
 #[derive(Message, Clone, Debug)]
@@ -53,10 +55,16 @@ fn use_scripted(
     mut buttons: ResMut<ButtonInput<MouseButton>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
     (shown, page): (Option<Res<Shown>>, Res<crate::inventory::Page>),
+    (modals, console): (
+        crate::inventory::Modals,
+        Option<Res<crate::console::Console>>,
+    ),
     mut pack: ResMut<Pack>,
     (mut used, mut spent): (MessageWriter<Used>, MessageWriter<crate::pickup::Spent>),
 ) {
-    if !shown.is_some_and(|shown| shown.0)
+    if modals.blocks()
+        || console.is_some_and(|console| console.is_open())
+        || !shown.is_some_and(|shown| shown.0)
         || pack.held.is_some()
         || !buttons.just_pressed(MouseButton::Right)
     {
@@ -87,11 +95,16 @@ fn use_scripted(
 fn read(
     buttons: Res<ButtonInput<MouseButton>>,
     (pointer, ui_scale, windows): (Res<Pointer>, Res<UiScale>, Query<&Window>),
-    (shown, page): (Res<Shown>, Res<crate::inventory::Page>),
+    (shown, page, modals): (
+        Res<Shown>,
+        Res<crate::inventory::Page>,
+        crate::inventory::Modals,
+    ),
     mut pack: ResMut<Pack>,
     (tables, rules, experience): (Option<Res<Tables>>, Res<Rules>, Res<Experience>),
     hero: Option<Res<Hero>>,
     arts: Option<ResMut<HeroArts>>,
+    heroes: Query<&crate::fight::Health, (With<crate::hero::Body>, Without<crate::npcs::Dies>)>,
     combats: Query<&crate::fight::Combat, With<crate::hero::Body>>,
     (mut sounds, mut told, mut spent): (
         MessageWriter<sfx::Play>,
@@ -99,7 +112,12 @@ fn read(
         MessageWriter<crate::pickup::Spent>,
     ),
 ) {
-    if !shown.0 || pack.held.is_some() || !buttons.just_pressed(MouseButton::Right) {
+    if modals.blocks()
+        || !shown.0
+        || pack.held.is_some()
+        || !buttons.just_pressed(MouseButton::Right)
+        || !heroes.iter().any(|health| health.current > 0)
+    {
         return;
     }
     let Some(tables) = tables else {
@@ -136,6 +154,9 @@ fn read(
         }
         let before = if new { "" } else { ", read before" };
         info!("runes: the hero reads the book {}{before}", dropped.item);
+        return;
+    }
+    if tables.category(dropped.item) != RUNE {
         return;
     }
     let (Some(hero), Some(mut arts)) = (hero, arts) else {
@@ -191,11 +212,189 @@ impl Plugin for RunesPlugin {
                 PreUpdate,
                 use_scripted
                     .after(bevy::input::InputSystems)
+                    .after(crate::console::keys)
                     .run_if(in_state(AppState::InGame)),
             )
             .add_systems(
                 Update,
                 read.in_set(Unpaused).run_if(in_state(AppState::InGame)),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opensacred_rules::drops::{Dropped, Kind};
+
+    fn sample(item: u32) -> Dropped {
+        Dropped {
+            kind: Kind::Other,
+            item,
+            level: 1,
+            key: 16,
+            quality: 0,
+            amount: 1,
+            values: None,
+            named: None,
+            socketed: Vec::new(),
+            name_key: 0,
+            script: None,
+        }
+    }
+
+    fn hero_arts_with_art(art: u16) -> HeroArts {
+        let tables = opensacred_data::tables::Arts {
+            spells: vec![opensacred_data::tables::Spell {
+                id: art,
+                name: 0,
+                description: 0,
+                short_description: 0,
+                icon: String::new(),
+                sprites: [0; 3],
+                launch: 0,
+                regeneration: [0; 2],
+                effects: [[0; 2]; 13],
+                values: [[0; 2]; 3],
+                caps: [0; 3],
+                element: 0,
+                classes: 1,
+                flags: 0,
+            }],
+            weapon_arts: Vec::new(),
+        };
+        HeroArts {
+            kind: 1,
+            tables: std::sync::Arc::new(tables),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn use_scripted_yields_to_modals_and_console() {
+        let run = |setup: fn(&mut App)| {
+            let mut pack = Pack::default();
+            assert!(pack.put(sample(5171), (0, 0), (1, 1)));
+            pack.bind_use("use_item".into());
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Right);
+            let mut app = App::new();
+            app.add_message::<Used>()
+                .add_message::<crate::pickup::Spent>()
+                .insert_resource(buttons)
+                .insert_resource(Pointer(Some(crate::backpack::GRID + Vec2::splat(16.0))))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(Shown(true))
+                .insert_resource(crate::inventory::Page(0))
+                .insert_resource(pack)
+                .add_systems(Update, use_scripted);
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            setup(&mut app);
+            app.update();
+            let used = app.world().resource::<Messages<Used>>().len();
+            let in_grid = app.world().resource::<Pack>().grid.at((0, 0)).is_some();
+            (used, in_grid)
+        };
+
+        assert_eq!(
+            run(|app| {
+                app.insert_resource(crate::pause::Busy(true));
+            }),
+            (0, true)
+        );
+        assert_eq!(
+            run(|app| {
+                app.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Sell,
+                    price: 10,
+                });
+            }),
+            (0, true)
+        );
+        assert_eq!(
+            run(|app| {
+                app.world_mut().spawn(crate::esc_menu::Window);
+            }),
+            (0, true)
+        );
+        assert_eq!(run(|_| {}), (1, false));
+    }
+
+    #[test]
+    fn read_requires_living_hero_category_28_and_no_modals() {
+        let run_read = |item: u32, category: u8, hero_health: (u32, bool), asking: bool| {
+            let mut pack = Pack::default();
+            assert!(pack.put(sample(item), (0, 0), (1, 1)));
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Right);
+            let mut hero = Hero::new(
+                String::new(),
+                [String::new(), String::new(), String::new()],
+                Vec3::ZERO,
+            );
+            hero.creature = 1;
+            let mut app = App::new();
+            app.add_message::<sfx::Play>()
+                .add_message::<crate::sparkles::Told>()
+                .add_message::<crate::pickup::Spent>()
+                .insert_resource(buttons)
+                .insert_resource(Pointer(Some(crate::backpack::GRID + Vec2::splat(16.0))))
+                .insert_resource(UiScale(1.0))
+                .insert_resource(Shown(true))
+                .insert_resource(crate::inventory::Page(0))
+                .insert_resource(pack)
+                .insert_resource(Tables::of_items(&[(item, category, 55)]))
+                .insert_resource(Rules::default())
+                .insert_resource(Experience::default())
+                .insert_resource(hero)
+                .insert_resource(hero_arts_with_art(55))
+                .add_systems(Update, read);
+            if asking {
+                app.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Buy,
+                    price: 5,
+                });
+            }
+            app.world_mut().spawn(Window {
+                resolution: (1024, 768).into(),
+                ..default()
+            });
+            let mut entity = app.world_mut().spawn((
+                crate::hero::Body::standing(),
+                crate::fight::Health {
+                    current: hero_health.0,
+                    most: 100,
+                    level: 1,
+                },
+            ));
+            if hero_health.1 {
+                entity.insert(crate::npcs::Dies::default());
+            }
+            app.update();
+            let learned = app
+                .world()
+                .resource::<HeroArts>()
+                .arts
+                .entries
+                .iter()
+                .find(|entry| entry.art == 55)
+                .map_or(0, |entry| entry.level);
+            let in_grid = app.world().resource::<Pack>().grid.at((0, 0)).is_some();
+            (learned, in_grid)
+        };
+
+        // Dead hero (health 0): neither reads nor consumes.
+        assert_eq!(run_read(5375, RUNE, (0, false), false), (0, true));
+        // Dying hero (health 50 + Dies): neither reads nor consumes.
+        assert_eq!(run_read(5375, RUNE, (50, true), false), (0, true));
+        // Purchase Asking modal: blocked.
+        assert_eq!(run_read(5375, RUNE, (100, false), true), (0, true));
+        // Non-category-28 item whose +0x6A populates rune_arts: neither teaches art 55 nor consumes.
+        assert_eq!(run_read(5635, 5, (100, false), false), (0, true));
+        // Living hero + category 28 rune + no modal: teaches art 55 and consumes rune.
+        assert_eq!(run_read(5375, RUNE, (100, false), false), (1, false));
     }
 }

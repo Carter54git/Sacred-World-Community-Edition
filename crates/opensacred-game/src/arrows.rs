@@ -7,7 +7,8 @@
 //! shooter (`0x5BB010`): the hit is the fight's ([`fight::Hit`], at range), and the arrow sticks
 //! in a creature of a size above 20 for 5 s, but not in the hero (`0x5BAB40`). An arrow casts its
 //! shadow as a creature does (`shadows`), its draw (`cArrow3D`, `0x5BAF00`) flattening its model
-//! onto the plane at its height above the detail 0 (`0x5BAF79`, #2380). The rules are
+//! onto the ground or floor plane under it above the detail 0 (`shadows::Plane`, `0x5BAF79`,
+//! #2380; docs/re/drawing.md, "The models' shadows"). The rules are
 //! `opensacred_rules::arrows`. A creature's arrow hits the hero when its shooter is hostile to
 //! the hero, and a creature of a side or type hostile to its shooter's (`0x548F60`, #670): the
 //! arrows of the archers that fight a creature, and those that a creature comes in the way of.
@@ -137,10 +138,22 @@ struct Dice(opensacred_rules::spawning::Rng);
 /// flight's direction in the frame of the creature's neck, else its root (`+0x264`, `+0x270`,
 /// `0x5BAB40`; [`hold`], #3978).
 #[derive(Component)]
-struct Stuck {
+pub(crate) struct Stuck {
     left: f32,
     point: Vec3,
     direction: Vec3,
+}
+
+#[cfg(test)]
+impl Stuck {
+    /// A dummy [`Stuck`] arrow marker for unit tests.
+    pub(crate) fn for_test() -> Self {
+        Self {
+            left: 5.0,
+            point: Vec3::ZERO,
+            direction: Vec3::X,
+        }
+    }
 }
 
 /// A stopped arrow to stick into the creature `holder` at its turn ([`stick`]), flying along
@@ -283,6 +296,10 @@ pub fn again(world: &mut World, (arrows, stuck): (Vec<SavedArrow>, Vec<SavedStuc
         .collect();
     let count = (arrows.len(), stuck.len());
     for ((model, texture), saved) in arrows {
+        let ground = world
+            .get_resource::<Heights>()
+            .and_then(|heights| heights.standing(saved.at.x, saved.at.z, saved.level))
+            .unwrap_or(saved.at.y);
         let mut arrow = world.spawn((
             models::scene(&assets, &model),
             Transform::from_translation(saved.at)
@@ -290,6 +307,7 @@ pub fn again(world: &mut World, (arrows, stuck): (Vec<SavedArrow>, Vec<SavedStuc
                 .with_scale(Vec3::splat(iso::MODEL_SCALE)),
             models::Ordered::default(),
             crate::shadows::Casts,
+            crate::shadows::Plane(ground),
             Arrow {
                 flight: saved.flight,
                 shooter: saved.shooter,
@@ -314,6 +332,27 @@ pub fn again(world: &mut World, (arrows, stuck): (Vec<SavedArrow>, Vec<SavedStuc
         }
     }
     for ((model, texture), saved) in stuck {
+        let holder_ground = world.get_entity(saved.holder).ok().map(|holder| {
+            let at = holder
+                .get::<GlobalTransform>()
+                .map(GlobalTransform::translation)
+                .or_else(|| holder.get::<Transform>().map(|t| t.translation))
+                .unwrap_or(saved.at);
+            let level = holder
+                .get::<InTheWay>()
+                .map(|way| way.level)
+                .or_else(|| holder.get::<crate::npcs::Corpse>().map(|c| c.level))
+                .or_else(|| holder.get::<crate::npcs::Stashed>().map(|s| s.way.level))
+                .or_else(|| holder.get::<Body>().map(Body::level))
+                .flatten();
+            let holder_plane = holder.get::<crate::shadows::Plane>().map(|p| p.0);
+            world
+                .get_resource::<Heights>()
+                .and_then(|heights| heights.standing(at.x, at.z, level))
+                .or(holder_plane)
+                .unwrap_or(at.y)
+        });
+        let ground = holder_ground.unwrap_or(saved.at.y);
         let mut arrow = world.spawn((
             models::scene(&assets, &model),
             Transform::from_translation(saved.at)
@@ -321,6 +360,7 @@ pub fn again(world: &mut World, (arrows, stuck): (Vec<SavedArrow>, Vec<SavedStuc
                 .with_scale(saved.scale),
             models::Ordered::default(),
             crate::shadows::Casts,
+            crate::shadows::Plane(ground),
             Stuck {
                 left: saved.left,
                 point: saved.point,
@@ -663,6 +703,7 @@ fn loose(
                 "arrows: {} looses an arrow at {} from {:.0},{:.0},{:.0} toward {:.0},{:.0},{:.0}",
                 shot.shooter, shot.target, from.x, from.y, from.z, toward.x, toward.y, toward.z
             );
+            let ground = heights.standing(from.x, from.z, level).unwrap_or(from.y);
             let mut arrow = commands.spawn((
                 models::scene(&assets, model),
                 Transform::from_translation(from)
@@ -670,6 +711,7 @@ fn loose(
                     .with_scale(Vec3::splat(iso::MODEL_SCALE)),
                 models::Ordered::default(),
                 crate::shadows::Casts,
+                crate::shadows::Plane(ground),
                 Arrow {
                     flight,
                     shooter: shot.shooter,
@@ -736,6 +778,7 @@ fn fly(
         &mut Arrow,
         &mut Transform,
         Option<&crate::arrow_elements::Elemental>,
+        Option<&mut crate::shadows::Plane>,
     )>,
     shooters: Query<(&ai::Mind, &Health), Without<Dies>>,
     hero: Query<(Entity, &Transform, &Body, &Health), (Without<Arrow>, Without<Dies>)>,
@@ -773,7 +816,7 @@ fn fly(
     // (`0x5BD182`; docs/re/fight.md, "The archers").
     let dt = time.delta_secs();
     let hero = hero.iter().next();
-    for (entity, mut arrow, mut transform, elemental) in &mut flying {
+    for (entity, mut arrow, mut transform, elemental, plane) in &mut flying {
         let level = arrow.level;
         arrow.wait = (arrow.wait - dt).max(0.0);
         if let Some(homing) = arrow.homing.as_mut() {
@@ -826,7 +869,16 @@ fn fly(
         };
         arrow.level = level;
         let before = transform.translation;
-        transform.translation = iso::from_point(arrow.flight.at());
+        let at = iso::from_point(arrow.flight.at());
+        transform.translation = at;
+        let ground = heights.standing(at.x, at.z, level).unwrap_or(at.y);
+        if let Some(mut plane) = plane {
+            plane.0 = ground;
+        } else {
+            commands
+                .entity(entity)
+                .insert(crate::shadows::Plane(ground));
+        }
         if let Some(trail) = arrow.trail.as_mut() {
             lay_trail(
                 &mut commands,
@@ -1254,17 +1306,40 @@ fn neck_of(
 
 /// Holds each stuck arrow at its creature's neck at each frame, by the neck's pose of the frame
 /// before (`0x5BB010`'s stuck branch, `0x5BB083`–`0x5BB342`): its place and its direction turned
-/// out of the neck's frame, its model along its direction, its own scale kept.
+/// out of the neck's frame, its model along its direction, its own scale kept, and its shadow's
+/// plane on the ground or floor under it (`0x5BAF00`, `0x449950`).
+#[expect(
+    clippy::type_complexity,
+    reason = "a Bevy system takes its queries with their optional components"
+)]
 fn hold(
-    mut stuck: Query<(&mut Transform, &Stuck, &ChildOf)>,
+    mut commands: Commands,
+    heights: Res<Heights>,
+    mut stuck: Query<(
+        Entity,
+        &mut Transform,
+        &Stuck,
+        &ChildOf,
+        Option<&mut crate::shadows::Plane>,
+    )>,
     places: Query<&GlobalTransform>,
+    holders: Query<
+        (
+            Option<&InTheWay>,
+            Option<&crate::npcs::Corpse>,
+            Option<&crate::npcs::Stashed>,
+            Option<&Body>,
+            Option<&crate::shadows::Plane>,
+        ),
+        Without<Stuck>,
+    >,
     (children, bones, worn): (
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
     ),
 ) {
-    for (mut transform, stuck, holder) in &mut stuck {
+    for (entity, mut transform, stuck, holder, plane) in &mut stuck {
         let Ok(root) = places.get(holder.parent()) else {
             continue;
         };
@@ -1277,6 +1352,29 @@ fn hold(
             .with_rotation(facing(direction))
             .with_scale(scale);
         *transform = GlobalTransform::from(world).reparented_to(root);
+        let (level, holder_plane) = holders.get(holder.parent()).ok().map_or(
+            (None, None),
+            |(way, corpse, stashed, body, hp)| {
+                let level = way
+                    .map(|way| way.level)
+                    .or_else(|| corpse.map(|c| c.level))
+                    .or_else(|| stashed.map(|s| s.way.level))
+                    .or_else(|| body.map(Body::level))
+                    .flatten();
+                (level, hp.map(|p| p.0))
+            },
+        );
+        let ground = heights
+            .standing(at.x, at.z, level)
+            .or(holder_plane)
+            .unwrap_or(root.translation().y);
+        if let Some(mut plane) = plane {
+            plane.0 = ground;
+        } else {
+            commands
+                .entity(entity)
+                .insert(crate::shadows::Plane(ground));
+        }
     }
 }
 
@@ -2001,5 +2099,148 @@ mod tests {
         json.as_object_mut().unwrap().remove("weapon");
         let legacy: SavedArrow = serde_json::from_value(json).expect("legacy SavedArrow");
         assert_eq!(legacy.weapon, None);
+    }
+
+    #[test]
+    fn arrows_keep_shadow_plane_on_ground_through_flight_stick_and_save_reload() {
+        use std::time::Duration;
+
+        use bevy::asset::AssetApp;
+        use bevy::render::storage::ShaderBuffer;
+        use bevy::time::TimeUpdateStrategy;
+
+        // docs/re/drawing.md, "The models' shadows" (`0x5BAF00`, `0x449950`): flying, stuck, and
+        // reloaded arrows carry `shadows::Plane(ground_y)` so `shadows::ground` projects onto the
+        // ground/floor height rather than airborne or local-child `Transform.translation.y`.
+        let plain = arrows::projectile(None);
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .init_asset::<ShaderBuffer>()
+            .init_resource::<crate::shadows::Grounds>()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                50,
+            )))
+            .add_message::<Loose>()
+            .add_message::<fight::Hit>()
+            .add_message::<crate::sfx::Play>()
+            .add_message::<crate::bolts::Pops>()
+            .add_message::<crate::shields::Flash>()
+            .add_message::<crate::lava_bursts::Thrown>()
+            .add_message::<crate::hit_sparks::Spark>()
+            .add_message::<crate::arrow_sights::Sight>()
+            .insert_resource(Dice(crate::seed::dice(3)))
+            .init_resource::<TrailDice>()
+            .init_resource::<fight::Experience>()
+            .insert_resource(Heights::row(&[0x40; 20]))
+            .init_resource::<crate::crowd::Nearest>()
+            .insert_resource(Npcs::bare(&[plain]))
+            .add_systems(Update, (loose, fly, hold, crate::shadows::ground).chain());
+
+        let from = iso::ground(2.5, 0.5);
+        let to = iso::ground(15.5, 0.5);
+        let shooter = app
+            .world_mut()
+            .spawn((
+                crate::hero::Body::standing(),
+                GlobalTransform::from_translation(from),
+            ))
+            .id();
+        let target = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(to))
+            .id();
+        app.world_mut().write_message(Loose {
+            shooter,
+            target,
+            at: None,
+            special: None,
+        });
+        app.update();
+
+        let flying = app
+            .world_mut()
+            .query_filtered::<Entity, With<Arrow>>()
+            .single(app.world())
+            .expect("spawned flying arrow");
+        assert!(app.world().get::<Transform>(flying).unwrap().translation.y > from.y + 5.0);
+        assert_eq!(
+            app.world()
+                .get::<crate::shadows::Plane>(flying)
+                .map(|p| p.0),
+            Some(from.y)
+        );
+        app.world_mut()
+            .entity_mut(flying)
+            .insert(models::Ordered::with_slot(1));
+        app.update();
+        assert!(app.world().get::<Transform>(flying).unwrap().translation.y > from.y + 5.0);
+        assert_eq!(
+            app.world()
+                .get::<crate::shadows::Plane>(flying)
+                .map(|p| p.0),
+            Some(from.y)
+        );
+        assert_eq!(
+            app.world().resource::<crate::shadows::Grounds>().root_y(1),
+            Some(from.y)
+        );
+
+        // Stuck arrow is `ChildOf(holder)` with non-zero local `Transform.y`, yet keeps ground `0.0`.
+        let holder = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(to),
+                GlobalTransform::from_translation(to),
+                InTheWay::of(0, 0, None),
+            ))
+            .id();
+        let stuck = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 40.0, 0.0),
+                models::Ordered::with_slot(2),
+                crate::shadows::Casts,
+                Stuck {
+                    left: 5.0,
+                    point: Vec3::new(0.0, 40.0, 0.0),
+                    direction: Vec3::X,
+                },
+                Projectile(plain),
+                ChildOf(holder),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().get::<crate::shadows::Plane>(stuck).map(|p| p.0),
+            Some(to.y)
+        );
+        assert_eq!(
+            app.world().resource::<crate::shadows::Grounds>().root_y(2),
+            Some(to.y)
+        );
+
+        // Save and reload via `again`: both flying and stuck arrows spawn with `shadows::Plane`.
+        let (saved_arrows, saved_stuck) = saved(app.world_mut());
+        assert_eq!(saved_arrows.len(), 1);
+        assert_eq!(saved_stuck.len(), 1);
+        app.world_mut().despawn(flying);
+        app.world_mut().despawn(stuck);
+        again(app.world_mut(), (saved_arrows, saved_stuck));
+        let reloaded_flying = app
+            .world_mut()
+            .query_filtered::<&crate::shadows::Plane, With<Arrow>>()
+            .single(app.world())
+            .expect("reloaded flying arrow plane")
+            .0;
+        let reloaded_stuck = app
+            .world_mut()
+            .query_filtered::<&crate::shadows::Plane, With<Stuck>>()
+            .single(app.world())
+            .expect("reloaded stuck arrow plane")
+            .0;
+        assert_eq!(reloaded_flying, from.y);
+        assert_eq!(reloaded_stuck, to.y);
     }
 }

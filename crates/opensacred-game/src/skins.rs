@@ -53,12 +53,28 @@ pub(crate) enum Overlay {
     Split(&'static str),
 }
 
-/// The blood lines' texture, and their grey's middle and swing: `⌊192 + 64·sin(4t)⌋`, a pulse of
-/// about 1.57 s from 128 up (`0x44AACE`, the float 192.0 at `0x890D30`).
+/// The blood lines' texture, their base-model diffuse/ambient tint (`0x642910` material `+0x120`,
+/// set around `0x44A8C0` by `0x44AA8E`; docs/re/drawing.md, "The models' light";
+/// docs/re/effects.md, "The light strikes"), and their grey's middle and swing:
+/// `⌊192 + 64·sin(4t)⌋`, a pulse of about 1.57 s from 128 up (`0x44AACE`, the float 192.0 at
+/// `0x890D30`).
 const BLOODLINES_TEXTURE: &str = "FX_BLOODLINES";
+const BLOODLINES_TINT: [f32; 3] = [0.6, 0.6, 0.3];
 const BLOODLINES_MIDDLE: f64 = 192.0;
 const BLOODLINES_SWING: f64 = 64.0;
 const BLOODLINES_PULSE: f64 = 4.0;
+
+/// Tints `color` by [`BLOODLINES_TINT`] in the frame's sRGB space, preserving its alpha
+/// (`0x44AA8E`, `0x642910`).
+fn bloodlines_tint(color: Color) -> Color {
+    let srgb = color.to_srgba();
+    Color::srgba(
+        srgb.red * BLOODLINES_TINT[0],
+        srgb.green * BLOODLINES_TINT[1],
+        srgb.blue * BLOODLINES_TINT[2],
+        srgb.alpha,
+    )
+}
 
 /// The blood lines' grey at `t` seconds, of the frame's values (`0x44AACE`), held at 255 at its
 /// top's 256.
@@ -236,10 +252,13 @@ struct Skin {
     swapped: Vec<(Entity, Handle<ModelMaterial>)>,
     worn: Vec<Handle<ModelMaterial>>,
     wearing: bool,
-    /// The emerging glow's bearer's own meshes with the layers they are drawn in, which they
-    /// leave while it rises, and whether they are left.
+    /// The emerging glow's bearer's own meshes, or the `Fringe`/`WithEffect` children hidden
+    /// during a worn overlay, with the layers they are drawn in, and whether they are left.
     own: Vec<(Entity, Option<RenderLayers>)>,
     unseen: bool,
+    /// Meshes moved to `RenderLayers::layer(iso::UNTINTED)` while wearing `Overlay::Vision(_)`,
+    /// with their original layers restored on `undress`.
+    untinted: Vec<(Entity, Option<RenderLayers>)>,
     /// Whether it is held each frame rather than timed: the water form's look of the Dark Elf
     /// whom set 26 hides ([`hidden_by_set`], #3396), which counts no seconds and blinks not, and
     /// goes at once with the hiding.
@@ -260,6 +279,7 @@ impl Skin {
             wearing: true,
             own: Vec::new(),
             unseen: false,
+            untinted: Vec::new(),
             held: false,
         }
     }
@@ -289,7 +309,8 @@ impl Skin {
         }
     }
 
-    /// Puts its meshes in its own look (`on`) or in their own materials.
+    /// Puts its meshes in its own look (`on`) or in their own materials, hiding or restoring
+    /// `Fringe`/`WithEffect` children alongside the worn overlay.
     fn wear(&mut self, commands: &mut Commands, on: bool) {
         if self.wearing == on {
             return;
@@ -300,10 +321,11 @@ impl Skin {
                 mesh.insert(MeshMaterial3d(if on { worn.clone() } else { own.clone() }));
             }
         }
+        self.unseen(commands, on);
     }
 
     /// Takes the skin off its bearer's meshes: its copies go, and its meshes wear their own
-    /// materials again.
+    /// materials and render layers again.
     fn undress(&mut self, commands: &mut Commands) {
         for copy in self.copies.drain(..) {
             commands.entity(copy).try_despawn();
@@ -311,6 +333,18 @@ impl Skin {
         for (mesh, own) in self.swapped.drain(..) {
             if let Ok(mut mesh) = commands.get_entity(mesh) {
                 mesh.insert(MeshMaterial3d(own));
+            }
+        }
+        for (mesh, layers) in self.untinted.drain(..) {
+            if let Ok(mut mesh) = commands.get_entity(mesh) {
+                match layers {
+                    Some(layers) => {
+                        mesh.insert(layers);
+                    }
+                    None => {
+                        mesh.remove::<RenderLayers>();
+                    }
+                }
             }
         }
         self.worn.clear();
@@ -378,10 +412,26 @@ pub(crate) fn bloodline_again(creature: &mut EntityWorldMut<'_>, kept: bool) {
     }
 }
 
+/// A timed skin temporarily covered by set 26's hiding (`Overlay::Water`, `held: true`): keeps
+/// ticking inside [`run`] while hidden and is restored when hiding ends (`0x599952`–`0x59997B`,
+/// `0x59A3C7`; docs/re/sets.md §4, "The effect 63").
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+struct HiddenUnder {
+    /// The underlying overlay saved while set 26 overrides the drawn state.
+    overlay: Overlay,
+    /// Seconds remaining (or elapsed for [`Overlay::counts_up`]), ticked in [`run`].
+    left: f32,
+    /// Whether the underlying overlay has entered its blink-out phase.
+    blinking: bool,
+}
+
 /// Draws the Dark Elf whom seven pieces of set 26 hide in the water form's look while they hide
-/// him (`ai::unseen_hero` of his set alone), as his effect 63 forces his overlay state to 1 for
-/// his draw at every tick (`0x5396DB`, `0x599952`–`0x59997B`; docs/re/sets.md §4, "The effect
-/// 63", #3396), in place of any other skin; plain at once as he strikes, shoots or casts.
+/// him (`ai::unseen_hero` of his set alone, never while fallen or dying): `0x5396DB` gives
+/// effect 63 at every tick on actions 0, 1, or 2 out of combat, and `cCreature_render`
+/// (`0x599952`–`0x59997B`, restored at `0x59A3C7`; docs/re/sets.md §4, "The effect 63", #3396)
+/// transiently overrides his overlay state to 1 for the draw without destroying any underlying
+/// skin ([`HiddenUnder`]); plain (or back to the underlying skin) at once when he falls, dies,
+/// strikes, shoots, or casts.
 #[expect(
     clippy::type_complexity,
     reason = "a Bevy system's queries carry their components"
@@ -400,23 +450,41 @@ fn hidden_by_set(
                 Has<crate::making::Playing>,
                 Option<&crate::talk::Talking>,
             ),
+            (Has<crate::hero::Fallen>, Has<crate::npcs::Dies>),
             Option<&mut Skin>,
+            Option<&HiddenUnder>,
         ),
         With<crate::hero::Body>,
     >,
 ) {
-    for (hero, holding, (striking, attack, making, playing, talking), skin) in &mut heroes {
+    for (
+        hero,
+        holding,
+        (striking, attack, making, playing, talking),
+        (fallen, dies),
+        skin,
+        under,
+    ) in &mut heroes
+    {
         let activity = crate::ai::hero_activity(striking, attack, making, playing, talking);
-        let hides = crate::ai::unseen_hero(
-            kind.as_deref().map(|hero| hero.creature),
-            (None, holding),
-            activity,
-        );
+        let hides = !fallen
+            && !dies
+            && crate::ai::unseen_hero(
+                kind.as_deref().map(|hero| hero.creature),
+                (None, holding),
+                activity,
+            );
         match (hides, skin) {
             (true, Some(skin)) if skin.held => {}
             (true, skin) => {
                 if let Some(mut skin) = skin {
+                    let saved = HiddenUnder {
+                        overlay: skin.overlay,
+                        left: skin.left,
+                        blinking: skin.blinking,
+                    };
                     skin.undress(&mut commands);
+                    commands.entity(hero).insert(saved);
                 }
                 commands.entity(hero).insert(Skin {
                     held: true,
@@ -425,7 +493,14 @@ fn hidden_by_set(
             }
             (false, Some(mut skin)) if skin.held => {
                 skin.undress(&mut commands);
-                commands.entity(hero).remove::<Skin>();
+                if let Some(&under) = under {
+                    commands.entity(hero).remove::<HiddenUnder>().insert(Skin {
+                        blinking: under.blinking,
+                        ..Skin::new(under.overlay, under.left)
+                    });
+                } else {
+                    commands.entity(hero).remove::<Skin>();
+                }
             }
             (false, _) => {}
         }
@@ -505,12 +580,41 @@ fn form_items(
 /// Gives each asking bearer its skin, or its skin its new seconds, as the event `0x109` sets the
 /// state and its timer anew: a skin of another overlay in place of the one it wore; a split's look
 /// only to a bearer of none, as a blow's handler sets its state only where the state is 0
-/// (`0x5321AD`–`0x532571`).
-fn ask(mut commands: Commands, mut asked: Query<(Entity, &Asked, Option<&mut Skin>)>) {
-    for (bearer, &Asked(overlay, seconds), skin) in &mut asked {
+/// (`0x5321AD`–`0x532571`), and a vision stays in its vision look against any other overlay
+/// (`0x44A9D0`, `0x44B1B8`; docs/re/drawing.md, "The visions"). When set 26's hiding (`Skin.held`)
+/// covers the bearer, the ask updates [`HiddenUnder`] instead so the overlay never leaks for a
+/// frame over the water look.
+fn ask(
+    mut commands: Commands,
+    mut asked: Query<(Entity, &Asked, Option<&mut Skin>, Option<&mut HiddenUnder>)>,
+) {
+    for (bearer, &Asked(overlay, seconds), skin, under) in &mut asked {
         commands.entity(bearer).remove::<Asked>();
+        if skin.as_deref().is_some_and(|skin| skin.held) {
+            match under {
+                Some(_) if matches!(overlay, Overlay::Split(_)) => {}
+                Some(under)
+                    if matches!(under.overlay, Overlay::Vision(_))
+                        && !matches!(overlay, Overlay::Vision(_)) => {}
+                Some(mut under) if under.overlay == overlay => {
+                    under.left = seconds;
+                    under.blinking = false;
+                }
+                _ => {
+                    commands.entity(bearer).insert(HiddenUnder {
+                        overlay,
+                        left: seconds,
+                        blinking: false,
+                    });
+                }
+            }
+            continue;
+        }
         match skin {
             Some(_) if matches!(overlay, Overlay::Split(_)) => {}
+            Some(skin)
+                if matches!(skin.overlay, Overlay::Vision(_))
+                    && !matches!(overlay, Overlay::Vision(_)) => {}
             Some(mut skin) if skin.overlay == overlay => {
                 skin.left = seconds;
                 skin.blinking = false;
@@ -614,6 +718,25 @@ fn dress(
             let Some(look) = texture(data.as_deref(), &server, overlay) else {
                 continue;
             };
+            // Worn overlays draw one pass over the base geometry alone (`0x44A9D0`, `0x40C320`;
+            // docs/re/drawing.md, "The visions"): hide `Fringe` and `WithEffect` children by
+            // taking them out of every render layer rather than hiding visibility, since
+            // `models::follow_detail` overwrites `WithEffect` visibility every frame.
+            for &mesh in &own {
+                if let Ok((layers, fringe, with_effect)) = looks.get(mesh)
+                    && (fringe || with_effect)
+                {
+                    skin.own.push((mesh, layers.cloned()));
+                }
+            }
+            if !skin.own.is_empty() {
+                skin.unseen(&mut commands, true);
+            }
+            own.retain(|&mesh| {
+                looks
+                    .get(mesh)
+                    .is_ok_and(|(_, fringe, with_effect)| !fringe && !with_effect)
+            });
             let mut made: HashMap<AssetId<ModelMaterial>, Handle<ModelMaterial>> = HashMap::new();
             for entity in own {
                 let Ok((_, worn, ..)) = meshes.get(entity) else {
@@ -649,13 +772,22 @@ fn dress(
                     .clone();
                 skin.swapped.push((entity, worn.0.clone()));
                 skin.worn.push(material.clone());
-                commands.entity(entity).insert(MeshMaterial3d(material));
+                let mut mesh_cmd = commands.entity(entity);
+                mesh_cmd.insert(MeshMaterial3d(material));
+                // Visions draw unlit and added (`0x40C320`), as bright by night as by day: put
+                // their meshes on `iso::UNTINTED` above `night.wesl` and restore on `undress`.
+                if matches!(overlay, Overlay::Vision(_)) {
+                    let layers = looks
+                        .get(entity)
+                        .ok()
+                        .and_then(|(layers, ..)| layers.cloned());
+                    skin.untinted.push((entity, layers));
+                    mesh_cmd.insert(RenderLayers::layer(crate::iso::UNTINTED));
+                }
             }
         } else {
             let left = skin.left;
-            // The emerging glow is drawn once over each of its bearer's own meshes, not over their
-            // copies of a translucent texture and of the effect, which go out with them while it
-            // rises (`0x44ADA7`, #3074).
+            // The emerging glow hides every mesh of its bearer while it rises (`0x44ADA7`, #3074).
             if overlay == Overlay::Emerging {
                 skin.own = own
                     .iter()
@@ -667,12 +799,48 @@ fn dress(
                         (mesh, layers)
                     })
                     .collect();
-                own.retain(|&mesh| {
-                    looks
-                        .get(mesh)
-                        .is_ok_and(|(_, fringe, with_effect)| !fringe && !with_effect)
-                });
             }
+            // Raised dead's blood lines (state 11, `0x44AA8E`, `0x642910`; docs/re/drawing.md,
+            // "The models' light"; docs/re/effects.md, "The light strikes") draw the base model
+            // through the light manager's material `+0x120` of diffuse and ambient `(0.6, 0.6,
+            // 0.3)` before the additive `FX_BLOODLINES` pass; clone each base/fringe material so
+            // `undress` restores the original asset handle cleanly.
+            if overlay == Overlay::Bloodlines {
+                let mut made: HashMap<AssetId<ModelMaterial>, Handle<ModelMaterial>> =
+                    HashMap::new();
+                for &entity in &own {
+                    if looks
+                        .get(entity)
+                        .is_ok_and(|(_, _, with_effect)| with_effect)
+                    {
+                        continue;
+                    }
+                    let Ok((_, worn, ..)) = meshes.get(entity) else {
+                        continue;
+                    };
+                    let Some(base) = materials.get(&worn.0).cloned() else {
+                        continue;
+                    };
+                    let material = made
+                        .entry(worn.0.id())
+                        .or_insert_with(|| {
+                            let mut tinted = base;
+                            tinted.base.base_color = bloodlines_tint(tinted.base.base_color);
+                            materials.add(tinted)
+                        })
+                        .clone();
+                    skin.swapped.push((entity, worn.0.clone()));
+                    skin.worn.push(material.clone());
+                    commands.entity(entity).insert(MeshMaterial3d(material));
+                }
+            }
+            // Added overlays draw once over the base geometry, never duplicating `Fringe` or
+            // `WithEffect` children (`0x44A9D0`; docs/re/drawing.md, "The visions").
+            own.retain(|&mesh| {
+                looks
+                    .get(mesh)
+                    .is_ok_and(|(_, fringe, with_effect)| !fringe && !with_effect)
+            });
             let material = skin
                 .material
                 .get_or_insert_with(|| {
@@ -699,6 +867,7 @@ fn dress(
                     MeshMaterial3d(material.clone()),
                     tag.clone(),
                     ChildOf(entity),
+                    Visibility::default(),
                     RenderLayers::layer(crate::iso::UNTINTED),
                     crate::shadows::NoShadow,
                 ));
@@ -774,11 +943,26 @@ fn run(
     mut commands: Commands,
     (time, real): (Res<Time>, Res<Time<Real>>),
     mut skins: Query<(Entity, &mut Skin)>,
+    mut hidden_under: Query<(Entity, &mut HiddenUnder)>,
     mut visibilities: Query<&mut Visibility>,
     mut materials: ResMut<Assets<ModelMaterial>>,
 ) {
     let dt = time.delta_secs();
     let now = real.elapsed_secs_f64();
+    for (bearer, mut under) in &mut hidden_under {
+        if under.overlay.counts_up() {
+            under.left += dt;
+        } else {
+            under.left -= dt;
+        }
+        if under.left < 0.0 && under.overlay.blinks() && !under.blinking {
+            under.blinking = true;
+            under.left += SKIN_BLINK;
+        }
+        if under.left < 0.0 {
+            commands.entity(bearer).remove::<HiddenUnder>();
+        }
+    }
     for (bearer, mut skin) in &mut skins {
         if skin.overlay.counts_up() {
             skin.left += dt;
@@ -836,7 +1020,19 @@ fn run(
             material.base.base_color = grey(skin.overlay, skin.left, now);
             material.base.uv_transform = coordinates(skin.overlay, now);
         }
-        // A vision's own materials pulse by the real clock.
+    }
+}
+
+/// Pulses every dressed vision's worn materials by the real clock (`0x40C320`, `0x6413E0`;
+/// docs/re/drawing.md, "The visions"), continuing while the game is paused without unpausing timed
+/// skins' countdowns.
+fn pulse_visions(
+    real: Res<Time<Real>>,
+    skins: Query<&Skin>,
+    mut materials: ResMut<Assets<ModelMaterial>>,
+) {
+    let now = real.elapsed_secs_f64();
+    for skin in &skins {
         if let Overlay::Vision(_) = skin.overlay {
             let grey = grey(skin.overlay, skin.left, now);
             for worn in &skin.worn {
@@ -857,9 +1053,11 @@ impl Plugin for SkinsPlugin {
             Update,
             (hidden_by_set, bloodlines, ask, form_items, dress, run)
                 .chain()
+                .after(crate::frame::Step::Models)
                 .in_set(Playing)
                 .in_set(Unpaused),
-        );
+        )
+        .add_systems(Update, pulse_visions.after(run).in_set(Playing));
     }
 }
 
@@ -1172,5 +1370,616 @@ mod tests {
             .insert(crate::attack::Attack::in_air(Vec3::ZERO));
         world.run_system_once(hidden_by_set).unwrap();
         assert!(world.get::<Skin>(entity).is_none());
+    }
+
+    /// Temporary directory removed on drop for skin-texture unit tests.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Creates a temporary assets directory holding stub files for all skin textures used by
+    /// tests so [`texture`] resolves paths cleanly without real game files.
+    fn stub_skin_data(tag: &str) -> (TempDir, Data) {
+        use std::fs;
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!(
+            "opensacred-skins-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        let tex_dir = path.join("textures").join("texture");
+        fs::create_dir_all(&tex_dir).expect("textures/texture dir");
+        for (i, overlay) in [
+            Overlay::Vision("GRN_SHADETEXTURE07"),
+            Overlay::Water,
+            Overlay::Stone,
+            Overlay::Lava,
+            Overlay::Bloodlines,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = overlay.texture();
+            fs::write(tex_dir.join(format!("{i:04}-{name}.png")), []).expect("stub texture");
+        }
+        let data = Data(Arc::new(crate::sectors::Shared {
+            assets: path.clone(),
+            world: opensacred_data::world::World {
+                sectors: Vec::new(),
+                sheets: Vec::new(),
+                atlases: Vec::new(),
+                assembled_from: Vec::new(),
+            },
+            sprites: opensacred_data::world::Sprites {
+                sprites: Vec::new(),
+            },
+            tables: crate::tables::Tables::new(&path),
+            shadows: None,
+        }));
+        (TempDir(path), data)
+    }
+
+    #[test]
+    fn vision_stays_protected_in_ask_against_other_overlays() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        // docs/re/drawing.md, "The visions" (`0x44A9D0`, `0x44B1B8`): asking a timed overlay on a
+        // vision must not replace `Overlay::Vision(_)`.
+        let vision = Overlay::Vision("GRN_SHADETEXTURE07");
+        let mut world = World::new();
+        for other in [
+            Overlay::Lava,
+            Overlay::Stone,
+            Overlay::Water,
+            Overlay::Cross,
+            Overlay::Glow,
+            Overlay::Emerging,
+            Overlay::Bloodlines,
+        ] {
+            let bearer = world
+                .spawn((Skin::new(vision, f32::INFINITY), Asked(other, 5.0)))
+                .id();
+            world.run_system_once(ask).unwrap();
+            assert_eq!(
+                world.get::<Skin>(bearer).map(|s| s.overlay),
+                Some(vision),
+                "{other:?} must not replace Overlay::Vision"
+            );
+            assert!(world.get::<Asked>(bearer).is_none());
+        }
+    }
+
+    #[test]
+    fn vision_meshes_use_untinted_layer_restore_on_undress_and_pulse_while_paused() {
+        use std::time::Duration;
+
+        use bevy::asset::AssetApp;
+        use bevy::render::storage::ShaderBuffer;
+        use bevy::state::app::AppExtStates;
+
+        // docs/re/drawing.md, "The visions" (`0x40C320`, `0x6413E0`): vision meshes move onto
+        // `iso::UNTINTED`, restore their original `RenderLayers` on `undress`, and pulse by
+        // `Time<Real>` while `Play::Paused` keeps timed skins frozen.
+        let (_dir, data) = stub_skin_data("vision-pulse");
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::state::app::StatesPlugin,
+        ))
+        .insert_state(crate::game::AppState::InGame)
+        .insert_state(crate::pause::Play::Running)
+        .configure_sets(
+            Update,
+            (
+                Playing.run_if(in_state(crate::game::AppState::InGame)),
+                Unpaused.run_if(in_state(crate::pause::Play::Running)),
+            ),
+        )
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<ShaderBuffer>()
+        .init_asset::<ModelMaterial>()
+        .init_resource::<Anchors>()
+        .insert_resource(data)
+        .add_plugins(SkinsPlugin);
+
+        let mat = app
+            .world_mut()
+            .resource_scope(|world, anchors: Mut<Anchors>| {
+                world.resource_mut::<Assets<ModelMaterial>>().add(in_order(
+                    StandardMaterial::default(),
+                    &anchors,
+                    crate::models::Pass::Tested,
+                ))
+            });
+
+        let vision_bearer = app
+            .world_mut()
+            .spawn(Skin::new(
+                Overlay::Vision("GRN_SHADETEXTURE07"),
+                f32::INFINITY,
+            ))
+            .id();
+        let mesh_with_layer = app
+            .world_mut()
+            .spawn((
+                ChildOf(vision_bearer),
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(mat.clone()),
+                MeshTag::new(0),
+                Visibility::default(),
+                RenderLayers::layer(0),
+            ))
+            .id();
+        let mesh_default_layer = app
+            .world_mut()
+            .spawn((
+                ChildOf(vision_bearer),
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(mat.clone()),
+                MeshTag::new(0),
+                Visibility::default(),
+            ))
+            .id();
+        let timed_bearer = app.world_mut().spawn(Skin::new(Overlay::Lava, 5.0)).id();
+        app.world_mut().spawn((
+            ChildOf(timed_bearer),
+            Mesh3d(Handle::default()),
+            MeshMaterial3d(mat),
+            MeshTag::new(0),
+            Visibility::default(),
+        ));
+
+        app.update();
+        assert_eq!(
+            app.world().get::<RenderLayers>(mesh_with_layer),
+            Some(&RenderLayers::layer(crate::iso::UNTINTED))
+        );
+        assert_eq!(
+            app.world().get::<RenderLayers>(mesh_default_layer),
+            Some(&RenderLayers::layer(crate::iso::UNTINTED))
+        );
+
+        // Pause the game: real clock advances vision pulse while timed skin's `left` stays fixed.
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Paused);
+        app.update();
+        let left_at_pause = app.world().get::<Skin>(timed_bearer).unwrap().left;
+        let worn_handle = app.world().get::<Skin>(vision_bearer).unwrap().worn[0].clone();
+
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(250));
+        app.world_mut()
+            .resource_mut::<Time<Virtual>>()
+            .advance_by(Duration::from_millis(250));
+        app.update();
+
+        let now = app.world().resource::<Time<Real>>().elapsed_secs_f64();
+        let expected = grey(Overlay::Vision("GRN_SHADETEXTURE07"), f32::INFINITY, now);
+        let actual = app
+            .world()
+            .resource::<Assets<ModelMaterial>>()
+            .get(&worn_handle)
+            .unwrap()
+            .base
+            .base_color;
+        assert_eq!(actual, expected);
+        assert_eq!(
+            app.world().get::<Skin>(timed_bearer).unwrap().left,
+            left_at_pause
+        );
+
+        // Undressing restores each mesh's original `RenderLayers`.
+        let mut skin = app
+            .world_mut()
+            .entity_mut(vision_bearer)
+            .take::<Skin>()
+            .unwrap();
+        let mut commands = app.world_mut().commands();
+        skin.undress(&mut commands);
+        app.world_mut().flush();
+        assert_eq!(
+            app.world().get::<RenderLayers>(mesh_with_layer),
+            Some(&RenderLayers::layer(0))
+        );
+        assert_eq!(app.world().get::<RenderLayers>(mesh_default_layer), None);
+    }
+
+    #[test]
+    fn dress_skips_fringe_and_with_effect_for_worn_and_added_overlays() {
+        use bevy::asset::AssetApp;
+        use bevy::render::storage::ShaderBuffer;
+
+        // docs/re/drawing.md, "The visions" (`0x44A9D0`, `0x40C320`): neither worn overlays
+        // (`Vision`, `Water`, `Stone`) nor added overlays (`Lava`) duplicate `Fringe` or
+        // `WithEffect` children; worn overlays hide them from all render layers and restore on
+        // `undress`.
+        let (_dir, data) = stub_skin_data("fringe-effect");
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<ShaderBuffer>()
+            .init_asset::<ModelMaterial>()
+            .init_resource::<Anchors>()
+            .insert_resource(data)
+            .add_systems(Update, dress);
+        let mat = app
+            .world_mut()
+            .resource_scope(|world, anchors: Mut<Anchors>| {
+                world.resource_mut::<Assets<ModelMaterial>>().add(in_order(
+                    StandardMaterial::default(),
+                    &anchors,
+                    crate::models::Pass::Tested,
+                ))
+            });
+
+        for overlay in [
+            Overlay::Vision("GRN_SHADETEXTURE07"),
+            Overlay::Water,
+            Overlay::Stone,
+            Overlay::Lava,
+        ] {
+            let bearer = app.world_mut().spawn(Skin::new(overlay, 5.0)).id();
+            let base = app
+                .world_mut()
+                .spawn((
+                    ChildOf(bearer),
+                    Mesh3d(Handle::default()),
+                    MeshMaterial3d(mat.clone()),
+                    MeshTag::new(0),
+                ))
+                .id();
+            let fringe = app
+                .world_mut()
+                .spawn((
+                    ChildOf(bearer),
+                    Mesh3d(Handle::default()),
+                    MeshMaterial3d(mat.clone()),
+                    MeshTag::new(0),
+                    crate::models::Fringe::for_test(),
+                    RenderLayers::layer(0),
+                ))
+                .id();
+            let effect = app
+                .world_mut()
+                .spawn((
+                    ChildOf(bearer),
+                    Mesh3d(Handle::default()),
+                    MeshMaterial3d(mat.clone()),
+                    MeshTag::new(0),
+                    crate::models::WithEffect::for_test(),
+                ))
+                .id();
+
+            app.update();
+            let skin = app.world().get::<Skin>(bearer).unwrap();
+            if overlay.worn() {
+                assert_eq!(skin.swapped.len(), 1, "{overlay:?}");
+                assert_eq!(skin.swapped[0].0, base, "{overlay:?}");
+                assert_eq!(
+                    app.world().get::<RenderLayers>(fringe),
+                    Some(&RenderLayers::none()),
+                    "{overlay:?}"
+                );
+                assert_eq!(
+                    app.world().get::<RenderLayers>(effect),
+                    Some(&RenderLayers::none()),
+                    "{overlay:?}"
+                );
+            } else {
+                assert_eq!(skin.copies.len(), 1, "{overlay:?}");
+                assert_eq!(
+                    app.world()
+                        .get::<ChildOf>(skin.copies[0])
+                        .map(ChildOf::parent),
+                    Some(base),
+                    "{overlay:?}"
+                );
+                assert_eq!(
+                    app.world().get::<RenderLayers>(fringe),
+                    Some(&RenderLayers::layer(0)),
+                    "{overlay:?}"
+                );
+                assert_eq!(app.world().get::<RenderLayers>(effect), None, "{overlay:?}");
+            }
+
+            let mut skin = app.world_mut().entity_mut(bearer).take::<Skin>().unwrap();
+            let mut commands = app.world_mut().commands();
+            skin.undress(&mut commands);
+            app.world_mut().flush();
+            assert_eq!(
+                app.world().get::<RenderLayers>(fringe),
+                Some(&RenderLayers::layer(0)),
+                "{overlay:?} restore fringe"
+            );
+            assert_eq!(
+                app.world().get::<RenderLayers>(effect),
+                None,
+                "{overlay:?} restore effect"
+            );
+            app.world_mut().despawn(bearer);
+        }
+    }
+
+    #[test]
+    fn bloodlines_tints_base_material_and_restores_on_undress() {
+        use bevy::asset::AssetApp;
+        use bevy::render::storage::ShaderBuffer;
+
+        // docs/re/drawing.md, "The models' light" & docs/re/effects.md, "The light strikes"
+        // (`0x44AA8E`, `0x642910`): overlay state 11 tints base and fringe meshes by
+        // `(0.6, 0.6, 0.3)` alongside the additive `FX_BLOODLINES` copy without mutating the
+        // shared original material, and restores the original material on `undress`.
+        let (_dir, data) = stub_skin_data("bloodlines-tint");
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<ShaderBuffer>()
+            .init_asset::<ModelMaterial>()
+            .init_resource::<Anchors>()
+            .insert_resource(data)
+            .add_systems(Update, dress);
+        let original = app
+            .world_mut()
+            .resource_scope(|world, anchors: Mut<Anchors>| {
+                world.resource_mut::<Assets<ModelMaterial>>().add(in_order(
+                    StandardMaterial::default(),
+                    &anchors,
+                    crate::models::Pass::Tested,
+                ))
+            });
+
+        let bearer = app
+            .world_mut()
+            .spawn(Skin::new(Overlay::Bloodlines, 0.0))
+            .id();
+        let base = app
+            .world_mut()
+            .spawn((
+                ChildOf(bearer),
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(original.clone()),
+                MeshTag::new(0),
+                Visibility::default(),
+            ))
+            .id();
+        let fringe = app
+            .world_mut()
+            .spawn((
+                ChildOf(bearer),
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(original.clone()),
+                MeshTag::new(0),
+                Visibility::default(),
+                crate::models::Fringe::for_test(),
+            ))
+            .id();
+
+        app.update();
+
+        let skin = app.world().get::<Skin>(bearer).unwrap();
+        assert_eq!(skin.copies.len(), 1);
+        assert_eq!(skin.swapped.len(), 2);
+        let copy = skin.copies[0];
+        let base_mat = app
+            .world()
+            .get::<MeshMaterial3d<ModelMaterial>>(base)
+            .unwrap()
+            .0
+            .clone();
+        let fringe_mat = app
+            .world()
+            .get::<MeshMaterial3d<ModelMaterial>>(fringe)
+            .unwrap()
+            .0
+            .clone();
+        assert_ne!(base_mat.id(), original.id());
+        assert_eq!(base_mat.id(), fringe_mat.id());
+        let materials = app.world().resource::<Assets<ModelMaterial>>();
+        let tinted = materials.get(&base_mat).unwrap().base.base_color.to_srgba();
+        assert!((tinted.red - 0.6).abs() < 1e-6);
+        assert!((tinted.green - 0.6).abs() < 1e-6);
+        assert!((tinted.blue - 0.3).abs() < 1e-6);
+        assert_eq!(
+            materials.get(&original).unwrap().base.base_color,
+            Color::WHITE
+        );
+
+        let mut skin = app.world_mut().entity_mut(bearer).take::<Skin>().unwrap();
+        let mut commands = app.world_mut().commands();
+        skin.undress(&mut commands);
+        app.world_mut().flush();
+        assert!(app.world().get_entity(copy).is_err());
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<ModelMaterial>>(base)
+                .unwrap()
+                .0
+                .id(),
+            original.id()
+        );
+        assert_eq!(
+            app.world()
+                .get::<MeshMaterial3d<ModelMaterial>>(fringe)
+                .unwrap()
+                .0
+                .id(),
+            original.id()
+        );
+    }
+
+    fn set_26_dark_elf() -> (crate::hero::Hero, crate::fight::Holding) {
+        let mut hero = crate::hero::Hero::new(
+            String::new(),
+            [String::new(), String::new(), String::new()],
+            Vec3::ZERO,
+        );
+        hero.creature = opensacred_rules::ways::DARK_ELF;
+        let worn = opensacred_rules::set_bonuses::Worn::of((1..=7).map(|id| (id, 26)));
+        let holding = crate::fight::Holding(opensacred_rules::fight::Holds {
+            sets: opensacred_rules::set_bonuses::stats(
+                &worn,
+                opensacred_rules::drops::Difficulty::Bronze,
+                false,
+            ),
+            ..Default::default()
+        });
+        (hero, holding)
+    }
+
+    #[test]
+    fn hidden_by_set_clears_when_dark_elf_falls_or_dies() {
+        let (hero_res, holding) = set_26_dark_elf();
+        let mut app = App::new();
+        app.insert_resource(hero_res)
+            .add_systems(Update, hidden_by_set);
+        let hero = app
+            .world_mut()
+            .spawn((crate::hero::Body::standing(), holding))
+            .id();
+
+        app.update();
+        let skin = app.world().get::<Skin>(hero).expect("hidden by set 26");
+        assert_eq!((skin.overlay, skin.held), (Overlay::Water, true));
+
+        // Falling clears set 26's held water look and keeps it off while fallen.
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(crate::hero::Fallen::now());
+        app.update();
+        assert!(app.world().get::<Skin>(hero).is_none());
+        app.update();
+        assert!(app.world().get::<Skin>(hero).is_none());
+
+        // Rising restores hiding; `Dies` clears it as well.
+        app.world_mut()
+            .entity_mut(hero)
+            .remove::<crate::hero::Fallen>();
+        app.update();
+        assert!(app.world().get::<Skin>(hero).is_some_and(|s| s.held));
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(crate::npcs::Dies::unkilled());
+        app.update();
+        assert!(app.world().get::<Skin>(hero).is_none());
+    }
+
+    #[test]
+    fn hidden_by_set_preserves_ticks_and_restores_underlying_skin() {
+        let (hero_res, holding) = set_26_dark_elf();
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Time<Real>>()
+            .init_resource::<Assets<ModelMaterial>>()
+            .insert_resource(hero_res)
+            .add_systems(Update, (hidden_by_set, run).chain());
+        let hero = app
+            .world_mut()
+            .spawn((
+                crate::hero::Body::standing(),
+                holding,
+                Skin::new(Overlay::Stone, 10.0),
+            ))
+            .id();
+
+        // Set 26 covers `Overlay::Stone` with `Overlay::Water` without discarding it.
+        app.update();
+        let skin = app.world().get::<Skin>(hero).unwrap();
+        assert_eq!((skin.overlay, skin.held), (Overlay::Water, true));
+
+        // Advance time by 3 s while hidden: `Overlay::Stone` keeps ticking down underneath.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(3));
+        app.update();
+        let skin = app.world().get::<Skin>(hero).unwrap();
+        assert_eq!((skin.overlay, skin.held), (Overlay::Water, true));
+        assert!((app.world().get::<HiddenUnder>(hero).unwrap().left - 7.0).abs() < 1e-4);
+
+        // Entering combat clears hiding and restores `Overlay::Stone` with its ticked-down timer.
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(crate::attack::Striking::stand_in());
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::ZERO);
+        app.update();
+        let restored = app.world().get::<Skin>(hero).expect("stone restored");
+        assert_eq!((restored.overlay, restored.held), (Overlay::Stone, false));
+        assert!((restored.left - 7.0).abs() < 1e-4);
+        assert!(app.world().get::<HiddenUnder>(hero).is_none());
+
+        // Hide again and let the remaining 7 s expire underneath: unhiding leaves no skin.
+        app.world_mut()
+            .entity_mut(hero)
+            .remove::<crate::attack::Striking>();
+        app.update();
+        assert!(app.world().get::<Skin>(hero).is_some_and(|s| s.held));
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(8));
+        app.update();
+        assert!(app.world().get::<HiddenUnder>(hero).is_none());
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(crate::attack::Striking::stand_in());
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::ZERO);
+        app.update();
+        assert!(app.world().get::<Skin>(hero).is_none());
+    }
+
+    #[test]
+    fn ask_does_not_leak_skin_over_active_set_26_hide() {
+        let (hero_res, holding) = set_26_dark_elf();
+        let mut app = App::new();
+        app.insert_resource(hero_res)
+            .add_systems(Update, (hidden_by_set, ask).chain());
+        let hero = app
+            .world_mut()
+            .spawn((crate::hero::Body::standing(), holding))
+            .id();
+
+        app.update();
+        assert_eq!(
+            app.world().get::<Skin>(hero).map(|s| (s.overlay, s.held)),
+            Some((Overlay::Water, true))
+        );
+
+        // Asking for `Overlay::Stone` while hidden must not leak onto `Skin` on any frame.
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(Asked(Overlay::Stone, 10.0));
+        app.update();
+        assert_eq!(
+            app.world().get::<Skin>(hero).map(|s| (s.overlay, s.held)),
+            Some((Overlay::Water, true))
+        );
+        assert!(app.world().get::<Asked>(hero).is_none());
+        app.update();
+        assert_eq!(
+            app.world().get::<Skin>(hero).map(|s| (s.overlay, s.held)),
+            Some((Overlay::Water, true))
+        );
+
+        // Once hiding ends, `Overlay::Stone` surfaces cleanly.
+        app.world_mut()
+            .entity_mut(hero)
+            .insert(crate::attack::Striking::stand_in());
+        app.update();
+        let restored = app.world().get::<Skin>(hero).expect("stone restored");
+        assert_eq!((restored.overlay, restored.held), (Overlay::Stone, false));
+        assert!((restored.left - 10.0).abs() < 1e-4);
     }
 }

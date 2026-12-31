@@ -218,11 +218,13 @@ struct Corner(Vec2);
     reason = "a Bevy system takes its resources one by one"
 )]
 pub(crate) fn choose(
-    (covers, listing, draft, busy, exporting): (
+    (covers, listing, draft, busy, portals, asking, exporting): (
         Query<(), With<crate::esc_menu::Window>>,
         Option<Res<crate::saves_window::Listing>>,
         Option<Res<crate::options::Draft>>,
         Option<Res<crate::pause::Busy>>,
+        Option<Res<crate::portals::Menu>>,
+        Option<Res<crate::purchase::Asking>>,
         Option<Res<State<crate::pause::Exporting>>>,
     ),
     (map, master, merchant, smith, inventory): (
@@ -240,6 +242,8 @@ pub(crate) fn choose(
             || listing.is_some()
             || draft.is_some()
             || busy.is_some_and(|busy| busy.0)
+            || portals.is_some_and(|portals| portals.0.is_some())
+            || asking.is_some()
             || exporting.is_some_and(|state| *state.get() == crate::pause::Exporting::Shown),
         world_map: map.is_some_and(|map| map.shown),
         master: master.map(|master| master.exchanging()),
@@ -468,6 +472,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(bevy::state::app::StatesPlugin)
             .insert_state(AppState::InGame)
+            .add_sub_state::<crate::pause::Play>()
             .add_sub_state::<crate::pause::Exporting>()
             .init_resource::<Mode>()
             .insert_resource(Help { shown: true })
@@ -475,6 +480,10 @@ mod tests {
         app.update();
         assert_eq!(*app.world().resource::<Mode>(), Mode::World);
 
+        app.world_mut()
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Paused);
+        app.update();
         app.world_mut()
             .resource_mut::<NextState<crate::pause::Exporting>>()
             .set(crate::pause::Exporting::Shown);
@@ -484,9 +493,40 @@ mod tests {
         assert!(app.world().resource::<Help>().shown);
 
         app.world_mut()
-            .resource_mut::<NextState<crate::pause::Exporting>>()
-            .set(crate::pause::Exporting::Hidden);
+            .resource_mut::<NextState<crate::pause::Play>>()
+            .set(crate::pause::Play::Running);
         app.update();
         assert_eq!(*app.world().resource::<Mode>(), Mode::World);
+    }
+
+    #[test]
+    fn choose_hides_help_mode_while_purchase_or_portals_is_shown() {
+        let mut app = App::new();
+        app.init_resource::<Mode>()
+            .insert_resource(Help { shown: true })
+            .insert_resource(crate::inventory::Shown(true))
+            .insert_resource(crate::purchase::Asking {
+                ask: crate::purchase::Ask::Buy,
+                price: 10,
+            })
+            .add_systems(Update, choose);
+        app.update();
+        assert_eq!(*app.world().resource::<Mode>(), Mode::Hidden);
+        assert!(app.world().resource::<Help>().shown);
+
+        app.world_mut().remove_resource::<crate::purchase::Asking>();
+        app.update();
+        assert_eq!(*app.world().resource::<Mode>(), Mode::Inventory);
+
+        app.world_mut().insert_resource(crate::portals::Menu(Some(
+            opensacred_rules::portals::Mode::Ancaria,
+        )));
+        app.update();
+        assert_eq!(*app.world().resource::<Mode>(), Mode::Hidden);
+        assert!(app.world().resource::<Help>().shown);
+
+        app.world_mut().remove_resource::<crate::portals::Menu>();
+        app.update();
+        assert_eq!(*app.world().resource::<Mode>(), Mode::Inventory);
     }
 }

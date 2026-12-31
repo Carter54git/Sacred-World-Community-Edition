@@ -45,11 +45,10 @@ impl Gate {
 }
 
 /// How far behind the gate's depth in the order its window lies at the nearest, in world units:
-/// where its ripples bring it toward the viewer, the window clamped onto the whirls' own depth,
-/// written over its whole rectangle, hid them in a band about its picture once in each ripple's
-/// 1.26 s (#2539). The depth of a vertex some 150,000 units out is good to some 0.05 units, so
-/// that 0.05 still left a frame or two of each ripple; 0.5 left none in 240 frames, and is
-/// still a hundredth of a cell's depth.
+/// keeps the window behind the whirls (which sort after it via [`WHIRLS_AFTER`], while the window
+/// uses `AlphaMode::Blend` and writes no depth; docs/decisions/drawing.md, "Stargates' window
+/// writes no depth") where its ripples bring vertices toward the viewer. The depth of a vertex
+/// some 150,000 units out is good to some 0.05 units; 0.5 is a hundredth of a cell's depth.
 const UNDER_WHIRLS: f32 = 0.5;
 
 /// How much nearer the whirls sort than the window, and the added whirl than the laid one, in

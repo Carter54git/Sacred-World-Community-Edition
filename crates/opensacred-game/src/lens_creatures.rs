@@ -35,16 +35,13 @@ const DEAD: u32 = 0xFFA0_A0A0;
 const TALKS: u32 = 0xFFFF_FFFF;
 const HOSTILE: u32 = 0xFFFF_0000;
 const MERCHANT: u32 = 0xFFFF_FF00;
-/// A ridden horse's under a hero (`0x6CEAB9`: yellow, **hypothesis** for its shade, the
-/// merchants').
+/// A ridden horse's under a hero (`0x6CEAB9`: `0xFFFFFF00`, the merchants' yellow).
 const RIDDEN: u32 = 0xFFFF_FF00;
 /// The creature records' classes: the heroes' and the animals' (docs/re/fight.md).
 const HEROES: u8 = 1;
 const ANIMALS: u8 = 6;
-/// The children's types (`0x43F670`) and the waters' crabs and fish, which the lens skips
-/// (`0x434070`, the category `0x20`).
+/// The children's types (`0x43F670`), which the lens draws blue.
 const CHILDREN: [u32; 7] = [229, 230, 231, 702, 703, 704, 705];
-const WATER: std::ops::RangeInclusive<u32> = 163..=166;
 /// The dialogue's icons below this (unsigned: 0 to 49) are its "!" and "?", not a townsperson's
 /// activity (`0x54FBC0`).
 const TALK_ICONS: i32 = 50;
@@ -82,14 +79,24 @@ pub(crate) enum Rider {
 /// What a creature is to the lens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Kind {
+    /// Its `Creature.pak` class.
     pub class: u8,
+    /// Its creature type id.
     pub creature: u32,
+    /// Whether its `items.pak` category is `opensacred_rules::minds::STILL_CATEGORY` (`0x20`,
+    /// `0x434070`, e.g. crabs and fish, which the lens skips).
+    pub still: bool,
     /// Who rides it, a ridden horse.
     pub ridden: Option<Rider>,
+    /// Whether it follows the local hero.
     pub follows_hero: bool,
+    /// Whether it is alive.
     pub alive: bool,
+    /// Whether `0x54FBC0` marks it talkable.
     pub talks: bool,
+    /// Whether it is hostile to the local hero.
     pub hostile: bool,
+    /// Its merchant flags (`+0x200`).
     pub trades: u32,
 }
 
@@ -107,9 +114,10 @@ impl Mark {
     }
 }
 
-/// The mark of a creature (`0x6CEAB9`), none for the waters' creatures and the animals.
+/// The mark of a creature (`0x6CEAB9`), none for still/water creatures (`items.pak` category
+/// `0x20`, `0x434070`) and peaceful animals.
 pub(crate) fn mark(kind: Kind) -> Option<Mark> {
-    if WATER.contains(&kind.creature) {
+    if kind.still {
         return None;
     }
     if kind.class == HEROES {
@@ -165,20 +173,21 @@ type Seen = (
     ),
 );
 
+/// The hero components read by [`Creatures`].
+type SeenHero = (
+    Entity,
+    &'static GlobalTransform,
+    &'static crate::hero::Body,
+    Option<&'static crate::fight::Base>,
+    Option<&'static crate::fight::Holding>,
+    Option<&'static crate::fight::Combat>,
+);
+
 /// The world's creatures as the lens reads them.
 #[derive(SystemParam)]
 pub(crate) struct Creatures<'w, 's> {
     creatures: Query<'w, 's, Seen>,
-    heroes: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static GlobalTransform,
-            Option<&'static crate::fight::Holding>,
-        ),
-        With<crate::hero::Body>,
-    >,
+    heroes: Query<'w, 's, SeenHero>,
     clock: Option<Res<'w, crate::daynight::Clock>>,
     land: Res<'w, crate::explored::Land>,
     sectors: Res<'w, crate::explored::MapSectors>,
@@ -190,12 +199,13 @@ pub(crate) struct Creatures<'w, 's> {
 }
 
 impl Creatures<'_, '_> {
-    /// The marks, world points and floors' lifts in the lens's pixels of the creatures within
-    /// `reach` world units of `at` on both axes, the hero's own first.
+    /// The marks, world points and floors' lifts in the lens's pixels of the creatures in the
+    /// lens's 25-sector diamond about the iso plane's `point` (`|dx| + |dy| <= 3`, `0x6CEAB9`),
+    /// skipping hidden sectors when `hide_hidden` is set (the world map's lens, `0x6CA81A`).
     pub(crate) fn marks(
         &self,
-        at: Vec2,
-        reach: f32,
+        point: Vec2,
+        hide_hidden: bool,
         classes: &mut HashMap<u32, u8>,
     ) -> Vec<(Vec2, f32, Mark)> {
         if classes.is_empty()
@@ -211,18 +221,40 @@ impl Creatures<'_, '_> {
             );
         }
         let mut marks = Vec::new();
-        let Some((hero_entity, hero, holding)) = self.heroes.iter().next() else {
+        let Some((hero_entity, hero_at, body, base, holding, combat)) = self.heroes.iter().next()
+        else {
             return marks;
         };
-        let hero = hero.translation().xz();
-        marks.push((hero, 0.0, Mark::Dot(HERO)));
+        let visible_sector = |sector: (i32, i32)| {
+            crate::minimap::in_diamond(sector, point)
+                && !(hide_hidden
+                    && self
+                        .dungeons
+                        .as_deref()
+                        .is_some_and(|dungeons| dungeons.hides(sector)))
+        };
+        let hero = hero_at.translation().xz();
+        let hero_cell = crate::paths::cell_of(hero.x, hero.y);
+        let hero_sector = (hero_cell.0.div_euclid(64), hero_cell.1.div_euclid(64));
+        if visible_sector(hero_sector) {
+            let lift = self
+                .heights
+                .as_deref()
+                .map_or(0.0, |heights| heights.lift(body.level()));
+            marks.push((hero, lift / FLOOR_LIFT, Mark::Dot(HERO)));
+        }
         let night = self
             .clock
             .as_deref()
             .is_some_and(|clock| clock.phase() != crate::daynight::Phase::Day);
-        // The hero's items' and sets' far sight (#1727).
+        // The hero's items' and sets' far sight (`0x570ED0`; docs/re/items.md, "The bonus effects
+        // that the code reads", #1727).
         let bonus = holding.map_or(0.0, |holding| {
-            opensacred_rules::fight::sight_bonus(&holding.0)
+            opensacred_rules::fight::sight_bonus(
+                &holding.0,
+                base.map_or(0, |base| base.0.id),
+                crate::drops::attributes_of(combat),
+            )
         });
         let dungeon = self
             .dungeons
@@ -252,24 +284,25 @@ impl Creatures<'_, '_> {
         for (entity, place, mind, health, dies, talk, trades, follower, (ridden, way)) in
             &self.creatures
         {
-            let point = place.translation().xz();
-            if (point - at).abs().max_element() > reach {
+            let at = place.translation().xz();
+            let cell = crate::paths::cell_of(at.x, at.y);
+            let sector = (cell.0.div_euclid(64), cell.1.div_euclid(64));
+            if !visible_sector(sector) {
                 continue;
             }
             let kind = Kind {
                 class: classes.get(&mind.creature).copied().unwrap_or(0),
                 creature: mind.creature,
+                still: mind.still,
                 ridden: ridden.map(rider),
                 follows_hero: follower.is_some_and(|follower| follower.master == hero_entity),
                 alive: dies.is_none() && health.is_none_or(|health| health.current > 0),
                 talks: mind.kept
                     || talk.is_some_and(|talk| {
-                        let value = self
-                            .npcs
+                        self.npcs
                             .as_deref()
                             .and_then(|npcs| npcs.icon(&talk.0))
-                            .unwrap_or(0);
-                        talkable_icon(value)
+                            .is_some_and(talkable_icon)
                     }),
                 hostile: mind.hostile(),
                 trades: trades.map_or(0, |trades| trades.0),
@@ -277,16 +310,15 @@ impl Creatures<'_, '_> {
             let Some(mark) = mark(kind) else {
                 continue;
             };
-            let within = (point - hero).abs().max_element() <= sight;
-            let cell = crate::paths::cell_of(point.x, point.y);
+            let within = (at - hero).abs().max_element() <= sight;
             let explored = self.land.explored(cell);
             let merchant_area = self
                 .streamer
                 .as_deref()
                 .and_then(|streamer| {
                     let sector = (
-                        u32::try_from(cell.0 / 64).ok()?,
-                        u32::try_from(cell.1 / 64).ok()?,
+                        u32::try_from(cell.0.div_euclid(64)).ok()?,
+                        u32::try_from(cell.1.div_euclid(64)).ok()?,
                     );
                     streamer.area(sector)
                 })
@@ -295,11 +327,43 @@ impl Creatures<'_, '_> {
                 let lift = way
                     .zip(self.heights.as_deref())
                     .map_or(0.0, |(way, heights)| heights.lift(way.level));
-                marks.push((point, lift / FLOOR_LIFT, mark));
+                marks.push((at, lift / FLOOR_LIFT, mark));
             }
         }
         marks
     }
+}
+
+/// A pooled creature-mark UI node managed by [`sync`].
+#[derive(Component)]
+pub(crate) struct MarkNode;
+
+/// Resolves a creature mark into its texture path, layout box, and tint colour relative to a
+/// plane whose screen point `(512, 384)` shows `point`.
+fn mark_visual<'a>(
+    images: &'a UiImages,
+    dot: Option<&'a str>,
+    (at, lift, mark): (Vec2, f32, Mark),
+    point: Vec2,
+) -> Option<(&'a str, Node, Color)> {
+    let place = (crate::minimap::iso(at) - point.trunc()) / 12.0 + Vec2::new(512.0, 384.0)
+        - Vec2::new(0.0, lift);
+    let (file, side, colour) = match mark {
+        Mark::Dot(colour) => (dot, DOT_SIDE, colour),
+        Mark::Merchant(kind) => (
+            crate::world_map::PEOPLE
+                .get(kind)
+                .and_then(|name| images.file(name)),
+            MERCHANT_SIDE,
+            MERCHANT,
+        ),
+    };
+    let file = file?;
+    Some((
+        file,
+        crate::bar::placed(place - Vec2::splat(side / 2.0), Vec2::splat(side)),
+        argb(colour),
+    ))
 }
 
 /// Spawns the marks `marks` as the children of `parent`, a plane whose screen point
@@ -311,32 +375,74 @@ pub(crate) fn spawn(
     marks: &[(Vec2, f32, Mark)],
     point: Vec2,
 ) {
-    let dot = images.file(DOT).map(str::to_owned);
-    for &(at, lift, mark) in marks {
-        let place = (crate::minimap::iso(at) - point.trunc()) / 12.0 + Vec2::new(512.0, 384.0)
-            - Vec2::new(0.0, lift);
-        let (file, side, colour) = match mark {
-            Mark::Dot(colour) => (dot.clone(), DOT_SIDE, colour),
-            Mark::Merchant(kind) => (
-                crate::world_map::PEOPLE
-                    .get(kind)
-                    .and_then(|name| images.file(name))
-                    .map(str::to_owned),
-                MERCHANT_SIDE,
-                MERCHANT,
-            ),
-        };
-        let Some(file) = file else {
+    let dot = images.file(DOT);
+    for &entry in marks {
+        let Some((file, node, colour)) = mark_visual(images, dot, entry, point) else {
             continue;
         };
         let child = commands
             .spawn((
-                ImageNode::new(crate::hud::image(assets, file)).with_color(argb(colour)),
-                crate::bar::placed(place - Vec2::splat(side / 2.0), Vec2::splat(side)),
+                ImageNode::new(crate::hud::image(assets, file.to_owned())).with_color(colour),
+                node,
                 Pickable::IGNORE,
             ))
             .id();
         commands.entity(parent).add_child(child);
+    }
+}
+
+/// Synchronises `marks` into pooled [`MarkNode`] children of `parent` anchored at `point`,
+/// updating existing nodes in place and hiding unused ones so steady frames neither spawn nor
+/// despawn UI entities.
+pub(crate) fn sync(
+    commands: &mut Commands,
+    (parent, pool): (Entity, &mut Vec<Entity>),
+    (images, assets): (&UiImages, &AssetServer),
+    marks: &[(Vec2, f32, Mark)],
+    point: Vec2,
+    nodes: &mut Query<(&mut Node, &mut ImageNode, &mut Visibility), With<MarkNode>>,
+) {
+    let dot = images.file(DOT);
+    let mut used = 0;
+    for &entry in marks {
+        let Some((file, wanted_node, colour)) = mark_visual(images, dot, entry, point) else {
+            continue;
+        };
+        let handle = crate::hud::image(assets, file.to_owned());
+        if let Some(&entity) = pool.get(used)
+            && let Ok((mut node, mut picture, mut visibility)) = nodes.get_mut(entity)
+        {
+            node.set_if_neq(wanted_node);
+            if picture.image.id() != handle.id() {
+                picture.image = handle;
+            }
+            if picture.color != colour {
+                picture.color = colour;
+            }
+            visibility.set_if_neq(Visibility::Inherited);
+        } else {
+            let entity = commands
+                .spawn((
+                    MarkNode,
+                    ImageNode::new(handle).with_color(colour),
+                    wanted_node,
+                    Visibility::Inherited,
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(parent).add_child(entity);
+            if used < pool.len() {
+                pool[used] = entity;
+            } else {
+                pool.push(entity);
+            }
+        }
+        used += 1;
+    }
+    for &entity in &pool[used..] {
+        if let Ok((_, _, mut visibility)) = nodes.get_mut(entity) {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
     }
 }
 
@@ -404,10 +510,19 @@ mod tests {
         );
         assert_eq!(
             mark(Kind {
-                creature: 164,
+                still: true,
+                creature: 644,
                 ..townsperson
             }),
             None
+        );
+        assert_eq!(
+            mark(Kind {
+                still: false,
+                creature: 164,
+                ..townsperson
+            }),
+            Some(Mark::Dot(BLUE))
         );
         // A ridden horse by its rider, before the children and the dead: yellow under a hero, red
         // under a hostile rider, else blue (#3107).
@@ -451,6 +566,7 @@ mod tests {
         let mut world = World::new();
         world.init_resource::<crate::explored::Land>();
         world.init_resource::<crate::explored::MapSectors>();
+        world.insert_resource(crate::npcs::Npcs::with_icons(&[("auftrag10", 8)]));
         world.spawn((crate::hero::Body::standing(), GlobalTransform::default()));
         let mind = |creature| {
             let mut m = crate::ai::Mind::new(
@@ -478,10 +594,26 @@ mod tests {
             mind(644),
             crate::npcs::Talk("auftrag10".into()),
         ));
+        // Empty or unknown Talk dialogue must NOT default to talkable (0x54FBC0: 0 < +0x245).
+        world.spawn((
+            GlobalTransform::from_xyz(250.0, 0.0, 0.0),
+            mind(644),
+            crate::npcs::Talk(String::new()),
+        ));
+        world.spawn((
+            GlobalTransform::from_xyz(300.0, 0.0, 0.0),
+            mind(644),
+            crate::npcs::Talk("NoSuchTalk".into()),
+        ));
+        // A still creature (items.pak category 0x20) is skipped even outside 163..=166.
+        let mut still_mind = mind(644);
+        still_mind.still = true;
+        world.spawn((GlobalTransform::from_xyz(350.0, 0.0, 0.0), still_mind));
+
         let mut state: SystemState<Creatures> = SystemState::new(&mut world);
         let creatures = state.get(&world).unwrap();
         let mut classes = HashMap::from([(322, 2), (644, 2)]);
-        let marks = creatures.marks(Vec2::ZERO, 500.0, &mut classes);
+        let marks = creatures.marks(Vec2::ZERO, false, &mut classes);
         assert!(
             marks
                 .iter()
@@ -493,6 +625,258 @@ mod tests {
                 .iter()
                 .any(|&(at, _, m)| at == Vec2::new(200.0, 0.0) && m == Mark::Dot(TALKS)),
             "talkable should render as Mark::Dot(TALKS), got {marks:?}"
+        );
+        assert!(
+            marks
+                .iter()
+                .any(|&(at, _, m)| at == Vec2::new(250.0, 0.0) && m == Mark::Dot(BLUE)),
+            "empty Talk must render as blue, got {marks:?}"
+        );
+        assert!(
+            marks
+                .iter()
+                .any(|&(at, _, m)| at == Vec2::new(300.0, 0.0) && m == Mark::Dot(BLUE)),
+            "unknown Talk must render as blue, got {marks:?}"
+        );
+        assert!(
+            !marks.iter().any(|&(at, _, _)| at == Vec2::new(350.0, 0.0)),
+            "still creature must be skipped, got {marks:?}"
+        );
+    }
+
+    #[test]
+    fn hero_dot_applies_upper_floor_height_lift() {
+        use bevy::ecs::system::SystemState;
+
+        let floor = (50, 39, 2);
+        let at = crate::paths::centre((50 * 64 + 10, 39 * 64 + 10));
+        let iso = crate::minimap::iso(at);
+
+        let mut world = World::new();
+        world.init_resource::<crate::explored::Land>();
+        world.init_resource::<crate::explored::MapSectors>();
+        world.insert_resource(crate::terrain::Heights::for_test_lift(floor, 80.0));
+        let hero = world
+            .spawn((
+                crate::hero::Body::standing_on(Some(floor)),
+                GlobalTransform::from_xyz(at.x, 0.0, at.y),
+            ))
+            .id();
+
+        let mut state: SystemState<Creatures> = SystemState::new(&mut world);
+        let mut classes = HashMap::new();
+        let marks = state.get(&world).unwrap().marks(iso, false, &mut classes);
+        assert_eq!(marks, vec![(at, 80.0 / FLOOR_LIFT, Mark::Dot(HERO))]);
+
+        // Ground level yields 0.0 lift.
+        world
+            .entity_mut(hero)
+            .insert(crate::hero::Body::standing_on(None));
+        let marks = state.get(&world).unwrap().marks(iso, false, &mut classes);
+        assert_eq!(marks, vec![(at, 0.0, Mark::Dot(HERO))]);
+    }
+
+    #[test]
+    fn marks_follow_the_25_sector_diamond_and_hidden_filter_including_hero() {
+        use bevy::ecs::system::SystemState;
+        use opensacred_rules::explored::Stamp;
+
+        let cell_in = |(sx, sy): (i32, i32)| (sx * 64 + 32, sy * 64 + 32);
+        let centre = cell_in((50, 39));
+        let tip = cell_in((53, 39)); // |dx| + |dy| == 3 (inside diamond)
+        let corner = cell_in((52, 41)); // |dx| == 2, |dy| == 2 (outside diamond)
+        let hidden = cell_in((51, 39)); // hidden dungeon sector inside diamond
+
+        let mut land = crate::explored::Land::default();
+        for cell in [centre, tip, corner, hidden] {
+            land.stamp(cell, Stamp::Night);
+        }
+
+        let mut world = World::new();
+        world.insert_resource(land);
+        world.init_resource::<crate::explored::MapSectors>();
+        world.insert_resource(crate::daynight::Dungeons::with_sectors([(51, 39)]));
+
+        let hero_pos = crate::paths::centre(centre);
+        let tip_pos = crate::paths::centre(tip);
+        let corner_pos = crate::paths::centre(corner);
+        let hidden_pos = crate::paths::centre(hidden);
+
+        let hero = world
+            .spawn((
+                crate::hero::Body::standing(),
+                GlobalTransform::from_xyz(hero_pos.x, 0.0, hero_pos.y),
+            ))
+            .id();
+        let make_mind = || {
+            let mut m =
+                crate::ai::Mind::new(Vec3::ZERO, 0, (false, true), None, [70.0, 180.0], (644, 3));
+            m.side = 3;
+            m
+        };
+        for pos in [tip_pos, corner_pos, hidden_pos] {
+            world.spawn((GlobalTransform::from_xyz(pos.x, 0.0, pos.y), make_mind()));
+        }
+
+        let mut state: SystemState<Creatures> = SystemState::new(&mut world);
+        let mut classes = HashMap::from([(644, 2)]);
+        let iso_centre = crate::minimap::iso(hero_pos);
+
+        // World-map lens (`hide_hidden = true`): keeps hero & tip, drops square corner & hidden.
+        let world_marks = state
+            .get(&world)
+            .unwrap()
+            .marks(iso_centre, true, &mut classes);
+        assert!(
+            world_marks
+                .iter()
+                .any(|&(at, _, m)| at == hero_pos && m == Mark::Dot(HERO))
+        );
+        assert!(world_marks.iter().any(|&(at, _, _)| at == tip_pos));
+        assert!(!world_marks.iter().any(|&(at, _, _)| at == corner_pos));
+        assert!(!world_marks.iter().any(|&(at, _, _)| at == hidden_pos));
+
+        // Overview lens (`hide_hidden = false`): includes hidden sector, still drops square corner.
+        let overview_marks = state
+            .get(&world)
+            .unwrap()
+            .marks(iso_centre, false, &mut classes);
+        assert!(overview_marks.iter().any(|&(at, _, _)| at == tip_pos));
+        assert!(!overview_marks.iter().any(|&(at, _, _)| at == corner_pos));
+        assert!(overview_marks.iter().any(|&(at, _, _)| at == hidden_pos));
+
+        // Lens pointed far away at (10, 10): hero is omitted.
+        let far_iso = crate::minimap::iso(crate::paths::centre(cell_in((10, 10))));
+        let far_marks = state
+            .get(&world)
+            .unwrap()
+            .marks(far_iso, true, &mut classes);
+        assert!(!far_marks.iter().any(|&(_, _, m)| m == Mark::Dot(HERO)));
+
+        // Hero standing inside hidden sector (51, 39): omitted on world-map lens, shown on overview.
+        world
+            .entity_mut(hero)
+            .insert(GlobalTransform::from_xyz(hidden_pos.x, 0.0, hidden_pos.y));
+        let hidden_world = state
+            .get(&world)
+            .unwrap()
+            .marks(iso_centre, true, &mut classes);
+        assert!(!hidden_world.iter().any(|&(_, _, m)| m == Mark::Dot(HERO)));
+        let hidden_overview = state
+            .get(&world)
+            .unwrap()
+            .marks(iso_centre, false, &mut classes);
+        assert!(
+            hidden_overview
+                .iter()
+                .any(|&(_, _, m)| m == Mark::Dot(HERO))
+        );
+    }
+
+    #[test]
+    fn sync_reuses_mark_nodes_in_place_and_hides_unused_slots() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .insert_resource(UiImages::test_files(&[(DOT, "textures/texture/dot.ktx2")]));
+        let parent = app.world_mut().spawn_empty().id();
+        let mut pool = Vec::new();
+
+        let run_sync = |app: &mut App, pool: &mut Vec<Entity>, marks: Vec<(Vec2, f32, Mark)>| {
+            let mut local = std::mem::take(pool);
+            let out = app
+                .world_mut()
+                .run_system_once(
+                    move |mut commands: Commands,
+                          images: Res<UiImages>,
+                          assets: Res<AssetServer>,
+                          mut nodes: Query<
+                        (&mut Node, &mut ImageNode, &mut Visibility),
+                        With<MarkNode>,
+                    >| {
+                        sync(
+                            &mut commands,
+                            (parent, &mut local),
+                            (&images, &assets),
+                            &marks,
+                            Vec2::ZERO,
+                            &mut nodes,
+                        );
+                        local.clone()
+                    },
+                )
+                .unwrap();
+            *pool = out;
+        };
+
+        // First frame with 2 marks spawns 2 pooled nodes.
+        run_sync(
+            &mut app,
+            &mut pool,
+            vec![
+                (Vec2::new(100.0, 200.0), 0.0, Mark::Dot(HERO)),
+                (Vec2::new(300.0, 400.0), 0.0, Mark::Dot(BLUE)),
+            ],
+        );
+        assert_eq!(pool.len(), 2);
+        let first_ids = pool.clone();
+
+        // Second frame with 2 moved marks reuses the exact same 2 entities.
+        run_sync(
+            &mut app,
+            &mut pool,
+            vec![
+                (Vec2::new(150.0, 220.0), 0.0, Mark::Dot(HERO)),
+                (Vec2::new(350.0, 420.0), 0.0, Mark::Dot(HOSTILE)),
+            ],
+        );
+        assert_eq!(pool, first_ids);
+        assert_eq!(
+            app.world().get::<Visibility>(pool[0]),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(pool[1]),
+            Some(&Visibility::Inherited)
+        );
+
+        // Shrinking to 1 mark keeps the second entity pooled and hidden.
+        run_sync(
+            &mut app,
+            &mut pool,
+            vec![(Vec2::new(150.0, 220.0), 0.0, Mark::Dot(HERO))],
+        );
+        assert_eq!(pool, first_ids);
+        assert_eq!(
+            app.world().get::<Visibility>(pool[0]),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(pool[1]),
+            Some(&Visibility::Hidden)
+        );
+
+        // Growing to 3 marks unhides slot 1 and spawns only 1 new node.
+        run_sync(
+            &mut app,
+            &mut pool,
+            vec![
+                (Vec2::new(150.0, 220.0), 0.0, Mark::Dot(HERO)),
+                (Vec2::new(350.0, 420.0), 0.0, Mark::Dot(BLUE)),
+                (Vec2::new(500.0, 600.0), 0.0, Mark::Dot(TALKS)),
+            ],
+        );
+        assert_eq!(pool.len(), 3);
+        assert_eq!(&pool[..2], &first_ids[..]);
+        assert_eq!(
+            app.world().get::<Visibility>(pool[1]),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(pool[2]),
+            Some(&Visibility::Inherited)
         );
     }
 }

@@ -51,7 +51,8 @@ impl RegionKills {
     }
 }
 
-/// A new game's counts, each region's total.
+/// A new game's or loaded game's counts, each region's total (docs/decisions/saves.md, "Region
+/// kill counts reset on every load").
 fn begin(mut commands: Commands, data: Option<Res<Data>>) {
     let regions = data
         .as_ref()

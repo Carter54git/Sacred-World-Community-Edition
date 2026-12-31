@@ -448,7 +448,10 @@ impl Rules {
                 .collect(),
             tollwut: b.f32("TollwutFactor").unwrap_or(default.tollwut),
             painkiller: b.f32("Painkiller").unwrap_or(default.painkiller),
-            leech_factor: b.f32("Leechfactor").unwrap_or(default.leech_factor),
+            leech_factor: std::array::from_fn(|i| {
+                b.row_f32("Leechfactor", i)
+                    .unwrap_or(default.leech_factor[i])
+            }),
             leech_with_distance: b
                 .i32("LeechWithDist")
                 .map_or(default.leech_with_distance, |on| on != 0),
@@ -494,10 +497,39 @@ impl Rules {
                     ),
                 ]
             },
+            min_level_factor: b
+                .f32("MinLevelFactor")
+                .filter(|&v| v > 0.0)
+                .unwrap_or(default.min_level_factor),
+            longevity_combat: b
+                .f32("LongivityCombatFactor")
+                .unwrap_or(default.longevity_combat),
             skills: default.skills,
             hardened,
             of: difficulty,
         }
+    }
+
+    /// `Balance.bin`'s `MinLevelFactor` (`0xAD55AC`, default `0.8`).
+    pub fn min_level_factor(&self) -> f32 {
+        self.min_level_factor
+    }
+
+    /// `Balance.bin`'s `LongivityCombatFactor` (`0xAD56B0`, default `0.5`).
+    pub fn longevity_combat(&self) -> f32 {
+        self.longevity_combat
+    }
+
+    /// `Balance.bin`'s `Painkiller` per cent as a multiplier (`Balance.bin +0x12B8`, default
+    /// `1.0` for `100.0`, [`painkiller`]).
+    pub fn painkiller_factor(&self) -> f32 {
+        self.painkiller * 0.01
+    }
+
+    /// `Balance.bin`'s `TollwutFactor` multiplier (`Balance.bin +0x1268`, default `1.0`,
+    /// [`wounded`]).
+    pub fn tollwut_factor(&self) -> f32 {
+        self.tollwut
     }
 
     /// These rules under the hero's table `hero`: its skill slots, and its levels that open one
@@ -528,6 +560,17 @@ impl Rules {
         self.stands_off
     }
 
+    /// The full-damage range and fall-off rate `(range, falloff)` for a gun of `family`
+    /// ([`PISTOLS_FAMILY`] or [`MUSKETS_FAMILY`]; `HandGunRange`/`HandGunFalloff`,
+    /// `RifleRange`/`RifleFalloff`), or `None` for any other family.
+    pub fn gun_range_falloff(&self, family: u8) -> Option<(f32, f32)> {
+        match family {
+            PISTOLS_FAMILY => Some(self.guns[0]),
+            MUSKETS_FAMILY => Some(self.guns[1]),
+            _ => None,
+        }
+    }
+
     /// The guns' fall-off of a strike at `distance` world units from its target, by the items'
     /// values `hands` of its attacker's left hand and its right ([`Holds::hands`];
     /// `0x56D219`–`0x56D47A`): the right hand's factor, then the left's, each
@@ -537,10 +580,8 @@ impl Rules {
     pub fn gun_falloff(&self, hands: &[Option<ItemValues>; 2], distance: f32) -> [f64; 2] {
         let distance = f64::from(distance.round());
         [hands[1], hands[0]].map(|held| {
-            let (range, falloff) = match held.map(|values| values.family) {
-                Some(PISTOLS_FAMILY) => self.guns[0],
-                Some(MUSKETS_FAMILY) => self.guns[1],
-                _ => return 1.0,
+            let Some((range, falloff)) = held.and_then(|v| self.gun_range_falloff(v.family)) else {
+                return 1.0;
             };
             let range = f64::from(range);
             range / ((distance - range).max(0.0) * f64::from(falloff) + range)

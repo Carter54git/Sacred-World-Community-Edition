@@ -84,15 +84,17 @@ use anyhow::{Context, Result, ensure};
 use bevy::ecs::entity::MapEntities;
 use bevy::prelude::{
     App, Commands, Entity, IntoScheduleConfigs, NextState, OnEnter, OnExit, Plugin, PostUpdate,
-    Projection, Query, Real, Res, ResMut, Resource, Time, Transform, Update, Vec2, Vec3, With,
-    in_state, info, not, resource_exists, warn,
+    Projection, Query, Real, Res, ResMut, Resource, SystemSet, Time, Transform, Update, Vec2, Vec3,
+    With, in_state, info, not, resource_exists, warn,
 };
 use opensacred_data::archive::{Archive, Writer};
 use opensacred_rules::arts::Arts;
 use opensacred_rules::drops::Difficulty;
 use opensacred_rules::explored::{Explored, Sectors};
 use opensacred_rules::fight::Experience;
+use opensacred_rules::inventory::Kept as KeptPack;
 use opensacred_rules::quests::QuestBits;
+use opensacred_rules::statistics::{History, Kills, Tally, Wins};
 use opensacred_rules::trade::stock::Stock;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -108,12 +110,11 @@ use crate::game::{AppState, Class, NewGame};
 use crate::hero::{Arrival, Body};
 use crate::merchant::Wares;
 use crate::names::{Loading, Names, Refs, Saving};
-use crate::pickup::{self, Pack};
+use crate::pickup::Pack;
 use crate::save_picture::Picture;
 use crate::scripts::{HeroHome, Teleport};
 use crate::sets::WeaponSets;
 use crate::settings::SettingsFile;
-use crate::statistics::{History, Kills, Tally, Wins};
 use crate::terrain::Heights;
 use crate::town_stash::Chest;
 use crate::world_map::Map;
@@ -125,7 +126,11 @@ use crate::{arts, drops, making};
 /// save is a ZIP of RON parts read by field name, and a load refuses one only where a part does
 /// not read, never for its version alone (docs/decisions/saves.md, "A save of any version
 /// loaded").
-pub const VERSION: u32 = 152;
+pub const VERSION: u32 = 174;
+
+/// The first save version whose entity references use version-independent 1-based [`Refs`]
+/// indices rather than opaque Bevy 0.20 `Entity::to_bits()` values.
+const REFS_INDICES: u32 = 170;
 
 /// Whether a save or exported hero written by layout `version` is newer than this game's
 /// ([`VERSION`]; docs/decisions/saves.md, "A save of any version loaded").
@@ -188,7 +193,7 @@ pub struct Character {
     pub selected: Option<u16>,
     #[serde(default)]
     pub combos: HeroCombos,
-    pub pack: pickup::Kept,
+    pub pack: KeptPack,
     pub sets: WeaponSets,
     #[serde(default)]
     pub tally: Tally,
@@ -212,7 +217,7 @@ pub struct Character {
     /// The survival counter's seconds (`drops::Survival`), which the original's save keeps as
     /// whole seconds in its header's `+0x44` (#3785).
     #[serde(default)]
-    pub survival: f32,
+    pub survival: f64,
     /// Its quest bits of each difficulty, which the scripts set and test
     /// (`quests::Scripts::quest_bits`), as the original's hero file keeps them in its section
     /// `0xCE` and its save in its stats part (`0x6054B2`, `0x424F13`).
@@ -222,6 +227,38 @@ pub struct Character {
     /// `0x6058A0`; docs/re/netscript.md, "Quick-travel portals (`Teleporter`, `EE_USEPORTAL`)").
     #[serde(default)]
     pub portals: u32,
+    /// The hero's own horse and bridle carried by a hero export (`0x604C85`–`0x604D06`,
+    /// `0x6058A0`; docs/re/horses.md, "Saves, loads and teleports"); `None` in full saves (which
+    /// store the mount in [`World::horse`] and [`World::bridle`]) and in older exports.
+    #[serde(default)]
+    pub horse: Option<ExportedHorse>,
+    /// Active timed effects carried by a hero export (`0xC7` creature `stats +0x11A`, `0x54B3D0`,
+    /// `0x585260`, `0x6058A0`; docs/re/underworld.md, "What the hero's file carries"); empty in
+    /// full saves (which keep live entity-sourced effects in [`Hero::effects`]) and in older
+    /// exports.
+    #[serde(default)]
+    pub effects: Effects,
+    /// Explored fog-of-war sector bitmaps carried by a hero export (`0xCD`, `0x605418`,
+    /// `0x606A80`, `0x622BA0`; docs/re/underworld.md, "What the hero's file carries"); empty in
+    /// full saves (which store world exploration in [`World::land`]) and in older exports.
+    #[serde(default)]
+    pub explored: Explored,
+}
+
+/// The hero's own horse carried by an exported character file (`0x604C85`–`0x604D06`, `0x6058A0`;
+/// docs/re/horses.md, "Saves, loads and teleports"): its `Creature.pak` type, horse class
+/// (`+0x400`), level, current health, optional display name hash (`npcs::Called`), and slot-0
+/// bridle (`riding::Bridle`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ExportedHorse {
+    pub creature: u32,
+    pub class: u8,
+    pub level: u32,
+    pub health: u32,
+    #[serde(default)]
+    pub name: Option<u32>,
+    #[serde(default)]
+    pub bridle: Option<opensacred_rules::drops::Dropped>,
 }
 
 impl Character {
@@ -282,7 +319,9 @@ pub struct Hero {
     #[serde(default)]
     pub effects: Effects,
     pub home: Option<Teleport>,
-    /// The time of day (docs/decisions/saves.md, "Calendar date omitted from clock and saves").
+    /// Legacy time-of-day fallback for older saves whose [`World`] omits `clock`
+    /// (docs/decisions/saves.md, "Calendar date omitted from clock and saves").
+    #[serde(default)]
     pub clock: Clock,
     /// The steps of its queue under the scripts' anim mode, a `Teleport`'s among them (#2890;
     /// docs/decisions/saves.md, "Queued script waits rebased and begun steps restarted at a load").
@@ -365,10 +404,7 @@ impl Walk {
         let level = match self.floor {
             None => None,
             Some(0) => Some(None),
-            Some(floor) => heights
-                .building_on_floor(cell, usize::from(floor))
-                .and_then(|building| heights.floor_level(building, usize::from(floor)))
-                .map(Some),
+            Some(floor) => heights.on_floor(cell, usize::from(floor)).map(Some),
         };
         (to, level)
     }
@@ -432,6 +468,9 @@ pub struct World {
     pub fences: crate::laser_fences::Saved,
     /// The scripts' gold arrows standing, each one's place and colour (`beacons`, #3456).
     pub arrows: Vec<(Vec3, u32)>,
+    /// The shared world time of day (docs/decisions/saves.md, "Calendar date omitted from clock
+    /// and saves").
+    pub clock: Option<Clock>,
 }
 
 /// What lives in the world as a save keeps it (#3756, the epic #3753), read after the world: the
@@ -769,15 +808,15 @@ pub(crate) fn part_of<T: DeserializeOwned>(archive: &Archive, name: &str) -> Res
 }
 
 /// Writes the ZIP of `entries` at `path` (#4095), each a name and its bytes, deflated but a PNG:
-/// into a file beside it first, renamed over it once whole, so that a write that fails leaves
-/// what `path` held as it was.
+/// into a unique sibling file synced to disk (`Writer::finish`) and renamed over `path` once
+/// whole, so that a write that fails or crashes leaves what `path` held as it was.
 pub(crate) fn write_parts(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
         fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
     }
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
+    let partial = crate::files::partial_path(path);
     let zip = || -> std::io::Result<()> {
         let mut writer = Writer::create(&partial)?;
         for (name, data) in entries {
@@ -788,8 +827,8 @@ pub(crate) fn write_parts(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> 
     };
     let written = zip();
     if written.is_err() {
-        // What was written of the file beside it goes; where that fails too, the next
-        // save's write takes the file over.
+        // What was written of the file beside it goes; where that fails too, the next save's
+        // write uses its own unique sibling path.
         fs::remove_file(&partial).ok();
     }
     written.with_context(|| format!("writing {}", path.display()))
@@ -853,25 +892,28 @@ pub fn read(path: &Path) -> Result<Parts> {
     let archive = Archive::open(path).with_context(|| format!("reading {}", path.display()))?;
     let parts = || -> Result<_> {
         let header: Header = part_of(&archive, HEADER)?;
-        let character = if archive.contains(CHARACTER) {
-            part_of(&archive, CHARACTER)?
-        } else {
-            let bytes = archive
-                .read(HERO)
-                .with_context(|| format!("no {HERO}"))?
-                .with_context(|| format!("reading {HERO}"))?;
-            let text = String::from_utf8(bytes).with_context(|| format!("reading {HERO}"))?;
-            Character::older(&text, (&header.hero, header.class))
-                .with_context(|| format!("reading the character of {HERO}"))?
-        };
-        let mut parts = Parts {
-            header,
-            character,
-            hero: part_of(&archive, HERO)?,
-            scripts: part_of(&archive, SCRIPTS)?,
-            world: part_of(&archive, WORLD)?,
-            live: part_of(&archive, LIVE)?,
-        };
+        let legacy = header.version < REFS_INDICES;
+        let mut parts = crate::names::with_legacy_bits(legacy, || -> Result<_> {
+            let character = if archive.contains(CHARACTER) {
+                part_of(&archive, CHARACTER)?
+            } else {
+                let bytes = archive
+                    .read(HERO)
+                    .with_context(|| format!("no {HERO}"))?
+                    .with_context(|| format!("reading {HERO}"))?;
+                let text = String::from_utf8(bytes).with_context(|| format!("reading {HERO}"))?;
+                Character::older(&text, (&header.hero, header.class))
+                    .with_context(|| format!("reading the character of {HERO}"))?
+            };
+            Ok(Parts {
+                header,
+                character,
+                hero: part_of(&archive, HERO)?,
+                scripts: part_of(&archive, SCRIPTS)?,
+                world: part_of(&archive, WORLD)?,
+                live: part_of(&archive, LIVE)?,
+            })
+        })?;
         if parts.header.version < QUEST_BITS_KEPT {
             parts.character.quest_bits = older_quest_bits(&parts.scripts.scripts.state);
         }
@@ -1045,6 +1087,141 @@ pub(crate) mod sorted {
     }
 }
 
+/// Fixed-width `u32` serialization adapters for `usize` fields in saved structures (`PLAN.md`
+/// ADR-08), keeping save layouts identical across 32-bit, 64-bit, and WebAssembly targets.
+pub(crate) mod fixed {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::hash::BuildHasher;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    fn to_u32(value: usize) -> u32 {
+        u32::try_from(value).unwrap_or(u32::MAX)
+    }
+
+    fn from_u32<E: serde::de::Error>(value: u32) -> Result<usize, E> {
+        usize::try_from(value).map_err(E::custom)
+    }
+
+    /// A `usize` serialized as a fixed-width `u32`.
+    pub mod index {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(value: &usize, to: S) -> Result<S::Ok, S::Error> {
+            to_u32(*value).serialize(to)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<usize, D::Error> {
+            from_u32(u32::deserialize(from)?)
+        }
+    }
+
+    /// An `Option<usize>` serialized as `Option<u32>`.
+    pub mod opt_index {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(value: &Option<usize>, to: S) -> Result<S::Ok, S::Error> {
+            value.map(to_u32).serialize(to)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<usize>, D::Error> {
+            Option::<u32>::deserialize(from)?.map(from_u32).transpose()
+        }
+    }
+
+    /// An `Option<(f32, usize)>` serialized as `Option<(f32, u32)>`.
+    pub mod opt_f32_index {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<(f32, usize)>,
+            to: S,
+        ) -> Result<S::Ok, S::Error> {
+            value.map(|(a, b)| (a, to_u32(b))).serialize(to)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            from: D,
+        ) -> Result<Option<(f32, usize)>, D::Error> {
+            Option::<(f32, u32)>::deserialize(from)?
+                .map(|(a, b)| Ok((a, from_u32(b)?)))
+                .transpose()
+        }
+    }
+
+    /// A `Vec<(usize, V)>` serialized as `Vec<(u32, V)>`.
+    pub mod pairs {
+        use super::*;
+
+        pub fn serialize<V: Serialize, S: Serializer>(
+            entries: &[(usize, V)],
+            to: S,
+        ) -> Result<S::Ok, S::Error> {
+            to.collect_seq(entries.iter().map(|(k, v)| (to_u32(*k), v)))
+        }
+
+        pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
+            from: D,
+        ) -> Result<Vec<(usize, V)>, D::Error> {
+            Vec::<(u32, V)>::deserialize(from)?
+                .into_iter()
+                .map(|(k, v)| Ok((from_u32(k)?, v)))
+                .collect()
+        }
+    }
+
+    /// A `HashSet<usize>` serialized in sorted order as `u32` elements.
+    pub mod sorted_set {
+        use super::*;
+
+        pub fn serialize<H: BuildHasher, S: Serializer>(
+            set: &HashSet<usize, H>,
+            to: S,
+        ) -> Result<S::Ok, S::Error> {
+            to.collect_seq(set.iter().map(|&v| to_u32(v)).collect::<BTreeSet<_>>())
+        }
+
+        pub fn deserialize<'de, H: BuildHasher + Default, D: Deserializer<'de>>(
+            from: D,
+        ) -> Result<HashSet<usize, H>, D::Error> {
+            Vec::<u32>::deserialize(from)?
+                .into_iter()
+                .map(from_u32)
+                .collect()
+        }
+    }
+
+    /// A `HashMap<usize, V>` serialized in sorted key order with `u32` keys.
+    pub mod sorted_map {
+        use super::*;
+
+        pub fn serialize<V: Serialize, H: BuildHasher, S: Serializer>(
+            map: &HashMap<usize, V, H>,
+            to: S,
+        ) -> Result<S::Ok, S::Error> {
+            to.collect_map(
+                map.iter()
+                    .map(|(&k, v)| (to_u32(k), v))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        }
+
+        pub fn deserialize<
+            'de,
+            V: Deserialize<'de>,
+            H: BuildHasher + Default,
+            D: Deserializer<'de>,
+        >(
+            from: D,
+        ) -> Result<HashMap<usize, V, H>, D::Error> {
+            BTreeMap::<u32, V>::deserialize(from)?
+                .into_iter()
+                .map(|(k, v)| Ok((from_u32(k)?, v)))
+                .collect()
+        }
+    }
+}
+
 /// The hero and the game as they stand, to save as `name`: the save's header, the hero's
 /// character and its game's state.
 pub(crate) fn gather(
@@ -1147,16 +1324,24 @@ pub(crate) fn gather(
             .unwrap_or_default(),
         pack: world
             .get_resource::<Pack>()
-            .map(Pack::kept)
+            .map(|pack| pack.kept())
             .with_context(|| resource("pack"))?,
         sets: world
             .get_resource::<WeaponSets>()
             .cloned()
             .unwrap_or_default(),
-        tally: world.get_resource::<Tally>().copied().unwrap_or_default(),
-        kills: world.get_resource::<Kills>().cloned().unwrap_or_default(),
-        history: world.get_resource::<History>().cloned().unwrap_or_default(),
-        wins: world.get_resource::<Wins>().copied().unwrap_or_default(),
+        tally: world
+            .get_resource::<crate::statistics::Tally>()
+            .map_or_default(|tally| tally.0),
+        kills: world
+            .get_resource::<crate::statistics::Kills>()
+            .map_or_default(|kills| kills.0.clone()),
+        history: world
+            .get_resource::<crate::statistics::History>()
+            .map_or_default(|history| history.0.clone()),
+        wins: world
+            .get_resource::<crate::statistics::Wins>()
+            .map_or_default(|wins| wins.0),
         runes_given: world
             .get_resource::<crate::rewards::RunesGiven>()
             .map_or(0, |given| given.0),
@@ -1168,12 +1353,15 @@ pub(crate) fn gather(
             .get_resource::<drops::Survival>()
             .map_or(0.0, drops::Survival::seconds),
         quest_bits: world
-            .get_non_send::<crate::scripts::Live>()
-            .map(crate::scripts::Live::quest_bits)
+            .get_resource::<crate::scripts::ScriptState>()
+            .map(crate::scripts::ScriptState::quest_bits)
             .unwrap_or_default(),
         portals: world
             .get_resource::<crate::portals::Unlocked>()
             .map_or(0, |portals| portals.0),
+        horse: None,
+        effects: Effects::default(),
+        explored: Explored::default(),
     };
     let hero = Hero {
         at,
@@ -1182,7 +1370,7 @@ pub(crate) fn gather(
         health,
         effects,
         home: world.get_resource::<HeroHome>().and_then(|home| home.0),
-        clock: clock.clone(),
+        clock: Clock::default(),
         queue,
         chain,
         marks,
@@ -1221,7 +1409,7 @@ fn scripts(world: &bevy::prelude::World) -> Result<Scripts> {
         .get_resource::<crate::seed::Game>()
         .context("no game's seed to save")?;
     let live = world
-        .get_non_send::<crate::scripts::Live>()
+        .get_resource::<crate::scripts::ScriptState>()
         .context("the scripts do not run")?;
     let npcs = world
         .get_resource::<crate::npcs::Npcs>()
@@ -1291,6 +1479,7 @@ fn world_of(world: &mut bevy::prelude::World, refs: &mut Refs) -> Result<World> 
         fields: crate::pill_fields::saved(world),
         fences: crate::laser_fences::saved(world),
         arrows: crate::beacons::saved(world),
+        clock: world.get_resource::<Clock>().cloned(),
     })
 }
 
@@ -1334,6 +1523,8 @@ pub fn saving(world: &bevy::prelude::World) -> bool {
 /// keeps its name inside its slot's file (`GAME%.2d.PAK`, docs/re/saves.md), the hero's values
 /// as they stand (docs/decisions/saves.md, "Cheater check left out").
 pub(crate) fn save_in(world: &mut bevy::prelude::World, stem: &str, name: &str) -> Result<PathBuf> {
+    // Saving writes directly without the original's splash screen (docs/decisions/saves.md,
+    // "Saving splash screen omitted").
     let dir = directory(world.get_resource::<SettingsFile>()).context("no directory for saves")?;
     let path = file(&dir, stem)?;
     let mut refs = Refs::default();
@@ -1488,7 +1679,8 @@ pub fn load_named(world: &mut bevy::prelude::World, name: &str) -> Result<Header
 
 /// Loads the save of the file `stem`: a game of its hero starts of its scripts and its sectors'
 /// creatures, whose hero and world [`restore`] puts back; logs a warning when a newer layout
-/// wrote the save (docs/decisions/saves.md, "A save of any version loaded").
+/// wrote the save (docs/decisions/saves.md, "A save of any version loaded", "Region kill counts
+/// reset on every load").
 pub fn load(world: &mut bevy::prelude::World, stem: &str) -> Result<Header> {
     let dir = directory(world.get_resource::<SettingsFile>()).context("no directory for saves")?;
     let Parts {
@@ -1571,7 +1763,7 @@ fn clean_loaded_effects(effects: &mut Effects) {
 /// its values made at its spawn: its values, items, arts, combos, statistics and the calendar,
 /// after the resets of a game's start, and the hero where it stood; then its world
 /// ([`restore_world`]).
-fn restore(world: &mut bevy::prelude::World) {
+pub(crate) fn restore(world: &mut bevy::prelude::World) {
     let mut heroes = world.query_filtered::<Entity, With<Body>>();
     let Some(entity) = heroes.iter(world).next() else {
         return;
@@ -1599,9 +1791,10 @@ fn restore(world: &mut bevy::prelude::World) {
     }
     put_character(world, entity, &character, Some(hero.health));
     world.insert_resource(HeroHome(hero.home));
-    world.insert_resource(hero.clock);
+    let clock = kept.clock.clone().unwrap_or(hero.clock);
+    world.insert_resource(clock);
     // The scripts' timers count on from the clock put back, not the minutes across its change.
-    if let Some(mut live) = world.get_non_send_mut::<crate::scripts::Live>() {
+    if let Some(mut live) = world.get_resource_mut::<crate::scripts::ScriptState>() {
         live.clock_set();
     }
     let position = Vec3::new(hero.at.0, 0.0, hero.at.1);
@@ -1632,11 +1825,12 @@ fn restore(world: &mut bevy::prelude::World) {
         world.insert_resource(crate::inventory::Shown(true));
     }
     info!("saves: the hero is back");
-    restore_world(world, *kept, (hero.health, &live.refs));
+    let creature_effects = restore_world(world, *kept, (hero.health, &live.refs));
     // What lives, once the loaded scene is whole ([`resume`]).
     world.insert_resource(Resuming {
         live: *live,
         hero_effects,
+        creature_effects,
         frames: 0,
     });
 }
@@ -1701,6 +1895,9 @@ fn ride_on(world: &mut bevy::prelude::World) {
 pub struct Resuming {
     live: Live,
     hero_effects: Effects,
+    /// Raw follower and horse effects saved before [`Names`] holds loaded sector NPCs, resolved in
+    /// [`resume`] alongside [`Self::hero_effects`].
+    creature_effects: Vec<(Entity, Effects)>,
     frames: u32,
 }
 
@@ -1738,7 +1935,7 @@ fn hold(
 /// Gives a loaded save's creatures their doings back once the hero is back and the sectors about
 /// it are in, and every creature of a doing has come in or [`RESUME_WAIT`] frames have passed
 /// (#3756), then lets the game's time run that [`hold`] stood.
-fn resume(world: &mut bevy::prelude::World) {
+pub(crate) fn resume(world: &mut bevy::prelude::World) {
     let Some(mut resuming) = world.get_resource_mut::<Resuming>() else {
         return;
     };
@@ -1776,7 +1973,10 @@ fn resume(world: &mut bevy::prelude::World) {
         return;
     }
     let Some(Resuming {
-        live, hero_effects, ..
+        live,
+        hero_effects,
+        creature_effects,
+        ..
     }) = world.remove_resource::<Resuming>()
     else {
         return;
@@ -1808,8 +2008,24 @@ fn resume(world: &mut bevy::prelude::World) {
     {
         entity.insert(effects);
     }
+    // Resolve follower and horse effect sources now that sectors, followers, and the horse have
+    // entered [`Names`].
+    let mut lost_creatures = 0;
+    for (creature_entity, raw_effects) in creature_effects {
+        let (mut resolved, lost_one) = loaded(world, &live.refs, raw_effects);
+        resolved.forget_lost();
+        lost_creatures += lost_one;
+        if let Ok(mut entity) = world.get_entity_mut(creature_entity) {
+            entity.insert(resolved);
+        }
+    }
+    if lost_creatures > 0 {
+        info!(
+            "saves: {lost_creatures} of the followers' or horse's effects' sources are not in the world"
+        );
+    }
     let (doings, lost_doings) = loaded(world, &live.refs, live.doings);
-    let lost = lost_hero + lost_doings;
+    let lost = lost_hero + lost_creatures + lost_doings;
     let (given, missing) = crate::doings::give(world, doings);
     // The Vampiress's night's form, which her effects kept (#3768).
     crate::forms::wear_again(world);
@@ -1931,9 +2147,13 @@ fn resume(world: &mut bevy::prelude::World) {
 /// statistics' counters and wins, the survival counter and the quest bits, which the scripts
 /// take, its values made anew with them, and its health,
 /// a save's as saved (`health`), else full once its items' values are in it, as the original's
-/// loader gives a hero of its file (`0x6058A0`, [`Filling`]); not where it stands, its home, its
-/// effects or the clock, which a save puts back and an import does not, nor at an import its
-/// kills by type and its levels' records, which a save's load puts back.
+/// loader gives a hero of its file (`0x6058A0`, [`Filling`]). On import (`health.is_none()`),
+/// also restores active timed effects minus transient ids (`22` when reverting night-form
+/// Vampiress, `33`, `40`, and `55` while Daemon form `50` has `> 1 s`), merges explored land and
+/// marks non-zero sectors visited (`0x606A80`, `0x622BA0`), and puts all eight Vampiress day arts
+/// on full regeneration when reverting night form (`0x605B04` → `0x557040` → `0x582850`); not
+/// where it stands, its home, or the clock, nor at an import its kills by type and levels'
+/// records, which a save's load puts back.
 fn put_character(
     world: &mut bevy::prelude::World,
     entity: Entity,
@@ -1946,6 +2166,7 @@ fn put_character(
     // night-form Vampiress reverts to day form (`0x6058A0` at `0x605B04`; docs/re/underworld.md,
     // "What the hero's file carries").
     let keep_night = health.is_some();
+    let reverted_night = !keep_night && hero.base.night;
     let mut base_in = match world.get::<crate::fight::Base>(entity) {
         Some(active) => active.0.with_saved_progress(&hero.base, keep_night),
         None => {
@@ -1982,8 +2203,12 @@ fn put_character(
     if let Some(mut arts) = world.get_resource_mut::<arts::HeroArts>() {
         arts.arts = hero.arts.clone();
     }
-    // The day's bank of the art slots, as the hero's form loads (`0x6058A0` at `0x60618E`).
+    // The day's bank of the art slots, as the hero's form loads (`0x6058A0` at `0x60618E`), with
+    // an out-of-range selected slot from a hand-edited or corrupt save clamped to slot 0.
     let mut slots = hero.slots.clone();
+    if slots.selected >= crate::art_slots::SLOTS {
+        slots.selected = 0;
+    }
     slots.turn(false);
     world.insert_resource(slots);
     world.insert_resource(making::Selected(hero.selected));
@@ -1996,11 +2221,26 @@ fn put_character(
         }
         pack.restore(kept);
     }
-    // The sets as saved: a musket beside a shield, which a save made before the muskets were held
-    // in both hands holds, stays until the player changes the set (the maintainer's choice, #5801;
-    // docs/decisions/items.md, "Muskets held in both hands").
-    world.insert_resource(hero.sets.clone());
-    world.insert_resource(hero.tally);
+    world.insert_resource(PruneUnknown);
+    // Saved weapon sets are kept as written (including a musket beside a shield or a Dwarf's
+    // kind-2 weapon from an earlier save until the player changes the set; docs/decisions/
+    // items.md, "Muskets held in both hands" and "Dwarf refused weapon kind 2"), with an
+    // out-of-range selected set from a hand-edited or corrupt save clamped to set 0. Save loads
+    // (`0x6058A0`) preserve both occupied hands without running `0x6E1690`, whereas an imported
+    // hero's taskbar (`0x6E0070`) runs `0x6E1690` and swaps a socketless left-hand weapon.
+    let mut sets = hero.sets.clone();
+    if sets.selected >= crate::sets::SETS {
+        sets.selected = 0;
+    }
+    world.insert_resource(sets);
+    world.insert_resource(crate::sets::Reequip::of(if health.is_some() {
+        crate::sets::Mode::Loaded
+    } else {
+        crate::sets::Mode::Select
+    }));
+    // Keeps full seconds played on imported heroes (docs/decisions/interface.md, "The
+    // installation's heroes' seconds played").
+    world.insert_resource(crate::statistics::Tally(hero.tally));
     // An import's game keeps no kills by type and no levels' records: the original's new game
     // clears its statistics record, and its hero's file carries neither (docs/re/underworld.md,
     // "What the hero's file carries").
@@ -2008,18 +2248,57 @@ fn put_character(
         Some(_) => (hero.kills.clone(), hero.history.clone()),
         None => (Kills::default(), History::default()),
     };
-    world.insert_resource(kills);
-    world.insert_resource(history);
-    world.insert_resource(hero.wins);
+    world.insert_resource(crate::statistics::Kills(kills));
+    world.insert_resource(crate::statistics::History(history));
+    world.insert_resource(crate::statistics::Wins(hero.wins));
+    // Not followed (#6845): carry the hardcore flag (0xC3 byte 0xF3) on Character and restore it
+    // into 0x182EE50 on import (0x6058A0).
     world.insert_resource(crate::rewards::RunesGiven(hero.runes_given));
     world.insert_resource(crate::rewards::QuestCounts(hero.quests));
     world.insert_resource(drops::Survival::of(hero.survival));
-    if let Some(mut live) = world.get_non_send_mut::<crate::scripts::Live>() {
+    if let Some(mut live) = world.get_resource_mut::<crate::scripts::ScriptState>() {
         live.put_quest_bits(hero.quest_bits);
     }
     world.insert_resource(crate::portals::Unlocked(hero.portals));
+    if health.is_none() {
+        // Active timed effects survive hero export and import (`0x54B3D0`, `0x585260`,
+        // `0x6058A0`; docs/re/underworld.md, "What the hero's file carries"), minus the
+        // transient ids stripped on import: night form 22 on a night-form Vampiress (`0x605B04`),
+        // shrine aura 33 (`0x605BFF`), set spring/kept marker 40 (`0x605C0A`), and drowning 55
+        // while Daemon form 50 has > 1 s left (`0x605C15`).
+        let mut effects = hero.effects.clone();
+        effects.clear_sources();
+        if reverted_night {
+            effects.remove(opensacred_rules::arts::NIGHT_FORM);
+        }
+        effects.remove(opensacred_rules::fight::effects::DAMAGE_OF);
+        effects.remove(opensacred_rules::set_bonuses::SPRING_MARK);
+        clean_loaded_effects(&mut effects);
+        if let Ok(mut entity) = world.get_entity_mut(entity) {
+            entity.insert(effects);
+        }
+        // Merge exported explored fog-of-war bitmaps and mark non-zero sectors visited without
+        // disturbing `seen`, `entered`, or the map frontier (`0x606A80`, `0x622BA0`).
+        if let Some(mut land) = world.get_resource_mut::<Land>() {
+            land.0.merge(&hero.explored);
+        }
+        if let Some(mut sectors) = world.get_resource_mut::<MapSectors>() {
+            for (sector, bits) in hero.explored.sectors() {
+                if bits.iter().any(|&b| b != 0) {
+                    sectors.0.visit(sector);
+                }
+            }
+        }
+    }
     if let Err(e) = world.run_system_cached(refit) {
         warn!("saves: making the hero's values anew: {e}");
+    }
+    if reverted_night && let Some(mut arts) = world.get_resource_mut::<arts::HeroArts>() {
+        // Reverting a night-form Vampiress to day form sets remaining regeneration of all eight
+        // day arts to their full regeneration times while leaving night arts unchanged
+        // (`0x605B04` → `0x557040` → `0x582850`; docs/re/underworld.md, "What the hero's file
+        // carries").
+        arts.wait_whole(&crate::forms::DAY_ARTS);
     }
     if health.is_none() {
         world.insert_resource(Filling::new());
@@ -2056,6 +2335,13 @@ fn fill(
         commands.remove_resource::<Filling>();
     }
 }
+
+/// System set holding [`import`], ordered after [`Step::HeroSpawn`] and before `equipment::refit`
+/// and [`Step::Npcs`] so an imported hero's level, survival, riding, and equipment apply before
+/// any sector or start-script placement spawns (`0x60DB60` → `0x6058A0` before `0x46F9B0`;
+/// docs/re/underworld.md, "The engine's start").
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Import;
 
 /// The slot of the heroes' folder whose hero's character the game's hero takes once it stands
 /// ([`import`], `--chosen`, the choice of a saved hero; #2552, #4193).
@@ -2096,6 +2382,43 @@ fn import(world: &mut bevy::prelude::World) {
         return;
     }
     put_character(world, entity, &hero, None);
+    let level = hero.level();
+    let played = world
+        .get_resource::<drops::Survival>()
+        .map(|survival| survival.time(world.get::<crate::fight::Holding>(entity)))
+        .unwrap_or_default();
+    let riding = world
+        .get_resource::<arts::HeroArts>()
+        .and_then(|arts| {
+            arts.skills
+                .iter()
+                .find(|&&(skill, _)| skill == crate::npcs::RIDING)
+                .map(|&(_, level)| level)
+        })
+        .unwrap_or_else(|| {
+            world.get::<crate::fight::Base>(entity).map_or(0, |base| {
+                let empty = opensacred_rules::fight::Holds::default();
+                let holds = world
+                    .get::<crate::fight::Holding>(entity)
+                    .map_or(&empty, |holding| &holding.0);
+                crate::fight::hero_skills(base, level, holds)
+                    .into_iter()
+                    .find(|&(skill, _)| skill == crate::npcs::RIDING)
+                    .map_or(0, |(_, level)| level)
+            })
+        });
+    if let Some(mut npcs) = world.get_resource_mut::<crate::npcs::Npcs>() {
+        npcs.mark_imported_start(level, played, riding);
+    }
+    if let Some(exported) = &hero.horse {
+        let near = world
+            .get::<Transform>(entity)
+            .copied()
+            .zip(world.get::<Body>(entity).map(Body::level))
+            .map(|(at, level)| (at.translation, crate::followers::heading(&at), level))
+            .unwrap_or((Vec3::ZERO, 0.0, None));
+        crate::npcs::spawn_exported_horse(world, exported, near);
+    }
     info!(
         "saves: {} of the slot {slot} stands, of level {}",
         hero.name,
@@ -2128,7 +2451,11 @@ pub(crate) fn loaded<T: MapEntities>(
 /// where it stood, with its bridle (`npcs::mount_again`, `riding::bridle_again`); and the scripts'
 /// traps, put back onto those of their points (`pill_fields::Again`, `laser_fences::Again`); and
 /// their gold arrows, in place of those that the load's start made (`beacons::again`).
-fn restore_world(world: &mut bevy::prelude::World, kept: World, (health, refs): (u32, &Refs)) {
+fn restore_world(
+    world: &mut bevy::prelude::World,
+    kept: World,
+    (health, refs): (u32, &Refs),
+) -> Vec<(Entity, Effects)> {
     let World {
         creatures: _,
         followers,
@@ -2147,21 +2474,22 @@ fn restore_world(world: &mut bevy::prelude::World, kept: World, (health, refs): 
         fields,
         fences,
         arrows,
+        clock: _,
     } = kept;
-    // The followers' and the horse's effects' sources, the creatures that bear their names now.
-    let (mut followers, lost) = loaded(world, refs, followers);
-    let (mut horse, lost_too) = loaded(world, refs, horse);
+    // Keep raw follower and horse effects for [`resume`] so entity sources resolve once sectors,
+    // followers, and the horse have entered [`Names`]; insert preliminary copies now with any
+    // unresolved entity sources stripped so stats compute without placeholder entities.
+    let raw_follower_effects: Vec<Option<Effects>> =
+        followers.iter().map(|f| f.effects().cloned()).collect();
+    let raw_horse_effects = horse.as_ref().and_then(|h| h.effects().cloned());
+    let (mut followers, _) = loaded(world, refs, followers);
+    let (mut horse, _) = loaded(world, refs, horse);
     followers
         .iter_mut()
         .chain(horse.iter_mut())
         .for_each(crate::npcs::Following::forget_lost);
-    if lost + lost_too > 0 {
-        info!(
-            "saves: {} of the followers' effects' sources are not in the world",
-            lost + lost_too
-        );
-    }
     world.insert_resource(stash);
+    world.insert_resource(PruneUnknown);
     world.insert_resource(Wares(wares));
     world.insert_resource(Land(land));
     world.insert_resource(MapSectors(sectors));
@@ -2179,10 +2507,19 @@ fn restore_world(world: &mut bevy::prelude::World, kept: World, (health, refs): 
         weather.state = state;
     }
     world.insert_resource(drops::Again(laid));
-    crate::npcs::follow_again(world, followers);
+    let mut deferred_effects = Vec::new();
+    let spawned_followers = crate::npcs::follow_again(world, followers);
+    for (entity, raw) in spawned_followers.into_iter().zip(raw_follower_effects) {
+        if let (Some(entity), Some(effects)) = (entity, raw) {
+            deferred_effects.push((entity, effects));
+        }
+    }
     if let Some(horse) = horse {
         let made = crate::npcs::mount_again(world, horse);
         crate::riding::bridle_again(world, bridle);
+        if let (Some(entity), Some(effects)) = (made, raw_horse_effects) {
+            deferred_effects.push((entity, effects));
+        }
         // A hero that rode it mounts it again once it has landed, its health as saved.
         if let (Some(horse), true) = (made, ridden) {
             world.insert_resource(RideOn { horse, health });
@@ -2196,6 +2533,7 @@ fn restore_world(world: &mut bevy::prelude::World, kept: World, (health, refs): 
     world.insert_resource(crate::laser_fences::Again(fences));
     crate::beacons::again(world, arrows);
     info!("saves: the world is back");
+    deferred_effects
 }
 
 /// The loaded hero's values made anew at its level with its effects, as a point spent makes them
@@ -2292,9 +2630,7 @@ fn autosave_now(world: &mut bevy::prelude::World, number: u32) {
 }
 
 /// The windows whose showing refuses a save (`0x75ADB0`): the merchant's, the smith's, the combat
-/// master's and the town stash's (the players' trade, its fifth, the game has not), and a
-/// dialogue's, one of the tooltips' windows of the manager's list `+0x124`, any of which shown
-/// refuses it too (#2878; seen: the quick save writes no file while a talk's window shows).
+/// master's, the town stash's, and a dialogue's (`+0x124`).
 pub type Refusing<'w> = (
     Option<Res<'w, crate::merchant::Merchant>>,
     Option<Res<'w, crate::blacksmith::Blacksmith>>,
@@ -2305,6 +2641,7 @@ pub type Refusing<'w> = (
 
 /// Whether the interface allows a save: none of the `refusing` windows shows (`0x75ADB0`).
 pub fn allowed((merchant, smith, master, stash, dialogue): &Refusing) -> bool {
+    // Not followed (#6662): refuse saves while UI_WND_TRADE (+0xD8) shows (0x75ADB0).
     merchant.is_none()
         && smith.is_none()
         && master.is_none()
@@ -2324,15 +2661,41 @@ enum Quick {
 #[derive(Resource, Default)]
 struct Asked(Option<Quick>);
 
-/// F9 and Control+Z ask for the quick save where the interface allows one, F8 and Control+X for
-/// its load (`cEngine_receiveEvent`, `0x618090`; docs/re/saves.md, "When it saves";
-/// docs/decisions/saves.md, "Quick save and load held back by pause and modal windows").
-fn quick_keys(mut keys: crate::controls::KeysMut, refusing: Refusing, mut asked: ResMut<Asked>) {
+/// System set grouping the quick-save input, capture request, and write completion systems so
+/// `save_notice` runs after them in the same frame.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct QuickSave;
+
+/// Whether a hero entity exists in `world` and is currently dead (`health.current == 0`).
+fn hero_dead(world: &mut bevy::prelude::World) -> bool {
+    let mut heroes = world.query_filtered::<&Health, With<Body>>();
+    heroes.iter(world).next().is_some_and(|h| h.current == 0)
+}
+
+/// F9 and Control+Z ask for the quick save where the interface allows one and the hero is alive,
+/// F8 and Control+X for its load (`cEngine_receiveEvent`, `0x618090`; docs/re/saves.md, "When it
+/// saves"; docs/decisions/saves.md, "Quick save and load held back by pause and modal windows",
+/// "Dead hero not saved", "Quick save status notice").
+fn quick_keys(
+    mut keys: crate::controls::KeysMut,
+    refusing: Refusing,
+    heroes: Query<&Health, With<Body>>,
+    mut asked: ResMut<Asked>,
+    mut notice: Option<ResMut<crate::save_notice::Notice>>,
+) {
     if keys.take(crate::controls::Action::QuickSave) {
-        if allowed(&refusing) {
-            asked.0 = Some(Quick::Save);
-        } else {
+        if !allowed(&refusing) {
             info!("saves: no quick save while a trader's, a stash's or a dialogue's window shows");
+            if let Some(notice) = notice.as_deref_mut() {
+                notice.show(crate::save_notice::Kind::Refused);
+            }
+        } else if heroes.iter().next().is_some_and(|h| h.current == 0) {
+            info!("saves: no quick save while the hero is dead");
+            if let Some(notice) = notice.as_deref_mut() {
+                notice.show(crate::save_notice::Kind::Refused);
+            }
+        } else {
+            asked.0 = Some(Quick::Save);
         }
     } else if keys.take(crate::controls::Action::QuickLoad) {
         asked.0 = Some(Quick::Load);
@@ -2435,11 +2798,18 @@ fn waited(world: &mut bevy::prelude::World) {
     }
     for save in ready {
         match save {
-            Waits::Quick => {
-                if let Err(e) = save_in(world, QUICK_FILE, QUICK_SAVE) {
+            Waits::Quick => match save_in(world, QUICK_FILE, QUICK_SAVE) {
+                Ok(_) => crate::save_notice::show_in(world, crate::save_notice::Kind::Saved),
+                Err(e) => {
                     warn!("saves: the quick save: {e:#}");
+                    let kind = if hero_dead(world) {
+                        crate::save_notice::Kind::Refused
+                    } else {
+                        crate::save_notice::Kind::Failed
+                    };
+                    crate::save_notice::show_in(world, kind);
                 }
-            }
+            },
             Waits::Auto(number) => autosave_now(world, number),
             Waits::Named { stem, name } => {
                 if let Err(e) = save_in(world, &stem, &name) {
@@ -2450,10 +2820,13 @@ fn waited(world: &mut bevy::prelude::World) {
     }
 }
 
-/// Drops pending saves, queued script autosaves, and unconsumed quick save/load requests as the
-/// game is left (a load, the main menu), matching the original clearing `+0x54` bits `0x3C0` on
-/// load (`0x61B6F0`; docs/re/saves.md, "What a load puts back").
+/// Drops pending saves, queued script autosaves, unconsumed quick save/load requests, and
+/// transient restoration state of the exiting game as `InGame` is left (a load, the main menu),
+/// matching the original clearing `+0x54` bits `0x3C0` on load (`0x61B6F0`; docs/re/saves.md,
+/// "What a load puts back"). Leaves [`Restore`] and [`Resume`] in place because [`load`] inserts
+/// them for the incoming game before transitioning `InGame -> Loading`.
 fn leave(
+    mut commands: Commands,
     mut waiting: ResMut<Waiting>,
     mut auto_saves: ResMut<AutoSaves>,
     mut asked: ResMut<Asked>,
@@ -2466,6 +2839,13 @@ fn leave(
     }
     auto_saves.0.clear();
     asked.0 = None;
+    commands.remove_resource::<Resuming>();
+    commands.insert_resource(Held(false));
+    commands.remove_resource::<WalkOn>();
+    commands.remove_resource::<RideOn>();
+    commands.remove_resource::<drops::Again>();
+    commands.remove_resource::<PruneUnknown>();
+    commands.remove_resource::<Filling>();
 }
 
 /// Forgets a load that did not get as far as its game (the menu again before its hero stood),
@@ -2479,9 +2859,37 @@ fn forget(mut commands: Commands, mut auto_saves: ResMut<AutoSaves>, mut asked: 
     commands.remove_resource::<RideOn>();
     commands.remove_resource::<Resume>();
     commands.remove_resource::<drops::Again>();
+    commands.remove_resource::<PruneUnknown>();
     commands.remove_resource::<Filling>();
     auto_saves.0.clear();
     asked.0 = None;
+}
+
+/// Marker inserted when restoring a save or imported hero so [`prune_unknown`] strips any saved
+/// item whose type is absent from `tables/items.ron` once `drops::Tables` finishes loading
+/// (docs/decisions/items.md, "Non-working runes removed").
+#[derive(Resource)]
+struct PruneUnknown;
+
+/// Removes saved items whose types are absent from `tables/items.ron` from the restored pack and
+/// town stash once `drops::Tables` is available (docs/decisions/items.md, "Non-working runes
+/// removed").
+fn prune_unknown(
+    mut commands: Commands,
+    tables: Res<drops::Tables>,
+    mut pack: ResMut<Pack>,
+    mut stash: ResMut<Chest>,
+) {
+    commands.remove_resource::<PruneUnknown>();
+    if tables.catalogue().is_empty() {
+        return;
+    }
+    let known = |item: u32| tables.catalogue().slot(item).is_some();
+    let in_pack = pack.prune_unknown(known);
+    let in_stash = stash.prune_unknown(known);
+    if in_pack + in_stash > 0 {
+        warn!("saves: pruned {in_pack} pack and {in_stash} town-stash item(s) missing from tables");
+    }
 }
 
 /// The saves: a loaded game's hero and world put back, a chosen hero's import, the quick save
@@ -2500,9 +2908,19 @@ impl Plugin for SavesPlugin {
                 Update,
                 restore
                     .after(Step::HeroSpawn)
+                    .before(Step::Npcs)
                     .run_if(in_state(AppState::InGame))
                     .run_if(resource_exists::<Restore>)
                     .run_if(|ready: Option<Res<crate::hero::Ready>>| ready.is_some_and(|r| r.0)),
+            )
+            .add_systems(
+                Update,
+                prune_unknown
+                    .after(restore)
+                    .run_if(in_state(AppState::InGame))
+                    .run_if(resource_exists::<PruneUnknown>)
+                    .run_if(not(resource_exists::<Restore>))
+                    .run_if(resource_exists::<drops::Tables>),
             )
             .add_systems(
                 Update,
@@ -2520,31 +2938,37 @@ impl Plugin for SavesPlugin {
                 resume
                     .after(restore)
                     .run_if(in_state(AppState::InGame))
-                    .run_if(resource_exists::<Resuming>),
+                    .run_if(resource_exists::<Resuming>)
+                    .run_if(not(resource_exists::<Restore>)),
             )
             .add_systems(
                 Update,
                 walk_on
                     .after(restore)
                     .run_if(in_state(AppState::InGame))
-                    .run_if(resource_exists::<WalkOn>),
+                    .run_if(resource_exists::<WalkOn>)
+                    .run_if(not(resource_exists::<Restore>)),
             )
             .add_systems(
                 Update,
                 ride_on
                     .after(restore)
                     .run_if(in_state(AppState::InGame))
-                    .run_if(resource_exists::<RideOn>),
+                    .run_if(resource_exists::<RideOn>)
+                    .run_if(not(resource_exists::<Restore>)),
             )
             .add_systems(
                 PostUpdate,
                 fill.run_if(in_state(AppState::InGame))
-                    .run_if(resource_exists::<Filling>),
+                    .run_if(resource_exists::<Filling>)
+                    .run_if(not(resource_exists::<Restore>)),
             )
             .add_systems(
                 Update,
                 import
+                    .in_set(Import)
                     .after(Step::HeroSpawn)
+                    .before(Step::Npcs)
                     .run_if(in_state(AppState::InGame))
                     .run_if(resource_exists::<Chosen>)
                     .run_if(resource_exists::<crate::exports::Checked>)
@@ -2555,6 +2979,7 @@ impl Plugin for SavesPlugin {
                 Update,
                 quick_keys
                     .before(quick)
+                    .in_set(QuickSave)
                     .in_set(crate::frame::Menus)
                     .run_if(in_state(crate::pause::Play::Running))
                     .run_if(not(resource_exists::<Restore>))
@@ -2564,6 +2989,7 @@ impl Plugin for SavesPlugin {
                 Update,
                 (quick, autosave, waited)
                     .chain()
+                    .in_set(QuickSave)
                     .run_if(in_state(AppState::InGame))
                     .run_if(not(resource_exists::<Restore>))
                     .run_if(not(resource_exists::<Resuming>)),
@@ -2575,1493 +3001,4 @@ impl Plugin for SavesPlugin {
 mod layouts;
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    #[test]
-    fn the_quick_keys_ask_for_a_save_but_under_a_stash_and_for_its_load() {
-        use bevy::input::ButtonState;
-        use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
-        let mut app = App::new();
-        app.add_plugins((bevy::MinimalPlugins, bevy::input::InputPlugin))
-            .init_resource::<Asked>()
-            .add_systems(Update, quick_keys);
-        app.update();
-        let press = |app: &mut App, keys: &[KeyCode]| {
-            for state in [ButtonState::Pressed, ButtonState::Released] {
-                for &key in keys {
-                    app.world_mut().write_message(KeyboardInput {
-                        key_code: key,
-                        logical_key: Key::F9,
-                        state,
-                        text: None,
-                        repeat: false,
-                        window: Entity::PLACEHOLDER,
-                    });
-                }
-                app.update();
-            }
-            app.world_mut().resource_mut::<Asked>().0.take()
-        };
-        assert_eq!(press(&mut app, &[KeyCode::F9]), Some(Quick::Save));
-        assert_eq!(
-            press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyZ]),
-            Some(Quick::Save)
-        );
-        assert_eq!(press(&mut app, &[KeyCode::F8]), Some(Quick::Load));
-        assert_eq!(
-            press(&mut app, &[KeyCode::ControlRight, KeyCode::KeyX]),
-            Some(Quick::Load)
-        );
-        // The town stash's window refuses the save, not the load.
-        app.insert_resource(crate::town_stash::Opened(Some(Entity::PLACEHOLDER)));
-        assert_eq!(press(&mut app, &[KeyCode::F9]), None);
-        assert_eq!(press(&mut app, &[KeyCode::F8]), Some(Quick::Load));
-        app.insert_resource(crate::town_stash::Opened(None));
-        assert_eq!(press(&mut app, &[KeyCode::F9]), Some(Quick::Save));
-        // A dialogue's window refuses it too (#2878), and its close allows it again.
-        app.insert_resource(crate::talk::Shown::of(Entity::PLACEHOLDER));
-        assert_eq!(press(&mut app, &[KeyCode::F9]), None);
-        assert_eq!(press(&mut app, &[KeyCode::F8]), Some(Quick::Load));
-        app.world_mut().remove_resource::<crate::talk::Shown>();
-        assert_eq!(press(&mut app, &[KeyCode::F9]), Some(Quick::Save));
-    }
-
-    #[test]
-    fn quick_keys_are_held_back_while_paused_or_under_modal_windows_while_waited_still_runs() {
-        use crate::frame::HoldsControl;
-        use bevy::input::ButtonState;
-        use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
-        use bevy::state::app::AppExtStates;
-
-        #[derive(Resource)]
-        struct ModalOpen(bool);
-
-        let mut app = App::new();
-        app.add_plugins((
-            bevy::MinimalPlugins,
-            bevy::input::InputPlugin,
-            bevy::state::app::StatesPlugin,
-        ))
-        .init_state::<AppState>()
-        .add_sub_state::<crate::pause::Play>()
-        .insert_resource(ModalOpen(false));
-        crate::frame::held_back(&mut app);
-        app.hold_control(|modal: Res<ModalOpen>| !modal.0)
-            .add_plugins(SavesPlugin);
-        app.world_mut()
-            .resource_mut::<NextState<AppState>>()
-            .set(AppState::InGame);
-        app.update();
-        app.update();
-
-        let press = |app: &mut App, keys: &[KeyCode]| {
-            for state in [ButtonState::Pressed, ButtonState::Released] {
-                for &key in keys {
-                    app.world_mut().write_message(KeyboardInput {
-                        key_code: key,
-                        logical_key: Key::F9,
-                        state,
-                        text: None,
-                        repeat: false,
-                        window: Entity::PLACEHOLDER,
-                    });
-                }
-                app.update();
-            }
-        };
-
-        // Paused (Esc menu, Options, P pause dialog): F9, Ctrl+Z, F8, Ctrl+X do not fire.
-        app.world_mut()
-            .resource_mut::<NextState<crate::pause::Play>>()
-            .set(crate::pause::Play::Paused);
-        app.update();
-        press(&mut app, &[KeyCode::F9]);
-        press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyZ]);
-        assert!(!app.world().resource::<Waiting>().waits());
-        press(&mut app, &[KeyCode::F8]);
-        press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyX]);
-        assert!(app.world().resource::<Asked>().0.is_none());
-
-        // Running, but modal holds control (Export screen, horse purchase, world map, cinema):
-        // quick keys stay blocked while console/script waited saves still advance.
-        app.world_mut()
-            .resource_mut::<NextState<crate::pause::Play>>()
-            .set(crate::pause::Play::Running);
-        app.world_mut().resource_mut::<ModalOpen>().0 = true;
-        app.update();
-        press(&mut app, &[KeyCode::F9]);
-        press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyZ]);
-        assert!(!app.world().resource::<Waiting>().waits());
-        press(&mut app, &[KeyCode::F8]);
-        press(&mut app, &[KeyCode::ControlLeft, KeyCode::KeyX]);
-        assert!(app.world().resource::<Asked>().0.is_none());
-
-        // Pending waited save still drains while modal holds control.
-        app.insert_resource(crate::save_picture::Taken::for_test(2, None));
-        app.world_mut()
-            .resource_mut::<Waiting>()
-            .0
-            .push_back(Pending {
-                save: Waits::Auto(30000),
-                target: 2,
-                frames: 0,
-            });
-        app.update();
-        assert!(!app.world().resource::<Waiting>().waits());
-
-        // Running with no modal: F9 starts a waiting quick save.
-        app.world_mut().resource_mut::<ModalOpen>().0 = false;
-        app.update();
-        press(&mut app, &[KeyCode::F9]);
-        assert!(app.world().resource::<Waiting>().waits());
-    }
-
-    /// Builds a minimal saveable `World` backed by a temporary `SettingsFile` directory, returning
-    /// its `saves/` directory.
-    pub(crate) fn saveable_world(dir: &Path) -> (bevy::prelude::World, PathBuf) {
-        let (settings_file, _) =
-            crate::settings::SettingsFile::read(Some(dir.join("settings.toml")));
-        let saves_dir = directory(Some(&settings_file)).unwrap();
-        let mut world = bevy::prelude::World::new();
-        world.insert_resource(settings_file);
-        world.insert_resource(crate::save_picture::Taken::default());
-        world.insert_resource(Waiting::default());
-        world.insert_resource(crate::fight::Experience::default());
-        world.insert_resource(Clock::default());
-        world.insert_resource(arts::HeroArts::default());
-        world.insert_resource(Pack::default());
-        world.insert_resource(crate::seed::Game(0));
-        world.insert_resource(crate::npcs::Npcs::bare(&[]));
-        world.insert_non_send(crate::scripts::Live::for_test_quests(
-            opensacred_rules::quests::Quests::default(),
-        ));
-        world.spawn((
-            Body::standing(),
-            Transform::default(),
-            crate::fight::Base(opensacred_rules::fight::Base::default()),
-            Health {
-                current: 100,
-                most: 100,
-                level: 1,
-            },
-        ));
-        (world, saves_dir)
-    }
-
-    /// Runs `waited` once on `world`, for tests outside `saves`.
-    pub(crate) fn flush_waited(world: &mut bevy::prelude::World) {
-        waited(world);
-    }
-
-    #[test]
-    fn leave_and_forget_each_clear_queued_autosaves_and_asked() {
-        use bevy::ecs::system::RunSystemOnce;
-
-        // Test `leave` independently of `forget`.
-        let mut leave_world = bevy::prelude::World::new();
-        leave_world.insert_resource(Waiting::default());
-        leave_world.insert_resource(AutoSaves(vec![30001]));
-        leave_world.insert_resource(Asked(Some(Quick::Save)));
-        leave_world.run_system_once(leave).unwrap();
-        assert!(leave_world.resource::<AutoSaves>().0.is_empty());
-        assert!(leave_world.resource::<Asked>().0.is_none());
-
-        // Test `forget` independently of `leave`.
-        let mut forget_world = bevy::prelude::World::new();
-        forget_world.insert_resource(AutoSaves(vec![30002]));
-        forget_world.insert_resource(Asked(Some(Quick::Load)));
-        forget_world.run_system_once(forget).unwrap();
-        assert!(forget_world.resource::<AutoSaves>().0.is_empty());
-        assert!(forget_world.resource::<Asked>().0.is_none());
-    }
-
-    #[test]
-    fn picture_first_queues_overlapping_saves_and_dispatches_both_when_captures_arrive() {
-        let dir = scratch("overlapping-waits");
-        let (mut world, saves_dir) = saveable_world(&dir);
-
-        picture_first(&mut world, Waits::Quick);
-        picture_first(&mut world, Waits::Auto(30000));
-        assert_eq!(world.resource::<Waiting>().0.len(), 2);
-
-        // First capture arrives: Quick writes GAME00.zip while Auto(30000) stays queued.
-        world.resource_mut::<crate::save_picture::Taken>().count = 1;
-        waited(&mut world);
-        assert!(
-            saves_dir
-                .join(format!("{QUICK_FILE}.{EXTENSION}"))
-                .is_file()
-        );
-        assert!(!saves_dir.join(format!("GAME01.{EXTENSION}")).is_file());
-        assert_eq!(world.resource::<Waiting>().0.len(), 1);
-
-        // Second capture arrives: Auto(30000) writes GAME01.zip and queue drains.
-        world.resource_mut::<crate::save_picture::Taken>().count = 2;
-        waited(&mut world);
-        assert!(saves_dir.join(format!("GAME01.{EXTENSION}")).is_file());
-        assert!(!world.resource::<Waiting>().waits());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_autosave_takes_the_first_slot_from_1_that_no_save_holds() {
-        let dir = scratch("slots");
-        assert_eq!(free_slot(&dir), "GAME01");
-        for stem in ["GAME00", "GAME01", "GAME03"] {
-            fs::write(dir.join(format!("{stem}.{EXTENSION}")), b"").unwrap();
-        }
-        assert_eq!(free_slot(&dir), "GAME02");
-        fs::write(dir.join(format!("GAME02.{EXTENSION}")), b"").unwrap();
-        assert_eq!(free_slot(&dir), "GAME04");
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "opensacred-game-saves-{name}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    pub(crate) fn header(name: &str, saved: u64) -> Header {
-        Header {
-            version: VERSION,
-            name: name.to_owned(),
-            class: Class::Dwarf,
-            hero: "Dwarf".to_owned(),
-            difficulty: Difficulty::Silver,
-            level: 7,
-            clock: 8.0 * 3600.0,
-            saved,
-            tree: Some("addon-type_npc_zwerg".to_owned()),
-        }
-    }
-
-    pub(crate) fn character() -> Character {
-        Character {
-            version: VERSION,
-            name: "Elda".to_owned(),
-            class: Class::Seraphim,
-            experience: Experience::default(),
-            base: opensacred_rules::fight::Base::default(),
-            arts: Arts::default(),
-            slots: ArtSlots::default(),
-            selected: Some(1078),
-            combos: HeroCombos::default(),
-            pack: Pack::default().kept(),
-            sets: WeaponSets::default(),
-            tally: Tally::default(),
-            kills: Kills::default(),
-            history: History::default(),
-            wins: Wins([0, 1, 0, 0, 0]),
-            runes_given: 3,
-            quests: opensacred_rules::rewards::QuestCounts {
-                quests: 12,
-                since_piece: 5,
-            },
-            survival: 125.0,
-            quest_bits: QuestBits::of_word(1, 0b100_0001),
-            portals: 0b1_0000_0000_0001,
-        }
-    }
-
-    /// The `hero.ron` of a save of the version 92 or older (#4192): the fields of `character`
-    /// but its name and class, and those of [`hero`]'s game's state, in one structure.
-    pub(crate) fn older_hero_text(character: &Character) -> String {
-        let fields = |text: String| {
-            text.trim_end()
-                .trim_start_matches('(')
-                .trim_end_matches(')')
-                .to_owned()
-        };
-        let character = without(&text_of(character).unwrap(), &["name", "class"]);
-        format!(
-            "({}{})\n",
-            fields(character),
-            fields(text_of(&hero()).unwrap())
-        )
-    }
-
-    pub(crate) fn hero() -> Hero {
-        Hero {
-            at: (1234.5, 6789.0),
-            floor: 1,
-            heading: 135.0,
-            health: 99,
-            effects: Effects::default(),
-            home: Some(Teleport {
-                cell: (3236, 2511),
-                layer: 1,
-                heading: None,
-            }),
-            clock: Clock::at(21, 30),
-            queue: crate::npcs::SavedQueue::default(),
-            chain: 1.5,
-            marks: crate::fight::KnockMarks::SECOND,
-            zoom: 1.5,
-            walk: Some(Walk {
-                to: (1300.0, 0.0, 6800.0),
-                floor: Some(0),
-            }),
-            windows: Windows {
-                book: false,
-                inventory: true,
-            },
-            blood: Some(crate::blood_fountains::SavedBlood {
-                part: Some(0),
-                bled: Some(0),
-            }),
-            just_placed: true,
-        }
-    }
-
-    #[test]
-    fn a_load_keeps_a_musket_beside_a_shield_in_a_set() {
-        // A save made before the muskets were held in both hands: the shield 3096 in the left half
-        // and the musket 1853, of the kind 14, in the right, both kept (#5801).
-        use opensacred_rules::drops::{Dropped, Kind};
-        let item = |kind, item, key| Dropped {
-            kind,
-            item,
-            level: 1,
-            key,
-            quality: 0,
-            amount: 1,
-            values: None,
-            named: None,
-            socketed: Vec::new(),
-            name_key: 0,
-            script: None,
-        };
-        let mut sets = WeaponSets::default();
-        sets.halves[0] = [
-            Some(item(Kind::Armour, 3096, 1)),
-            Some(item(Kind::Weapon, 1853, 2)),
-        ];
-        let saved = Character {
-            sets,
-            ..character()
-        };
-        let mut world = bevy::prelude::World::new();
-        let entity = world.spawn_empty().id();
-        put_character(&mut world, entity, &saved, Some(99));
-        let loaded = world.resource::<WeaponSets>();
-        let held = loaded.halves[loaded.selected]
-            .each_ref()
-            .map(|half| half.as_ref().map(|dropped| dropped.item));
-        assert_eq!(held, [Some(3096), Some(1853)]);
-    }
-
-    #[test]
-    fn a_load_gives_back_the_day_bank_of_the_art_slots() {
-        let mut night = ArtSlots::carried(
-            [Some(1022), None, None, None, None],
-            [None, Some(1023), None, None, None],
-            1,
-        );
-        night.turn(true);
-        let saved = Character {
-            slots: night,
-            ..character()
-        };
-        let mut world = bevy::prelude::World::new();
-        let entity = world.spawn_empty().id();
-        put_character(&mut world, entity, &saved, Some(99));
-        let slots = world.resource::<ArtSlots>();
-        assert_eq!(
-            (slots.arts, slots.selected),
-            ([Some(1022), None, None, None, None], 1)
-        );
-    }
-
-    #[test]
-    fn a_load_counts_the_heros_skill_slots_from_its_base() {
-        // A Dwarf of level 29 holding five skills, one to learn, as an older save read him: its
-        // count of the skills learnt passed over.
-        let mut base = opensacred_rules::fight::Base::default();
-        base.skills[..5].copy_from_slice(&[2, 10, 11, 5, 29]);
-        let text = ron::to_string(&Experience::carried((1_800_000, 29), (0, 9, 1), 5))
-            .unwrap()
-            .replace("to_learn:1)", "to_learn:1,learnt:3)");
-        let read: Experience = ron::from_str(&text).unwrap();
-        let saved = Character {
-            experience: read,
-            base,
-            ..character()
-        };
-        let mut world = bevy::prelude::World::new();
-        let entity = world.spawn_empty().id();
-        put_character(&mut world, entity, &saved, Some(99));
-        let rules = opensacred_rules::fight::Rules::default();
-        let mut loaded = world.resource::<crate::fight::Experience>().0;
-        let mut carried = Experience::carried((1_800_000, 29), (0, 9, 1), 5);
-        let to_30 = opensacred_rules::fight::level_end(29) - 1_800_000;
-        assert!(loaded.add(to_30, &rules) && carried.add(to_30, &rules));
-        // Level 30 counts his five slots, the one to learn and the one it opens.
-        assert_eq!((loaded.skill_points, carried.skill_points), (13, 13));
-    }
-
-    #[test]
-    fn an_import_starts_with_no_kills_by_type_and_no_levels_records_which_a_load_puts_back() {
-        let mut kills = Kills::default();
-        kills.record(
-            crate::statistics::Foe {
-                creature: 76,
-                level: 3,
-                ..Default::default()
-            },
-            (80, 20),
-        );
-        let mut history = History::default();
-        history.rise(1, 4, crate::statistics::LevelRecord::default());
-        let saved = Character {
-            kills: kills.clone(),
-            history: history.clone(),
-            ..character()
-        };
-        let put = |health| {
-            let mut world = bevy::prelude::World::new();
-            let entity = world.spawn_empty().id();
-            put_character(&mut world, entity, &saved, health);
-            (
-                world.resource::<Kills>().clone(),
-                world.resource::<History>().clone(),
-            )
-        };
-        assert_eq!(put(Some(99)), (kills.clone(), history));
-        assert_eq!(put(None), (Kills::default(), History::default()));
-        // Loading a character with no kills replaces a prior character's kills and last foe.
-        let mut world = bevy::prelude::World::new();
-        world.insert_resource(kills);
-        assert!(world.resource::<Kills>().last_foe().is_some());
-        let entity = world.spawn_empty().id();
-        put_character(&mut world, entity, &character(), Some(99));
-        assert_eq!(world.resource::<Kills>().last_foe(), None);
-    }
-
-    #[test]
-    fn a_walk_goes_on_to_its_target_on_the_level_a_click_chose() {
-        let heights = Heights::default();
-        let target = Vec3::new(1300.0, 2.0, 6800.0);
-        // No level chosen: whatever level the way reaches.
-        let walk = Walk::of(target, None, Some(&heights));
-        assert_eq!(walk.floor, None);
-        assert_eq!(walk.order(&heights), (target, None));
-        // The ground chosen: the ground's.
-        let walk = Walk::of(target, Some(None), Some(&heights));
-        assert_eq!(walk.floor, Some(0));
-        assert_eq!(walk.order(&heights), (target, Some(None)));
-        // A floor that no building holds at the target any more: whatever level the way reaches.
-        let walk = Walk {
-            floor: Some(2),
-            ..walk
-        };
-        assert_eq!(walk.order(&heights), (target, None));
-    }
-
-    #[test]
-    fn a_load_starts_at_the_saves_zoom_but_where_the_run_names_one() {
-        let (header, character, hero) = (header("zoomed", 10), character(), hero());
-        let game = game_of((&header, &character), &hero, crate::game::Shows::default());
-        assert_eq!(game.zoom, Some(1.5));
-        // The character's class and name, not the header's, which the saves' list shows.
-        assert_eq!(
-            (game.class, game.name.as_deref()),
-            (Some(Class::Seraphim), Some("Elda"))
-        );
-        // The hero's sector, of its cell.
-        let cell = crate::paths::cell_of(hero.at.0, hero.at.1);
-        let side = i32::try_from(opensacred_data::world::SIDE).unwrap();
-        let sector = |c: i32| u32::try_from(c.div_euclid(side)).unwrap();
-        assert_eq!(game.sector, Some((sector(cell.0), sector(cell.1))));
-        assert_eq!(game.tree.as_deref(), Some("addon-type_npc_zwerg"));
-        // The run's `--zoom` holds over the save's.
-        let shows = crate::game::Shows::of(&NewGame {
-            zoom: Some(0.5),
-            ..NewGame::default()
-        });
-        assert_eq!(game_of((&header, &character), &hero, shows).zoom, Some(0.5));
-    }
-
-    /// The scripts of a game in the middle of its quests: a variable, a quest set up, a timer, a
-    /// function done, the `rand()` on, two batches of the play's records of the world, a trigger
-    /// opened and a quest's item taken.
-    fn saved_scripts() -> Scripts {
-        use opensacred_data::netscript::{Body, Operand, Record, Value};
-        let mut state = opensacred_rules::quests::Scripts::default();
-        state.variables.set("played", 3);
-        state.quests.set_up(1202, &mut |_| true);
-        state.timers.set(7, "zeit1202", 4320);
-        // A cave's entrance that the lens draws (#2932).
-        state.map_places.0.push(opensacred_rules::quests::MapPlace {
-            cell: (3249, 2509),
-            kind: 2,
-        });
-        let record = |kind, name: &str| Record {
-            kind,
-            body: Body::Operands(vec![Operand {
-                tag: 0x01,
-                value: Value::Str(name.to_owned()),
-            }]),
-        };
-        Scripts {
-            seed: 0x5EED,
-            scripts: crate::scripts::Saved {
-                state,
-                done: vec![("start.luau".to_owned(), "Region3Init".to_owned())],
-                rng: opensacred_rules::spawning::Rng::of(1, 2, 3),
-                mode: crate::scripts::Mode {
-                    anim: true,
-                    cinema: false,
-                },
-            },
-            npcs: crate::npcs::Saved {
-                records: vec![
-                    vec![record(1, "res:giver"), record(3, "chest")],
-                    vec![record(5, "res:giver")],
-                ],
-                opened: ["gate".to_owned()].into(),
-                taken: [12].into(),
-                ..crate::npcs::Saved::default()
-            },
-        }
-    }
-
-    /// The world of a game played a while: gold in the town stash, the land about a cell explored
-    /// and its sector entered, the map's pin and the weather (the creatures', the followers' and
-    /// the drops' parts are `npcs`' and `drops`' tests').
-    fn saved_world() -> World {
-        let mut world = World::default();
-        let gold = opensacred_rules::drops::gold_pile(250);
-        world.stash.items.push((1, gold));
-        let stamp = opensacred_rules::explored::Stamp::at(600, false);
-        world.land.stamp((3200, 2500), stamp);
-        world.sectors.enter((50, 39));
-        world.pin = Some((Vec2::new(10.0, 20.0), Vec2::new(3200.0, 2500.0)));
-        world.weather = Some(opensacred_rules::weather::Weather::default());
-        world
-    }
-
-    #[test]
-    fn a_save_reads_back_as_written_and_lists_the_newest_first() {
-        let dir = scratch("round");
-        let live = Live::default();
-        let people = (&character(), &hero());
-        let parts = (&saved_scripts(), &saved_world(), &live);
-        let picture = Picture::sample(&[90; 1024 * 768 * 4], 1024, 768).unwrap();
-        write(
-            &file(&dir, "first").unwrap(),
-            (&header("first", 10), Some(&picture)),
-            people,
-            parts,
-        )
-        .unwrap();
-        write(
-            &file(&dir, "second one").unwrap(),
-            (&header("second one", 20), None),
-            people,
-            parts,
-        )
-        .unwrap();
-        // The picture read with the header alone.
-        assert_eq!(
-            super::header(&file(&dir, "first").unwrap()).unwrap().1,
-            Some(picture.clone())
-        );
-        let Parts {
-            header: read_header,
-            character: read_character,
-            hero: read_hero,
-            scripts: read_scripts,
-            world: read_world,
-            live: read_live,
-        } = read(&file(&dir, "first").unwrap()).unwrap();
-        assert_eq!(read_live, Live::default());
-        assert_eq!(read_header, header("first", 10));
-        assert_eq!(
-            text_of(&read_character).unwrap(),
-            text_of(&character()).unwrap()
-        );
-        assert_eq!(read_hero.at, (1234.5, 6789.0));
-        assert_eq!(read_hero.heading, 135.0);
-        assert_eq!((read_hero.floor, read_hero.health), (1, 99));
-        assert_eq!(read_character.selected, Some(1078));
-        assert_eq!(read_character.runes_given, 3);
-        assert_eq!(read_hero.chain, 1.5);
-        assert_eq!(read_hero.marks, crate::fight::KnockMarks::SECOND);
-        assert_eq!(read_hero.zoom, 1.5);
-        assert_eq!(read_hero.walk, hero().walk);
-        assert_eq!(read_hero.windows, hero().windows);
-        assert_eq!(read_hero.blood, hero().blood);
-        assert_eq!(read_character.quests.quests, 12);
-        assert_eq!(read_character.quests.since_piece, 5);
-        assert_eq!(read_hero.home.map(|home| home.cell), Some((3236, 2511)));
-        assert!((read_hero.clock.minutes() - (21.0 * 60.0 + 30.0)).abs() < 1e-6);
-        // The scripts whole: their state, the functions done, the `rand()` and the placements'.
-        assert_eq!(read_scripts, saved_scripts());
-        // The world whole: the stash's gold, the land and the sectors, the pin, the weather.
-        assert_eq!(read_world, saved_world());
-        assert!(read_world.land.explored((3200, 2500)));
-        assert!(read_world.sectors.entered((50, 39)));
-        let names: Vec<String> = list(&dir).into_iter().map(|(name, _)| name).collect();
-        assert_eq!(names, ["second one", "first"]);
-        // Written again from what it read, the same bytes.
-        let again = dir.join("again.sav");
-        write(
-            &again,
-            (&read_header, Some(&picture)),
-            (&read_character, &read_hero),
-            (&read_scripts, &read_world, &read_live),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(&again).unwrap(),
-            fs::read(file(&dir, "first").unwrap()).unwrap()
-        );
-        // The write leaves no file beside it.
-        let files = fs::read_dir(&dir).unwrap().count();
-        assert_eq!(files, 3);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_save_writes_its_hash_ordered_sets_and_maps_sorted() {
-        let names: Vec<String> = (0..64).map(|n| format!("trigger{n:02}")).collect();
-        let laid: Vec<(usize, u32)> = (0..64_u32)
-            .map(|n| (usize::try_from(n).unwrap(), n * 3))
-            .collect();
-        let forward = crate::npcs::Saved {
-            opened: names.iter().cloned().collect(),
-            laid: laid.iter().copied().collect(),
-            ..Default::default()
-        };
-        let backward = crate::npcs::Saved {
-            opened: names.iter().rev().cloned().collect(),
-            laid: laid.iter().rev().copied().collect(),
-            ..Default::default()
-        };
-        let text = text_of(&forward).unwrap();
-        assert_eq!(text, text_of(&backward).unwrap());
-        let at = |item: &str| text.find(item).unwrap();
-        assert!(at("\"trigger00\"") < at("\"trigger01\""));
-        assert!(at("\"trigger62\"") < at("\"trigger63\""));
-        assert!(at("62: 186") < at("63: 189"));
-        let back: crate::npcs::Saved = ron::from_str(&text).unwrap();
-        assert_eq!(back, forward);
-    }
-
-    #[test]
-    fn a_save_that_does_not_read_stands_in_the_slots_and_is_not_loaded() {
-        let dir = scratch("stale");
-        let live = Live::default();
-        let people = (&character(), &hero());
-        let parts = (&saved_scripts(), &World::default(), &live);
-        write(
-            &file(&dir, "GAME01").unwrap(),
-            (&header("now", 2), None),
-            people,
-            parts,
-        )
-        .unwrap();
-        // A postcard save of before #4095 whose header reads as the last postcard layout's, and
-        // one of whose bytes only the version reads.
-        let mut before = postcard::to_allocvec(&Header {
-            version: 91,
-            ..header("old", 1)
-        })
-        .unwrap();
-        before.extend([0xFF; 3]);
-        fs::write(file(&dir, "GAME02").unwrap(), before).unwrap();
-        let mut bytes = postcard::to_allocvec(&86_u32).unwrap();
-        bytes.extend([0xFF; 3]);
-        fs::write(file(&dir, "GAME03").unwrap(), bytes).unwrap();
-        fs::write(file(&dir, "GAME04").unwrap(), []).unwrap();
-        // A save whose header does not read.
-        write_parts(&file(&dir, "GAME05").unwrap(), &[(HEADER, b"(version: ")]).unwrap();
-        let (_, listed) = slots(&dir);
-        let shown: Vec<(&str, &str, bool)> = listed
-            .iter()
-            .map(|slot| (slot.stem.as_str(), slot.header.name.as_str(), slot.stale))
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                ("GAME01", "now", false),
-                ("GAME02", "old", true),
-                ("GAME03", "GAME03", true),
-                ("GAME05", "GAME05", true)
-            ]
-        );
-        assert!(listed[1].picture.is_none() && listed[2].header.saved > 0);
-        assert_eq!(
-            (listed[2].header.version, listed[3].header.version),
-            (86, 0)
-        );
-        assert!(read(&file(&dir, "GAME02").unwrap()).is_err());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_name_finds_the_first_slot_that_reads_whose_save_bears_it() {
-        let dir = scratch("named");
-        let live = Live::default();
-        let people = (&character(), &hero());
-        let parts = (&saved_scripts(), &World::default(), &live);
-        // A postcard save of before #4095.
-        let before = postcard::to_allocvec(&header("old", 1)).unwrap();
-        fs::write(file(&dir, "GAME01").unwrap(), before).unwrap();
-        for (stem, header) in [
-            ("GAME00", header(QUICK_SAVE, 1)),
-            ("GAME02", header("mage", 2)),
-            ("GAME04", header("old", 3)),
-            ("GAME05", header("mage", 4)),
-            ("mage", header("mage", 5)),
-        ] {
-            write(&file(&dir, stem).unwrap(), (&header, None), people, parts).unwrap();
-        }
-        assert_eq!(slot_named(&dir, QUICK_SAVE).as_deref(), Some("GAME00"));
-        // The first slot by its file's name, the console's own files left out.
-        assert_eq!(slot_named(&dir, "mage").as_deref(), Some("GAME02"));
-        // A slot that does not read is passed over.
-        assert_eq!(slot_named(&dir, "old").as_deref(), Some("GAME04"));
-        // A name that no slot bears: the console's save takes the first free slot.
-        assert_eq!(slot_named(&dir, "dwarf"), None);
-        assert_eq!(free_slot(&dir), "GAME03");
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_save_of_another_version_reads_and_one_whose_part_does_not_is_refused() {
-        let dir = scratch("version");
-        let live = Live::default();
-        let people = (&character(), &hero());
-        let parts = (&saved_scripts(), &World::default(), &live);
-        for version in [VERSION - 1, VERSION + 1] {
-            let other = Header {
-                version,
-                ..header("other", 1)
-            };
-            write(&file(&dir, "other").unwrap(), (&other, None), people, parts).unwrap();
-            assert_eq!(read(&file(&dir, "other").unwrap()).unwrap().header, other);
-            assert_eq!(list(&dir), [("other".to_owned(), other)]);
-        }
-        // A header edited: a field missing reads where it is an `Option`, an unknown one is
-        // passed over, and a field missing that is neither refuses it, by its file and part.
-        let path = file(&dir, "edited").unwrap();
-        let texts = [
-            text_of(&character()).unwrap(),
-            text_of(&hero()).unwrap(),
-            text_of(&saved_scripts()).unwrap(),
-            text_of(&World::default()).unwrap(),
-            text_of(&live).unwrap(),
-        ];
-        let with_header = |header: &str| {
-            let entries = [
-                (HEADER, header.as_bytes()),
-                (CHARACTER, texts[0].as_bytes()),
-                (HERO, texts[1].as_bytes()),
-                (SCRIPTS, texts[2].as_bytes()),
-                (WORLD, texts[3].as_bytes()),
-                (LIVE, texts[4].as_bytes()),
-            ];
-            write_parts(&path, &entries).unwrap();
-            read(&path).map(|parts| parts.header)
-        };
-        let text = text_of(&header("edited", 2)).unwrap();
-        let edited = |field: &str, with: &str| {
-            let lines = text.lines().map(|line| {
-                if line.trim_start().starts_with(field) {
-                    with
-                } else {
-                    line
-                }
-            });
-            lines.collect::<Vec<_>>().join("\n")
-        };
-        assert_eq!(
-            with_header(&edited("tree:", "    gone: 3,")).unwrap(),
-            Header {
-                tree: None,
-                ..header("edited", 2)
-            }
-        );
-        let error = format!("{:#}", with_header(&edited("level:", "")).unwrap_err());
-        assert!(
-            error.contains("edited.sav") && error.contains(HEADER) && error.contains("level"),
-            "{error}"
-        );
-        // A part that does not parse is refused by its file and part.
-        let error = format!("{:#}", with_header("(version: 92,").unwrap_err());
-        assert!(
-            error.contains("edited.sav") && error.contains(HEADER),
-            "{error}"
-        );
-        // And a part that is not there.
-        write_parts(&path, &[(HEADER, text.as_bytes())]).unwrap();
-        let error = format!("{:#}", read(&path).unwrap_err());
-        assert!(error.contains("no hero.ron"), "{error}");
-        // A field of a default missing reads as its default, the reading of every part.
-        #[derive(Deserialize, Debug, PartialEq)]
-        struct Part {
-            name: String,
-            #[serde(default)]
-            count: u32,
-        }
-        write_parts(&path, &[(HERO, b"(name: \"Elda\")")]).unwrap();
-        let archive = Archive::open(&path).unwrap();
-        let part: Part = part_of(&archive, HERO).unwrap();
-        assert_eq!(
-            part,
-            Part {
-                name: "Elda".to_owned(),
-                count: 0
-            }
-        );
-        drop(archive);
-        for bad in ["", "../up", "a/b", "a.sav"] {
-            assert!(file(&dir, bad).is_err(), "{bad}");
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A part's text without its top-level fields `fields`, as a player trims it by hand.
-    fn without(text: &str, fields: &[&str]) -> String {
-        let mut dropping = false;
-        let mut kept = Vec::new();
-        for line in text.lines() {
-            let field = line
-                .strip_prefix("    ")
-                .and_then(|rest| rest.split_once(':'))
-                .map(|(name, _)| name)
-                .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-            match field {
-                Some(name) if !name.is_empty() => dropping = fields.contains(&name),
-                _ if !line.starts_with(' ') => dropping = false,
-                _ => {}
-            }
-            if !dropping {
-                kept.push(line);
-            }
-        }
-        kept.join("\n")
-    }
-
-    #[test]
-    fn a_save_of_its_required_fields_alone_reads_the_rest_at_their_defaults() {
-        // The character's and the hero's fields of a default left out, their required ones kept.
-        let defaulted = [
-            "selected",
-            "combos",
-            "tally",
-            "kills",
-            "history",
-            "wins",
-            "runes_given",
-            "quests",
-            "survival",
-            "quest_bits",
-            "portals",
-        ];
-        let trimmed = without(&text_of(&character()).unwrap(), &defaulted);
-        for field in defaulted {
-            assert!(!trimmed.contains(&format!("\n    {field}:")), "{field}");
-        }
-        let read: Character = ron::from_str(&trimmed).unwrap();
-        let nothing = Character {
-            selected: None,
-            combos: HeroCombos::default(),
-            tally: Tally::default(),
-            kills: Kills::default(),
-            history: History::default(),
-            wins: Wins::default(),
-            runes_given: 0,
-            quests: opensacred_rules::rewards::QuestCounts::default(),
-            survival: 0.0,
-            quest_bits: QuestBits::default(),
-            portals: 0,
-            ..character()
-        };
-        assert_eq!(text_of(&read).unwrap(), text_of(&nothing).unwrap());
-        let defaulted = [
-            "effects",
-            "home",
-            "queue",
-            "chain",
-            "marks",
-            "zoom",
-            "walk",
-            "windows",
-            "blood",
-            "just_placed",
-        ];
-        let trimmed = without(&text_of(&hero()).unwrap(), &defaulted);
-        for field in defaulted {
-            assert!(!trimmed.contains(&format!("\n    {field}:")), "{field}");
-        }
-        let read: Hero = ron::from_str(&trimmed).unwrap();
-        let nothing = Hero {
-            effects: Effects::default(),
-            home: None,
-            queue: crate::npcs::SavedQueue::default(),
-            chain: 1.0,
-            marks: 0,
-            zoom: 1.0,
-            walk: None,
-            windows: Windows::default(),
-            blood: None,
-            just_placed: false,
-            ..hero()
-        };
-        assert_eq!(text_of(&read).unwrap(), text_of(&nothing).unwrap());
-        // The world and what lives, written by hand: nothing of it but the names' table.
-        let world: World = ron::from_str("()").unwrap();
-        assert_eq!(world, World::default());
-        let live: Live = ron::from_str("(refs: ([]))").unwrap();
-        assert_eq!(live, Live::default());
-        // A structure of counters gives what it lists, and nothing of the rest.
-        let tally: Tally = ron::from_str("(kills: 3)").unwrap();
-        assert_eq!(
-            tally,
-            Tally {
-                kills: 3,
-                ..Tally::default()
-            }
-        );
-        let world: World = ron::from_str("(ridden: true, arrows: [((1.0, 2.0, 3.0), 4)])").unwrap();
-        assert_eq!(
-            world,
-            World {
-                ridden: true,
-                arrows: vec![(Vec3::new(1.0, 2.0, 3.0), 4)],
-                ..World::default()
-            }
-        );
-        // An item without its amount and sockets is one item with none.
-        let item: opensacred_rules::drops::Dropped = ron::from_str(
-            "(kind: Gold, item: 1712, level: 0, key: 16, quality: 0, values: None, named: None)",
-        )
-        .unwrap();
-        assert_eq!((item.amount, item.socketed.len()), (1, 0));
-    }
-
-    #[test]
-    fn a_save_without_a_required_field_is_refused_by_its_name() {
-        let refused = |text: String, field: &str| {
-            assert!(!text.contains(&format!("\n    {field}:")), "{field}");
-            text
-        };
-        let error = ron::from_str::<Hero>(&refused(
-            without(&text_of(&hero()).unwrap(), &["health"]),
-            "health",
-        ))
-        .unwrap_err();
-        assert!(error.to_string().contains("`health`"), "{error}");
-        for field in ["name", "class", "pack"] {
-            let error = ron::from_str::<Character>(&refused(
-                without(&text_of(&character()).unwrap(), &[field]),
-                field,
-            ))
-            .unwrap_err();
-            assert!(error.to_string().contains(&format!("`{field}`")), "{error}");
-        }
-        let error = ron::from_str::<Header>(&refused(
-            without(&text_of(&header("hand", 1)).unwrap(), &["class"]),
-            "class",
-        ))
-        .unwrap_err();
-        assert!(error.to_string().contains("`class`"), "{error}");
-        let error = ron::from_str::<Scripts>(&refused(
-            without(&text_of(&saved_scripts()).unwrap(), &["seed"]),
-            "seed",
-        ))
-        .unwrap_err();
-        assert!(error.to_string().contains("`seed`"), "{error}");
-        let error = ron::from_str::<Live>("()").unwrap_err();
-        assert!(error.to_string().contains("`refs`"), "{error}");
-        let error = ron::from_str::<opensacred_rules::drops::Dropped>(
-            "(kind: Gold, level: 0, key: 16, quality: 0)",
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("`item`"), "{error}");
-    }
-
-    #[test]
-    fn a_characters_skill_slots_are_written_to_the_last_held_and_read_from_the_originals_eight() {
-        let mut character = character();
-        character.base.skills[..3].copy_from_slice(&[12, 25, 4]);
-        character.base.levels[..3].copy_from_slice(&[3, 0, 1]);
-        let text = ron::to_string(&character).unwrap();
-        assert!(text.contains("skills:(12,25,4)"), "{text}");
-        assert_eq!(
-            ron::from_str::<Character>(&text).unwrap().base,
-            character.base
-        );
-        // A slot past the original's eight reads back.
-        let mut more = character.clone();
-        more.base.skills[14] = 9;
-        more.base.levels[14] = 2;
-        let text = ron::to_string(&more).unwrap();
-        assert_eq!(ron::from_str::<Character>(&text).unwrap().base, more.base);
-        // The version 136's character, its eight slots each.
-        let older = ron::to_string(&character)
-            .unwrap()
-            .replace("skills:(12,25,4)", "skills:(12,25,4,0,0,0,0,7)")
-            .replace("levels:(3,0,1)", "levels:(3,0,1,0,0,0,0,0)");
-        let read = ron::from_str::<Character>(&older).unwrap();
-        assert_eq!(read.base.skills[..8], [12, 25, 4, 0, 0, 0, 0, 7]);
-        assert_eq!(read.base.levels, character.base.levels);
-    }
-
-    #[test]
-    fn a_save_of_the_version_92_reads_its_character_from_its_hero() {
-        let dir = scratch("older");
-        let path = file(&dir, "older").unwrap();
-        let header = Header {
-            version: 92,
-            class: Class::Seraphim,
-            hero: "Elda".to_owned(),
-            ..header("older", 1)
-        };
-        let texts = [
-            text_of(&header).unwrap(),
-            older_hero_text(&character()),
-            text_of(&older_scripts()).unwrap(),
-            text_of(&World::default()).unwrap(),
-            text_of(&Live::default()).unwrap(),
-        ];
-        let entries = [HEADER, HERO, SCRIPTS, WORLD, LIVE]
-            .into_iter()
-            .zip(&texts)
-            .map(|(name, text)| (name, text.as_bytes()))
-            .collect::<Vec<_>>();
-        write_parts(&path, &entries).unwrap();
-        let parts = read(&path).unwrap();
-        assert_eq!(
-            text_of(&parts.character).unwrap(),
-            text_of(&character()).unwrap()
-        );
-        assert_eq!(text_of(&parts.hero).unwrap(), text_of(&hero()).unwrap());
-        // Written again, it holds its character apart.
-        let again = file(&dir, "again").unwrap();
-        write(
-            &again,
-            (&parts.header, None),
-            (&parts.character, &parts.hero),
-            (&parts.scripts, &parts.world, &parts.live),
-        )
-        .unwrap();
-        let archive = Archive::open(&again).unwrap();
-        let character: Character = part_of(&archive, CHARACTER).unwrap();
-        assert_eq!(character.name, "Elda");
-        drop(archive);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The scripts of a save older than [`QUEST_BITS_KEPT`] whose variable `HeroQBit` holds the
-    /// quest bits of [`character`], on silver.
-    fn older_scripts() -> Scripts {
-        let mut scripts = saved_scripts();
-        let state = &mut scripts.scripts.state;
-        state.difficulty = 1;
-        state.variables.set(crate::scripts::QUEST_BITS, 0b100_0001);
-        scripts
-    }
-
-    #[test]
-    fn a_save_of_the_version_98_takes_its_quest_bits_from_its_scripts_variable_and_a_later_not() {
-        let dir = scratch("quest-bits");
-        let none = Character {
-            quest_bits: QuestBits::default(),
-            ..character()
-        };
-        let cases = [
-            (98, without(&text_of(&none).unwrap(), &["quest_bits"])),
-            (VERSION, text_of(&none).unwrap()),
-        ];
-        for (version, character_text) in cases {
-            let path = file(&dir, &format!("v{version}")).unwrap();
-            let header = Header {
-                version,
-                ..header("quest bits", 1)
-            };
-            let texts = [
-                text_of(&header).unwrap(),
-                character_text,
-                text_of(&hero()).unwrap(),
-                text_of(&older_scripts()).unwrap(),
-                text_of(&World::default()).unwrap(),
-                text_of(&Live::default()).unwrap(),
-            ];
-            let entries = [HEADER, CHARACTER, HERO, SCRIPTS, WORLD, LIVE]
-                .into_iter()
-                .zip(&texts)
-                .map(|(name, text)| (name, text.as_bytes()))
-                .collect::<Vec<_>>();
-            write_parts(&path, &entries).unwrap();
-            let bits = read(&path).unwrap().character.quest_bits;
-            let wanted = if version < QUEST_BITS_KEPT {
-                character().quest_bits
-            } else {
-                QuestBits::default()
-            };
-            assert_eq!(bits, wanted, "{version}");
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_hero_loaded_with_over_a_second_of_form_50_loses_every_drowning_55() {
-        use opensacred_rules::arts::{DROWNS, FORMED};
-        use opensacred_rules::fight::Effect;
-        let mut effects = Effects::default();
-        effects.add(Effect::new(FORMED, 0.0), 2.0);
-        effects.add(Effect::new(DROWNS, 1.0), 5.0);
-        effects.add(Effect::new(DROWNS, 2.0), 4.0);
-        clean_loaded_effects(&mut effects);
-        assert!(effects.holds(FORMED));
-        assert!(!effects.holds(DROWNS));
-        // With 1 s or less of effect 50 left, drowning stays.
-        let mut ending = Effects::default();
-        ending.add(Effect::new(FORMED, 0.0), 1.0);
-        ending.add(Effect::new(DROWNS, 1.0), 5.0);
-        clean_loaded_effects(&mut ending);
-        assert!(ending.holds(DROWNS));
-    }
-
-    #[test]
-    fn restore_and_resume_preserve_cleaned_hero_effects_knock_marks_and_npc_sources() {
-        use bevy::ecs::system::RunSystemOnce;
-        use opensacred_rules::arts::{DROWNS, FORMED};
-        use opensacred_rules::fight::{Effect, Poison};
-
-        let run_case = |populate_hero_doing: bool| {
-            // Prepare a saved hero with Daemon form 50 (> 1 s), drowning 55, and an NPC-sourced
-            // poison effect mapped into `refs`.
-            let mut source_app = App::new();
-            source_app.add_plugins(crate::names::NamesPlugin);
-            let source_npc = source_app
-                .world_mut()
-                .spawn(crate::names::Named(crate::names::Id::Born(4)))
-                .id();
-            let mut raw_effects = Effects::default();
-            raw_effects.add(Effect::new(FORMED, 0.0), 2.0);
-            raw_effects.add(Effect::new(DROWNS, 1.0), 5.0);
-            raw_effects.poison(
-                Poison {
-                    whole: 4,
-                    value: 0.4,
-                    seconds: 12.0,
-                    gathered: 3,
-                },
-                source_npc,
-            );
-            let mut refs = Refs::default();
-            let saved_effects = crate::names::mapped(
-                raw_effects.clone(),
-                &mut Saving {
-                    world: source_app.world(),
-                    refs: &mut refs,
-                },
-            );
-
-            let mut saved_hero = hero();
-            saved_hero.effects = saved_effects.clone();
-            saved_hero.marks = crate::fight::KnockMarks::FIRST;
-
-            let hero_doing = if populate_hero_doing {
-                // Simulate an older save's `live.ron` holding an uncleaned hero `effects` copy
-                // and `marks: None`.
-                crate::doings::Doing::with_effects_and_marks(Some(saved_effects), None)
-            } else {
-                crate::doings::Doing::default()
-            };
-            let live = Live {
-                refs,
-                doings: crate::doings::Doings(vec![(crate::names::Id::Hero, hero_doing)]),
-                ..Live::default()
-            };
-
-            let mut app = App::new();
-            app.add_plugins((
-                bevy::MinimalPlugins,
-                bevy::asset::AssetPlugin::default(),
-                crate::names::NamesPlugin,
-            ));
-            let hero_entity = app
-                .world_mut()
-                .spawn((
-                    crate::names::Named(crate::names::Id::Hero),
-                    Body::standing(),
-                    Transform::default(),
-                    crate::fight::Base(opensacred_rules::fight::Base::default()),
-                    Health {
-                        current: 100,
-                        most: 100,
-                        level: 1,
-                    },
-                ))
-                .id();
-            app.insert_resource(Restore(
-                Box::new((character(), saved_hero)),
-                Box::default(),
-                Box::new(live),
-            ));
-
-            // `restore` runs before sectors spawn NPCs (`Id::Born(4)` is not in `Names` yet).
-            app.world_mut().run_system_once(restore).unwrap();
-            assert!(app.world().contains_resource::<Resuming>());
-
-            // Sectors spawn the NPC before `resume` completes.
-            let loaded_npc = app
-                .world_mut()
-                .spawn(crate::names::Named(crate::names::Id::Born(4)))
-                .id();
-            app.world_mut().run_system_once(resume).unwrap();
-            assert!(!app.world().contains_resource::<Resuming>());
-
-            let effects = app.world().get::<Effects>(hero_entity).unwrap();
-            assert!(effects.holds(FORMED));
-            assert!(
-                !effects.holds(DROWNS),
-                "drowning 55 must stay removed after resume (populate_hero_doing={populate_hero_doing})"
-            );
-            let poison_sources: Vec<Entity> = effects
-                .timed()
-                .iter()
-                .filter_map(|timed| timed.source)
-                .collect();
-            assert_eq!(
-                poison_sources,
-                vec![loaded_npc],
-                "NPC effect source must resolve at resume rather than be lost in restore"
-            );
-            assert_eq!(
-                app.world()
-                    .get::<crate::fight::KnockMarks>(hero_entity)
-                    .map(|marks| marks.0),
-                Some(crate::fight::KnockMarks::FIRST),
-                "hero KnockMarks must survive resume (populate_hero_doing={populate_hero_doing})"
-            );
-        };
-
-        run_case(true);
-        run_case(false);
-    }
-
-    #[test]
-    fn put_character_on_import_normalizes_night_vampiress_base_to_day_form() {
-        let day_attrs = [18, 22, 14, 16, 12, 10];
-        let night_attrs = [34, 28, 20, 24, 16, 12];
-
-        for with_forms in [true, false] {
-            let mut world = bevy::prelude::World::new();
-            if with_forms {
-                world.insert_resource(crate::forms::Forms::for_test_bases(
-                    false,
-                    day_attrs,
-                    night_attrs,
-                ));
-            }
-            let day_base = opensacred_rules::fight::Base {
-                attributes: day_attrs,
-                night: false,
-                ..opensacred_rules::fight::Base::default()
-            };
-            let hero_entity = world
-                .spawn((
-                    Body::standing(),
-                    crate::fight::Base(day_base),
-                    Health {
-                        current: 100,
-                        most: 100,
-                        level: 1,
-                    },
-                ))
-                .id();
-            let mut night_character = character();
-            night_character.class = Class::Vampiress;
-            night_character.base.attributes = night_attrs;
-            night_character.base.night = true;
-
-            put_character(&mut world, hero_entity, &night_character, None);
-            let loaded = world.get::<crate::fight::Base>(hero_entity).unwrap().0;
-            assert_eq!(
-                loaded.attributes, day_attrs,
-                "with_forms={with_forms}: imported Vampiress must keep day base attributes"
-            );
-            assert!(
-                !loaded.night,
-                "with_forms={with_forms}: imported Vampiress must start with night == false"
-            );
-        }
-    }
-
-    #[test]
-    fn put_character_hydrates_static_base_fields_from_active_tables_and_reads_full_or_slim_ron() {
-        let active_base = opensacred_rules::fight::Base {
-            id: 1,
-            attributes: [25, 21, 19, 17, 15, 13],
-            bonus: [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10], [11, 12]],
-            bonus_value: [5, 10, 15, 20, 25, 30],
-            bonus_class: [1, 0, 2, 0, 3, 0],
-            damping: [
-                [10, 20, 30, 40, 50],
-                [11, 21, 31, 41, 51],
-                [12, 22, 32, 42, 52],
-                [13, 23, 33, 43, 53],
-            ],
-            experience: [120, 240],
-            learnable: [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32],
-            ..opensacred_rules::fight::Base::default()
-        };
-        let mut stale_saved = character();
-        stale_saved.base = opensacred_rules::fight::Base {
-            id: 77,
-            attributes: [1, 2, 3, 4, 5, 6],
-            bonus: [[9, 9]; 6],
-            bonus_value: [88; 6],
-            bonus_class: [7; 6],
-            damping: [[99; 5]; 4],
-            experience: [900, 901],
-            skills: [12, 25, 4, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0],
-            extras: [3, 4, 5, 6, 7, 8],
-            levels: [2, 1, 3, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
-            learnable: [99; 16],
-            night: false,
-            vision: false,
-            hardened: opensacred_rules::fight::Hardened::Platinum,
-        };
-
-        for health in [Some(99), None] {
-            let mut world = bevy::prelude::World::new();
-            let hero_entity = world
-                .spawn((
-                    Body::standing(),
-                    crate::fight::Base(active_base),
-                    Health {
-                        current: 100,
-                        most: 100,
-                        level: 1,
-                    },
-                ))
-                .id();
-            put_character(&mut world, hero_entity, &stale_saved, health);
-            let loaded = world.get::<crate::fight::Base>(hero_entity).unwrap().0;
-            assert_eq!(loaded.id, active_base.id);
-            assert_eq!(loaded.attributes, active_base.attributes);
-            assert_eq!(loaded.bonus, active_base.bonus);
-            assert_eq!(loaded.bonus_value, active_base.bonus_value);
-            assert_eq!(loaded.bonus_class, active_base.bonus_class);
-            assert_eq!(loaded.damping, active_base.damping);
-            assert_eq!(loaded.experience, active_base.experience);
-            assert_eq!(loaded.learnable, active_base.learnable);
-            assert_eq!(loaded.hardened, active_base.hardened);
-            assert_eq!(loaded.skills, stale_saved.base.skills);
-            assert_eq!(loaded.extras, stale_saved.base.extras);
-            assert_eq!(loaded.levels, stale_saved.base.levels);
-        }
-
-        // Full RON `Character` (as written by existing saves/exports) round-trips cleanly.
-        let full_text = text_of(&stale_saved).unwrap();
-        let read_full: Character = ron::from_str(&full_text).unwrap();
-        assert_eq!(read_full.base, stale_saved.base);
-
-        // Slim RON `Base` (omitting static table fields) also deserializes cleanly.
-        let slim_base = "(skills: (12, 25, 4, 0, 0, 0, 0, 7), extras: (3, 4, 5, 6, 7, 8), levels: (2, 1, 3, 0, 0, 0, 0, 5))";
-        let read_slim: opensacred_rules::fight::Base = ron::from_str(slim_base).unwrap();
-        assert_eq!(read_slim.skills[..8], [12, 25, 4, 0, 0, 0, 0, 7]);
-        assert_eq!(read_slim.extras, [3, 4, 5, 6, 7, 8]);
-        assert_eq!(read_slim.levels[..8], [2, 1, 3, 0, 0, 0, 0, 5]);
-    }
-
-    #[test]
-    fn put_character_clears_held_item_on_import_and_preserves_it_on_load() {
-        let held = crate::pickup::Held {
-            key: 9,
-            dropped: opensacred_rules::drops::Dropped {
-                kind: opensacred_rules::drops::Kind::Weapon,
-                item: 1853,
-                level: 1,
-                key: 9,
-                quality: 0,
-                amount: 1,
-                values: None,
-                named: None,
-                socketed: Vec::new(),
-                name_key: 0,
-                script: None,
-            },
-            size: (1, 2),
-        };
-        let mut source_pack = Pack::default();
-        source_pack.held = Some(held.clone());
-        let hero_with_held = Character {
-            pack: source_pack.kept(),
-            ..character()
-        };
-
-        // Import (`health == None`) clears any cursor item even if a hero file carried one.
-        let mut import_world = bevy::prelude::World::new();
-        import_world.insert_resource(Pack::default());
-        let import_hero = import_world
-            .spawn((
-                Body::standing(),
-                crate::fight::Base(opensacred_rules::fight::Base::default()),
-                Health {
-                    current: 100,
-                    most: 100,
-                    level: 1,
-                },
-            ))
-            .id();
-        put_character(&mut import_world, import_hero, &hero_with_held, None);
-        assert_eq!(import_world.resource::<Pack>().held, None);
-
-        // Full-save load (`health == Some(_)`) preserves the saved cursor item (#2822).
-        let mut load_world = bevy::prelude::World::new();
-        load_world.insert_resource(Pack::default());
-        let load_hero = load_world
-            .spawn((
-                Body::standing(),
-                crate::fight::Base(opensacred_rules::fight::Base::default()),
-                Health {
-                    current: 100,
-                    most: 100,
-                    level: 1,
-                },
-            ))
-            .id();
-        put_character(&mut load_world, load_hero, &hero_with_held, Some(99));
-        assert_eq!(load_world.resource::<Pack>().held, Some(held));
-    }
-
-    #[test]
-    fn put_character_restores_unlocked_portals_on_both_load_and_import() {
-        let mask = (1 << 0) | (1 << 12) | (1 << 14);
-        let saved = Character {
-            portals: mask,
-            ..character()
-        };
-        for health in [Some(100), None] {
-            let mut world = bevy::prelude::World::new();
-            let hero_entity = world
-                .spawn((
-                    Body::standing(),
-                    crate::fight::Base(opensacred_rules::fight::Base::default()),
-                    Health {
-                        current: 100,
-                        most: 100,
-                        level: 1,
-                    },
-                ))
-                .id();
-            put_character(&mut world, hero_entity, &saved, health);
-            assert_eq!(world.resource::<crate::portals::Unlocked>().0, mask);
-        }
-    }
-}
+pub(crate) mod tests;

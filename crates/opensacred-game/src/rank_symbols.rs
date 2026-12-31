@@ -29,7 +29,7 @@ const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 
 /// A creature's symbol: its kind, 0 a champion's and 1 a boss's, and its look.
 #[derive(Component)]
-struct Symbol {
+pub(crate) struct Symbol {
     kind: usize,
     look: Entity,
 }

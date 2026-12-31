@@ -28,18 +28,19 @@ pub struct Rare {
 }
 
 impl Rare {
-    /// The rare values of an attacker of the items `items`, the stored attributes `attributes`
-    /// and the sets `sets` (the hero's; none for a creature), its berserk's per cent `berserk`
-    /// (its effect [`crate::arts::FRENZY`]'s list word, `0x56E165`), striking the opponent
-    /// `struck` (`0x570ED0`, #3484).
+    /// The rare values of an attacker of type `holder`, items `items`, stored attributes
+    /// `attributes` and sets `sets` (the hero's; none for a creature), its berserk's per cent
+    /// `berserk` (its effect [`crate::arts::FRENZY`]'s list word, `0x56E165`), striking the
+    /// opponent `struck` (`0x570ED0`, #3484).
     pub fn of(
         items: &[ItemValues],
+        holder: u32,
         attributes: [f32; 6],
         sets: Option<&Stats>,
         berserk: f32,
         struck: HurledAt,
     ) -> Self {
-        let effect = |id, against| item_effect(items, id, attributes, against);
+        let effect = |id, against| item_effect(items, holder, id, attributes, against);
         let grown =
             |value: f32, grow: fn(&Stats, f32) -> f32| sets.map_or(value, |sets| grow(sets, value));
         Self {
@@ -100,7 +101,7 @@ mod tests {
 
     #[test]
     fn a_creatures_rare_values_are_its_items_and_its_berserk() {
-        let rare = Rare::of(&items(), [0.0; 6], None, 0.0, against(3));
+        let rare = Rare::of(&items(), 1, [0.0; 6], None, 0.0, against(3));
         assert_eq!(
             rare,
             Rare {
@@ -113,11 +114,11 @@ mod tests {
             }
         );
         // The slot against the struck one's class counts; the berserk adds to the wounds.
-        let rare = Rare::of(&items(), [0.0; 6], None, 33.0, against(7));
+        let rare = Rare::of(&items(), 1, [0.0; 6], None, 33.0, against(7));
         assert_eq!(rare.critical, 42.0);
         assert_eq!(rare.wounds, 53.0);
         assert_eq!(
-            Rare::of(&[], [0.0; 6], None, 0.0, against(3)),
+            Rare::of(&[], 1, [0.0; 6], None, 0.0, against(3)),
             Rare::default()
         );
     }
@@ -132,7 +133,7 @@ mod tests {
             (0..n).map(move |i| (first + i, id))
         }));
         let sets = stats(&worn, Difficulty::Bronze, false);
-        let rare = Rare::of(&items(), [0.0; 6], Some(&sets), 1.0, against(3));
+        let rare = Rare::of(&items(), 1, [0.0; 6], Some(&sets), 1.0, against(3));
         assert!((rare.critical - 17.0).abs() < 1e-4);
         assert!((rare.wounds - 21.2).abs() < 1e-4);
         assert!((rare.gold_pile - 17.0).abs() < 1e-4);

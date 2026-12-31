@@ -249,8 +249,10 @@ fn name_key(name: Option<&ScriptName>, called: Option<&crate::npcs::Called>, cre
 
 /// Gives the potion held on the cursor to `follower` to drink, as the belt's are drunk
 /// (`belt::drunk`), the potion leaving the cursor used up whatever it does (`0x6D6C70`,
-/// `0x54AA80` on the follower; docs/re/ai.md, "A hireling's hands"). Whether the cursor held a
-/// potion.
+/// `0x54AA80` on the follower; docs/re/ai.md, "A hireling's hands"), except yellow combo-refill
+/// potions which a follower ignores with no sound and no consumption
+/// (docs/decisions/items.md, "Follower ignores yellow potion"). Returns whether the cursor held
+/// a potion that was consumed.
 fn gives_potion(
     commands: &mut Commands,
     (follower, health): (Entity, &mut Health),
@@ -265,10 +267,13 @@ fn gives_potion(
         .held
         .as_ref()
         .map(|held| held.dropped.item)
-        .filter(|&item| potions::kind(item).is_some())
+        .filter(|&item| healing.drink(item).is_some())
     else {
         return false;
     };
+    if matches!(healing.drink(item), Some(potions::Drink::Refills(_))) {
+        return false;
+    }
     crate::belt::drunk(
         commands,
         (follower, false),
@@ -308,8 +313,12 @@ fn press(
         MessageWriter<crate::pickup::Spent>,
         Local<Option<Rng>>,
     ),
+    (modals, cinema): (crate::inventory::Modals, Option<Res<crate::cinema::Look>>),
 ) {
-    if !buttons.just_pressed(MouseButton::Left) {
+    if modals.blocks()
+        || cinema.is_some_and(|cinema| cinema.shown())
+        || !buttons.just_pressed(MouseButton::Left)
+    {
         return;
     }
     let (Some(entries), Some(npcs), Some(tables)) = (entries, npcs, tables) else {
@@ -331,6 +340,9 @@ fn press(
     let healing = healing.map(|h| h.0).unwrap_or_default();
     let dice = dice.get_or_insert_with(|| crate::seed::dice(2904));
     let held = pack.held.as_ref().map(|held| held.dropped.item);
+    if held.is_some_and(|item| matches!(healing.drink(item), Some(potions::Drink::Refills(_)))) {
+        return;
+    }
     if gives_potion(
         &mut commands,
         (follower, &mut health),
@@ -458,10 +470,15 @@ pub struct MercenariesPlugin;
 
 impl Plugin for MercenariesPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<crate::pickup::Spent>().add_systems(
-            Update,
-            (press, dismiss_dead).run_if(in_state(AppState::InGame)),
-        );
+        app.add_message::<crate::pickup::Spent>()
+            .add_systems(
+                Update,
+                press
+                    .after(crate::frame::Step::Models)
+                    .run_if(in_state(AppState::InGame))
+                    .run_if(crate::cinema::free),
+            )
+            .add_systems(Update, dismiss_dead.run_if(in_state(AppState::InGame)));
     }
 }
 
@@ -672,6 +689,7 @@ mod tests {
 
         let mut world = World::new();
         world.init_resource::<Messages<crate::sfx::Play>>();
+        world.init_resource::<Messages<crate::knockouts::KnockOut>>();
         world.init_resource::<Pack>();
         let follower = world.spawn_empty().id();
         // The small healing potion and the drivers' combo cocktail, which no follower drinks
@@ -717,11 +735,164 @@ mod tests {
                 )
                 .unwrap()
         };
-        // Wounded, it heals; whole, the potion is spent all the same, and so is a cocktail.
+        // Wounded, it heals; whole, the healing potion is spent all the same.
         assert_eq!(press(heals, 10), (true, 24, true));
         assert_eq!(press(heals, 48), (true, 48, true));
-        assert_eq!(press(cocktail, 10), (true, 10, true));
         // Not a potion: it stays on the cursor for the hands.
         assert_eq!(press(sword, 10), (false, 10, false));
+        // Knock-out potions 6081 and 6094 (no belt slot) are also accepted and fire KnockOut.
+        assert_eq!(press(6081, 48), (true, 48, true));
+        assert_eq!(press(6094, 48), (true, 48, true));
+        let knockouts: Vec<_> = world
+            .resource_mut::<Messages<crate::knockouts::KnockOut>>()
+            .drain()
+            .collect();
+        assert_eq!(knockouts.len(), 2);
+        assert!(knockouts.iter().all(|ko| ko.creature == Some(follower)));
+        // Yellow combo-refill potions are refused with no sound and stay on the cursor
+        // (docs/decisions/items.md, "Follower ignores yellow potion").
+        world.resource_mut::<Messages<crate::sfx::Play>>().clear();
+        for yellow in [5141, 5146, cocktail] {
+            world.resource_mut::<Pack>().held = Some(crate::pickup::Held {
+                key: 0,
+                dropped: Dropped {
+                    kind: opensacred_rules::drops::Kind::Other,
+                    item: yellow,
+                    level: 0,
+                    key: 16,
+                    quality: 0,
+                    amount: 1,
+                    values: None,
+                    named: None,
+                    socketed: Vec::new(),
+                    name_key: 0,
+                    script: None,
+                },
+                size: (1, 1),
+            });
+            let result = world
+                .run_system_once(
+                    move |mut commands: Commands,
+                          mut pack: ResMut<Pack>,
+                          mut sounds: MessageWriter<crate::sfx::Play>| {
+                        let mut health = Health {
+                            current: 10,
+                            most: 48,
+                            level: 1,
+                        };
+                        let healing = potions::Potions::new([30, 60, 100], 1);
+                        let given = gives_potion(
+                            &mut commands,
+                            (follower, &mut health),
+                            &mut pack,
+                            (&healing, &mut sounds, &mut Rng::of(1, 2, 3)),
+                        );
+                        (given, health.current, pack.held.is_none())
+                    },
+                )
+                .unwrap();
+            assert_eq!(result, (false, 10, false));
+        }
+        assert_eq!(world.resource::<Messages<crate::sfx::Play>>().len(), 0);
+    }
+
+    #[test]
+    fn covering_modals_and_cinema_block_mercenaries_press() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let run = |setup: fn(&mut World)| -> u32 {
+            let mut world = World::new();
+            world.init_resource::<Messages<Remark>>();
+            world.init_resource::<Messages<crate::sfx::Play>>();
+            world.init_resource::<Messages<crate::pickup::Spent>>();
+            world.insert_resource(Rules::default());
+            world.insert_resource(Npcs::bare(&[]));
+            world.insert_resource(Tables::of_items(&[(5171, 9, 0)]));
+            world.insert_resource(crate::belt::Potions(potions::Potions::new(
+                [30, 60, 100],
+                1,
+            )));
+            let mut pack = Pack::default();
+            assert!(pack.hold(dropped(5171), (1, 1)));
+            world.insert_resource(pack);
+            let follower = world
+                .spawn((
+                    Follower::of(Entity::PLACEHOLDER),
+                    Arms::for_test(opensacred_rules::fight::Base::default(), &[], &[]),
+                    Mind::new(Vec3::ZERO, 0, (false, false), None, [70.0, 140.0], (76, 1)),
+                    Health {
+                        current: 10,
+                        most: 100,
+                        level: 1,
+                    },
+                    crate::fight::Combat(opensacred_rules::fight::combat(
+                        &opensacred_rules::fight::Base::default(),
+                        1,
+                        Default::default(),
+                        &[],
+                        &opensacred_rules::fight::Rules::default(),
+                    )),
+                ))
+                .id();
+            world.insert_resource(Entries(vec![follower]));
+            let mut buttons = ButtonInput::<MouseButton>::default();
+            buttons.press(MouseButton::Left);
+            world.insert_resource(buttons);
+            world.spawn(Window {
+                resolution: (1024, 768).into(),
+                ..Window::default()
+            });
+            world.insert_resource(UiScale(1.0));
+            // Entry 1 (first follower) sits in the portraits column below entry 0.
+            world.insert_resource(Pointer(Some(
+                bar::PORTRAIT_AT + Vec2::new(32.0, bar::ENTRY_STEP + 32.0),
+            )));
+            setup(&mut world);
+            world.run_system_once(press).unwrap();
+            world.get::<Health>(follower).unwrap().current
+        };
+
+        type Case = (&'static str, fn(&mut World));
+        let cases: [Case; 9] = [
+            ("paused", |w| {
+                w.insert_resource(State::new(crate::pause::Play::Paused));
+            }),
+            ("esc_menu", |w| {
+                w.spawn(crate::esc_menu::Window);
+            }),
+            ("busy", |w| {
+                w.insert_resource(crate::pause::Busy(true));
+            }),
+            ("portals", |w| {
+                w.insert_resource(crate::portals::Menu(Some(
+                    opensacred_rules::portals::Mode::Ancaria,
+                )));
+            }),
+            ("purchase", |w| {
+                w.insert_resource(crate::purchase::Asking {
+                    ask: crate::purchase::Ask::Buy,
+                    price: 10,
+                });
+            }),
+            ("stables", |w| {
+                w.insert_resource(crate::stables::Opened::for_test(
+                    Entity::PLACEHOLDER,
+                    Entity::PLACEHOLDER,
+                ));
+            }),
+            ("exporting", |w| {
+                w.insert_resource(State::new(crate::pause::Exporting::Shown));
+            }),
+            ("halt", |w| {
+                w.insert_resource(crate::pause::Halt::for_test_held());
+            }),
+            ("cinema", |w| {
+                w.insert_resource(crate::cinema::Look::for_test_shown());
+            }),
+        ];
+        for (name, setup) in cases {
+            assert_eq!(run(setup), 10, "{name} must block mercenaries::press");
+        }
+        assert!(run(|_| {}) > 10, "unblocked click heals follower");
     }
 }

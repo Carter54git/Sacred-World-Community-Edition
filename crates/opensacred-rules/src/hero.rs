@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fight::{SLOTS, TOP_LEVEL};
+use crate::fight::{SKILL_LEVELS, SLOTS, TOP_LEVEL};
 
 /// The table's file under the assets' `rules/`.
 pub const HERO: &str = "hero.ron";
@@ -114,9 +114,13 @@ impl Hero {
                 skills.offered
             ));
         }
+        let opened_count = skills
+            .opens_at
+            .as_ref()
+            .map_or(SKILL_LEVELS.len(), Vec::len);
         let slots = u64::from(skills.held)
             + u64::from(skills.to_learn)
-            + u64::try_from(opened.len()).unwrap_or(u64::MAX);
+            + u64::try_from(opened_count).unwrap_or(u64::MAX);
         if slots > u64::try_from(SLOTS).unwrap_or(u64::MAX) {
             return Err(format!(
                 "skills: {slots} slots held, to learn and opened are above the {SLOTS} a hero holds"

@@ -35,8 +35,9 @@ fn point(at: Vec3, kind: u32, ridden: bool) -> Vec2 {
 }
 
 /// What the screen shows about the hero standing at `hero`, on the original's screen in its
-/// pixels at zoom 1: the camera looks at the hero's place at every frame (`hero::follow`) and
-/// shows `768 × zoom` of those pixels upright, `aspect` times as many across.
+/// pixels at zoom 1 (docs/decisions/drawing.md, "Fade points of the creatures in view"): the
+/// camera looks at the hero's place at every frame (`hero::follow`) and shows `768 × zoom` of
+/// those pixels upright, `aspect` times as many across.
 fn view(hero: Vec3, zoom: f32, aspect: f32) -> pick::Rect {
     let half = Vec2::new(aspect, 1.0) * (iso::SCREEN_HEIGHT / 2.0 * zoom);
     let middle = on_screen(hero);
@@ -51,7 +52,8 @@ fn meets(a: pick::Rect, b: pick::Rect) -> bool {
 }
 
 /// The creatures that may fade the sprites: their place, their mind, their health, the master
-/// they follow, the rider they carry, what they hold and whether they are shown.
+/// they follow, the rider they carry, what they hold, whether they are shown, and whether they
+/// are currently in a combat action or cast (`0x631485`–`0x6315EA`).
 type Creatures<'w, 's> = Query<
     'w,
     's,
@@ -63,6 +65,12 @@ type Creatures<'w, 's> = Query<
         Option<&'static crate::riding::Ridden>,
         Option<&'static crate::npcs::Arms>,
         Option<&'static InheritedVisibility>,
+        (
+            Has<crate::npcs::Strikes>,
+            Has<crate::creature_casts::Casting>,
+            Has<crate::creature_arts::Ordered>,
+            Has<crate::creature_arts::Makes>,
+        ),
     ),
     Without<crate::hero::Body>,
 >;
@@ -109,15 +117,26 @@ fn gather(
     let screen = view(here, zoom, aspect);
     let kind = arts.as_deref().map_or(1, |arts| arts.kind);
     let mut points = vec![(0.0, here, point(here, kind, false))];
-    for (at, mind, health, follower, ridden, arms, visibility) in &creatures {
+    for (
+        at,
+        mind,
+        health,
+        follower,
+        ridden,
+        arms,
+        visibility,
+        (strikes, casting, art_ordered, art_makes),
+    ) in &creatures
+    {
         if health.current == 0 || visibility.is_some_and(|visibility| !visibility.get()) {
             continue;
         }
         let ridden_by_hero = ridden.is_some_and(|ridden| ridden.rider == hero);
+        let fighting = mind.fighting() || strikes || casting || art_ordered || art_makes;
         let fades = ridden_by_hero
             || follower.is_some_and(|follower| follower.master == hero)
             || (alive && mind.hostile() && arms.is_some_and(crate::npcs::Arms::ranged))
-            || mind.fighting();
+            || fighting;
         let at = at.translation;
         if fades && meets(rect(at, mind.creature, ridden.is_some()), screen) {
             points.push((
@@ -127,6 +146,7 @@ fn gather(
             ));
         }
     }
+    // Keep the 99 nearest fade points (docs/decisions/drawing.md, "Fade points the nearest 99").
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
     points.truncate(FADE_POINTS);
     if points.len() != *logged {
@@ -220,5 +240,86 @@ mod tests {
         let below = shown.at[1] + shown.size[1];
         let under = pick::Rect::between([shown.at[0], below + 1.0], [right, below + 50.0]);
         assert!(!meets(under, shown) && !meets(shown, under));
+    }
+
+    #[test]
+    fn gather_includes_fighting_creatures_in_strikes_casting_ordered_and_makes() {
+        // docs/re/drawing.md, "The trees about the heroes" (`0x631485`–`0x6315EA`): a creature
+        // whose `mind.fighting()` is false still adds a fade point while carrying `npcs::Strikes`,
+        // `creature_casts::Casting`, `creature_arts::Ordered`, or `creature_arts::Makes`.
+        let count_with = |insert: fn(&mut EntityWorldMut)| -> usize {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<ShaderBuffer>()
+                .init_resource::<Fade>()
+                .insert_resource(TreeFade {
+                    radius: 100.0,
+                    alpha: 50.0,
+                })
+                .add_systems(Update, gather);
+            let here = iso::ground(30.5, 20.5);
+            app.world_mut().spawn((
+                crate::hero::Body::standing(),
+                Transform::from_translation(here),
+                crate::fight::Health {
+                    current: 100,
+                    most: 100,
+                    level: 1,
+                },
+            ));
+            let mind = crate::ai::Mind::new(here, 1, (false, false), None, [70.0, 180.0], (76, 2));
+            assert!(!mind.fighting());
+            let mut entity = app.world_mut().spawn((
+                Transform::from_translation(iso::ground(32.5, 20.5)),
+                mind,
+                crate::fight::Health {
+                    current: 50,
+                    most: 50,
+                    level: 1,
+                },
+            ));
+            insert(&mut entity);
+            app.update();
+            app.world().resource::<Fade>().point_count()
+        };
+
+        assert_eq!(count_with(|_| {}), 1, "idle non-fighting creature excluded");
+        assert_eq!(
+            count_with(|e| {
+                let target = e.id();
+                e.insert(crate::npcs::Strikes::for_test(target));
+            }),
+            2,
+            "npcs::Strikes adds fade point"
+        );
+        assert_eq!(
+            count_with(|e| {
+                let target = e.id();
+                e.insert(crate::creature_casts::Casting::new(
+                    1,
+                    0,
+                    target,
+                    Vec3::ZERO,
+                ));
+            }),
+            2,
+            "creature_casts::Casting adds fade point"
+        );
+        assert_eq!(
+            count_with(|e| {
+                let target = e.id();
+                e.insert(crate::creature_arts::Ordered { art: 1, target });
+            }),
+            2,
+            "creature_arts::Ordered adds fade point"
+        );
+        assert_eq!(
+            count_with(|e| {
+                let target = e.id();
+                e.insert(crate::creature_arts::Makes::for_test(1, target, false));
+            }),
+            2,
+            "creature_arts::Makes adds fade point"
+        );
     }
 }

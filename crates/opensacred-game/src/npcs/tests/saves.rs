@@ -100,7 +100,6 @@ fn a_saved_follower_preserves_its_current_dialogue_or_absence() {
             holding: Vec::new(),
             worn: Vec::new(),
             mounted: false,
-            horse_pace: None,
         };
         let entity = world
             .spawn((

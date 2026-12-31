@@ -12,7 +12,7 @@
 //! bones show none. A jump or a charge whose way fails, playing no clip of its own, streaks its
 //! weapons for the clip in play (`making`, `opensacred_rules::particles::streak_seconds`).
 
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::prelude::*;
 use opensacred_rules::particles::{
     STREAK_BONES, STREAK_TEXTURE, StreakHands, WeaponStreak, streak_colour, streak_hands,
@@ -20,7 +20,10 @@ use opensacred_rules::particles::{
 
 use crate::bolt_looks::{models, world};
 use crate::frame::{Playing, Unpaused};
-use crate::fx::{Effect, Orders, Quads, empty, particle_material, particle_texture};
+use crate::fx::{
+    BoneMesh, BoneMeshes, Effect, LaidApart, Orders, Quads, empty, particle_material,
+    particle_texture,
+};
 use crate::game::{AppState, Data};
 use crate::iso;
 use crate::npcs::{Npcs, Piece, Wielded};
@@ -258,6 +261,7 @@ fn make(
                     Transform::IDENTITY,
                     NoFrustumCulling,
                     RenderLayers::layer(iso::UNTINTED),
+                    BoneMesh,
                 )],
             ));
             debug!(
@@ -278,25 +282,29 @@ fn make(
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    mut streaks: Query<(Entity, &mut Streak, &mut Transform)>,
+    mut streaks: Query<(Entity, &mut Streak, (&mut Transform, &mut GlobalTransform)), LaidApart>,
     (places, children, bones, worn, making): (
-        Query<&GlobalTransform>,
+        Query<&GlobalTransform, (Without<Streak>, Without<BoneMesh>)>,
         Query<&Children>,
         Query<(&Name, &GlobalTransform)>,
         crate::making::Worn,
         Query<(), With<crate::creature_arts::Makes>>,
     ),
-    mut meshes: ResMut<Assets<Mesh>>,
-    orders: Orders,
+    (mut meshes, orders, mut laid): (ResMut<Assets<Mesh>>, Orders, BoneMeshes),
 ) {
     let dt = time.delta_secs().min(0.1);
-    for (entity, mut streak, mut transform) in &mut streaks {
+    for (entity, mut streak, (mut transform, mut global)) in &mut streaks {
         let streak = &mut *streak;
         let Ok(origin) = places.get(streak.bearer).map(GlobalTransform::translation) else {
             commands.entity(entity).despawn();
             continue;
         };
-        transform.translation = origin;
+        crate::fx::lay(
+            origin,
+            (&mut transform, &mut global),
+            children.get(entity).ok(),
+            &mut laid,
+        );
         if streak.lasts == Lasts::WhileMaking && !making.contains(streak.bearer) {
             streak.look.stop();
         }
@@ -339,14 +347,21 @@ pub struct WeaponStreaksPlugin;
 
 impl Plugin for WeaponStreaksPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Looks>().add_systems(
-            Update,
-            (make, run)
-                .chain()
-                .in_set(Playing)
-                .in_set(Unpaused)
-                .run_if(in_state(AppState::InGame)),
-        );
+        app.init_resource::<Looks>()
+            .add_systems(
+                Update,
+                make.in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            )
+            .add_systems(
+                PostUpdate,
+                run.after(TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate)
+                    .in_set(Playing)
+                    .in_set(Unpaused)
+                    .run_if(in_state(AppState::InGame)),
+            );
     }
 }
 
