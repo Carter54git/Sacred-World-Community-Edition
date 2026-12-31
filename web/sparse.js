@@ -79,7 +79,7 @@ export async function mount({localCache=false}={}) {
    if(hot.has(world) && ![...files.keys()].some(k=>k.startsWith('assets/overlays/')) &&
       !new URLSearchParams(location.search).has('noatlas')){
      import('./atlas/stream.js?v=1').then(({install})=>
-       install(files.get(world),(offset,size)=>globalThis.sacredRange(world,offset,size,true),revisions[world])
+       install({start:startup.get(world).start,data:startup.get(world).bytes},(offset,size)=>globalThis.sacredRange(world,offset,size,true))
      ).catch(err=>console.warn('Using standard sprite loader',err))
    }
  }

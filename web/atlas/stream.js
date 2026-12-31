@@ -1,51 +1,56 @@
-const hex = bytes => Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')
-
 // The most workers that put pages together.
 const MOST_WORKERS=3
 
-// `revision` is the world archive's SHA-256 where known. `load`, where given, waits for the bytes that `readCached` then answers.
-export async function install(worldSize,readCached,revision,load) {
- const stats=globalThis.sacredAtlasStats={ready:false,begun:0,completed:0,pages:0,cold:0,mismatch:0,cancelled:0,errors:0}
- const [table,hash]=await Promise.all([
-  fetch(new URL('atlas-index.bin',import.meta.url)).then(r=>r.arrayBuffer()),
-  /^[a-f0-9]{64}$/.test(revision)?revision:fetch('assets/world.sha256').then(async r=>{
-   if(r.status===404 && /^[a-f0-9-]+$/.test(revision)){
-    r=await fetch(new URL(revision+'.sha256',import.meta.url))
-   }
-   if(!r.ok)throw Error('Missing world fingerprint')
-   return r.text()
-  })
- ])
- const view=new DataView(table)
- const digest=hex(new Uint8Array(await crypto.subtle.digest('SHA-256',table)))
- if(digest!=='bab8cf57385eb8b334502cb3bad0dfb4c561af4b3ac117761525562198d6001c' ||
-    view.getUint32(40,true)!==worldSize || hex(new Uint8Array(table,8,32))!==hash)
-   throw Error('Atlas index does not match local installation')
- const index=new Uint32Array(table,48+view.getUint32(44,true))
- function layout(x,y,plan) {
-  if(x>=100||y>=100)return
-  const start=view.getUint32(56+(y*100+x)*4,true)
-  if(start===0xffffffff)return
-  let at=40056+start, cursor=0
-  const read=()=>{const v=view.getUint16(at,true);at+=2;return v}
-  const pages=[]
-  for(let n=read();n>0;n--){
-   const height=read(),count=read(),entries=[]
-   if(plan[cursor++]!==height||plan[cursor++]!==count)return
-   for(let i=0;i<count;i++){
-    const id=read()
-    entries.push([id,view.getUint8(at++)*8,view.getUint8(at++)*8])
-   }
-   entries.sort((a,b)=>a[0]-b[0])
-   let size=0
-   for(const [id,x,y] of entries){
-    if(plan[cursor++]!==id||plan[cursor++]!==x||plan[cursor++]!==y)return
-    size+=index[id*2+1]
-   }
-   pages.push({height,entries,size})
-  }
-  if(cursor===plan.length && pages.length)return pages
+// Where each sprite's texture lies in the world's archive, `[offset, length]` by its number, from the
+// archive's own directory in `data`, its bytes from `start` to its end. An entry's data ends where
+// the next entry begins.
+export function indexOf({start,data}) {
+ const view=new DataView(data.buffer,data.byteOffset,data.byteLength)
+ let end=data.length-22
+ while(end>=0&&view.getUint32(end,true)!==0x06054b50)end--
+ if(end<0)throw Error('No directory')
+ const count=view.getUint16(end+10,true),directory=view.getUint32(end+16,true)
+ if(directory<start)throw Error('The directory begins before the bytes at hand')
+ const starts=[],index=new Map(),text=new TextDecoder()
+ let at=directory-start
+ for(let n=0;n<count;n++){
+  if(view.getUint32(at,true)!==0x02014b50)throw Error('Archive directory format')
+  const name=view.getUint16(at+28,true),local=view.getUint32(at+42,true)
+  starts.push(local)
+  const sprite=/^world\/sprites\/(\d+)\.ktx2$/.exec(text.decode(data.subarray(at+46,at+46+name)))
+  // A deflated one is not the worker's.
+  if(sprite&&!view.getUint16(at+10,true))index.set(+sprite[1],[local,view.getUint32(at+20,true)])
+  at+=46+name+view.getUint16(at+30,true)+view.getUint16(at+32,true)
  }
+ starts.sort((a,b)=>a-b)
+ const next=new Map(starts.map((local,n)=>[local,starts[n+1]??directory]))
+ for(const [id,[local,length]] of index)index.set(id,[next.get(local)-length,length])
+ return index
+}
+
+// The pages of the game's `plan`: each its height and its count of sprites, then every sprite's number
+// and place. Nothing where the index lacks one.
+export function pagesOf(plan,index) {
+ const pages=[]
+ for(let at=0;at<plan.length;){
+  const height=plan[at++],entries=[]
+  let size=0
+  for(let n=plan[at++];n>0;n--,at+=3){
+   const place=index.get(plan[at])
+   if(!place)return
+   entries.push([plan[at],plan[at+1],plan[at+2]])
+   size+=place[1]
+  }
+  pages.push({height,entries,size})
+ }
+ return pages.length?pages:undefined
+}
+
+// `tail` is the end of the world's archive ([`indexOf`]). `load`, where given, waits for the bytes that
+// `readCached` then answers.
+export async function install(tail,readCached,load) {
+ const stats=globalThis.sacredAtlasStats={ready:false,begun:0,completed:0,pages:0,cold:0,mismatch:0,cancelled:0,errors:0}
+ const index=indexOf(tail)
  // One worker decodes a page of about 20 MB for a tenth of a second: several do those of the sectors
  // of a place that the hero arrives at side by side.
  const jobs=new Map(), workers=[]
@@ -80,12 +85,12 @@ export async function install(worldSize,readCached,revision,load) {
    const pack=new Uint8Array(size),sprites=[]
    let pos=0
    if(load){
-    await Promise.all(entries.map(([id])=>load(index[id*2],index[id*2+1])))
+    await Promise.all(entries.map(([id])=>load(...index.get(id))))
     if(jobs.get(token)!==current)return
     current.start=performance.now()
    }
    for(const [id,x,y] of entries){
-    const length=index[id*2+1],src=readCached(index[id*2],length)
+    const [offset,length]=index.get(id),src=readCached(offset,length)
     if(!src){stats.cold++;jobs.delete(token);return}
     pack.set(src,pos)
     sprites.push([x,y,pos,length])
@@ -98,7 +103,7 @@ export async function install(worldSize,readCached,revision,load) {
  }
  globalThis.sacredAtlasBegin=(x,y,plan)=>{
   if(!stats.ready)return 0
-  const pages=layout(x,y,plan)
+  const pages=pagesOf(plan,index)
   if(!pages){stats.mismatch++;return 0}
   const token=++serial, job={token,pages,page:0,offset:0,start:performance.now()}
   jobs.set(token,job)

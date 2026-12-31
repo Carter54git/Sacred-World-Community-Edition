@@ -161,12 +161,12 @@ export async function mount() {
   globalThis.sacredAtlasBegin = () => 0
   globalThis.sacredAtlasPoll = () => undefined
   globalThis.sacredAtlasCancel = () => {}
-  // The sprites' pages decoded by a worker, where the index fits the world's archive.
+  // The sprites' pages decoded by a worker, where no overlay changes them.
   const world = 'assets/world.zip'
   if (plain)
     import('./atlas/stream.js')
-      .then(({install}) => install(length(world),
+      .then(({install}) => install(held.get(world),
         (offset, size) => missing(world, offset, size).length ? null : globalThis.sacredRange(world, offset, size),
-        own?.world, (offset, size) => globalThis.sacredLoad(world, offset, size)))
+        (offset, size) => globalThis.sacredLoad(world, offset, size)))
       .catch(error => console.warn('The sprites are decoded without the worker:', error.message))
 }
