@@ -199,7 +199,7 @@ try {
     }
     console.log('traced', JSON.stringify(await run('bench.stop()')))
     await pipelines('at the end')
-    if (option('--pipelines')) writeFileSync(option('--pipelines'), await run(`import('./pipelines.js').then(own => own.pack(sacredPipelines.list()))`))
+    if (option('--pipelines')) writeFileSync(option('--pipelines'), await run(`import(performance.getEntriesByName(new URL('programs.js', location).href).length ? './programs.js' : './pipelines.js').then(own => own.pack(sacredPipelines.list()))`))
     if (option('--inject')) console.log('injected', JSON.stringify(await run('globalThis.injected')))
     throw null
   }

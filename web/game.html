@@ -45,6 +45,8 @@ try{
  const webgl=query.get('gl')==='1'||query.get('gl')!=='0'&&!!prefs.webgl||!await navigator.gpu?.requestAdapter().catch(()=>null)
  if(webgl&&!document.createElement('canvas').getContext('webgl2'))throw Error(tr('Нужен браузер с поддержкой WebGPU или WebGL 2.',"A browser with WebGPU or WebGL 2 is required."))
  const build=webgl?'./staged-gl/':'./staged/'
+ // Begun beside the download: the shader programs take the browser seconds at a first start.
+ const programs=webgl&&!query.has('nowarm')?import('./programs.js').then(own=>own.install()).catch(console.warn):null
  const [{mount},{mountProfile},{default:init}]=await Promise.all([import(new URLSearchParams(location.search).has('oldreads')?'./sparse.js':'./archives.js'),import('./vault.js?v=party1'),import(build+'opensacred_game.js?v=atlas1')])
  const [module_or_path]=await Promise.all([fetch(build+'opensacred_game_bg.wasm?v=atlas1'),mount({localCache:!new URLSearchParams(location.search).has('lowmem')})])
  if(!module_or_path.ok)throw Error(tr('Не найден модуль WASM. Установите сборку из Releases.',"WASM module missing. Install the build from Releases."))
@@ -55,6 +57,7 @@ try{
  ;(await import('./turns.js')).install()
  if(!webgl&&!query.has('nowarm'))(await import('./pipelines.js')).install()
  if(!['lowmem','noreserve'].some(q=>new URLSearchParams(location.search).has(q)))(await import('./reserve.js')).install()
+ await programs
  await init({module_or_path})
  splash.remove()
 }catch(err){
