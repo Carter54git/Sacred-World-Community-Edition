@@ -19,7 +19,7 @@
 <a href="https://t.me/doszonemp/47267" target="_blank" rel="noopener noreferrer" data-en="Community">Сообщество</a>
 <a href="https://github.com/Carter54git/Sacred-World-Community-Edition" target="_blank" rel="noopener">GitHub</a>
 </nav>
-<div id="status" role="status"></div><footer>OpenSacred · 0.1.7 · Alpha</footer>
+<div id="status" role="status"></div><footer>OpenSacred · 0.1.8 · Alpha</footer>
 </main>
 <dialog aria-labelledby="modal-title"><div class="panel"><i></i><i></i><i></i><i></i><h2 id="modal-title"></h2><button id="close" aria-label="Закрыть" onclick="this.closest('dialog').close()">✕</button><div id="content"></div></div></dialog>
 <template id="options"><p data-en="Changes apply when you start the game. Characters are stored separately.">Применяются при запуске игры. Данные персонажей сохраняются отдельно.</p>
@@ -37,6 +37,14 @@
 <input type="file" webkitdirectory multiple hidden></template>
 <template id="history">
 
+<section class="release">
+<h3>0.1.8 · Alpha</h3>
+<ul>
+<li data-en="WebGL 2 is available in Settings and starts automatically when WebGPU is unavailable.">Добавлен WebGL 2. Его можно включить в настройках. Если WebGPU недоступен, игра выберет WebGL 2 автоматически.</li>
+<li data-en="World resolution can be lowered independently of the interface. Try 75% if controls feel slow.">Разрешение мира меняется отдельно от интерфейса. Если управление запаздывает, попробуйте 75%.</li>
+<li data-en="Both renderers prepare shaders at startup to reduce pauses when effects first appear.">Оба режима заранее готовят шейдеры, чтобы уменьшить паузы при первом появлении эффектов.</li>
+<li data-en="Sprite locations are read from the rebuilt world archive.">Игра читает расположение спрайтов из обновлённого архива мира.</li>
+</ul></section>
 <section class="release">
 <h3>0.1.7 · Alpha</h3>
 <ul>
