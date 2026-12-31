@@ -258,6 +258,7 @@ pub fn camera(target: Vec3, zoom: f32) -> impl Bundle {
         // What is drawn blends with the frame's sRGB values as they are, as in the original.
         crate::srgb::Frame,
         samples(),
+        crate::scale::Share::asked(),
         // The models' true depths, by which they are ordered among themselves (`models`).
         ModelDepths,
         projection(zoom),
@@ -323,6 +324,7 @@ pub fn untinted() -> impl Bundle {
             ..default()
         },
         samples(),
+        crate::scale::Share::asked(),
         Tonemapping::None,
         DebandDither::Disabled,
         crate::srgb::Frame,

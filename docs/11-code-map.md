@@ -464,6 +464,8 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/saves/layouts.rs`: The saves' layouts
 - `crates/opensacred-game/src/saves/layouts/trace.rs`: The tracer of the saves' layouts
 - `crates/opensacred-game/src/saves_window.rs`: The saves' window
+- `crates/opensacred-game/src/scale.rs`: The world drawn at a share of the window's resolution in the browser
+- `crates/opensacred-game/src/scale.wesl`: Lays the world
 - `crates/opensacred-game/src/scene_tests.rs`: Screenshot tests of the scene
 - `crates/opensacred-game/src/screenshot.rs`: `--screenshot`: once the hero animates and every sector near it is in place
 - `crates/opensacred-game/src/script_attacks.rs`: The scripts' `Attack`s without an art

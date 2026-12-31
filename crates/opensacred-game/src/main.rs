@@ -247,6 +247,7 @@ mod save_notice;
 mod save_picture;
 mod saves;
 mod saves_window;
+mod scale;
 #[cfg(test)]
 mod scene_tests;
 mod screenshot;
@@ -918,6 +919,7 @@ fn run(cli: Cli) -> Result<AppExit> {
         save_picture::SavePicturePlugin,
         saves::SavesPlugin,
         saves_window::SavesWindowPlugin,
+        scale::ScalePlugin,
         screenshot::ScreenshotPlugin,
         script_attacks::ScriptAttacksPlugin,
     ))

@@ -394,8 +394,8 @@ pub struct Night {
     /// The darkness (`NIGHT_DARKNESS` as a fraction), the dark's level, the day's part out of 1,
     /// and the light sources' count.
     params: Vec4,
-    /// The original's screen pixels per unit of the texture coordinates across and down, and 1
-    /// in a dungeon.
+    /// The original's screen pixels per unit of the texture coordinates across and down, 1 in a
+    /// dungeon, and the share of the frame that the world is drawn into (`scale::Share`).
     scale: Vec4,
     /// The light sources: their texture coordinates and radius in the original's pixels.
     lights: [Vec4; LIGHTS],
@@ -988,7 +988,12 @@ pub fn light(
         }
         let next = Night {
             params: Vec4::new(DARKNESS, DARK, (255.0 - level) / 255.0, found.len() as f32),
-            scale: Vec4::new(across, down, f32::from(u8::from(dungeon)), 0.0),
+            scale: Vec4::new(
+                across,
+                down,
+                f32::from(u8::from(dungeon)),
+                crate::scale::Share::asked().0,
+            ),
             lights,
         };
         if night.params != next.params || night.scale != next.scale || night.lights != next.lights {

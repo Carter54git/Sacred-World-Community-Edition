@@ -204,7 +204,7 @@ fn vertex(vertex_no_morph: Vertex) -> Flattened {
 
 /// Pixels on the screen to a world unit: the projection is orthographic, as many across as up.
 fn per_unit() -> f32 {
-    return view.clip_from_view[1][1] * view.viewport.w * 0.5;
+    return view.clip_from_view[1][1] * view.main_pass_viewport.w * 0.5;
 }
 
 /// The vertex at `clip` of the shadow `own` moved [`REACH`] spreads out of the silhouette, down
@@ -219,7 +219,7 @@ fn outward(clip: vec4<f32>, own: Plane) -> vec4<f32> {
     }
     let ndc = clip.xy / clip.w;
     let at = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let step = SLOPE_STEP / view.viewport.zw;
+    let step = SLOPE_STEP / view.main_pass_viewport.zw;
     let slope = vec2(
         covered(at + vec2(step.x, 0.0), own) - covered(at - vec2(step.x, 0.0), own),
         covered(at + vec2(0.0, step.y), own) - covered(at - vec2(0.0, step.y), own),
@@ -230,7 +230,7 @@ fn outward(clip: vec4<f32>, own: Plane) -> vec4<f32> {
     }
     // In pixels, down the screen; then in the clip space's units, up it.
     let away = -slope / steep * REACH * SOFTNESS * per_unit();
-    return vec4(clip.xy + vec2(away.x, -away.y) * 2.0 / view.viewport.zw * clip.w, clip.zw);
+    return vec4(clip.xy + vec2(away.x, -away.y) * 2.0 / view.main_pass_viewport.zw * clip.w, clip.zw);
 }
 
 /// The depth no further back than which a shadow point at `world` of a caster standing on an
@@ -255,7 +255,7 @@ fn plane_depth(pixel: vec2<f32>, anchor: vec4<f32>, ground: f32, storey: vec4<f3
     let up = view.world_from_view[1].xyz;
     let back = view.world_from_view[2].xyz;
     // The pixel's height in the view, in world units: the projection is orthographic.
-    let ndc_y = 1.0 - 2.0 * (pixel.y - view.viewport.y) / view.viewport.w;
+    let ndc_y = 1.0 - 2.0 * (pixel.y - view.main_pass_viewport.y) / view.main_pass_viewport.w;
     let along = (ndc_y - view.clip_from_view[3][1]) / view.clip_from_view[1][1];
     // How far in front of the camera the row's lines of sight meet the plane: the camera's right
     // is level, so the column does not matter.
@@ -264,7 +264,7 @@ fn plane_depth(pixel: vec2<f32>, anchor: vec4<f32>, ground: f32, storey: vec4<f3
     let place = vec4(vec3(anchor.x, 0.0, anchor.z) - back * storey.z, anchor.w);
     var depth = order::depth(place, SQUEEZE * (own - BEHIND));
     if storey.w > 0.5 {
-        let ndc_x = 2.0 * (pixel.x - view.viewport.x) / view.viewport.z - 1.0;
+        let ndc_x = 2.0 * (pixel.x - view.main_pass_viewport.x) / view.main_pass_viewport.z - 1.0;
         let across = (ndc_x - view.clip_from_view[3][0]) / view.clip_from_view[0][0];
         let world = view.world_position + right * across + up * along - back * ahead;
         depth = max(depth, on_floor(world, storey, own - BEHIND));
@@ -306,7 +306,7 @@ fn counts(caster: u32, pixel: vec2<f32>, own: Plane, ours: f32) -> f32 {
 /// lighter ring shows about a nearer creature's shadow that it runs on under.
 fn covered(at: vec2<f32>, own: Plane) -> f32 {
     let size = vec2<i32>(textureDimensions(shadow_mask));
-    let pixel_pos = at * view.viewport.zw + view.viewport.xy;
+    let pixel_pos = at * view.main_pass_viewport.zw + view.main_pass_viewport.xy;
     let place = at * vec2<f32>(size) - 0.5;
     let corner = vec2<i32>(floor(place));
     let part = place - floor(place);
@@ -348,7 +348,7 @@ fn covered_on(at: vec2<f32>, own: Plane, level: u32) -> f32 {
         return covered(at, own);
     }
     let size = vec2<i32>(textureDimensions(shadow_level));
-    let pixel_pos = at * view.viewport.zw + view.viewport.xy;
+    let pixel_pos = at * view.main_pass_viewport.zw + view.main_pass_viewport.xy;
     let place = at * vec2<f32>(textureDimensions(shadow_mask)) / f32(1u << level) - 0.5;
     let corner = vec2<i32>(floor(place));
     let part = place - floor(place);
@@ -408,8 +408,8 @@ fn covered_on(at: vec2<f32>, own: Plane, level: u32) -> f32 {
 /// and the grid is spared; one near the edge, within or out, takes it whole.
 fn coverage(pixel: vec2<f32>, own: Plane) -> f32 {
     let spread = SOFTNESS * per_unit();
-    let texel = 1.0 / view.viewport.zw;
-    let at = (pixel - view.viewport.xy) * texel;
+    let texel = 1.0 / view.main_pass_viewport.zw;
+    let at = (pixel - view.main_pass_viewport.xy) * texel;
     let step = max(0.5 * spread, 1.0);
     let level = u32(soft.y);
     var apart = step;

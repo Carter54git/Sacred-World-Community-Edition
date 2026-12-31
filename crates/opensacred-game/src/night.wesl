@@ -17,6 +17,7 @@ import package::light;
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let colour = textureSample(screen, screen_sampler, in.uv);
-    let lit = light::colour(night, in.uv);
+    // The world may be drawn into a corner of the frame alone (`scale::Share`).
+    let lit = light::colour(night, in.uv / max(night.scale.w, 0.01));
     return vec4(colour.rgb * mix(vec3(1.0), lit, colour.a), 1.0);
 }

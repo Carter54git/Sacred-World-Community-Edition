@@ -149,7 +149,7 @@ const VEIL_SLACK: f32 = 1.0;
 /// The veil's texel at a fragment's `position`, by its share of the screen.
 @if(VEILED)
 fn veil_at(position: vec4<f32>) -> vec4<f32> {
-    let share = (position.xy - view.viewport.xy) / view.viewport.zw;
+    let share = (position.xy - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
     let size = vec2<f32>(textureDimensions(veil_texture));
     let at = vec2<i32>(clamp(share * size, vec2(0.0), size - 1.0));
     return textureLoad(veil_texture, at, 0);
