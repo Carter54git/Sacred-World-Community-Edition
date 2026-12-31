@@ -41,10 +41,18 @@ addEventListener('keydown',e=>{
  }
 },true)
 try{
+ // Some browsers expose navigator.gpu without a usable adapter, or have none at the first asking.
+ async function adapter(){
+  const ask=()=>navigator.gpu?.requestAdapter().catch(()=>null)
+  return await ask()||navigator.gpu&&(await new Promise(done=>setTimeout(done,500)),await ask())
+ }
  // WebGPU where the browser gives a card by it; else, or at the player's asking, the WebGL build.
  const query=new URLSearchParams(location.search)
- const webgl=query.get('gl')==='1'||query.get('gl')!=='0'&&!!prefs.webgl||!await navigator.gpu?.requestAdapter().catch(()=>null)
- if(webgl&&!document.createElement('canvas').getContext('webgl2'))throw Error(tr('Нужен браузер с поддержкой WebGPU или WebGL 2.',"A browser with WebGPU or WebGL 2 is required."))
+ const webgl=query.get('gl')==='1'||query.get('gl')!=='0'&&!!prefs.webgl||!await adapter()
+ if(webgl&&!document.createElement('canvas').getContext('webgl2'))throw Error(tr(
+  'Браузер не нашёл видеокарту ни для WebGPU, ни для WebGL 2. Включите аппаратное ускорение в настройках браузера и перезапустите его. Если это не помогло, обновите видеодрайвер и попробуйте Chrome или Edge.',
+  'No graphics adapter for WebGPU or WebGL 2. Enable hardware acceleration and restart your browser. If the problem persists, update your graphics driver and try Chrome or Edge.'
+ ))
  const build=webgl?'./staged-gl/':'./staged/'
  // Begun beside the download: the shader programs take the browser seconds at a first start.
  const programs=webgl&&!query.has('nowarm')?import('./programs.js').then(own=>own.install()).catch(console.warn):null

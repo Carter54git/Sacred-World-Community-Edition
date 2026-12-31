@@ -19,7 +19,7 @@
 <a href="https://t.me/doszonemp/47267" target="_blank" rel="noopener noreferrer" data-en="Community">Сообщество</a>
 <a href="https://github.com/Carter54git/Sacred-World-Community-Edition" target="_blank" rel="noopener">GitHub</a>
 </nav>
-<div id="status" role="status"></div><footer>OpenSacred · 0.1.5</footer>
+<div id="status" role="status"></div><footer>OpenSacred · 0.1.7 · Alpha</footer>
 </main>
 <dialog aria-labelledby="modal-title"><div class="panel"><i></i><i></i><i></i><i></i><h2 id="modal-title"></h2><button id="close" aria-label="Закрыть" onclick="this.closest('dialog').close()">✕</button><div id="content"></div></div></dialog>
 <template id="options"><p data-en="Changes apply when you start the game. Characters are stored separately.">Применяются при запуске игры. Данные персонажей сохраняются отдельно.</p>
@@ -36,6 +36,21 @@
 <div class="actions"><button class="pick" data-en="Choose the folder">Выбрать папку</button><button class="server" data-en="Copy from the server">Скопировать с сервера</button><button class="drop" data-en="Delete">Удалить</button></div>
 <input type="file" webkitdirectory multiple hidden></template>
 <template id="history">
+
+<section class="release">
+<h3>0.1.7 · Alpha</h3>
+<ul>
+<li data-en="Fixed a WebGPU shader discard that could cause unstable texture sampling.">Исправлена ошибка WebGPU-шейдера, которая могла вызывать нестабильную выборку текстур.</li>
+<li data-en="Restored game startup after the update and corrected the launcher version.">Исправлены ошибки 404 при запуске после обновления и номер версии в лаунчере.</li><li data-en="Check WebGPU availability before downloading the engine and show troubleshooting steps.">До загрузки движка проверяется доступность WebGPU. Если видеокарта недоступна, игра подскажет, что проверить.</li>
+</ul></section>
+<section class="release">
+<h3>0.1.6 · Alpha</h3>
+<ul>
+<li data-en="The first engine download now transfers 27.4 MB instead of 144.6 MB. Existing cached blocks are reused.">При первом запуске с сайта движок загружается в сжатом виде. Объём загрузки уменьшился со 144,6 до 27,4 МБ. Ранее загруженные блоки используются повторно.</li>
+<li data-en="Fixed the web launcher failing to start the game when archives.js was missing.">Исправлена ошибка загрузки archives.js при запуске игры на сайте.</li>
+<li data-en="Reduced GPU load by disabling 4x MSAA by default. Smooth model edges remain available in Settings.">Снижена нагрузка на видеокарту. MSAA 4x выключен по умолчанию. Сглаживание моделей осталось доступно в настройках.</li>
+<li data-en="Removed duplicate camera drawing and reduced repeated frame work.">Убрана повторная отрисовка камеры и сокращена повторная работа в кадре.</li>
+</ul></section>
 <section class="release">
 <h3>0.1.5 · Alpha</h3>
 <ul>
