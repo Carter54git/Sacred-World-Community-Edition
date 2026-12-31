@@ -9,11 +9,13 @@
 //! meets its box, after which the sprites fade deeper about it (`statics::first_fading`, #3292).
 
 use bevy::prelude::*;
+#[cfg(test)]
 use bevy::render::storage::ShaderBuffer;
 use opensacred_rules::pick;
 
 use crate::frame::Step;
 use crate::iso;
+use crate::slots::Records;
 use crate::statics::{FADE_POINTS, Fade, Fading, TreeFade, first_fading};
 
 /// Where world point `at` shows on the original's screen in its pixels at zoom 1, right and down.
@@ -91,7 +93,7 @@ fn gather(
     fading: Query<(&Fading, Option<&InheritedVisibility>)>,
     (cameras, windows): (Query<&Projection, iso::Eye>, Query<&Window>),
     (arts, size): (Option<Res<crate::arts::HeroArts>>, Option<Res<TreeFade>>),
-    (mut fade, mut buffers): (ResMut<Fade>, ResMut<Assets<ShaderBuffer>>),
+    (mut fade, mut buffers): (ResMut<Fade>, ResMut<Assets<Records>>),
     mut logged: Local<usize>,
 ) {
     let Some(size) = size else {

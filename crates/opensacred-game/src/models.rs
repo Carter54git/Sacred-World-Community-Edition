@@ -35,7 +35,9 @@
 
 use std::collections::HashMap;
 
-use bevy::asset::{AssetEvent, RenderAssetUsages, embedded_asset};
+#[cfg(any(test, not(feature = "webgl")))]
+use bevy::asset::RenderAssetUsages;
+use bevy::asset::{AssetEvent, embedded_asset};
 use bevy::camera::visibility::{DynamicSkinnedMeshBounds, NoFrustumCulling, RenderLayers};
 use bevy::gltf::Gltf;
 use bevy::mesh::skinning::SkinnedMesh;
@@ -49,6 +51,7 @@ use bevy::render::render_resource::{
     AsBindGroup, BlendComponent, BlendFactor, BlendOperation, RenderPipelineDescriptor,
     SpecializedMeshPipelineError, TextureFormat,
 };
+#[cfg(any(test, not(feature = "webgl")))]
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{ShaderDefVal, ShaderRef};
 use bevy::world_serialization::{WorldInstance, WorldInstanceReady};
@@ -59,6 +62,7 @@ use crate::fixed_step::LoadTracked as _;
 use crate::frame::Step;
 use crate::hero::Body;
 use crate::npcs::Object;
+use crate::slots::Records;
 use crate::terrain::Heights;
 use crate::{blended, iso, paths, statics};
 
@@ -141,15 +145,19 @@ pub enum Pass {
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 #[bind_group_data(InOrderKey)]
 pub struct InOrder {
-    #[storage(100, read_only)]
-    anchors: Handle<ShaderBuffer>,
-    #[storage(101, read_only)]
-    floors: Handle<ShaderBuffer>,
-    #[storage(102, read_only)]
-    lights: Handle<ShaderBuffer>,
+    #[cfg_attr(not(feature = "webgl"), storage(100, read_only))]
+    #[cfg_attr(
+        feature = "webgl",
+        texture(100, sample_type = "float", filterable = false)
+    )]
+    anchors: Handle<Records>,
+    #[cfg_attr(not(feature = "webgl"), storage(101, read_only))]
+    floors: Handle<Records>,
+    #[cfg_attr(not(feature = "webgl"), storage(102, read_only))]
+    lights: Handle<Records>,
     /// The effects' lights that shine ([`Anchors::effect_lights`], `fx_lights`).
-    #[storage(109, read_only)]
-    effect_lights: Handle<ShaderBuffer>,
+    #[cfg_attr(not(feature = "webgl"), storage(109, read_only))]
+    effect_lights: Handle<Records>,
     /// The effect's texture and the glow's under a [`Pass::Effect`]'s texels, and their offsets,
     /// the effect's in `x` and `y`, the glow's in `z` and `w` (`model_effects`).
     #[texture(103)]
@@ -226,6 +234,12 @@ impl MaterialExtension for InOrder {
         PREPASS.into()
     }
 
+    /// The depths written into the normals' texture as well, which the WebGL build reads.
+    #[cfg(feature = "webgl")]
+    fn prepass_fragment_shader() -> ShaderRef {
+        PREPASS.into()
+    }
+
     /// None: the game's light casts no shadows, the models' own are drawn by `shadows`, and the
     /// prepass's vertex stage, which Bevy's shadow passes would take, squeezes the depth.
     fn enable_shadows() -> bool {
@@ -242,6 +256,8 @@ impl MaterialExtension for InOrder {
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         blended::unbias(descriptor);
+        #[cfg(feature = "webgl")]
+        keep_normals(descriptor);
         if descriptor
             .vertex
             .shader_defs
@@ -315,6 +331,17 @@ impl MaterialExtension for InOrder {
     }
 }
 
+/// Has a pipeline of the world's camera take a mesh's normals from the mesh, not from the prepass's
+/// texture, which holds the models' depths in the WebGL build (`nearest.wesl`).
+#[cfg(feature = "webgl")]
+pub fn keep_normals(descriptor: &mut RenderPipelineDescriptor) {
+    let taken = ShaderDefVal::from("LOAD_PREPASS_NORMALS");
+    descriptor.vertex.shader_defs.retain(|def| *def != taken);
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        fragment.shader_defs.retain(|def| *def != taken);
+    }
+}
+
 /// Every model's anchor, by the slot its root holds, for the shader by its meshes' tags: the
 /// centre of the model's cell at the cell's height, from which the model's own depth is measured,
 /// and the place in the cell. The place in the order is that centre at height 0, as the sprites'
@@ -327,13 +354,13 @@ impl MaterialExtension for InOrder {
 /// lights that shine, apart from the slots ([`Self::effect_lights`]).
 #[derive(Resource)]
 pub struct Anchors {
-    buffer: Handle<ShaderBuffer>,
+    buffer: Handle<Records>,
     anchors: Vec<Vec4>,
-    floor_buffer: Handle<ShaderBuffer>,
+    floor_buffer: Handle<Records>,
     floors: Vec<Vec4>,
-    light_buffer: Handle<ShaderBuffer>,
+    light_buffer: Handle<Records>,
     lights: Vec<Vec4>,
-    effect_buffer: Handle<ShaderBuffer>,
+    effect_buffer: Handle<Records>,
     effects: Vec<Vec4>,
     free: Vec<u32>,
     anchors_changed: bool,
@@ -345,10 +372,12 @@ pub struct Anchors {
 /// Minimum slot capacity for [`Anchors`] per-slot storage buffers, grown in powers of two so
 /// spawning models does not reallocate GPU buffers and rebuild material bind groups on every slot
 /// (#6113).
+#[cfg(not(feature = "webgl"))]
 const MIN_ANCHOR_SLOTS: usize = 256;
 
 /// Builds a per-slot `ShaderBuffer` whose GPU byte size is rounded up to a power of two (at least
 /// [`MIN_ANCHOR_SLOTS`] entries).
+#[cfg(not(feature = "webgl"))]
 fn slot_buffer(values: &[Vec4]) -> ShaderBuffer {
     let slots = values.len().next_power_of_two().max(MIN_ANCHOR_SLOTS);
     let bytes = u64::try_from(slots.saturating_mul(size_of::<[f32; 4]>())).unwrap_or(u64::MAX);
@@ -369,12 +398,12 @@ pub const EFFECT_LIGHTS: usize = 7;
 
 impl Anchors {
     /// The shader's buffer of the anchors, by slot.
-    pub fn buffer(&self) -> &Handle<ShaderBuffer> {
+    pub fn buffer(&self) -> &Handle<Records> {
         &self.buffer
     }
 
     /// The shader's buffer of the floors and of how far back the sunk models' places lie, by slot.
-    pub fn floor_buffer(&self) -> &Handle<ShaderBuffer> {
+    pub fn floor_buffer(&self) -> &Handle<Records> {
         &self.floor_buffer
     }
 
@@ -480,22 +509,86 @@ impl Anchors {
         let light = self.lights[usize::try_from(slot).expect("slot fits in usize")];
         Vec3::new(light.y, light.z, light.w)
     }
+
+    /// Sends the tables that changed to the graphics card.
+    #[cfg(not(feature = "webgl"))]
+    fn send(&mut self, buffers: &mut Assets<Records>) {
+        if self.anchors_changed {
+            self.anchors_changed = false;
+            if let Some(mut buffer) = buffers.get_mut(&self.buffer) {
+                *buffer = slot_buffer(&self.anchors);
+            }
+        }
+        if self.floors_changed {
+            self.floors_changed = false;
+            if let Some(mut buffer) = buffers.get_mut(&self.floor_buffer) {
+                *buffer = slot_buffer(&self.floors);
+            }
+        }
+        if self.lights_changed {
+            self.lights_changed = false;
+            if let Some(mut buffer) = buffers.get_mut(&self.light_buffer) {
+                *buffer = slot_buffer(&self.lights);
+            }
+        }
+        if self.effects_changed {
+            self.effects_changed = false;
+            let data: Vec<[f32; 4]> = self.effects.iter().map(|a| a.to_array()).collect();
+            if let Some(mut buffer) = buffers.get_mut(&self.effect_buffer) {
+                *buffer = ShaderBuffer::new(data, RenderAssetUsages::default());
+            }
+        }
+    }
+
+    /// Sends the tables to the graphics card where one changed, the four in one texture.
+    #[cfg(feature = "webgl")]
+    fn send(&mut self, buffers: &mut Assets<Records>) {
+        if !(self.anchors_changed
+            || self.floors_changed
+            || self.lights_changed
+            || self.effects_changed)
+        {
+            return;
+        }
+        self.anchors_changed = false;
+        self.floors_changed = false;
+        self.lights_changed = false;
+        self.effects_changed = false;
+        if let Some(mut buffer) = buffers.get_mut(&self.buffer) {
+            *buffer = tables([&self.anchors, &self.floors, &self.lights, &self.effects]);
+        }
+    }
+}
+
+/// The texture of the models' tables, in the order that the shaders take them.
+#[cfg(feature = "webgl")]
+fn tables(tables: [&[Vec4]; 4]) -> Records {
+    let tables = tables.map(|table| table.iter().map(Vec4::to_array).collect::<Vec<_>>());
+    crate::slots::texture(tables.iter().map(Vec::as_slice))
 }
 
 impl FromWorld for Anchors {
     fn from_world(world: &mut World) -> Self {
-        let mut buffers = world.resource_mut::<Assets<ShaderBuffer>>();
+        let mut buffers = world.resource_mut::<Assets<Records>>();
         let effects = vec![Vec4::ZERO; 2 * EFFECT_LIGHTS];
-        let effect_buffer = buffers.add(ShaderBuffer::new(
-            effects.iter().map(|e| e.to_array()).collect::<Vec<_>>(),
-            RenderAssetUsages::default(),
-        ));
         let anchors = vec![Vec4::ZERO];
         let floors = vec![Vec4::ZERO];
         let lights = vec![PLAIN_LIGHT];
-        let buffer = buffers.add(slot_buffer(&anchors));
-        let floor_buffer = buffers.add(slot_buffer(&floors));
-        let light_buffer = buffers.add(slot_buffer(&lights));
+        #[cfg(feature = "webgl")]
+        let (buffer, floor_buffer, light_buffer, effect_buffer) = {
+            let all = buffers.add(tables([&anchors, &floors, &lights, &effects]));
+            (all.clone(), all.clone(), all.clone(), all)
+        };
+        #[cfg(not(feature = "webgl"))]
+        let (buffer, floor_buffer, light_buffer, effect_buffer) = (
+            buffers.add(slot_buffer(&anchors)),
+            buffers.add(slot_buffer(&floors)),
+            buffers.add(slot_buffer(&lights)),
+            buffers.add(ShaderBuffer::new(
+                effects.iter().map(|e| e.to_array()).collect::<Vec<_>>(),
+                RenderAssetUsages::default(),
+            )),
+        );
         Self {
             buffer,
             anchors,
@@ -1562,7 +1655,7 @@ pub fn place(
     roots: Query<Root>,
     floors: Query<&statics::Floor>,
     mut anchors: ResMut<Anchors>,
-    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut buffers: ResMut<Assets<Records>>,
 ) {
     let floors: HashMap<(buildings::Anchor, u8), &statics::Floor> =
         floors.iter().map(|floor| (floor.part, floor)).collect();
@@ -1609,31 +1702,7 @@ pub fn place(
             anchors.floors_changed = true;
         }
     }
-    if anchors.anchors_changed {
-        anchors.anchors_changed = false;
-        if let Some(mut buffer) = buffers.get_mut(&anchors.buffer) {
-            *buffer = slot_buffer(&anchors.anchors);
-        }
-    }
-    if anchors.floors_changed {
-        anchors.floors_changed = false;
-        if let Some(mut buffer) = buffers.get_mut(&anchors.floor_buffer) {
-            *buffer = slot_buffer(&anchors.floors);
-        }
-    }
-    if anchors.lights_changed {
-        anchors.lights_changed = false;
-        if let Some(mut buffer) = buffers.get_mut(&anchors.light_buffer) {
-            *buffer = slot_buffer(&anchors.lights);
-        }
-    }
-    if anchors.effects_changed {
-        anchors.effects_changed = false;
-        let data: Vec<[f32; 4]> = anchors.effects.iter().map(|a| a.to_array()).collect();
-        if let Some(mut buffer) = buffers.get_mut(&anchors.effect_buffer) {
-            *buffer = ShaderBuffer::new(data, RenderAssetUsages::default());
-        }
-    }
+    anchors.send(&mut buffers);
 }
 
 /// Gives the [`Fringe`] copies of each model that has just sunk under a liquid's surface, or come

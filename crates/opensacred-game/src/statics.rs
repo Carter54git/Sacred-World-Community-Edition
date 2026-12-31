@@ -61,6 +61,7 @@ use bevy::render::render_resource::{
     Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension,
     TextureFormat,
 };
+#[cfg(any(test, not(feature = "webgl")))]
 use bevy::render::storage::ShaderBuffer;
 use bevy::render::sync_world::MainEntity;
 use bevy::render::view::ExtractedView;
@@ -76,6 +77,7 @@ use crate::blended::{self, Layer};
 use crate::fixed_step::LoadTracked as _;
 use crate::parallel::{self, Spread};
 use crate::sectors::Staged;
+use crate::slots::Records;
 use crate::{buildings, files, iso, liquids};
 
 /// The texture of a batch: an atlas, relative to the asset directory, a page of the sector's
@@ -190,15 +192,23 @@ pub struct SpriteMaterial {
     #[uniform(1)]
     pub tint: Vec4,
     /// What the sprites of the types of bit [`FADES`] fade about ([`Fade`]), shared.
-    #[storage(2, read_only)]
-    pub fade: Handle<ShaderBuffer>,
+    #[cfg_attr(not(feature = "webgl"), storage(2, read_only))]
+    #[cfg_attr(
+        feature = "webgl",
+        texture(2, sample_type = "float", filterable = false)
+    )]
+    pub fade: Handle<Records>,
     /// Resolved per-pixel dry shadow coverage (`shadows::FRINGE_COVERAGE`, `Rg8Unorm`), read by
     /// [`Pass::Fringe`] in [`Layer::Objects`] (#6198).
     #[texture(3, filterable = false)]
     pub shadow_coverage: Handle<Image>,
     /// Single-sampled `Depth32Float` depth of the nearest dry shadow (`shadows::FRINGE_DEPTH`),
     /// compared against each [`Pass::Fringe`] fragment's depth (#6198).
-    #[texture(4, sample_type = "depth")]
+    #[cfg_attr(not(feature = "webgl"), texture(4, sample_type = "depth"))]
+    #[cfg_attr(
+        feature = "webgl",
+        texture(4, sample_type = "float", filterable = false)
+    )]
     pub shadow_depth: Handle<Image>,
     /// Frame UV and texel shift `(du_uv, dv_uv, du_px, dv_px)` for flag-`0x40` animated miniatures
     /// ([`animate_miniatures`]), or zero for still sprites and miniatures.
@@ -2331,14 +2341,15 @@ pub const FADE_POINTS: usize = 99;
 /// in their order of drawing (`fade_points`). One buffer that every sprite material shares.
 #[derive(Resource)]
 pub struct Fade {
-    pub buffer: Handle<ShaderBuffer>,
+    pub buffer: Handle<Records>,
     last: Vec<[f32; 4]>,
 }
 
 /// Fixed byte capacity of [`Fade::buffer`]: header plus [`FADE_POINTS`] points of three `vec4`
 /// slots each, kept constant so changing the point count never reallocates the GPU buffer or
 /// invalidates every `SpriteMaterial` bind group (#6113).
-fn fade_buffer(data: Vec<[f32; 4]>) -> ShaderBuffer {
+#[cfg(not(feature = "webgl"))]
+fn fade_buffer(data: Vec<[f32; 4]>) -> Records {
     let entries = 1 + 3 * FADE_POINTS;
     let bytes = u64::try_from(entries * size_of::<[f32; 4]>()).unwrap_or(0);
     let mut buffer = ShaderBuffer::new(data, RenderAssetUsages::default());
@@ -2346,11 +2357,17 @@ fn fade_buffer(data: Vec<[f32; 4]>) -> ShaderBuffer {
     buffer
 }
 
+/// The texture of [`Fade::buffer`].
+#[cfg(feature = "webgl")]
+fn fade_buffer(data: Vec<[f32; 4]>) -> Records {
+    crate::slots::texture([data.as_slice()])
+}
+
 impl FromWorld for Fade {
     fn from_world(world: &mut bevy::prelude::World) -> Self {
         let last = vec![[0.0; 4]];
         let buffer = world
-            .resource_mut::<Assets<ShaderBuffer>>()
+            .resource_mut::<Assets<Records>>()
             .add(fade_buffer(last.clone()));
         Self { buffer, last }
     }
@@ -2387,7 +2404,7 @@ impl Fade {
         &mut self,
         size: TreeFade,
         points: &[(Vec2, Vec4, Option<[f32; 4]>)],
-        buffers: &mut Assets<ShaderBuffer>,
+        buffers: &mut Assets<Records>,
     ) {
         let data = Self::data(size, points);
         if data == self.last {

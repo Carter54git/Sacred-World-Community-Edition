@@ -21,6 +21,7 @@ impl Plugin for ShaderLibrary {
     fn build(&self, app: &mut App) {
         bevy::shader::load_shader_library!(app, "post.wesl");
         bevy::shader::load_shader_library!(app, "order.wesl");
+        bevy::shader::load_shader_library!(app, "slots.wesl");
         bevy::shader::load_shader_library!(app, "nearest.wesl");
         bevy::shader::load_shader_library!(app, "veil.wesl");
         bevy::shader::load_shader_library!(app, "light.wesl");

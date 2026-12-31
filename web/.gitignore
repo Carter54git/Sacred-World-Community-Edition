@@ -1,4 +1,5 @@
 staged/
+staged-gl/
 __pycache__/
 skin/
 # Made from the game's files (docs/08 §3).

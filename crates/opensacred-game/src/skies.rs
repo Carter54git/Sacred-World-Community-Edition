@@ -16,12 +16,16 @@
 //! over the camera are `butterflies`' and `fliers`'.
 
 use crate::sfx::PlayMiles;
-use bevy::asset::{RenderAssetUsages, embedded_asset};
+use crate::slots::Records;
+#[cfg(any(test, not(feature = "webgl")))]
+use bevy::asset::RenderAssetUsages;
+use bevy::asset::embedded_asset;
 use bevy::image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, BlendState, RenderPipelineDescriptor, ShaderType,
 };
+#[cfg(any(test, not(feature = "webgl")))]
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use bevy::ui_render::prelude::{MaterialNode, UiMaterial};
@@ -104,10 +108,14 @@ struct Skies {
     #[texture(3)]
     #[sampler(4)]
     spark: Option<Handle<Image>>,
-    #[storage(5, read_only)]
-    flakes: Handle<ShaderBuffer>,
-    #[storage(6, read_only)]
-    cells: Handle<ShaderBuffer>,
+    #[cfg_attr(not(feature = "webgl"), storage(5, read_only))]
+    #[cfg_attr(
+        feature = "webgl",
+        texture(5, sample_type = "float", filterable = false)
+    )]
+    flakes: Handle<Records>,
+    #[cfg_attr(not(feature = "webgl"), storage(6, read_only))]
+    cells: Handle<Records>,
     /// The world's light, the world camera's, of which the drops and the flakes are where they
     /// fall (`0x41B510`; docs/decisions/weather.md,
     /// "Rain and snow lit in zoom-1 world-locked coordinates").
@@ -138,10 +146,45 @@ const MIN_CELLS_BUFFER: usize = 2_048;
 
 /// Pins `buffer`'s GPU byte capacity to `slots * stride` bytes so changing entry counts while
 /// snowing never reallocates the GPU buffer or invalidates the `Skies` bind group (#6113).
+#[cfg(not(feature = "webgl"))]
 fn reserve_buffer(mut buffer: ShaderBuffer, slots: usize, stride: usize) -> ShaderBuffer {
     let bytes = u64::try_from(slots.max(1).saturating_mul(stride)).unwrap_or(u64::MAX);
     buffer.resize_buffer(bytes);
     buffer
+}
+
+/// The records of the snow's `flakes` and of its grid's `cells`, of room for `room` of each.
+#[cfg(not(feature = "webgl"))]
+fn snow_records(flakes: Vec<Vec4>, cells: Vec<UVec2>, room: [usize; 2]) -> [Records; 2] {
+    [
+        reserve_buffer(
+            ShaderBuffer::new(flakes, RenderAssetUsages::default()),
+            room[0].max(MIN_FLAKES_BUFFER),
+            size_of::<Vec4>(),
+        ),
+        reserve_buffer(
+            ShaderBuffer::new(cells, RenderAssetUsages::default()),
+            room[1].max(MIN_CELLS_BUFFER),
+            size_of::<UVec2>(),
+        ),
+    ]
+}
+
+/// The snow's `flakes`, four tables of them, and its grid's `cells` in one texture, the first; the
+/// second is not read.
+#[cfg(feature = "webgl")]
+fn snow_records(flakes: Vec<Vec4>, cells: Vec<UVec2>, _room: [usize; 2]) -> [Records; 2] {
+    let mut table: Vec<[f32; 4]> = flakes.iter().map(Vec4::to_array).collect();
+    table.resize(4 * crate::slots::MOST, [0.0; 4]);
+    table.extend(
+        cells
+            .iter()
+            .map(|cell| cell.as_vec2().extend(0.0).extend(0.0).to_array()),
+    );
+    [
+        crate::slots::texture(table.chunks(crate::slots::MOST)),
+        crate::slots::texture([[].as_slice()]),
+    ]
 }
 
 /// The weather's layer of a game, its material, the fog's drift, the flash's time left, the
@@ -264,7 +307,7 @@ fn spawn(
     data: Option<Res<Data>>,
     assets: Res<AssetServer>,
     mut materials: ResMut<Assets<Skies>>,
-    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut buffers: ResMut<Assets<Records>>,
 ) {
     let found = data.map_or_else(
         || vec![None, None],
@@ -289,20 +332,13 @@ fn spawn(
                 .load(path)
         })
     });
+    let [flakes, cells] = snow_records(vec![Vec4::ZERO], vec![UVec2::ZERO], [0; 2]);
     let material = materials.add(Skies {
         params: Params::default(),
         fog,
         spark,
-        flakes: buffers.add(reserve_buffer(
-            ShaderBuffer::new(vec![Vec4::ZERO], RenderAssetUsages::default()),
-            MIN_FLAKES_BUFFER,
-            size_of::<Vec4>(),
-        )),
-        cells: buffers.add(reserve_buffer(
-            ShaderBuffer::new(vec![UVec2::ZERO], RenderAssetUsages::default()),
-            MIN_CELLS_BUFFER,
-            size_of::<UVec2>(),
-        )),
+        flakes: buffers.add(flakes),
+        cells: buffers.add(cells),
         night: daynight::Night::default(),
     });
     commands.insert_resource(Flakes::new(Vec2::new(1_024.0, iso::SCREEN_HEIGHT), 1073));
@@ -362,7 +398,7 @@ fn draw(
     cameras: Query<(&GlobalTransform, &Projection), crate::iso::Eye<With<crate::srgb::Frame>>>,
     heroes: Query<&Transform, With<hero::Body>>,
     (mut layers, mut flakes): (Query<&mut Layer>, Option<ResMut<Flakes>>),
-    (mut materials, mut buffers): (ResMut<Assets<Skies>>, ResMut<Assets<ShaderBuffer>>),
+    (mut materials, mut buffers): (ResMut<Assets<Skies>>, ResMut<Assets<Records>>),
     (mut sfx, audio, assets): (ResMut<Sfx>, Res<bevy_kira_audio::Audio>, Res<AssetServer>),
     (settings, played): (Option<Res<crate::settings::Settings>>, Res<Played>),
 ) {
@@ -483,24 +519,8 @@ fn draw(
         }
         grid = Vec4::new(to_f32(cols), to_f32(rows), SNOW_CELL, 1.0);
         if let Some(material) = materials.get(&layer.material) {
-            for (handle, data) in [
-                (
-                    &material.flakes,
-                    reserve_buffer(
-                        ShaderBuffer::new(entries, RenderAssetUsages::default()),
-                        layer.flakes_cap,
-                        size_of::<Vec4>(),
-                    ),
-                ),
-                (
-                    &material.cells,
-                    reserve_buffer(
-                        ShaderBuffer::new(cells, RenderAssetUsages::default()),
-                        layer.cells_cap,
-                        size_of::<UVec2>(),
-                    ),
-                ),
-            ] {
+            let [flakes, cells] = snow_records(entries, cells, [layer.flakes_cap, layer.cells_cap]);
+            for (handle, data) in [(&material.flakes, flakes), (&material.cells, cells)] {
                 if let Some(mut buffer) = buffers.get_mut(handle) {
                     *buffer = data;
                 }

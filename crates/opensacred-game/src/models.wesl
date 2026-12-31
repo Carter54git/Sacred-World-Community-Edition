@@ -17,10 +17,12 @@ import bevy_pbr::render::{
     view_transformations::position_world_to_clip,
 };
 import package::order;
+import package::slots;
 
 /// Each model's anchor (`models::Anchors`), by the mesh's tag: the centre of its cell at the cell's
 /// height, and its place in the cell. The order takes the centre at height 0, as it does the
 /// sprites' (`order.wesl`); the model's own depth is measured from the centre at its height.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage, read> anchors: array<vec4<f32>>;
 
 /// For each model standing on an upper storey's floor (`statics::Floor::under`), by the mesh's
@@ -28,7 +30,31 @@ import package::order;
 /// plane the model lies at most, and 1 last; for a model under a liquid's surface
 /// (`models::Sunk`), how far back along the line of sight its place lies, third; zero for any
 /// other model.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage, read> floors: array<vec4<f32>>;
+/// The two of them, a table each, in the WebGL build (`models::Anchors`).
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var records: texture_2d<f32>;
+
+/// The anchor of the model of `slot`.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn anchor_of(slot: u32) -> vec4<f32> {
+    return textureLoad(records, slots::at(slot, 0u), 0);
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn anchor_of(slot: u32) -> vec4<f32> {
+    return anchors[slot];
+}
+
+/// The floor of the model of `slot`.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn floor_of(slot: u32) -> vec4<f32> {
+    return textureLoad(records, slots::at(slot, 1u), 0);
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn floor_of(slot: u32) -> vec4<f32> {
+    return floors[slot];
+}
 
 /// The part of a vertex's own depth from its model's anchor that it keeps
 /// (docs/decisions/drawing.md, "Models among the sprites by cell depth"): a model about 80 units
@@ -110,8 +136,8 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     // The anchor's place, under a liquid's surface as far back as its sunk models lie, and the
     // vertex's own depth from the anchor, squeezed; on a floor, no further back than its plane.
     let tag = mesh_functions::get_tag(vertex_no_morph.instance_index);
-    let anchor = anchors[tag];
-    let floor = floors[tag];
+    let anchor = anchor_of(tag);
+    let floor = floor_of(tag);
     let back = view.world_from_view[2].xyz;
     let place = vec4(vec3(anchor.x, 0.0, anchor.z) - back * floor.z, anchor.w);
     let own = dot(out.world_position.xyz - anchor.xyz, back);

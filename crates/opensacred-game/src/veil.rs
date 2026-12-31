@@ -81,7 +81,7 @@ const CLEAR_TEXEL: [u16; 4] = [0xF800, 0xF800, 0xF800, 0x3C00];
 /// such materials (the figures of the choice of the hero).
 pub fn veiled(key: MeshPipelineKey) -> bool {
     let blend = key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS);
-    !key.contains(MeshPipelineKey::DEPTH_PREPASS)
+    !key.contains(iso::MODELS_PREPASS)
         && [
             MeshPipelineKey::BLEND_PREMULTIPLIED_ALPHA,
             MeshPipelineKey::BLEND_MULTIPLY,
@@ -563,7 +563,7 @@ mod tests {
         for blend in blended {
             assert!(veiled(blend));
             // The world's camera, with its depth prepass, draws them among the sprites.
-            assert!(!veiled(blend | MeshPipelineKey::DEPTH_PREPASS));
+            assert!(!veiled(blend | iso::MODELS_PREPASS));
         }
         assert!(!veiled(MeshPipelineKey::BLEND_OPAQUE));
         assert!(!veiled(MeshPipelineKey::BLEND_ALPHA_TO_COVERAGE));

@@ -557,6 +557,8 @@ impl MaterialExtension for Particles {
         _layout: &MeshVertexBufferLayoutRef,
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        #[cfg(feature = "webgl")]
+        crate::models::keep_normals(descriptor);
         if let Some(fragment) = descriptor.fragment.as_mut() {
             fragment.shader_defs.push("PARTICLES".into());
             // Drawn by the untinted camera, the one with no depth prepass, after the world and

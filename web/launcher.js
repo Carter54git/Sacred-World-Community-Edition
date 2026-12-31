@@ -17,7 +17,7 @@ for(const button of document.querySelectorAll('.language button')){
  }
 }
 const modal=$('dialog'),body=$('#content')
-const defaults={fps:60,cache:'',volume:100,smooth:false,fullscreen:false}
+const defaults={fps:60,cache:'',volume:100,smooth:false,webgl:false,fullscreen:false}
 const prefs=()=>({...defaults,...JSON.parse(localStorage.getItem('sacred-options')||'{}')})
 const portrait=new Image()
 portrait.onload=()=>document.body.classList.add('portrait')
@@ -126,13 +126,13 @@ $('#heroes').onclick=()=>library(true).catch(report)
 $('#settings').onclick=()=>{
  open(tr('Настройки',"Settings"))
  body.append($('#options').content.cloneNode(true))
- const fps=$('#fps'),vol=$('#volume'),cache=$('#cache'),smooth=$('#smooth'),full=$('#fullscreen')
+ const fps=$('#fps'),vol=$('#volume'),cache=$('#cache'),smooth=$('#smooth'),webgl=$('#webgl'),full=$('#fullscreen')
  vol.oninput=()=>$('output').value=vol.value+'%'
- const display=p=>{fps.value=p.fps;vol.value=p.volume;vol.oninput();cache.value=p.cache;smooth.checked=p.smooth;full.checked=p.fullscreen}
+ const display=p=>{fps.value=p.fps;vol.value=p.volume;vol.oninput();cache.value=p.cache;smooth.checked=p.smooth;webgl.checked=p.webgl;full.checked=p.fullscreen}
  display(prefs())
  $('#reset').onclick=()=>display(defaults)
  $('#apply').onclick=()=>{
-  localStorage.setItem('sacred-options',JSON.stringify({fps:+fps.value,volume:+vol.value,cache:cache.value,smooth:smooth.checked,fullscreen:full.checked}))
+  localStorage.setItem('sacred-options',JSON.stringify({fps:+fps.value,volume:+vol.value,cache:cache.value,smooth:smooth.checked,webgl:webgl.checked,fullscreen:full.checked}))
   modal.close()
  }
 }
@@ -188,14 +188,16 @@ $('#play').onclick=()=>{
  location.href='game.html'+(cache?'?'+cache:'')
 }
 addEventListener('pageshow',()=>refresh().catch(report))
-// Whether the game can start: its archives in the browser or on the server, and WebGPU.
+// Whether the browser can draw the game, by either of its two builds.
+const drawn=!!navigator.gpu||!!document.createElement('canvas').getContext('webgl2')
+// Whether the game can start: its archives in the browser or on the server, and WebGPU or WebGL 2.
 async function ready(){
  const {stored,NEEDED}=await import('./import.js')
  let names=[...(await stored().catch(()=>undefined))?.files.keys()??[]]
  if(!names.length)names=await fetch('assets/archives.json').then(r=>r.json()).then(all=>Object.keys(all).map(path=>path.slice(7)),()=>[])
  const all=NEEDED.every(name=>names.includes(name+'.zip'))
- $('#status').textContent=!all?tr('Добавьте файлы игры в разделе «Файлы игры»','Add your game files under Game Files'):navigator.gpu?'':tr('Нужен браузер с WebGPU','A browser with WebGPU is required')
- $('#play').disabled=!all||!navigator.gpu
+ $('#status').textContent=!all?tr('Добавьте файлы игры в разделе «Файлы игры»','Add your game files under Game Files'):drawn?'':tr('Нужен браузер с WebGPU или WebGL 2','A browser with WebGPU or WebGL 2 is required')
+ $('#play').disabled=!all||!drawn
 }
 ready().catch(report)
 import('./import.js').then(({sweep})=>sweep()).catch(error=>console.warn('What a broken copy left:',error.message))

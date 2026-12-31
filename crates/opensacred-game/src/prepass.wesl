@@ -4,6 +4,8 @@
 //
 // Bevy's own prepass vertex stage (`bevy_pbr::prepass`, MIT OR Apache-2.0) but for the depth,
 // without the normals and the motion vectors, which the game's camera does not ask for.
+// The WebGL build, which cannot copy the depth buffer, writes the depth into the normals' texture
+// as well (`nearest::packed`), by a fragment stage of its own.
 
 import bevy_pbr::render::{
     mesh_bindings::mesh,
@@ -14,6 +16,10 @@ import bevy_pbr::render::{
     view_transformations::position_world_to_clip,
 };
 import bevy_pbr::prepass::io::{Vertex, UncompressedVertex, VertexOutput, decompress_vertex};
+@if(NORMAL_PREPASS)
+import bevy_pbr::prepass::io::FragmentOutput;
+@if(NORMAL_PREPASS)
+import bevy_pbr::render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard;
 import package::nearest;
 
 @if(MORPH_TARGETS)
@@ -72,5 +78,14 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
         vertex_no_morph.instance_index, mesh_world_from_local[3]);
 
+    return out;
+}
+
+@if(NORMAL_PREPASS)
+@fragment
+fn fragment(in: VertexOutput) -> FragmentOutput {
+    prepass_sample_color_and_alpha_discard(in);
+    var out: FragmentOutput;
+    out.normal = nearest::packed(in.position.z);
     return out;
 }

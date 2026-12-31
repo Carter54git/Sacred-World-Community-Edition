@@ -36,6 +36,22 @@ fn tolerance() -> f32 {
     return TOLERANCE * PART * abs(view.clip_from_view[2][2]);
 }
 
+/// The prepass's depth `depth` as a colour of the normals' texture, of ten bits a channel, in which
+/// the WebGL build keeps it (`iso::ModelDepths`); its alpha tells it from a normal and from none.
+fn packed(depth: f32) -> vec4<f32> {
+    let high = clamp(depth / PART, 0.0, 0.999999) * 1023.0;
+    let middle = fract(high) * 1023.0;
+    return vec4(floor(high) / 1023.0, floor(middle) / 1023.0, fract(middle), 1.0 / 3.0);
+}
+
+/// The depth that [`packed`] made the colour `texel` of; 0, the farthest, where no model's lies.
+fn unpacked(texel: vec4<f32>) -> f32 {
+    if texel.a > 0.5 {
+        return 0.0;
+    }
+    return PART * (texel.r + (texel.g + texel.b / 1023.0) / 1023.0);
+}
+
 /// Whether the prepass's depth `prepass` over a sample is a model's texel, nearer than `own`, a
 /// model's own depth there, by more than `slack`. A depth beyond the models' part is not a
 /// model's: Bevy's own material writes its true depth.

@@ -22,15 +22,55 @@ import bevy_pbr::render::{
     view_transformations::position_world_to_clip,
 };
 import package::order;
+import package::slots;
 
 /// Each model's anchor (`models::Anchors`), by the mesh's tag, as the models' shader takes it.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<storage, read> anchors: array<vec4<f32>>;
 /// Each model's root (`shadows::Grounds`), by the mesh's tag: the plane of its shadow is at its
 /// height, as the original's is at the object's (`+0xF0`).
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var<storage, read> grounds: array<vec4<f32>>;
 /// Each model's floor (`models::Anchors`), by the mesh's tag, as the models' shader takes it: for
 /// a model under a liquid's surface, how far back its place lies, third.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<storage, read> floors: array<vec4<f32>>;
+/// The anchors and the floors in the WebGL build, a table each (`models::Anchors`).
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var records: texture_2d<f32>;
+/// The roots in the WebGL build.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var roots: texture_2d<f32>;
+
+/// The anchor of the model of `slot`.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn anchor_of(slot: u32) -> vec4<f32> {
+    return textureLoad(records, slots::at(slot, 0u), 0);
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn anchor_of(slot: u32) -> vec4<f32> {
+    return anchors[slot];
+}
+
+/// The floor of the model of `slot`.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn floor_of(slot: u32) -> vec4<f32> {
+    return textureLoad(records, slots::at(slot, 1u), 0);
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn floor_of(slot: u32) -> vec4<f32> {
+    return floors[slot];
+}
+
+/// The root of the model of `slot`.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn ground_of(slot: u32) -> vec4<f32> {
+    return textureLoad(roots, slots::at(slot, 0u), 0);
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn ground_of(slot: u32) -> vec4<f32> {
+    return grounds[slot];
+}
 /// Where any model's shadow lies (`shadows::ShadowMask`), the size of the view: its red whole
 /// there and none elsewhere, its green and blue the nearest shadow's caster's number.
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var shadow_mask: texture_2d<f32>;
@@ -150,9 +190,9 @@ fn vertex(vertex_no_morph: Vertex) -> Flattened {
     let world = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
     let tag = mesh_functions::get_tag(vertex_no_morph.instance_index);
     var out: Flattened;
-    out.ground = grounds[tag].y;
-    out.anchor = anchors[tag];
-    out.storey = floors[tag];
+    out.ground = ground_of(tag).y;
+    out.anchor = anchor_of(tag);
+    out.storey = floor_of(tag);
     out.caster = tag + 1u;
     out.position = position_world_to_clip(flatten(world.xyz, out.ground));
 @if(SOFT_EDGES)
@@ -252,7 +292,7 @@ fn counts(caster: u32, pixel: vec2<f32>, own: Plane, ours: f32) -> f32 {
         return 1.0;
     }
     let tag = caster - 1u;
-    let theirs = plane_depth(pixel, anchors[tag], grounds[tag].y, floors[tag]);
+    let theirs = plane_depth(pixel, anchor_of(tag), ground_of(tag).y, floor_of(tag));
     return select(0.0, 1.0, theirs >= ours);
 }
 

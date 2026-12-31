@@ -13,6 +13,10 @@ build = "../../build.rs"
 # The build that the releases ship (#1495): no console window, and the assets by default in the
 # user's data directory (%LOCALAPPDATA%\OpenSacred\assets).
 packaged = []
+# The browser's build is of one of the two: WebGPU, or WebGL 2 for the browsers without it
+# (`web/release.ps1 -WebGL`), whose shaders read their records from textures (`slots`).
+webgpu = ["bevy/webgpu"]
+webgl = ["bevy/webgl2"]
 
 [dependencies]
 web-time = "1.1.0"
@@ -56,7 +60,7 @@ winreg.workspace = true
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
-bevy = { workspace = true, features = ["web", "webgpu"] }
+bevy = { workspace = true, features = ["web"] }
 
 [dev-dependencies]
 opensacred-locate.workspace = true

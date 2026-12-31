@@ -271,6 +271,7 @@ mod shipped_heroes;
 mod signposts;
 mod skies;
 mod skins;
+mod slots;
 mod soul_sparks;
 mod soulcatchers;
 mod souls;

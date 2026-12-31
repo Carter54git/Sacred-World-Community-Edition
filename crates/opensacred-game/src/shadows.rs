@@ -77,12 +77,13 @@ use bevy::render::render_resource::{
     CachedPipelineState, CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction,
     ComputePassDescriptor, ComputePipelineDescriptor, DepthBiasState, DepthStencilState, Extent3d,
     FragmentState, LoadOp, MultisampleState, Operations, PipelineCache, RenderPassColorAttachment,
-    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages,
-    SpecializedMeshPipelineError, StencilState, StorageTextureAccess, StoreOp, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureId, TextureSampleType, TextureUsages, TextureViewId,
-    VertexState,
+    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline,
+    RenderPipelineDescriptor, ShaderStages, SpecializedMeshPipelineError, StencilState,
+    StorageTextureAccess, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureId,
+    TextureSampleType, TextureUsages, TextureViewId, VertexState,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
+#[cfg(any(test, not(feature = "webgl")))]
 use bevy::render::storage::ShaderBuffer;
 use bevy::render::sync_world::MainEntity;
 use bevy::render::texture::{CachedTexture, GpuImage, TextureCache};
@@ -100,6 +101,7 @@ use crate::fixed_step::LoadTracked as _;
 use crate::frame::Step;
 use crate::iso;
 use crate::models::{Anchors, Fringe, ModelMaterial, Ordered, OrderedWith, Sunk};
+use crate::slots::Records;
 
 /// The shader of [`ShadowMaterial`] and [`MaskMaterial`], embedded in the binary.
 const SHADER: &str = "embedded://opensacred_game/shadows.wesl";
@@ -108,6 +110,8 @@ const LEVEL_SHADER: &str = "embedded://opensacred_game/shadow_levels.wesl";
 /// The fullscreen shader that composes [`ShadowCoverage`] onto the frame (#5905), embedded in the
 /// binary.
 const COMPOSITE_SHADER: &str = "embedded://opensacred_game/shadow_composite.wesl";
+/// The shader that draws the world's depth into the shadows' own in the WebGL build.
+const DEPTH_SHADER: &str = "embedded://opensacred_game/shadow_depth.wesl";
 /// Offset inside [`Layer::UnderLiquids`] placing the sunk-shadow composite before sunk models'
 /// translucent fringes so a sunk model's own fringe is never darkened by its shadow.
 const WET_COMPOSITE_BIAS: f32 = -500_000.0;
@@ -225,12 +229,20 @@ pub struct ShadowMask {
 /// the [`ShadowMask`], for their edges.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 pub struct ShadowMaterial {
-    #[storage(0, read_only)]
-    anchors: Handle<ShaderBuffer>,
-    #[storage(1, read_only)]
-    grounds: Handle<ShaderBuffer>,
-    #[storage(2, read_only)]
-    floors: Handle<ShaderBuffer>,
+    #[cfg_attr(not(feature = "webgl"), storage(0, read_only))]
+    #[cfg_attr(
+        feature = "webgl",
+        texture(0, sample_type = "float", filterable = false)
+    )]
+    anchors: Handle<Records>,
+    #[cfg_attr(not(feature = "webgl"), storage(1, read_only))]
+    #[cfg_attr(
+        feature = "webgl",
+        texture(1, sample_type = "float", filterable = false)
+    )]
+    grounds: Handle<Records>,
+    #[cfg_attr(not(feature = "webgl"), storage(2, read_only))]
+    floors: Handle<Records>,
     #[texture(3)]
     mask: Handle<Image>,
     /// The level of the mask that the blur reads (#2739).
@@ -248,12 +260,20 @@ pub struct ShadowMaterial {
 /// its caster's number at the depth of its plane, through the shader's `mask`.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 pub struct MaskMaterial {
-    #[storage(0, read_only)]
-    anchors: Handle<ShaderBuffer>,
-    #[storage(1, read_only)]
-    grounds: Handle<ShaderBuffer>,
-    #[storage(2, read_only)]
-    floors: Handle<ShaderBuffer>,
+    #[cfg_attr(not(feature = "webgl"), storage(0, read_only))]
+    #[cfg_attr(
+        feature = "webgl",
+        texture(0, sample_type = "float", filterable = false)
+    )]
+    anchors: Handle<Records>,
+    #[cfg_attr(not(feature = "webgl"), storage(1, read_only))]
+    #[cfg_attr(
+        feature = "webgl",
+        texture(1, sample_type = "float", filterable = false)
+    )]
+    grounds: Handle<Records>,
+    #[cfg_attr(not(feature = "webgl"), storage(2, read_only))]
+    floors: Handle<Records>,
 }
 
 impl Material for MaskMaterial {
@@ -362,17 +382,19 @@ impl Material for ShadowMaterial {
 /// meshes' tags: the height of the plane of its shadow.
 #[derive(Resource)]
 pub struct Grounds {
-    buffer: Handle<ShaderBuffer>,
+    buffer: Handle<Records>,
     roots: Vec<Vec4>,
 }
 
 /// Minimum slot capacity for [`Grounds::buffer`], grown by powers of two so spawning shadow
 /// casters does not reallocate the GPU buffer and invalidate material bind groups every slot
 /// (#6113).
+#[cfg(not(feature = "webgl"))]
 const MIN_GROUND_SLOTS: usize = 256;
 
 /// Builds [`Grounds::buffer`] with a power-of-two GPU byte size at least [`MIN_GROUND_SLOTS`].
-fn grounds_buffer(data: Vec<[f32; 4]>) -> ShaderBuffer {
+#[cfg(not(feature = "webgl"))]
+fn grounds_buffer(data: Vec<[f32; 4]>) -> Records {
     let slots = data.len().next_power_of_two().max(MIN_GROUND_SLOTS);
     let bytes = u64::try_from(slots.saturating_mul(size_of::<[f32; 4]>())).unwrap_or(u64::MAX);
     let mut buffer = ShaderBuffer::new(data, RenderAssetUsages::default());
@@ -380,10 +402,16 @@ fn grounds_buffer(data: Vec<[f32; 4]>) -> ShaderBuffer {
     buffer
 }
 
+/// The texture of [`Grounds::buffer`].
+#[cfg(feature = "webgl")]
+fn grounds_buffer(data: Vec<[f32; 4]>) -> Records {
+    crate::slots::texture([data.as_slice()])
+}
+
 impl FromWorld for Grounds {
     fn from_world(world: &mut World) -> Self {
         let buffer = world
-            .resource_mut::<Assets<ShaderBuffer>>()
+            .resource_mut::<Assets<Records>>()
             .add(grounds_buffer(vec![[0.0_f32; 4]]));
         Self {
             buffer,
@@ -466,8 +494,11 @@ fn level_image(size: UVec2) -> Image {
         TextureFormat::Rgba16Uint,
         RenderAssetUsages::default(),
     );
-    image.texture_descriptor.usage =
-        TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
+    image.texture_descriptor.usage = if cfg!(feature = "webgl") {
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST
+    } else {
+        TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING
+    };
     image
 }
 
@@ -676,7 +707,12 @@ fn choose_level(
         };
         // As the shader's `per_unit`: the projection is orthographic, as many pixels across as up.
         let per_unit = camera.clip_from_view().y_axis.y * size.as_vec2().y * 0.5;
-        let level = level_for(per_unit);
+        // WebGL has no compute pass to make a level by: the blur reads the mask's own pixels.
+        let level = if cfg!(feature = "webgl") {
+            0
+        } else {
+            level_for(per_unit)
+        };
         let wanted = level_size(size, level);
         let current = images
             .get(&mask.level_image)
@@ -925,7 +961,7 @@ fn soak(
 pub fn ground(
     roots: Query<(&Transform, &Ordered, Option<&Plane>), With<Casts>>,
     mut grounds: ResMut<Grounds>,
-    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut buffers: ResMut<Assets<Records>>,
 ) {
     let mut changed = false;
     for (transform, ordered, plane) in &roots {
@@ -964,6 +1000,9 @@ fn init_levels(
     assets: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
+    if cfg!(feature = "webgl") {
+        return;
+    }
     let shader = assets.load_tracked(LEVEL_SHADER);
     let layout = BindGroupLayoutDescriptor::new(
         "shadow mask's level",
@@ -1263,6 +1302,8 @@ struct CompositePipelines {
     vertex: VertexState,
     shader: Handle<Shader>,
     pipelines: HashMap<(TextureFormat, u32, bool), CachedRenderPipelineId>,
+    /// The one that draws the world's depth into the shadows' own, in the WebGL build.
+    depth: Option<CachedRenderPipelineId>,
 }
 
 impl CompositePipelines {
@@ -1345,6 +1386,7 @@ impl CompositePipelines {
 fn init_composite(
     mut commands: Commands,
     assets: Res<AssetServer>,
+    pipeline_cache: Res<PipelineCache>,
     fullscreen: Res<FullscreenShader>,
 ) {
     let single_layout = BindGroupLayoutDescriptor::new(
@@ -1361,7 +1403,28 @@ fn init_composite(
             texture_2d_multisampled(TextureSampleType::Float { filterable: false }),
         ),
     );
+    let depth = cfg!(feature = "webgl").then(|| {
+        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some("shadow depth".into()),
+            layout: vec![single_layout.clone()],
+            vertex: fullscreen.to_vertex_state(),
+            depth_stencil: Some(DepthStencilState {
+                format: CORE_3D_DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::Always),
+                stencil: StencilState::default(),
+                bias: DepthBiasState::default(),
+            }),
+            fragment: Some(FragmentState {
+                shader: assets.load_tracked(DEPTH_SHADER),
+                entry_point: Some("fragment".into()),
+                ..default()
+            }),
+            ..default()
+        })
+    });
     commands.insert_resource(CompositePipelines {
+        depth,
         single_layout,
         multi_layout,
         vertex: fullscreen.to_vertex_state(),
@@ -1378,6 +1441,8 @@ struct ShadowCoverage {
     bind_group: BindGroup,
     /// The view's depth that the shadows write theirs into, a copy of the world's ([`KEEPS_DEPTH`]).
     depth: Option<CachedTexture>,
+    /// The world's depth and the pipeline that draws it into `depth`, in the WebGL build.
+    world: Option<(CachedRenderPipelineId, BindGroup)>,
 }
 
 /// Whether a shadow's pixel keeps out the further ones drawn after it, so that its soft edge is
@@ -1756,7 +1821,25 @@ fn prepare_shadow_coverage(
             })
             .clone();
         // None where the world's depth cannot be copied: the shadows then write into it.
-        let copied = KEEPS_DEPTH && depth_texture.usage().contains(TextureUsages::COPY_SRC);
+        let world = composite_pipelines
+            .depth
+            .filter(|_| {
+                depth_texture
+                    .usage()
+                    .contains(TextureUsages::TEXTURE_BINDING)
+            })
+            .map(|pipeline| {
+                let group = device.create_bind_group(
+                    "shadow depth",
+                    &pipeline_cache.get_bind_group_layout(&composite_pipelines.single_layout),
+                    &BindGroupEntries::single(&depth.attachment.texture.default_view),
+                );
+                (pipeline, group)
+            });
+        let copied = KEEPS_DEPTH
+            && (world.is_some()
+                || !cfg!(feature = "webgl")
+                    && depth_texture.usage().contains(TextureUsages::COPY_SRC));
         let own_depth = copied.then(|| {
             texture_cache.get(
                 &device,
@@ -1776,9 +1859,40 @@ fn prepare_shadow_coverage(
             texture,
             bind_group,
             depth: own_depth,
+            world,
         });
     }
     cached_groups.retain(|key, _| seen_keys.contains(key));
+}
+
+/// Draws the world's depth, the one of `group`, into the shadows' own, `own` (`shadow_depth.wesl`);
+/// none before the pipeline is made, so that no shadow is kept out.
+fn draw_depth(
+    ctx: &mut RenderContext,
+    pipeline: Option<&RenderPipeline>,
+    group: &BindGroup,
+    own: &CachedTexture,
+) {
+    let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("shadow_depth"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: &own.default_view,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(0.0),
+                store: StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    if let Some(pipeline) = pipeline {
+        pass.set_render_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 /// Renders every visible shadow mesh into the view's `Rg8Unorm` [`ShadowCoverage`] target
@@ -1803,7 +1917,7 @@ fn shadow_coverage_pass(
     >,
     coverage_phases: Res<ViewBinnedRenderPhases<ShadowCoverage3d>>,
     depth_phases: Res<ViewBinnedRenderPhases<DryShadowDepth3d>>,
-    images: Res<RenderAssets<GpuImage>>,
+    (images, pipelines): (Res<RenderAssets<GpuImage>>, Res<PipelineCache>),
     mut had_fringe: Local<bool>,
     mut ctx: RenderContext,
 ) {
@@ -1848,11 +1962,20 @@ fn shadow_coverage_pass(
         Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
     let mut depth_attachment = depth.get_attachment(StoreOp::Store);
     if let Some(own) = &coverage.depth {
-        ctx.command_encoder().copy_texture_to_texture(
-            depth.texture().as_image_copy(),
-            own.texture.as_image_copy(),
-            target_size,
-        );
+        if let Some((pipeline, group)) = &coverage.world {
+            draw_depth(
+                &mut ctx,
+                pipelines.get_render_pipeline(*pipeline),
+                group,
+                own,
+            );
+        } else {
+            ctx.command_encoder().copy_texture_to_texture(
+                depth.texture().as_image_copy(),
+                own.texture.as_image_copy(),
+                target_size,
+            );
+        }
         depth_attachment = RenderPassDepthStencilAttachment {
             view: &own.default_view,
             depth_ops: Some(Operations {
@@ -1942,6 +2065,7 @@ impl Plugin for ShadowsPlugin {
         embedded_asset!(app, "shadows.wesl");
         embedded_asset!(app, "shadow_levels.wesl");
         embedded_asset!(app, "shadow_composite.wesl");
+        embedded_asset!(app, "shadow_depth.wesl");
         app.add_plugins(MaterialPlugin::<ShadowMaterial>::default())
             .add_plugins(MaterialPlugin::<MaskMaterial>::default())
             .add_plugins(ExtractComponentPlugin::<MaskCamera>::default())

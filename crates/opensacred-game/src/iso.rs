@@ -9,8 +9,14 @@
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, FRAC_PI_6, SQRT_2};
 
 use bevy::camera::ScalingMode;
-use bevy::core_pipeline::prepass::DepthPrepass;
+#[cfg(not(feature = "webgl"))]
+use bevy::core_pipeline::prepass::DepthPrepass as ModelDepths;
+/// The prepass of the models' true depths, which the WebGL build, whose device cannot copy a depth
+/// buffer, keeps in the normals' texture (`nearest.wesl`).
+#[cfg(feature = "webgl")]
+use bevy::core_pipeline::prepass::NormalPrepass as ModelDepths;
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy::pbr::MeshPipelineKey;
 use bevy::prelude::*;
 use opensacred_rules::arrows::{Frame, Point};
 use opensacred_rules::minds::Spot;
@@ -208,9 +214,18 @@ fn samples() -> Msaa {
     Msaa::default()
 }
 
+/// The part of a pipeline's key by which the world's camera, with its prepass of the models, is
+/// told from the untinted one.
+pub const MODELS_PREPASS: MeshPipelineKey = if cfg!(feature = "webgl") {
+    MeshPipelineKey::NORMAL_PREPASS
+} else {
+    MeshPipelineKey::DEPTH_PREPASS
+};
+
 /// The samples of a pixel of the world's cameras, which share a frame and so take the same: four
 /// where the page asks for smooth edges, else one. The frame's four samples of every pass go
-/// through the memory that an integrated card shares with the processor.
+/// through the memory that an integrated card shares with the processor. One always in the WebGL
+/// build, whose shaders cannot read a texture of several samples.
 #[cfg(target_arch = "wasm32")]
 fn samples() -> Msaa {
     #[wasm_bindgen::prelude::wasm_bindgen]
@@ -218,13 +233,24 @@ fn samples() -> Msaa {
         #[wasm_bindgen(js_name = sacredSmooth)]
         fn smooth() -> bool;
     }
-    if smooth() { Msaa::Sample4 } else { Msaa::Off }
+    if !cfg!(feature = "webgl") && smooth() {
+        Msaa::Sample4
+    } else {
+        Msaa::Off
+    }
 }
 
 /// The camera that looks at `target` at `zoom` (clamped to the original's range).
 pub fn camera(target: Vec3, zoom: f32) -> impl Bundle {
     (
-        Camera3d::default(),
+        Camera3d {
+            // The WebGL build draws the shadows' copy of the depth from it (`shadow_depth.wesl`).
+            #[cfg(feature = "webgl")]
+            depth_texture_usages: (bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT
+                | bevy::render::render_resource::TextureUsages::TEXTURE_BINDING)
+                .into(),
+            ..default()
+        },
         // The art's texels reach the screen as they are, as in the original, which has no
         // display transform: Bevy's default tone mapping dulled the bright tones (#28).
         Tonemapping::None,
@@ -233,7 +259,7 @@ pub fn camera(target: Vec3, zoom: f32) -> impl Bundle {
         crate::srgb::Frame,
         samples(),
         // The models' true depths, by which they are ordered among themselves (`models`).
-        DepthPrepass,
+        ModelDepths,
         projection(zoom),
         view_of(target),
         // No light of Bevy's, the effects' being in the materials (`fx_lights`): one cluster.

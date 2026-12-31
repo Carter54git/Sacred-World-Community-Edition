@@ -15,6 +15,7 @@
 
 import bevy_pbr::render::mesh_view_bindings::view;
 import package::{order, post::post_process, veil};
+import package::slots;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var atlas: texture_2d<f32>;
 /// What the texels are multiplied by (`statics::SpriteMaterial::tint`): white, but for the
@@ -24,12 +25,30 @@ import package::{order, post::post_process, veil};
 /// point, the count of the points and the deeper fade's `k`; then each point on the original's
 /// screen with 1 where it has a first fading sprite, its place in the order and that sprite's
 /// place, in their order of drawing (`fade_points`).
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<storage, read> fade: array<vec4<f32>>;
+/// The same in the WebGL build.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var fades: texture_2d<f32>;
+
+/// The entry `slot` of what the sprites fade about.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn fade_of(slot: u32) -> vec4<f32> {
+    return textureLoad(fades, slots::at(slot, 0u), 0);
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn fade_of(slot: u32) -> vec4<f32> {
+    return fade[slot];
+}
 /// Resolved per-pixel dry shadow coverage (`shadows::FRINGE_COVERAGE`, `Rg8Unorm`, dry in `.r`),
 /// read by `Pass::Fringe` in `Layer::Objects` (`FRINGE_SHADOW`, #6198).
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var shadow_coverage: texture_2d<f32>;
 /// Single-sampled `Depth32Float` depth of the nearest dry shadow (`shadows::FRINGE_DEPTH`, #6198).
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var shadow_depth: texture_depth_2d;
+/// The same in the WebGL build, whose shaders load no texel of a depth texture.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var shadow_depth: texture_2d<f32>;
 /// Frame UV and texel shift for animated miniatures (`statics::SpriteMaterial::frame_offset`):
 /// `xy` shifts UVs by `(col * cell_w / atlas_w, row * cell_h / atlas_h)` and `zw` shifts source
 /// texel bounds by `(col * cell_w, row * cell_h)`; zero for still sprites and miniatures.
@@ -182,6 +201,14 @@ fn filtered(uv: vec2<f32>, source: vec4<i32>, alpha: f32, level: u32) -> vec4<f3
     return mix(top, bottom, t.y);
 }
 
+/// The last level of the atlas in the WebGL build, whose shaders cannot ask it: a page's, whose
+/// texels alone go through the alpha test (`statics::SpriteMaterial`), of
+/// `opensacred_data::world::SPRITE_LEVELS`, and any other's one level.
+@if(SIXTEEN_BYTE_ALIGNMENT && ALPHA_TEST)
+const LAST_LEVEL: f32 = 3.0;
+@if(SIXTEEN_BYTE_ALIGNMENT && !ALPHA_TEST)
+const LAST_LEVEL: f32 = 0.0;
+
 /// The level of the atlas, fractional, that the screen calls for at `uv`: the base 2 logarithm of
 /// the texels that a pixel spans, from 0, the image, where a texel covers a pixel or more, to the
 /// atlas's last level. The quads lie in the plane of the screen and the camera is orthographic, so
@@ -189,7 +216,10 @@ fn filtered(uv: vec2<f32>, source: vec4<i32>, alpha: f32, level: u32) -> vec4<f3
 /// miniature's atlas and the shadows' have one level alone.
 fn level_of(uv: vec2<f32>) -> f32 {
     let across = abs(dpdx(uv.x)) * f32(textureDimensions(atlas).x);
+@if(!SIXTEEN_BYTE_ALIGNMENT)
     let last = f32(textureNumLevels(atlas) - 1u);
+@if(SIXTEEN_BYTE_ALIGNMENT)
+    let last = LAST_LEVEL;
     return clamp(log2(max(across, 1.0)), 0.0, last);
 }
 
@@ -220,27 +250,27 @@ const FADE_EDGE: f32 = 64.0;
 /// "Trees' fade per pixel", "Trees' deeper fade from the second on", "Trees' fade holes merged").
 /// The same as `statics::TreeFade::about`.
 fn faded(screen: vec2<f32>, place: f32) -> f32 {
-    let radius = fade[0].x;
+    let radius = fade_of(0u).x;
     var alpha = 1.0;
     if radius <= 0.0 {
         return alpha;
     }
-    let count = u32(fade[0].z);
+    let count = u32(fade_of(0u).z);
     for (var i = 0u; i < count; i ++) {
-        let point = fade[1u + 3u * i];
+        let point = fade_of(1u + 3u * i);
         let offset = screen - point.xy;
         if abs(offset.x) >= radius || abs(offset.y) >= radius {
             continue;
         }
         // Drawn after the point: nearer than its place.
-        if place <= order::toward(fade[2u + 3u * i], 0.0) {
+        if place <= order::toward(fade_of(2u + 3u * i), 0.0) {
             continue;
         }
-        let deeper = point.z > 0.5 && place > order::toward(fade[3u + 3u * i], 0.0);
-        let k = select(0.0, fade[0].w, deeper);
+        let deeper = point.z > 0.5 && place > order::toward(fade_of(3u + 3u * i), 0.0);
+        let k = select(0.0, fade_of(0u).w, deeper);
         let t = min(length(offset) / radius, 1.0);
         let edge = clamp((radius - max(abs(offset.x), abs(offset.y))) / FADE_EDGE, 0.0, 1.0);
-        alpha = min(alpha, (fade[0].y * (1.0 - k * edge) + (255.0 - fade[0].y) * t) / 255.0);
+        alpha = min(alpha, (fade_of(0u).y * (1.0 - k * edge) + (255.0 - fade_of(0u).y) * t) / 255.0);
     }
     return alpha;
 }
@@ -302,10 +332,18 @@ fn shadow_factor(pixel: vec2<f32>, depth: f32) -> f32 {
     if share <= 0.0 {
         return 1.0;
     }
+    @if(SIXTEEN_BYTE_ALIGNMENT) {
+    let shadow_z = textureLoad(shadow_depth, coord, 0).r;
+    if depth >= shadow_z {
+        return 1.0;
+    }
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT) {
     let shadow_z = textureLoad(shadow_depth, coord, 0);
     if depth >= shadow_z {
         return 1.0;
     }
+}
     return 1.0 - SHADOW_DARKNESS * share;
 }
 

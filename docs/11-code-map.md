@@ -480,6 +480,7 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/shaddar_slaves.rs`: Shaddar's slaves and their mark
 - `crates/opensacred-game/src/shaders.rs`: The library of the game's shaders
 - `crates/opensacred-game/src/shadow_composite.wesl`: Composes the per-view shadow coverage buffer (`shadows::ShadowCoverage`) onto the frame once per pixel
+- `crates/opensacred-game/src/shadow_depth.wesl`: The world's depth drawn into the shadows' own (`shadows::KEEPS_DEPTH`) in the WebGL build
 - `crates/opensacred-game/src/shadow_dots.rs`: The models' shadow dots
 - `crates/opensacred-game/src/shadow_levels.wesl`: A level of the shadows' mask
 - `crates/opensacred-game/src/shadows.rs`: The models' shadows
@@ -491,6 +492,8 @@ A file's line is changed by changing its header.
 - `crates/opensacred-game/src/skies.rs`: The weather drawn and heard
 - `crates/opensacred-game/src/skies.wesl`: The weather drawn over the world
 - `crates/opensacred-game/src/skins.rs`: The skins over a creature's model
+- `crates/opensacred-game/src/slots.rs`: The records that the shaders read by a number, a model's slot or a flake's
+- `crates/opensacred-game/src/slots.wesl`: Where a record lies in the textures that stand for the storage buffers in the browser's WebGL build
 - `crates/opensacred-game/src/sonar.wesl`: A sonar's ring
 - `crates/opensacred-game/src/soul_sparks.rs`: The look of the souls that fly to the Dark Elf's soulcatcher
 - `crates/opensacred-game/src/soulcatchers.rs`: The look of the Dark Elf's soulcatcher

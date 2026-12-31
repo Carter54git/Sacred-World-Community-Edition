@@ -40,11 +40,14 @@ import bevy_render::color_operations::{linear_to_srgb, srgb_to_linear};
 import bevy_pbr::render::{mesh_functions, mesh_view_bindings::lights};
 @if(NEAREST && DEPTH_PREPASS)
 import bevy_pbr::render::mesh_view_bindings::depth_prepass_texture;
+@if(NEAREST && NORMAL_PREPASS)
+import bevy_pbr::render::mesh_view_bindings::normal_prepass_texture;
 @if(VEILED)
 import bevy_pbr::render::mesh_view_bindings::view;
 @if(VEILED)
 import package::veil;
-@if(NEAREST && DEPTH_PREPASS)
+import package::slots;
+@if(NEAREST && (DEPTH_PREPASS || NORMAL_PREPASS))
 import package::nearest;
 
 /// The alpha of a model's opaque texels, which its first pass draws (`models::OPAQUE`).
@@ -69,12 +72,37 @@ const LIST_4_FORWARD: f32 = 1000.0;
 /// Each model's light by its mesh's tag (`models::Anchors`): its ambient share `s` of the world's
 /// colour in `x`, 0.8 for an object and 0.3 for a creature, pulsing under the cursor (`hover`;
 /// #1460, #3108), and the world's colour at its place `g` in `yzw`, white by day.
-@if(FIXED_LIGHT)
+@if(FIXED_LIGHT && !SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<storage, read> slot_lights: array<vec4<f32>>;
 /// The effects' lights that shine (`fx_lights`, at most 7), two entries each: its place in the
 /// world with the reciprocal of the models' scale, then its colour, a colour of 0 shining none.
-@if(FIXED_LIGHT)
+@if(FIXED_LIGHT && !SIXTEEN_BYTE_ALIGNMENT)
 @group(constants::MATERIAL_BIND_GROUP) @binding(109) var<storage, read> effect_lights: array<vec4<f32>>;
+/// The two of them in the WebGL build, the third table and the fourth (`models::Anchors`).
+@if(FIXED_LIGHT && SIXTEEN_BYTE_ALIGNMENT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var records: texture_2d<f32>;
+
+/// The light of the model of `slot`.
+@if(FIXED_LIGHT && SIXTEEN_BYTE_ALIGNMENT)
+fn slot_light(slot: u32) -> vec4<f32> {
+    return textureLoad(records, slots::at(slot, 2u), 0);
+}
+@if(FIXED_LIGHT && !SIXTEEN_BYTE_ALIGNMENT)
+fn slot_light(slot: u32) -> vec4<f32> {
+    return slot_lights[slot];
+}
+
+/// The entry `slot` of the effects' lights.
+@if(FIXED_LIGHT && SIXTEEN_BYTE_ALIGNMENT)
+fn effect_light(slot: u32) -> vec4<f32> {
+    return textureLoad(records, slots::at(slot, 3u), 0);
+}
+@if(FIXED_LIGHT && !SIXTEEN_BYTE_ALIGNMENT)
+fn effect_light(slot: u32) -> vec4<f32> {
+    return effect_lights[slot];
+}
+/// The effects' lights at most (`models::EFFECT_LIGHTS`).
+const EFFECT_LIGHTS: u32 = 7u;
 
 /// The choice's figures' two lights (`0x6F1250`; docs/re/drawing.md, "The models drawn apart"):
 /// the directions toward them in the figures' scene, whose `(x, y, z)` is the client's `(x, z, y)`,
@@ -174,9 +202,26 @@ fn nearest_samples(position: vec2<f32>, world: vec3<f32>) -> u32 {
 }
 }
 
+/// Whether a model's texel lies nearer than the point `world` over the pixel at `position`, in the
+/// WebGL build, which keeps the prepass's depth in the normals' texture (`nearest::packed`).
+@if(NEAREST && NORMAL_PREPASS)
+fn hidden(position: vec2<f32>, world: vec3<f32>) -> bool {
+    let own = nearest::depth(world);
+    let slack = 0.5 * fwidth(own) + nearest::tolerance();
+    let texel = textureLoad(normal_prepass_texture, vec2<i32>(position), 0);
+    return nearest::nearer(nearest::unpacked(texel), own, slack);
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
     var out: Output;
+@if(NEAREST && NORMAL_PREPASS) {
+    var point = in.world_position.xyz;
+@if(LIST_4) {
+    point = nearest::further(point, LIST_4_FORWARD);
+}
+    let behind_a_model = hidden(in.position.xy, point);
+}
 @if(NEAREST && DEPTH_PREPASS) {
     var world = in.world_position.xyz;
 @if(LIST_4) {
@@ -194,6 +239,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
     input.color = vec4<f32>(1.0);
 }
     var pbr_input = pbr_input_from_standard_material(input, is_front);
+@if(NEAREST && NORMAL_PREPASS) {
+    if behind_a_model {
+        discard;
+    }
+}
 @if(HOLOGRAM) {
     // The kind 8's texture is added whole, whatever its alpha (`ONE`, `ONE`).
     pbr_input.material.base_color.a = 1.0;
@@ -266,7 +316,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
     // default material's power 30 in each light's colour is added after the texture. The normal is
     // the vertices' own, unflipped, as the device takes it; the sun is the world's directional
     // light, its direction the original's.
-        let slot = slot_lights[mesh_functions::get_tag(in.instance_index)];
+        let slot = slot_light(mesh_functions::get_tag(in.instance_index));
         let g = slot.yzw;
         let n = normalize(in.world_normal);
         let sun = lights.directional_lights[0].direction_to_light;
@@ -275,9 +325,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Output {
 @if(SPECULAR) {
         highlight = g * pow(max(dot(n, normalize(sun + pbr_input.V)), 0.0), SPECULAR_POWER);
 }
-        for (var i = 0u; i < arrayLength(&effect_lights) / 2u; i++) {
-            let place = effect_lights[2u * i];
-            let colour = effect_lights[2u * i + 1u].rgb;
+        for (var i = 0u; i < EFFECT_LIGHTS; i++) {
+            let place = effect_light(2u * i);
+            let colour = effect_light(2u * i + 1u).rgb;
             let to = place.xyz - in.world_position.xyz;
             let reach = length(to);
             let d = reach * place.w;

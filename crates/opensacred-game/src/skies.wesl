@@ -12,6 +12,7 @@
 
 import bevy_ui_render::ui_vertex_output::UiVertexOutput;
 import package::light;
+import package::slots;
 
 struct Params {
     /// The original's screen across and down in its pixels, the camera's zoom (the fog's span)
@@ -36,9 +37,34 @@ struct Params {
 @group(1) @binding(4) var spark_sampler: sampler;
 /// The flakes of each cell of the snow's grid in turn: a centre and a half side, in the screen's
 /// pixels.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(1) @binding(5) var<storage, read> flakes: array<vec4<f32>>;
 /// Each cell's first flake and its count, row by row.
+@if(!SIXTEEN_BYTE_ALIGNMENT)
 @group(1) @binding(6) var<storage, read> cells: array<vec2<u32>>;
+/// The two of them in the WebGL build, four tables of flakes, then the cells.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+@group(1) @binding(5) var records: texture_2d<f32>;
+
+/// The flake `slot`.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn flake_of(slot: u32) -> vec4<f32> {
+    return textureLoad(records, slots::at(slot, 0u), 0);
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn flake_of(slot: u32) -> vec4<f32> {
+    return flakes[slot];
+}
+
+/// The first flake and the count of the cell `slot`.
+@if(SIXTEEN_BYTE_ALIGNMENT)
+fn cell_of(slot: u32) -> vec2<u32> {
+    return vec2<u32>(textureLoad(records, slots::at(slot, 4u), 0).xy);
+}
+@if(!SIXTEEN_BYTE_ALIGNMENT)
+fn cell_of(slot: u32) -> vec2<u32> {
+    return cells[slot];
+}
 /// The world's light, the night's pass's (`daynight::Night`), of which the drops and the flakes
 /// are where they fall.
 @group(1) @binding(7) var<uniform> night: light::Night;
@@ -112,10 +138,10 @@ fn snow(p: vec2<f32>, lit: vec3<f32>) -> vec3<f32> {
     if (cell.x < 0 || cell.y < 0 || u32(cell.x) >= cols || u32(cell.y) >= rows) {
         return vec3(0.0);
     }
-    let span = cells[u32(cell.y) * cols + u32(cell.x)];
+    let span = cell_of(u32(cell.y) * cols + u32(cell.x));
     var sum = vec3(0.0);
     for (var i = span.x; i < span.x + span.y; i++) {
-        let flake = flakes[i];
+        let flake = flake_of(i);
         let d = p - flake.xy;
         if (abs(d.x) < flake.z && abs(d.y) < flake.z) {
             let uv = d / (2.0 * flake.z) + 0.5;
